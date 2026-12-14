@@ -407,7 +407,13 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         }
         if result.filled > 0 { sentences.append("Filled \(result.filled) field\(result.filled == 1 ? "" : "s").") }
         let other = result.done - result.filled - result.failed
-        if other > 0 { sentences.append("Did \(other) step\(other == 1 ? "" : "s")" + (round > 1 ? " in \(round) parts." : ".")) }
+        if other > 0 {
+            // Say which steps ran, so a task that ended early shows where it stopped.
+            let ran = history.filter { !$0.hasPrefix("Not done (skipped): ") && !$0.hasPrefix("Remember: ") }
+            let listed = ran.prefix(5).map { $0.count > 60 ? String($0.prefix(60)) + "…" : $0 }.joined(separator: " → ")
+            sentences.append("Did \(other) step\(other == 1 ? "" : "s")" + (round > 1 ? " in \(round) parts" : "")
+                             + (listed.isEmpty ? "." : ": " + listed + (ran.count > 5 ? " → …" : "") + "."))
+        }
         if !skipped.isEmpty {
             sentences.append("Skipped \(skipped.count) step\(skipped.count == 1 ? "" : "s"): \(skipped[0]).")
         }

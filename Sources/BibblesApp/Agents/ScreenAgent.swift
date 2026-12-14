@@ -2046,6 +2046,19 @@ enum ScreenPlanValidator {
                 }
             }
         }
+        // After opening a website, an app or a file, or switching apps, the next steps are for a
+        // window Bibbles hasn't seen yet: run up to there, then look again and plan the rest.
+        // (Otherwise a "cmd+n" meant for Notes lands in Safari, which is still in front.)
+        if let cut = preview.actions.firstIndex(where: { action in
+            if case .mailto = action { return false }
+            return action.changesApp
+        }), cut < preview.actions.count - 1 {
+            preview.actions.removeSubrange((cut + 1)...)
+            preview.lines.removeSubrange((cut + 1)...)
+            preview.looksAgain = true
+            let note = "Bibbles looks at the new window before the next steps"
+            if !preview.notes.contains(note) { preview.notes.append(note) }
+        }
         return preview
     }
 

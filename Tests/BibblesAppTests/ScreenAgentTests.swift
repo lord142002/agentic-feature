@@ -957,5 +957,18 @@ final class ScreenAgentTests: XCTestCase {
                                                    dropped: [AgentDroppedStep(index: 0, reason: "the planner wrote a sentence, not a step: “Type hello”")])
         XCTAssertEqual(sentence.lines.count, 1)
     }
+
+    @MainActor
+    func testStepsAfterOpeningAWebsiteWaitForTheNewWindow() {
+        // "open sofascore on Safari and write the matches in a new note": cmd+n must not run while Safari is in front.
+        let plan = ScreenPlan(summary: "", steps: [.mac(AgentToolCall(name: "open_website", input: ["url": .string("https://www.sofascore.com")])),
+                                                   .key("cmd+n", final: false), .type("Kerala vs Punjab")], done: true)
+        let preview = ScreenPlanValidator.preview(plan, snapshot: snapshot(), request: "open sofascore and write the matches in a new note",
+                                                  details: me)
+        XCTAssertEqual(preview.actions.count, 1, "only the website opens in this part")
+        XCTAssertEqual(preview.lines.count, 1)
+        XCTAssertTrue(preview.looksAgain, "Bibbles looks at the new window before planning the rest")
+        XCTAssertTrue(preview.dropped.isEmpty, "nothing is skipped, only left for the next part")
+    }
 }
 #endif
