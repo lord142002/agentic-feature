@@ -1038,5 +1038,27 @@ final class ScreenAgentTests: XCTestCase {
             XCTFail("other fields stay strict")
         }
     }
+
+    func testSearchSuggestionsMatchThePlaceOnly() {
+        XCTAssertEqual(ScreenSuggestion.score("New Delhi, India", typed: "NEW DELHI"), 2)
+        XCTAssertEqual(ScreenSuggestion.score("New Delhi, India", typed: "Delhi"), 1)
+        XCTAssertEqual(ScreenSuggestion.score("Pune (PNQ)", typed: "pune"), 2)
+        XCTAssertEqual(ScreenSuggestion.score("Delhi - Indira Gandhi International", typed: "delhi"), 2)
+        // A longer search would change what the user asked for.
+        XCTAssertNil(ScreenSuggestion.score("new delhi weather", typed: "new delhi"))
+        XCTAssertNil(ScreenSuggestion.score("Pune to Bangalore Flights, Fares", typed: "pune"))
+        XCTAssertNil(ScreenSuggestion.score("Punekar Hotels", typed: "pune"))
+        XCTAssertNil(ScreenSuggestion.score("Jaipur, India", typed: "new delhi"))
+
+        let box = CGRect(x: 175, y: 95, width: 220, height: 30)
+        XCTAssertTrue(ScreenSuggestion.isNear(CGRect(x: 180, y: 150, width: 200, height: 24), box: box))
+        XCTAssertFalse(ScreenSuggestion.isNear(CGRect(x: 180, y: 40, width: 200, height: 24), box: box))
+        XCTAssertFalse(ScreenSuggestion.isNear(CGRect(x: 900, y: 150, width: 200, height: 24), box: box))
+        XCTAssertFalse(ScreenSuggestion.isNear(CGRect(x: 180, y: 700, width: 200, height: 24), box: box))
+
+        XCTAssertTrue(ScreenSuggestion.worthPicking("New Delhi"))
+        XCTAssertFalse(ScreenSuggestion.worthPicking("bob@example.com"))
+        XCTAssertFalse(ScreenSuggestion.worthPicking("Hi Bob,\nsee you soon"))
+    }
 }
 #endif

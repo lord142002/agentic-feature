@@ -749,6 +749,48 @@ enum ScreenGeometry {
     static var primaryHeight: CGFloat { NSScreen.screens.first?.frame.height ?? 0 }
 }
 
+/// A search box's suggestion list (MakeMyTrip's From/To, an airport, a city):
+/// typing is not enough, the matching suggestion must be clicked.
+enum ScreenSuggestion {
+    /// How well a suggestion matches what was typed: 2 starts with it ("New Delhi, India"
+    /// for "new delhi"), 1 a later word does ("New Delhi, India" for "delhi"), nil not at all.
+    /// Only the place itself plus its details after a comma, bracket or dash: never a longer
+    /// search ("new delhi weather"), which would change what the user asked for.
+    static func score(_ candidate: String, typed: String) -> Int? {
+        let wanted = ToolGateText.fold(typed).trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = ToolGateText.fold(candidate).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard wanted.count >= 2, !text.isEmpty, text.count <= 120 else { return nil }
+        let separators: Set<Character> = [",", "(", "[", "-", "–", "—", "|", "·", "/", ":"]
+        func endsWell(_ end: String.Index) -> Bool {
+            guard let next = text[end...].first(where: { $0 != " " }) else { return true }
+            return separators.contains(next)
+        }
+        var searchStart = text.startIndex
+        while let range = text.range(of: wanted, range: searchStart..<text.endIndex) {
+            let atWordStart = range.lowerBound == text.startIndex
+                || { let before = text[text.index(before: range.lowerBound)]; return !before.isLetter && !before.isNumber }()
+            if atWordStart, endsWell(range.upperBound) { return range.lowerBound == text.startIndex ? 2 : 1 }
+            searchStart = text.index(after: range.lowerBound)
+        }
+        return nil
+    }
+
+    /// Only short single-line search words, never an email address or a message.
+    static func worthPicking(_ typed: String) -> Bool {
+        let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (2...60).contains(text.count) && !text.contains("\n") && !text.contains("@")
+    }
+
+    /// A suggestion sits just under the box (screen coordinates, top-left origin), not far off.
+    static func isNear(_ frame: CGRect, box: CGRect) -> Bool {
+        frame.height > 4 && frame.height <= 140 && frame.width > 8
+            && frame.minY >= box.midY && frame.minY <= box.maxY + 450
+            && frame.maxX >= box.minX - 150 && frame.minX <= box.maxX + 300
+    }
+
+    static func key(text: String, frame: CGRect) -> String { "\(text)|\(Int(frame.minX))|\(Int(frame.minY))" }
+}
+
 /// Faint guide lines every 100 (of 0-1000), numbered on the top and left
 /// edges, drawn on the screenshot so the AI reads x and y exactly.
 enum ScreenGrid {
@@ -1684,6 +1726,67 @@ enum ScreenAX {
     }
 
     /// The middle of an element on screen (top-left origin), from Accessibility.
+    static func frame(of element: AXUIElement) -> CGRect? {
+        guard let rawPosition = value(element, kAXPositionAttribute), let rawSize = value(element, kAXSizeAttribute),
+              CFGetTypeID(rawPosition) == AXValueGetTypeID(), CFGetTypeID(rawSize) == AXValueGetTypeID() else { return nil }
+        var position = CGPoint.zero
+        var size = CGSize.zero
+        AXValueGetValue(unsafeBitCast(rawPosition, to: AXValue.self), .cgPoint, &position)
+        AXValueGetValue(unsafeBitCast(rawSize, to: AXValue.self), .cgSize, &size)
+        return CGRect(origin: position, size: size)
+    }
+
+    struct Suggestion {
+        let element: AXUIElement
+        let text: String
+        let frame: CGRect
+        let inList: Bool
+        var key: String { ScreenSuggestion.key(text: text, frame: frame) }
+    }
+
+    static let suggestionSkippedRoles: Set<String> = ["AXWebArea", "AXWindow", "AXScrollArea", "AXScrollBar", "AXImage",
+                                                      "AXSplitGroup", "AXToolbar"]
+    static let listRoles: Set<String> = ["AXList", "AXMenu", "AXOutline", "AXTable", "AXGrid", "AXListBox"]
+
+    /// Text items just under a search box, with what they say and whether they sit in a list.
+    static func suggestions(near box: AXUIElement) -> [Suggestion] {
+        guard let boxFrame = frame(of: box) else { return [] }
+        // The list is usually drawn next to the box: look around it first, then the whole window.
+        var roots: [AXUIElement] = []
+        var node = box
+        for _ in 0..<8 {
+            guard let parent = element(node, kAXParentAttribute) else { break }
+            node = parent
+        }
+        roots.append(node)
+        if let window = element(box, kAXWindowAttribute) ?? element(box, "AXTopLevelUIElement") { roots.append(window) }
+        var seen = Set<String>()
+        var found: [Suggestion] = []
+        for (index, root) in roots.enumerated() {
+            let items = descendants(of: root, limit: index == 0 ? 2_500 : 4_000) { _, role in
+                !textRoles.contains(role) && !suggestionSkippedRoles.contains(role) && !listRoles.contains(role)
+            }
+            for item in items {
+                guard !CFEqual(item, box), let itemFrame = frame(of: item), ScreenSuggestion.isNear(itemFrame, box: boxFrame) else { continue }
+                let role = string(item, kAXRoleAttribute) ?? ""
+                let text = (role == "AXStaticText" ? string(item, kAXValueAttribute) : nil) ?? title(item)
+                guard !text.isEmpty, seen.insert(ScreenSuggestion.key(text: text, frame: itemFrame)).inserted else { continue }
+                var inList = false
+                var parent = item
+                for _ in 0..<5 {
+                    guard let next = element(parent, kAXParentAttribute) else { break }
+                    parent = next
+                    let parentRole = string(parent, kAXRoleAttribute) ?? ""
+                    let description = (string(parent, kAXRoleDescriptionAttribute) ?? "").lowercased()
+                    if listRoles.contains(parentRole) || description.contains("list") { inList = true; break }
+                }
+                found.append(Suggestion(element: item, text: text, frame: itemFrame, inList: inList))
+            }
+            if found.contains(where: { $0.inList }) { break }
+        }
+        return found
+    }
+
     static func center(of element: AXUIElement) -> CGPoint? {
         guard let rawPosition = value(element, kAXPositionAttribute), let rawSize = value(element, kAXSizeAttribute),
               CFGetTypeID(rawPosition) == AXValueGetTypeID(), CFGetTypeID(rawSize) == AXValueGetTypeID() else { return nil }
@@ -2331,7 +2434,7 @@ enum ScreenAgentPrompt {
         - save {"folder":"Desktop","name":"holi final"}: in an open save/export sheet; folder and name only when the user said them.
         - click {"x":512,"y":300,"label":"Search box"}: a point on the SCREENSHOT, x and y from 0 to 1000 (top-left is 0,0). Use it for things the description doesn't list (web pages, canvases). Aim at the centre of the target.
         - type {"text":"Hello Sam, …"}: types text where the cursor is (click the field first, with a label naming it, e.g. "Message body"). You may write new text (an email, a message, a search) when the user asked for it. Don't sign it with the user's name unless they asked.
-        - click {"element":7,"label":"Reply"}: the item numbered [7] in the description. Use this for anything listed with a number: it is exact. Use x/y only for things the description doesn't list. The screenshot has faint pink guide lines every 100, numbered on its top and left edges: use them to read x and y exactly, and click the centre of the thing itself, never its row's edge or a nearby tab.
+        - click {"element":7,"label":"Reply"}: the item numbered [7] in the description. Use this for anything listed with a number: it is exact. Use x/y only for things the description doesn't list. Search boxes on websites (From, To, a city, an airport) only take a place once its suggestion is picked: Bibbles clicks the matching suggestion right after typing; if the next screenshot still shows the list open or the box still empty, click the right suggestion yourself before going on. The screenshot has faint pink guide lines every 100, numbered on its top and left edges: use them to read x and y exactly, and click the centre of the thing itself, never its row's edge or a nearby tab.
         Always give click steps a "label" with the button's or field's visible name ("Reply", "Send", "Message body"): Bibbles presses it by that name when it can, which is exact.
         - key {"keys":"return"}: one key or shortcut: return, tab, escape, space, delete, arrows, pageup, pagedown, letters, digits, with cmd/shift/option/ctrl (e.g. "cmd+l", "cmd+n" for a new note or document). "keys" is always ONE text like "cmd+shift+n", never a list and never inside "notes" ("notes" is only for play).
         - play {"notes":[{"x":120,"y":820,"ms":350},{"key":"a","ms":350},{"keys":["a","j"],"ms":250},{"points":[{"x":300,"y":700},{"x":340,"y":700}],"ms":400},{"key":"d","ms":500,"hold":900},{"x":400,"y":300,"to":{"x":400,"y":620},"ms":500,"hold":180}]}: music on a piano, drums, guitar or any instrument on screen. "ms" is the time until the next note starts (0 = together with the next); "keys"/"points" are pressed together (chords, kick + hi-hat); "hold" keeps it down longer (ms, may overlap later notes); "to" drags while held (a guitar strum across the strings). Up to 400 notes. Compose an original piece that fits the request (theme, mood, style), 16-64 notes or beats, using only keys or pads you can see. Prefer keyboard keys when the page shows a key for each note (they are exact); clicks "together" land a few ms apart.
@@ -2569,6 +2672,32 @@ final class ScreenExecutor {
         return result
     }
 
+    /// Search boxes (MakeMyTrip's From and To, a city, an airport) only take a
+    /// place once its suggestion is clicked: wait for the list, click the match.
+    private func pickSuggestion(for text: String, box: AXUIElement, before: Set<String>) async {
+        guard ScreenSuggestion.worthPicking(text) else { return }
+        for attempt in 0..<5 {
+            if attempt > 0 { try? await Task.sleep(nanoseconds: 350_000_000) }
+            if stopRequested || Task.isCancelled { return }
+            // Only what typing brought up, never text that was already on the page.
+            var best: (item: ScreenAX.Suggestion, score: Int)?
+            for item in ScreenAX.suggestions(near: box) where !before.contains(item.key) {
+                guard let score = ScreenSuggestion.score(item.text, typed: text),
+                      ScreenSafety.neverWord(in: item.text) == nil, ScreenSafety.blockedWord(in: item.text) == nil else { continue }
+                if let current = best, current.score > score || (current.score == score && current.item.frame.minY <= item.frame.minY) {
+                    continue
+                }
+                best = (item, score)
+            }
+            guard let best else { continue }
+            ScreenAX.scrollIntoView(best.item.element)
+            guard let point = ScreenAX.center(of: best.item.element) else { return }
+            ScreenAX.click(at: point)
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            return
+        }
+    }
+
     /// nil when it worked, otherwise the problem in plain words.
     private func perform(_ action: ScreenAction, in app: NSRunningApplication, result: inout ScreenRunResult) async -> String? {
         switch action {
@@ -2576,6 +2705,11 @@ final class ScreenExecutor {
             guard await bringToFront(app) else { return "couldn't bring \(app.localizedName ?? "the app") to the front to type" }
         default:
             break
+        }
+        // What was already under a search box, so only the list that typing opens is picked from.
+        var shownBefore: Set<String> = []
+        if case .fill(let field, let text) = action, ScreenSuggestion.worthPicking(text) {
+            shownBefore = Set(ScreenAX.suggestions(near: field.element).map(\.key))
         }
         switch action {
         case .menu(let path):
@@ -2685,6 +2819,7 @@ final class ScreenExecutor {
             case .suspectedNoop: result.unverified += 1
             case .unverifiable: break
             }
+            await pickSuggestion(for: text, box: field.element, before: shownBefore)
         case .click(let point, let label, let isFinalStep):
             // By name first: a real "Reply" button or "Message body" box is exact.
             if !label.isEmpty,
@@ -2734,8 +2869,11 @@ final class ScreenExecutor {
             }
             guard let target else { return "the cursor isn't in a text box, so nothing was typed (the box may not have opened)" }
             lastTextElement = target
+            let isSearchBox = ScreenSuggestion.worthPicking(text) && ScreenAX.string(target, kAXRoleAttribute) != "AXTextArea"
+            let before = isSearchBox ? Set(ScreenAX.suggestions(near: target).map(\.key)) : []
             do { try inserter.paste(text, restoringClipboard: true) } catch { return "couldn't type the text" }
             try? await Task.sleep(nanoseconds: 450_000_000)
+            if isSearchBox { await pickSuggestion(for: text, box: target, before: before) }
         case .key(let keys, let isFinalStep):
             guard let parsed = ScreenKeys.parse(keys) else { return "Bibbles doesn't press \(keys)" }
             if isFinalStep {
