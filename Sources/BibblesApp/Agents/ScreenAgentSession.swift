@@ -275,7 +275,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         guard CGPreflightScreenCaptureAccess() else { return nil }
         let center = windowCenter(of: app) ?? NSEvent.mouseLocation
         guard let capture = try? await ScreenCaptureService().captureDisplayOverview(cursor: center, maximumLongEdgePixels: 1_600),
-              let jpeg = NSBitmapImageRep(cgImage: capture.image).representation(using: .jpeg, properties: [.compressionFactor: 0.8])
+              let jpeg = NSBitmapImageRep(cgImage: ScreenGrid.overlay(capture.image) ?? capture.image)
+                .representation(using: .jpeg, properties: [.compressionFactor: 0.85])
         else { return nil }
         return (jpeg, capture.descriptor.displayFrameInQuartzPoints)
     }

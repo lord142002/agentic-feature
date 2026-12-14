@@ -640,7 +640,9 @@ enum AgentPlanner {
             let userContent: Any
             if let image {
                 userContent = [["type": "text", "text": user],
-                               ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + image.base64EncodedString()]]]
+                               ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + image.base64EncodedString(),
+                                                     // Full detail: small text and exact positions (GPT models default lower).
+                                                     "detail": "high"]]]
                     as [[String: Any]]
             } else {
                 userContent = user

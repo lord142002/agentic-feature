@@ -749,6 +749,45 @@ enum ScreenGeometry {
     static var primaryHeight: CGFloat { NSScreen.screens.first?.frame.height ?? 0 }
 }
 
+/// Faint guide lines every 100 (of 0-1000), numbered on the top and left
+/// edges, drawn on the screenshot so the AI reads x and y exactly.
+enum ScreenGrid {
+    static func overlay(_ image: CGImage) -> CGImage? {
+        let width = CGFloat(image.width), height = CGFloat(image.height)
+        guard width > 0, height > 0,
+              let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        context.setLineWidth(max(1, width / 1_600))
+        context.setStrokeColor(NSColor.systemPink.withAlphaComponent(0.3).cgColor)
+        for step in 1..<10 {
+            let x = width * CGFloat(step) / 10, y = height * CGFloat(step) / 10
+            context.move(to: CGPoint(x: x, y: 0))
+            context.addLine(to: CGPoint(x: x, y: height))
+            context.move(to: CGPoint(x: 0, y: y))
+            context.addLine(to: CGPoint(x: width, y: y))
+        }
+        context.strokePath()
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: max(10, width / 120), weight: .bold),
+            .foregroundColor: NSColor.white,
+            .backgroundColor: NSColor.systemPink.withAlphaComponent(0.85),
+        ]
+        for step in 1..<10 {
+            let label = NSAttributedString(string: "\(step * 100)", attributes: attributes)
+            let size = label.size()
+            // Drawing starts at the bottom left: the top edge is at `height`.
+            label.draw(at: CGPoint(x: width * CGFloat(step) / 10 - size.width / 2, y: height - size.height))
+            label.draw(at: CGPoint(x: 0, y: height - height * CGFloat(step) / 10 - size.height / 2))
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        return context.makeImage()
+    }
+}
+
 /// "Bibbles is about to press Send in Mail. Press it?"
 @MainActor
 enum ScreenConfirm {
@@ -1580,6 +1619,21 @@ enum ScreenAX {
             .post(tap: .cghidEventTap)
     }
 
+    /// Bibbles' own windows (the agent panel, the robot) at a screen point (top-left origin).
+    static func bibblesWindows(at point: CGPoint) -> [NSWindow] {
+        let spot = CGPoint(x: point.x, y: ScreenGeometry.primaryHeight - point.y)
+        return NSApp.windows.filter { $0.isVisible && $0.alphaValue > 0.01 && $0.frame.insetBy(dx: -4, dy: -4).contains(spot) }
+    }
+
+    /// The AI never sees Bibbles' panel or robot (screenshots leave them out), so a
+    /// click or scroll there is meant for the app underneath: let it pass through.
+    static func letThrough(at point: CGPoint) {
+        for window in bibblesWindows(at: point) where !window.ignoresMouseEvents {
+            window.ignoresMouseEvents = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { window.ignoresMouseEvents = false }
+        }
+    }
+
     /// Where the user's own pointer is (global, top-left origin).
     static var userPointer: CGPoint? { CGEvent(source: nil)?.location }
 
@@ -1594,6 +1648,7 @@ enum ScreenAX {
 
     static func click(at point: CGPoint) {
         let saved = userPointer
+        letThrough(at: point)
         AgentPointerController.shared.move(to: point)
         let source = CGEventSource(stateID: .combinedSessionState)
         CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)?
@@ -1606,6 +1661,7 @@ enum ScreenAX {
     /// Scrolls whatever is under `point` (wheel events, like a mouse). Negative `dy` scrolls down.
     static func scroll(at point: CGPoint, dx: Int32, dy: Int32) {
         let saved = userPointer
+        letThrough(at: point)
         AgentPointerController.shared.move(to: point)
         defer { restoreUserPointer(saved) }
         let source = CGEventSource(stateID: .combinedSessionState)
@@ -1659,8 +1715,11 @@ enum ScreenAX {
               let element = hit else { return nil }
         // The agent robot sits on top: look at what is under it (a "Buy" must still ask first).
         var pid: pid_t = 0
-        if !retried, AXUIElementGetPid(element, &pid) == .success, pid == getpid(), AgentRobotController.shared.isVisible {
-            return AgentRobotController.shared.hidden { Self.titleAt(point, retried: true) }
+        if !retried, AXUIElementGetPid(element, &pid) == .success, pid == getpid() {
+            let covering = bibblesWindows(at: point)
+            covering.forEach { $0.orderOut(nil) }
+            defer { covering.forEach { $0.orderFrontRegardless() } }
+            return Self.titleAt(point, retried: true)
         }
         let name = title(element)
         if !name.isEmpty { return name }
@@ -2272,7 +2331,7 @@ enum ScreenAgentPrompt {
         - save {"folder":"Desktop","name":"holi final"}: in an open save/export sheet; folder and name only when the user said them.
         - click {"x":512,"y":300,"label":"Search box"}: a point on the SCREENSHOT, x and y from 0 to 1000 (top-left is 0,0). Use it for things the description doesn't list (web pages, canvases). Aim at the centre of the target.
         - type {"text":"Hello Sam, …"}: types text where the cursor is (click the field first, with a label naming it, e.g. "Message body"). You may write new text (an email, a message, a search) when the user asked for it. Don't sign it with the user's name unless they asked.
-        - click {"element":7,"label":"Reply"}: the item numbered [7] in the description. Use this for anything listed with a number: it is exact. Use x/y only for things the description doesn't list.
+        - click {"element":7,"label":"Reply"}: the item numbered [7] in the description. Use this for anything listed with a number: it is exact. Use x/y only for things the description doesn't list. The screenshot has faint pink guide lines every 100, numbered on its top and left edges: use them to read x and y exactly, and click the centre of the thing itself, never its row's edge or a nearby tab.
         Always give click steps a "label" with the button's or field's visible name ("Reply", "Send", "Message body"): Bibbles presses it by that name when it can, which is exact.
         - key {"keys":"return"}: one key or shortcut: return, tab, escape, space, delete, arrows, pageup, pagedown, letters, digits, with cmd/shift/option/ctrl (e.g. "cmd+l", "cmd+n" for a new note or document). "keys" is always ONE text like "cmd+shift+n", never a list and never inside "notes" ("notes" is only for play).
         - play {"notes":[{"x":120,"y":820,"ms":350},{"key":"a","ms":350},{"keys":["a","j"],"ms":250},{"points":[{"x":300,"y":700},{"x":340,"y":700}],"ms":400},{"key":"d","ms":500,"hold":900},{"x":400,"y":300,"to":{"x":400,"y":620},"ms":500,"hold":180}]}: music on a piano, drums, guitar or any instrument on screen. "ms" is the time until the next note starts (0 = together with the next); "keys"/"points" are pressed together (chords, kick + hi-hat); "hold" keeps it down longer (ms, may overlap later notes); "to" drags while held (a guitar strum across the strings). Up to 400 notes. Compose an original piece that fits the request (theme, mood, style), 16-64 notes or beats, using only keys or pads you can see. Prefer keyboard keys when the page shows a key for each note (they are exact); clicks "together" land a few ms apart.
@@ -2703,6 +2762,8 @@ final class ScreenExecutor {
             }
             ScreenAX.click(at: from)
             let savedPointer = ScreenAX.userPointer
+            ScreenAX.letThrough(at: from)
+            ScreenAX.letThrough(at: to)
             ScreenAX.mouse(at: from, down: true)
             for step in 1...12 {
                 let fraction = CGFloat(step) / 12
@@ -2849,6 +2910,7 @@ final class ScreenExecutor {
                 ScreenAX.postKey(parsed.code, flags: parsed.flags, down: false)
                 heldKeys.remove(key)
             case .mouseDown(let point):
+                ScreenAX.letThrough(at: point)
                 AgentPointerController.shared.move(to: point)
                 ScreenAX.mouse(at: point, down: true)
                 mouseDown = point
