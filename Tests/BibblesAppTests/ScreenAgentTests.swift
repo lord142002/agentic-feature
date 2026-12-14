@@ -1082,5 +1082,21 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(system?.first?["text"] as? String, "S")
         XCTAssertNotNil(system?.first?["cache_control"])
     }
+
+    func testPlansWithSmallSlipsAreStillRead() {
+        // Prose after the object.
+        let prose = ScreenPlanParser.parse(#"{"summary":"Open","done":true,"steps":[{"action":"wait","ms":500}]} This waits {briefly}."#)
+        XCTAssertTrue(prose.isValid)
+        XCTAssertEqual(prose.plan?.steps.count, 1)
+        // "actions" for "steps".
+        XCTAssertEqual(ScreenPlanParser.parse(#"{"summary":"s","actions":[{"action":"wait","ms":500}]}"#).plan?.steps.count, 1)
+        // Nothing to do yet: wait, then look again.
+        let loading = ScreenPlanParser.parse(#"{"summary":"Page still loading","done":false}"#)
+        XCTAssertTrue(loading.isValid)
+        if case .wait = loading.plan?.steps.first {} else { XCTFail("expected a wait") }
+        XCTAssertEqual(loading.plan?.done, false)
+        // Finished with no steps given stays an error, as before.
+        XCTAssertFalse(ScreenPlanParser.parse(#"{"summary":"s","done":true}"#).isValid)
+    }
 }
 #endif

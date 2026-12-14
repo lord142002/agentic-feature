@@ -185,11 +185,40 @@ enum ClaudeAPI {
             text = text.replacingOccurrences(of: #"^```(?:json)?\s*"#, with: "", options: .regularExpression)
             text = text.replacingOccurrences(of: #"\s*```$"#, with: "", options: .regularExpression)
         }
+        // The first complete object: prose or a second copy after it ("{…} This clicks…") is left out.
+        if let start = text.firstIndex(of: "{"), let end = balancedEnd(of: text, from: start) {
+            return String(text[start...end])
+        }
         if !text.hasPrefix("{"),
            let start = text.firstIndex(of: "{"),
            let end = text.lastIndex(of: "}"), start < end {
             text = String(text[start...end])
         }
         return text
+    }
+
+    /// Where the object starting at `start` closes, skipping braces inside strings; nil when it never does.
+    static func balancedEnd(of text: String, from start: String.Index) -> String.Index? {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var index = start
+        while index < text.endIndex {
+            let character = text[index]
+            if inString {
+                if escaped { escaped = false }
+                else if character == "\\" { escaped = true }
+                else if character == "\"" { inString = false }
+            } else if character == "\"" {
+                inString = true
+            } else if character == "{" {
+                depth += 1
+            } else if character == "}" {
+                depth -= 1
+                if depth == 0 { return index }
+            }
+            index = text.index(after: index)
+        }
+        return nil
     }
 }

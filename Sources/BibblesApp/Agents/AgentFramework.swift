@@ -564,7 +564,11 @@ enum AgentPlanner {
                                   maxTokens: maxTokens, image: image)
                 }
                 if let parsed = parse(reply.text) { return (reply, parsed) }
-                problem = "its plan wasn't in the expected format"
+                // Which kind of slip, for the developer log (never the reply itself: it may hold screen text).
+                let object = ClaudeAPI.jsonObjectText(reply.text).data(using: .utf8)
+                    .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                problem = object == nil ? "its plan wasn't JSON" : "its plan was JSON without usable steps ("
+                    + (object?.keys.sorted().prefix(4).joined(separator: ",") ?? "") + ")"
             } catch is CancellationError {
                 throw CancellationError()
             } catch AgentError.needsLocalMode {
@@ -684,7 +688,12 @@ enum AgentPlanner {
                 "system": [["type": "text", "text": system, "cache_control": ["type": "ephemeral"]]] as [[String: Any]],
                 "messages": messages
             ]
-            if model.acceptsTemperature { body["temperature"] = 0 }
+            if model.acceptsTemperature {
+                body["temperature"] = 0
+            } else {
+                // Sonnet 5.5 thinks at "high" by default, billed as output: a plan needs less.
+                body["output_config"] = ["effort": "medium"]
+            }
             return try LocalBackend.anthropicRequest(body: body, key: LocalBackend.key(.anthropic))
         }
     }

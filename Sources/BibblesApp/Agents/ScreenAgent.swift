@@ -189,7 +189,16 @@ enum ScreenPlanParser {
               let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             return ScreenParseResult(error: "not JSON")
         }
-        guard let rawSteps = object["steps"] as? [Any] else { return ScreenParseResult(error: "no steps") }
+        // "actions"/"plan" for "steps", or the list written as a string.
+        var stepsValue = object["steps"] ?? object["actions"] ?? object["plan"]
+        if let encoded = stepsValue as? String, let data = encoded.data(using: .utf8) {
+            stepsValue = try? JSONSerialization.jsonObject(with: data)
+        }
+        // Nothing to do yet ("the page is still loading", done: false): wait, then look again.
+        if stepsValue == nil, (object["done"] as? Bool) == false {
+            stepsValue = [["action": "wait", "ms": 1_500]]
+        }
+        guard let rawSteps = stepsValue as? [Any] else { return ScreenParseResult(error: "no steps") }
         guard rawSteps.count <= maxSteps else { return ScreenParseResult(error: "more than \(maxSteps) steps") }
         var steps: [ScreenStep] = []
         var dropped: [AgentDroppedStep] = []
