@@ -2653,12 +2653,39 @@ final class ScreenExecutor {
                 return error.localizedDescription
             }
             if call.name == "open_website" || call.name == "open_app" {
-                // The next round works in whatever came to the front (the browser, the app).
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
-                result.switchedApp = await ScreenApps.waitForFront(timeout: 5, where: { _ in true })
+                // The next round works in the app that opened (the browser, the app), never in the
+                // app that was in front before: wait for it, and bring it forward if it stays behind.
+                let expected = Self.expectedApp(for: call)
+                try? await Task.sleep(nanoseconds: 600_000_000)
+                if let expected {
+                    var front = await ScreenApps.waitForFront(timeout: 4, where: { $0.bundleURL?.standardizedFileURL == expected })
+                    if front == nil, let running = NSWorkspace.shared.runningApplications.first(where: {
+                        $0.bundleURL?.standardizedFileURL == expected && !$0.isTerminated
+                    }) {
+                        running.activate(options: [.activateIgnoringOtherApps])
+                        front = await ScreenApps.waitForFront(timeout: 3, where: { $0.processIdentifier == running.processIdentifier })
+                    }
+                    result.switchedApp = front
+                }
+                if result.switchedApp == nil {
+                    result.switchedApp = await ScreenApps.waitForFront(timeout: 5, where: { _ in true })
+                }
             }
         }
         return nil
+    }
+
+    /// The app an open_website (the default browser) or open_app step brings up.
+    static func expectedApp(for call: AgentToolCall) -> URL? {
+        switch (call.name, call.input["url"], call.input["name"]) {
+        case ("open_website", .string(let raw)?, _):
+            guard let url = AppLauncher.websiteURL(from: raw) else { return nil }
+            return NSWorkspace.shared.urlForApplication(toOpen: url)?.standardizedFileURL
+        case ("open_app", _, .string(let name)?):
+            return AppLauncher.bestMatch(for: name, in: AppLauncher.installedApps())?.standardizedFileURL
+        default:
+            return nil
+        }
     }
 
     /// Runs a timeline at its own clock (no drift from note to note). Stop

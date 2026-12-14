@@ -713,6 +713,10 @@ final class AppsAgentSession: ObservableObject, Identifiable {
                     throw AgentError.planFailed("that isn't something to do with apps or windows")
                 }
                 self.phase = .preview
+                // Opening, hiding and arranging run straight away; quitting apps always waits for Start.
+                if !AgentSettings.askBeforeStart, !preview.isEmpty, !preview.operations.contains(where: { $0.action == .quit }) {
+                    self.confirm()
+                }
             } catch is CancellationError {
                 return
             } catch {

@@ -2059,6 +2059,10 @@ private struct DeveloperPage: View {
                           "Requests like \"Put Slack on the left and Chrome on the right\", \"Quit everything except Xcode\" or \"Set up my coding workspace\" open, quit, hide and arrange apps after a preview and Start. It never force-quits (apps can still ask to save), never quits Finder or Bibbles, and Undo puts apps and windows back for 30 minutes. Moving windows needs Accessibility access. Local mode only for now.",
                           isOn: controls.appsAgent, set: { controls.setAppsAgent($0) })
                 RowDivider()
+                toggleRow("Ask before starting agent tasks",
+                          "Off: Screen and Apps agent tasks start straight away (Stop still works). Sending, submitting, paying, buying and deleting always ask first, quitting apps waits for Start, and the Files agent always shows its preview. On: every task shows its plan and waits for Start.",
+                          isOn: controls.askBeforeStart, set: { controls.setAskBeforeStart($0) })
+                RowDivider()
                 toggleRow("Show agent robot",
                           "The robot in the top-right corner: click it for the agent card, or to give it a task. Off: it stays hidden and appears only when an agent needs you (a plan to Start, a question or an error). The menu's Show Agent Robot still shows it.",
                           isOn: controls.robotVisible, set: { controls.setRobotVisible($0) })

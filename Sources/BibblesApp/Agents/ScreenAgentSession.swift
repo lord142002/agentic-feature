@@ -247,11 +247,12 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 self.preview = preview
                 if preview.isEmpty, !isFirst {
                     self.finish()
-                } else if isFirst || preview.needsApproval {
+                } else if preview.isEmpty || (AgentSettings.askBeforeStart && (isFirst || preview.needsApproval)) {
                     self.phase = .preview
                     if !preview.isEmpty { self.onWaiting?() }
                 } else {
-                    // Clicks, keys and waits in later rounds run straight on (Stop works).
+                    // Runs straight on (Stop works). Final actions (send, pay, delete…)
+                    // still ask, one by one, while it runs.
                     self.phase = .preview
                     self.confirm()
                 }

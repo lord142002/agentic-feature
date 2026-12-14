@@ -36,6 +36,18 @@ enum AgentSettings {
         set { UserDefaults.standard.set(newValue, forKey: appsKey) }
     }
 
+    static let askBeforeStartKey = "bibbles.dev.agents.askBeforeStart"
+    /// Tests only.
+    static var askBeforeStartTestOverride: Bool?
+
+    /// "Ask before starting agent tasks", default OFF: Screen and Apps tasks run
+    /// straight away. Final actions (send, pay, buy, delete…) and quitting apps
+    /// always ask; the Files agent always shows its preview.
+    static var askBeforeStart: Bool {
+        get { askBeforeStartTestOverride ?? UserDefaults.standard.bool(forKey: askBeforeStartKey) }
+        set { UserDefaults.standard.set(newValue, forKey: askBeforeStartKey) }
+    }
+
     /// Any agent is on: the AI router then decides every request.
     static var anyEnabled: Bool { filesEnabled || screenEnabled || appsEnabled }
 }
