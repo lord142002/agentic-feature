@@ -185,10 +185,7 @@ enum ScreenPlanParser {
     static func parse(_ raw: String) -> ScreenParseResult {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if !text.hasPrefix("{"), !text.hasPrefix("```"), text.hasPrefix("\"") { text = "{" + text }
-        guard let data = ClaudeAPI.jsonObjectText(text).data(using: .utf8),
-              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            return ScreenParseResult(error: "not JSON")
-        }
+        guard let object = ClaudeAPI.lenientJSONObject(text) else { return ScreenParseResult(error: "not JSON") }
         // "actions"/"plan" for "steps", or the list written as a string.
         var stepsValue = object["steps"] ?? object["actions"] ?? object["plan"]
         if let encoded = stepsValue as? String, let data = encoded.data(using: .utf8) {

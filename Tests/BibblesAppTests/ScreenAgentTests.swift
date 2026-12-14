@@ -1098,5 +1098,16 @@ final class ScreenAgentTests: XCTestCase {
         // Finished with no steps given stays an error, as before.
         XCTAssertFalse(ScreenPlanParser.parse(#"{"summary":"s","done":true}"#).isValid)
     }
+
+    func testNoteTextWithRawLineBreaksIsRead() {
+        let raw = "{\"summary\":\"Note\",\"done\":true,\"steps\":[{\"action\":\"new_note\",\"text\":\"Flights\n1. IndiGo 6E 2134\t06:00\"}]}"
+        let parsed = ScreenPlanParser.parse(raw)
+        XCTAssertTrue(parsed.isValid)
+        if case .newNote(let text) = parsed.plan?.steps.first {
+            XCTAssertEqual(text, "Flights\n1. IndiGo 6E 2134\t06:00")
+        } else {
+            XCTFail("expected a new note")
+        }
+    }
 }
 #endif

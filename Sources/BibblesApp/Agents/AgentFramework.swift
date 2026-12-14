@@ -565,8 +565,7 @@ enum AgentPlanner {
                 }
                 if let parsed = parse(reply.text) { return (reply, parsed) }
                 // Which kind of slip, for the developer log (never the reply itself: it may hold screen text).
-                let object = ClaudeAPI.jsonObjectText(reply.text).data(using: .utf8)
-                    .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                let object = ClaudeAPI.lenientJSONObject(reply.text)
                 problem = object == nil ? "its plan wasn't JSON" : "its plan was JSON without usable steps ("
                     + (object?.keys.sorted().prefix(4).joined(separator: ",") ?? "") + ")"
             } catch is CancellationError {
