@@ -257,7 +257,15 @@ enum ScreenPlanParser {
         if name == "remember", object["text"] == nil { object["text"] = object["value"] ?? object["note"] }
         if name == "fill", object["value"] == nil { object["value"] = object["text"] ?? object["content"] ?? object["body"] }
         if name == "new_note", object["text"] == nil {
-            object["text"] = object["body"] ?? object["content"] ?? object["value"] ?? object["note"]
+            object["text"] = object["body"] ?? object["content"] ?? object["value"] ?? object["note"] ?? writtenText(object["notes"])
+        }
+        // Text put under "notes" (meant for music): a list for a note ("1. Air India…") or the words to type.
+        if name == "type", object["text"] == nil, let written = writtenText(object["notes"]) ?? writtenText(object["note"]) {
+            let label = ToolGateText.fold(object["label"] as? String ?? "")
+            if label.contains("note") {
+                object["action"] = "new_note"   // "type into Notes": a new note, as the prompt asks
+            }
+            object["text"] = written
         }
         if name == "compose_email" {
             if object["recipients"] == nil {
@@ -389,6 +397,18 @@ enum ScreenPlanParser {
         guard !note.allKeys.isEmpty || !note.allPoints.isEmpty else { return nil }
         if note.to != nil, note.allPoints.isEmpty { note.to = nil }
         return note
+    }
+
+    /// Text in a field meant for something else: a string, or a list of strings (one per line).
+    static func writtenText(_ value: Any?) -> String? {
+        if let text = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty { return text }
+        if let lines = value as? [Any], !lines.isEmpty {
+            let strings = lines.compactMap { $0 as? String }
+            guard strings.count == lines.count else { return nil }   // music notes are objects: not text
+            let joined = strings.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            return joined.isEmpty ? nil : joined
+        }
+        return nil
     }
 
     /// The model gives points from 0 to 1000 on the screenshot.
@@ -2030,15 +2050,12 @@ enum ScreenPlanValidator {
         // A menu command, button, click or key before this step may open a new window.
         var screenChanged = false
         func add(_ action: ScreenAction, _ text: String, asksFirst: Bool = false) {
-            // Typing, filling or a shortcut after a skipped step would land in the wrong place
-            // (a skipped "cmd+n" means the text would go into the note that is already open).
-            switch action {
-            case .type, .fill, .key, .composeEmail, .newNote:
-                if skippedBefore(currentIndex) {
-                    drop(currentIndex, "“\(text)” not done because an earlier step was skipped")
-                    return
-                }
-            default: break
+            // Nothing runs after a skipped step: later steps rely on it (typing would land in the
+            // wrong place; "Search" would search with the old city). Bibbles looks again instead.
+            if skippedBefore(currentIndex) {
+                drop(currentIndex, "“\(text)” not done because an earlier step was skipped")
+                preview.looksAgain = true
+                return
             }
             switch action {
             case .fill, .type, .wait, .remember, .toggle, .choose: break

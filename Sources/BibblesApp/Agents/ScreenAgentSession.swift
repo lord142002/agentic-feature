@@ -49,6 +49,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private var planDone = true
     /// Why steps were skipped, over all parts (shown at the end).
     private var skipped: [String] = []
+    /// Times the AI was asked again because a step of its plan was skipped.
+    private var skipRetries = 0
+    static let maxSkipRetries = 2
     private var startedAt = Date()
     private var finishedAt: Date?
     private var work: Task<Void, Never>?
@@ -243,10 +246,17 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     if case .mailto = action { return false }
                     return action.changesApp
                 } ?? false
-                self.planDone = plan.done && !lookAtNewApp && !preview.looksAgain
+                // A step was skipped: the task isn't done, ask again (it reads why in "Already done").
+                let retryAfterSkip = !preview.dropped.isEmpty && self.skipRetries < Self.maxSkipRetries
+                    && self.round < Self.maxRounds
+                if retryAfterSkip, plan.done || preview.isEmpty { self.skipRetries += 1 }
+                self.planDone = plan.done && !lookAtNewApp && !preview.looksAgain && !retryAfterSkip
                 if !plan.summary.isEmpty { self.planSummary = plan.summary }
                 self.preview = preview
-                if preview.isEmpty, !isFirst {
+                if preview.isEmpty, retryAfterSkip {
+                    self.round += 1
+                    self.planRound()
+                } else if preview.isEmpty, !isFirst {
                     self.finish()
                 } else if preview.isEmpty || (AgentSettings.askBeforeStart && (isFirst || preview.needsApproval)) {
                     self.phase = .preview

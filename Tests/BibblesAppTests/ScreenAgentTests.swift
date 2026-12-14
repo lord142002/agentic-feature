@@ -945,8 +945,9 @@ final class ScreenAgentTests: XCTestCase {
                                                    .type("1. Kerala vs Punjab"), .key("return", final: false)])
         let preview = ScreenPlanValidator.preview(plan, snapshot: snapshot(), request: "write the matches in a new note", details: me)
         XCTAssertTrue(preview.lines.isEmpty)
-        XCTAssertEqual(preview.dropped.map(\.index), [0, 1, 2])
+        XCTAssertEqual(preview.dropped.map(\.index), [0, 1], "stops at the first step after the skipped one")
         XCTAssertTrue(preview.dropped[1].reason.contains("an earlier step was skipped"))
+        XCTAssertTrue(preview.looksAgain, "and looks again instead of going on")
         // An unreadable step the parser dropped counts too; a sentence describing the next step doesn't.
         let unreadable = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: [.type("hello")]), snapshot: snapshot(),
                                                      request: "type hello", details: me,
@@ -1164,6 +1165,32 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertFalse(ScreenSuggestion.isPlaceWithDetails("Pune", typed: "pune"), "a bare word on the page")
         XCTAssertFalse(ScreenSuggestion.isPlaceWithDetails("Mumbai, India", typed: "pune"))
         XCTAssertEqual(ScreenAX.kind("AXCell"), "cell")
+    }
+
+    @MainActor
+    func testNothingRunsAfterASkippedStep() {
+        // "Mumbai" couldn't be typed: clicking Search would search with the old city.
+        var screen = snapshot()
+        screen.screenFrame = CGRect(x: 0, y: 0, width: 1_000, height: 800)
+        let plan = ScreenPlan(summary: "", steps: [.click(x: 0.2, y: 0.2, label: "From", final: false)])
+        let typed = ScreenPlanValidator.preview(plan, snapshot: screen, request: "mumbai to pune", details: me,
+                                                dropped: [AgentDroppedStep(index: 1, reason: "“type” is missing text")])
+        XCTAssertEqual(typed.lines.count, 1, "the step before the skipped one runs")
+        let after = ScreenPlan(summary: "", steps: [.click(x: 0.2, y: 0.2, label: "From", final: false),
+                                                    .click(x: 0.8, y: 0.2, label: "SEARCH", final: false)])
+        let preview = ScreenPlanValidator.preview(after, snapshot: screen, request: "mumbai to pune", details: me,
+                                                  dropped: [AgentDroppedStep(index: 1, reason: "“type” is missing text")])
+        XCTAssertEqual(preview.lines.map(\.text).count, 1, "Search is not pressed after the skipped typing")
+        XCTAssertTrue(preview.looksAgain)
+    }
+
+    func testTextWrittenUnderNotesIsRecovered() {
+        let typed = ScreenPlanParser.parse(#"{"summary":"","steps":[{"action":"type","label":"From","notes":"Mumbai"}]}"#)
+        XCTAssertEqual(typed.plan?.steps, [.type("Mumbai")])
+        let note = ScreenPlanParser.parse(#"{"summary":"","steps":[{"action":"type","label":"Notes","notes":["1. Air India 06:15","2. IndiGo 07:40"]}]}"#)
+        XCTAssertEqual(note.plan?.steps, [.newNote("1. Air India 06:15\n2. IndiGo 07:40")])
+        // Music notes stay music notes.
+        XCTAssertNil(ScreenPlanParser.writtenText([["key": "a", "ms": 300]]))
     }
 }
 #endif
