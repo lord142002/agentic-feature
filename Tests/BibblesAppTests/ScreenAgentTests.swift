@@ -994,5 +994,31 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertTrue(preview.lines.isEmpty)
         XCTAssertTrue(preview.dropped.first?.reason.contains("scroll to read it") == true)
     }
+
+    // MARK: New note (Notes without switching apps)
+
+    func testNewNoteStepsAreRead() {
+        let text = #"{"summary":"x","steps":[{"action":"new_note","text":"Next 5 matches\n1. Atalanta vs Genoa"},"#
+            + #"{"action":"create_note","body":"Shopping"},{"action":"new_note"}]}"#
+        let parsed = ScreenPlanParser.parse(text)
+        XCTAssertEqual(parsed.plan?.steps, [.newNote("Next 5 matches\n1. Atalanta vs Genoa"), .newNote("Shopping")])
+        XCTAssertEqual(parsed.dropped.first?.reason, "“new_note” is missing the note's text")
+    }
+
+    @MainActor
+    func testNewNoteIsCheckedLikeTyping() {
+        let good = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: [.newNote("Next 5 matches\n1. Atalanta vs Genoa")]),
+                                               snapshot: snapshot(), request: "write them in a new note", details: me)
+        XCTAssertEqual(good.lines.map(\.text), ["New note in Notes: “Next 5 matches · 1. Atalanta vs Genoa”"])
+        let unread = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: [.newNote("5. (next match visible below)")]),
+                                                 snapshot: snapshot(), request: "write them in a new note", details: me)
+        XCTAssertTrue(unread.lines.isEmpty, "a placeholder is never written into a note")
+    }
+
+    func testNoteHTMLAndAppleScriptEscaping() {
+        XCTAssertEqual(ScreenExecutor.noteHTML("Matches\n1. A <vs> B & C\n\nEnd"),
+                       "<div><b>Matches</b></div><div>1. A &lt;vs&gt; B &amp; C</div><div><br></div><div>End</div>")
+        XCTAssertEqual(ScreenExecutor.appleScriptString(#"say "hi" \ bye"#), #"say \"hi\" \\ bye"#)
+    }
 }
 #endif

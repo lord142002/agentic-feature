@@ -17,10 +17,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         case failed(String)
     }
 
-    static let maxRounds = 8
+    static let maxRounds = 15
     static let maxDuration: TimeInterval = 10 * 60
     /// Total steps across all rounds before the agent stops (borrowed from Hermes' iteration budget).
-    static let maxTotalSteps = 30
+    static let maxTotalSteps = 40
 
     let id = UUID()
     let request: AgentRequest
