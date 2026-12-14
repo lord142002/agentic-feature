@@ -1336,10 +1336,25 @@ struct ScreenSnapshot {
 
     static let describedControls = 120
     static let describedFields = 40
+    /// A long web page lists hundreds of links below the fold, sent on every look:
+    /// in a browser only this many off-screen ones go with the visible ones.
+    static let describedOffScreenInBrowser = 15
+
+    /// The controls the AI is told about, numbered from 1 in this order.
+    var shownControls: [ScreenControl] {
+        let first = Array(controls.prefix(Self.describedControls))
+        guard isBrowser, screenFrame != nil, primaryHeight > 0 else { return first }
+        var offScreen = 0
+        return first.filter { control in
+            if !position(control.center).isEmpty { return true }
+            offScreen += 1
+            return offScreen <= Self.describedOffScreenInBrowser
+        }
+    }
 
     /// Items numbered as in the description: buttons and other controls from 1, then fields.
     func item(_ number: Int) -> Item? {
-        let shownControls = Array(controls.prefix(Self.describedControls))
+        let shownControls = self.shownControls
         let shownFields = Array(fields.prefix(Self.describedFields))
         guard number >= 1 else { return nil }
         if number <= shownControls.count { return .control(shownControls[number - 1]) }
@@ -1351,7 +1366,7 @@ struct ScreenSnapshot {
     /// are never sent ("has text" / "empty").
     func describe(details: MyDetails) -> String {
         let menuLines = (isBrowser ? Self.browserMenus(menus) : menus).prefix(250).map { $0.path.joined(separator: " > ") + ($0.enabled ? "" : " (greyed out)") }
-        let shownControls = controls.prefix(Self.describedControls)
+        let shownControls = self.shownControls
         let controlLines = shownControls.enumerated().map { index, control -> String in
             var line = "[\(index + 1)] \(ScreenAX.kind(control.role)): \(control.title)" + position(control.center)
             if let isOn = control.isOn { line += isOn ? " [on]" : " [off]" }
@@ -1364,7 +1379,8 @@ struct ScreenSnapshot {
         }
         let tokens = details.availableKeys.map(\.token).joined(separator: " ")
         let positionsNote = screenFrame != nil && primaryHeight > 0
-            ? "([n] is the item's number for click {\"element\": n}. \"@ x,y\" is where it is on the screenshot, 0-1000; items without it are off screen: scroll to them or press them by name.)"
+            ? "([n] is the item's number for click {\"element\": n}. \"@ x,y\" is where it is on the screenshot, 0-1000; items without it are off screen: scroll to them or press them by name."
+                + (isBrowser ? " Only the first few off-screen items of this page are listed: scroll to see the rest." : "") + ")"
             : "([n] is the item's number for click {\"element\": n}.)"
         return """
         App: \(appName)

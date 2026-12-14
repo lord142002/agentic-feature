@@ -1109,5 +1109,23 @@ final class ScreenAgentTests: XCTestCase {
             XCTFail("expected a new note")
         }
     }
+
+    func testBrowsersListOnlyAFewOffScreenLinks() {
+        var controls: [ScreenControl] = []
+        for index in 0..<40 {
+            var control = ScreenControl(role: "AXLink", title: "Link \(index)", isOn: nil, options: [])
+            // The first 5 are on screen, the rest further down the page.
+            control.center = index < 5 ? CGPoint(x: 100, y: 100 + CGFloat(index) * 20) : nil
+            controls.append(control)
+        }
+        var snapshot = ScreenSnapshot(appName: "Safari", menus: [], controls: controls, fields: [],
+                                      screenFrame: CGRect(x: 0, y: 0, width: 1000, height: 800), primaryHeight: 800)
+        XCTAssertEqual(snapshot.shownControls.count, 40)
+        snapshot.isBrowser = true
+        XCTAssertEqual(snapshot.shownControls.count, 5 + ScreenSnapshot.describedOffScreenInBrowser)
+        // Numbers in the description and in plans point at the same items.
+        if case .control(let control) = snapshot.item(6) { XCTAssertEqual(control.title, "Link 5") } else { XCTFail() }
+        XCTAssertNil(snapshot.item(5 + ScreenSnapshot.describedOffScreenInBrowser + 1))
+    }
 }
 #endif
