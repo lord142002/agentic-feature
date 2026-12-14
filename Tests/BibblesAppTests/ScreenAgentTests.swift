@@ -1060,5 +1060,27 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertFalse(ScreenSuggestion.worthPicking("bob@example.com"))
         XCTAssertFalse(ScreenSuggestion.worthPicking("Hi Bob,\nsee you soon"))
     }
+
+    func testBrowsersSendOnlyUsefulMenus() {
+        let menus: [(path: [String], enabled: Bool)] = [
+            (["Safari", "About Safari"], true), (["File", "New Tab"], true), (["File", "Open Location…"], true),
+            (["Edit", "Find", "Find…"], true), (["Window", "Merge All Windows"], true), (["View", "Reload Page"], true),
+        ]
+        XCTAssertEqual(ScreenSnapshot.browserMenus(menus).map { $0.path.last ?? "" },
+                       ["New Tab", "Open Location…", "Find…", "Reload Page"])
+        var snapshot = ScreenSnapshot(appName: "Safari", menus: menus, controls: [], fields: [])
+        XCTAssertTrue(snapshot.describe(details: MyDetails()).contains("About Safari"))
+        snapshot.isBrowser = true
+        XCTAssertFalse(snapshot.describe(details: MyDetails()).contains("About Safari"))
+    }
+
+    func testClaudeKeepsTheInstructionsCached() throws {
+        let gpt = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.gpt5Mini, system: "S", user: "U"))
+        XCTAssertEqual((gpt["messages"] as? [[String: Any]])?.first?["content"] as? String, "S")
+        let claude = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.haiku55, system: "S", user: "U"))
+        let system = claude["system"] as? [[String: Any]]
+        XCTAssertEqual(system?.first?["text"] as? String, "S")
+        XCTAssertNotNil(system?.first?["cache_control"])
+    }
 }
 #endif

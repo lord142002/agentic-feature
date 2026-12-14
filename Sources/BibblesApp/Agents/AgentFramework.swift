@@ -649,7 +649,7 @@ enum AgentPlanner {
             }
             var body: [String: Any] = [
                 "model": model.id,
-                "messages": [["role": "system", "content": system], ["role": "user", "content": userContent]],
+                "messages": [["role": "system", "content": cachedSystem(system, for: model)], ["role": "user", "content": userContent]],
                 "max_tokens": maxTokens,
                 "provider": LocalBackend.privacy,
                 "reasoning": ["effort": "low"],
@@ -680,12 +680,20 @@ enum AgentPlanner {
                 "model": model.id,
                 // Haiku 5.5 / Sonnet 5.5 may think first: thinking counts toward the limit, so give twice the room.
                 "max_tokens": model.acceptsTemperature ? maxTokens : maxTokens * 2,
-                "system": system,
+                // The instructions are the same on every look: cached, they cost a tenth after the first.
+                "system": [["type": "text", "text": system, "cache_control": ["type": "ephemeral"]]] as [[String: Any]],
                 "messages": messages
             ]
             if model.acceptsTemperature { body["temperature"] = 0 }
             return try LocalBackend.anthropicRequest(body: body, key: LocalBackend.key(.anthropic))
         }
+    }
+
+    /// Claude models through OpenRouter keep the instructions cached between looks
+    /// (a tenth of the price after the first); other models cache them by themselves.
+    static func cachedSystem(_ system: String, for model: ModelChoice) -> Any {
+        guard model.id.hasPrefix("anthropic/") else { return system }
+        return [["type": "text", "text": system, "cache_control": ["type": "ephemeral"]]] as [[String: Any]]
     }
 
     enum PlannerTimeout: Error { case timedOut }

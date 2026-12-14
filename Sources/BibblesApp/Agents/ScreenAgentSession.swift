@@ -162,6 +162,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     return
                 }
                 var snapshot = await ScreenAX.snapshot(of: app)
+                snapshot.isBrowser = ScreenSnapshot.browserIDs.contains(app.bundleIdentifier ?? "")
                 let details = MyDetailsStore.load()
                 self.log.filesScanned += snapshot.fields.count + snapshot.controls.count
                 let plan: ScreenPlan
@@ -340,8 +341,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             guard let self else { return }
             self.merge(roundResult)
             if let switched = roundResult.switchedApp { self.app = switched }
-            self.history += lines.prefix(roundResult.done)
-            self.totalStepsDone += roundResult.done
+            // Pauses are not steps: left out of the count and of what the next look reads.
+            self.history += lines.prefix(roundResult.done).filter { !$0.hasPrefix("Wait ") }
+            self.totalStepsDone += roundResult.done - roundResult.waits
             self.log.executeMilliseconds = (self.log.executeMilliseconds ?? 0) + Int(Date().timeIntervalSince(roundStarted) * 1000)
             let outOfTime = Date().timeIntervalSince(self.startedAt) > Self.maxDuration
             let outOfBudget = self.totalStepsDone >= Self.maxTotalSteps
@@ -361,6 +363,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
 
     private func merge(_ part: ScreenRunResult) {
         result.done += part.done
+        result.waits += part.waits
         result.total += part.total
         result.failed += part.failed
         result.filled += part.filled
@@ -408,7 +411,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             sentences.append("Saved \(file.lastPathComponent) in \(ScreenSaveLocation.display(file.deletingLastPathComponent())).")
         }
         if result.filled > 0 { sentences.append("Filled \(result.filled) field\(result.filled == 1 ? "" : "s").") }
-        let other = result.done - result.filled - result.failed
+        let other = result.done - result.waits - result.filled - result.failed
         if other > 0 {
             // Say which steps ran, so a task that ended early shows where it stopped.
             let ran = history.filter { !$0.hasPrefix("Not done (skipped): ") && !$0.hasPrefix("Remember: ") }
