@@ -102,7 +102,8 @@ enum RouterPrompt {
     static var system: String {
         #if BIBBLES_DEVELOPER
         let prompt = AgentSettings.filesEnabled ? withFilesAgent : base
-        let withAgents = AgentSettings.screenEnabled ? withScreenAgent(prompt) : prompt
+        let withScreen = AgentSettings.screenEnabled ? withScreenAgent(prompt) : prompt
+        let withAgents = AgentSettings.appsEnabled ? withAppsAgent(withScreen) : withScreen
         return LocalMode.isOn ? withEffort(withAgents) : withAgents
         #else
         return base
@@ -129,6 +130,22 @@ enum RouterPrompt {
                               with: #""tidy up my downloads folder into folders by type" -> {"route":"agent_files","confidence":0.92}"# + "\n"
                                 + #""Ordne alle Bildschirmfotos auf meinem Schreibtisch nach Monat" -> {"route":"agent_files","confidence":0.9}"# + "\n"
                                 + #""desktop pe jitne bhi purane installers hain unhe trash mein daal do" -> {"route":"agent_files","confidence":0.88}"#)
+
+    /// Developer builds with "AI Agents (Apps & windows)" on: several apps at once,
+    /// or placing windows. Opening or quitting ONE app stays `command`.
+    static func withAppsAgent(_ prompt: String) -> String {
+        prompt
+            .replacingOccurrences(of: "file_action: ",
+                                  with: "agent_apps: open, quit, hide or minimize SEVERAL apps at once, or move and resize windows: side by side, split screen, left or right half, thirds, maximize, \"quit everything except Xcode\", \"hide the rest\", \"set up my coding workspace\". Opening or quitting ONE app stays command.\nfile_action: ")
+            .replacingOccurrences(of: #""Lock my Mac, I'm heading out" -> {"route":"command","confidence":0.95}"#,
+                                  with: #""Lock my Mac, I'm heading out" -> {"route":"command","confidence":0.95}"# + "\n"
+                                    + #""put Slack on the left and Chrome on the right" -> {"route":"agent_apps","confidence":0.93}"# + "\n"
+                                    + #""quit everything except Xcode and Terminal" -> {"route":"agent_apps","confidence":0.92}"# + "\n"
+                                    + #""Öffne Mail und Kalender nebeneinander" -> {"route":"agent_apps","confidence":0.9}"# + "\n"
+                                    + #""safari ko screen ke aadhe hisse mein kar do" -> {"route":"agent_apps","confidence":0.88}"# + "\n"
+                                    + #""set up my writing workspace with Notes and Safari" -> {"route":"agent_apps","confidence":0.88}"# + "\n"
+                                    + #""open Spotify" -> {"route":"command","confidence":0.94}"#)
+    }
 
     /// Developer builds with "AI Agents (Screen)" on: doing things in the app on screen.
     static func withScreenAgent(_ prompt: String) -> String {

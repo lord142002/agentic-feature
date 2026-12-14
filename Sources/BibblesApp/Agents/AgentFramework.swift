@@ -25,6 +25,19 @@ enum AgentSettings {
         get { screenTestOverride ?? UserDefaults.standard.bool(forKey: screenKey) }
         set { UserDefaults.standard.set(newValue, forKey: screenKey) }
     }
+
+    static let appsKey = "bibbles.dev.agents.apps"
+    /// Tests only.
+    static var appsTestOverride: Bool?
+
+    /// "AI Agents (Apps & windows)", default OFF.
+    static var appsEnabled: Bool {
+        get { appsTestOverride ?? UserDefaults.standard.bool(forKey: appsKey) }
+        set { UserDefaults.standard.set(newValue, forKey: appsKey) }
+    }
+
+    /// Any agent is on: the AI router then decides every request.
+    static var anyEnabled: Bool { filesEnabled || screenEnabled || appsEnabled }
 }
 
 /// The spoken version of an agent's result: the first sentence or two, short.

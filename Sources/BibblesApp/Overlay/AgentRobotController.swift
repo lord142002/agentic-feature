@@ -97,6 +97,29 @@ final class AgentRobotController {
         }
     }
 
+    nonisolated static func look(apps phase: AppsAgentSession.Phase, errorSeen: Bool) -> Look {
+        switch phase {
+        case .preview: return Look(visible: true, badge: true, clickThrough: false)
+        case .running, .stopping: return Look(visible: true, badge: false, clickThrough: true)
+        case .planning, .undoing: return Look(visible: true, badge: false, clickThrough: false)
+        case .failed: return errorSeen ? .resting : Look(visible: true, badge: true, clickThrough: false)
+        case .done, .undone: return .resting
+        }
+    }
+
+    func follow(_ session: AppsAgentSession) {
+        errorSeen = false
+        userHidden = false
+        currentLook = { [weak self, weak session] in
+            guard let self, let session else { return .resting }
+            return Self.look(apps: session.phase, errorSeen: self.errorSeen)
+        }
+        watch = session.$phase.sink { [weak self] phase in
+            guard let self else { return }
+            self.apply(Self.look(apps: phase, errorSeen: self.errorSeen))
+        }
+    }
+
     func follow(_ session: FilesAgentSession) {
         errorSeen = false
         userHidden = false

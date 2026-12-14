@@ -134,6 +134,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     /// The agent task on screen, for "stop" / "continue" said by voice.
     private weak var activeScreenSession: ScreenAgentSession?
     private weak var activeFilesSession: FilesAgentSession?
+    private weak var activeAppsSession: AppsAgentSession?
     /// The robot's mic is listening: the next thing said is an agent task (no router).
     private var robotVoiceStarted: Date?
     #endif
@@ -384,7 +385,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         AgentRobotController.shared.onHide = { [weak self] in self?.agentPanel.hideCard() }
         agentPanel.entry.onTask = { [weak self] task in self?.startAgentFromRobot(task) }
         agentPanel.entry.onToggleVoice = { [weak self] in self?.toggleRobotVoice() }
-        if AgentSettings.screenEnabled || AgentSettings.filesEnabled { AgentRobotController.shared.showIdle() }
+        if AgentSettings.anyEnabled { AgentRobotController.shared.showIdle() }
         #endif
         chatStore.onAssistantReply = { [weak self] response, sources in
             guard let self else { return }
@@ -667,7 +668,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         addItem(to: menu, "Show Last Answer", #selector(showLastAnswer)).isEnabled = interaction.lastAnswer != nil
         addItem(to: menu, "Copy Last Answer", #selector(copyLastAnswer)).isEnabled = interaction.lastAnswer != nil
         #if BIBBLES_DEVELOPER
-        if AgentSettings.screenEnabled || AgentSettings.filesEnabled {
+        if AgentSettings.anyEnabled {
             addItem(to: menu, "Show Agent Robot", #selector(showAgentRobot))
         }
         if AgentUndoRegistry.shared.latest != nil {
@@ -1103,6 +1104,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         case .agentScreen:
             startScreenAgent(transcript, layer: "router")
             return ("agent_screen", "agent")
+        case .agentApps:
+            startAppsAgent(transcript, layer: "router")
+            return ("agent_apps", "agent")
         #endif
         case .unclear:
             return fallBack()
@@ -2509,6 +2513,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         }
         activeFilesSession = session
         activeScreenSession = nil
+        activeAppsSession = nil
         AgentRobotController.shared.follow(session)
         AgentRobotController.shared.onClick = { [weak self] in self?.agentPanel.toggle() }
         AgentRobotController.shared.onHide = { [weak self] in self?.agentPanel.hideCard() }
@@ -2545,6 +2550,34 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         }
         activeScreenSession = session
         activeFilesSession = nil
+        activeAppsSession = nil
+        AgentRobotController.shared.follow(session)
+        AgentRobotController.shared.onClick = { [weak self] in self?.agentPanel.toggle() }
+        AgentRobotController.shared.onHide = { [weak self] in self?.agentPanel.hideCard() }
+        agentPanel.attach(session)
+        session.start()
+    }
+
+    /// The Apps & windows agent: open, quit, hide and arrange apps after a preview.
+    private func startAppsAgent(_ transcript: String, layer: String) {
+        pendingVisualQuestion = nil
+        beginTaskConversationIfNeeded(for: transcript)
+        let speak = shouldSpeakNextAnswer && voiceRepliesEnabled
+        shouldSpeakNextAnswer = false
+        voiceReply.stop()
+        dismissTask?.cancel()
+        overlay.hide()
+        let session = AppsAgentSession(text: transcript, layer: layer)
+        session.onFinished = { [weak self] summary in
+            guard let self else { return }
+            self.chatStore.recordExchange(userText: transcript, assistantText: summary)
+            self.interaction.modelLabel = AppsAgentSession.label
+            if speak { self.voiceReply.speak(AgentSpeech.short(summary)) }
+            self.showAgentResult(summary)
+        }
+        activeAppsSession = session
+        activeFilesSession = nil
+        activeScreenSession = nil
         AgentRobotController.shared.follow(session)
         AgentRobotController.shared.onClick = { [weak self] in self?.agentPanel.toggle() }
         AgentRobotController.shared.onHide = { [weak self] in self?.agentPanel.hideCard() }
@@ -2559,6 +2592,8 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         if let session = activeScreenSession, session.isActive {
             handled = session.handle(command)
         } else if let session = activeFilesSession {
+            handled = session.handle(command)
+        } else if let session = activeAppsSession {
             handled = session.handle(command)
         }
         guard handled else { return false }
@@ -2583,7 +2618,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     private func startAgentFromRobot(_ task: String) {
         let text = task.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        if AgentSettings.filesEnabled, FilesAgentDetector.isRequest(text) || !AgentSettings.screenEnabled {
+        if AgentSettings.appsEnabled, AppsAgentDetector.isRequest(text) || !(AgentSettings.filesEnabled || AgentSettings.screenEnabled) {
+            startAppsAgent(text, layer: "robot")
+        } else if AgentSettings.filesEnabled, FilesAgentDetector.isRequest(text) || !AgentSettings.screenEnabled {
             startFilesAgent(text, layer: "robot")
         } else if AgentSettings.screenEnabled {
             startScreenAgent(text, layer: "robot")

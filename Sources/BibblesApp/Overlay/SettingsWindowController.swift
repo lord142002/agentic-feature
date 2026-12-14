@@ -2055,6 +2055,10 @@ private struct DeveloperPage: View {
                           "Requests like \"Click Export and save it as a PDF\" or \"Fill in this sign-up form with my details\" act in the app you're using, after a preview and Start. It never presses Submit, Sign up, Send, Pay, Buy or Delete, and never fills passwords, cards or IDs. \"With my details\" is matched on this Mac with no AI. Other requests need Local mode.",
                           isOn: controls.screenAgent, set: { controls.setScreenAgent($0) })
                 RowDivider()
+                toggleRow("AI Agents (Apps & windows)",
+                          "Requests like \"Put Slack on the left and Chrome on the right\", \"Quit everything except Xcode\" or \"Set up my coding workspace\" open, quit, hide and arrange apps after a preview and Start. It never force-quits (apps can still ask to save), never quits Finder or Bibbles, and Undo puts apps and windows back for 30 minutes. Moving windows needs Accessibility access. Local mode only for now.",
+                          isOn: controls.appsAgent, set: { controls.setAppsAgent($0) })
+                RowDivider()
                 SettingRow(title: "Run Agent Plan Test Set",
                            detail: "Plans \(AgentPlanTestSet.cases.count) Files requests (EN, ES, DE, FR, PT, JA, Hindi/Hinglish) against a fake folder summary on every planner with a saved key. Planning only, no files touched. Copies valid JSON %, allowed actions %, correct plan %, average and slowest ms and cost per plan.") {
                     PillButton(title: controls.agentTestRunning ? "Running…" : "Run", prominent: !controls.agentTestRunning,

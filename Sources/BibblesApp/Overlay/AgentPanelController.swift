@@ -14,6 +14,7 @@ final class AgentPanelController {
     private let panel: NSPanel
     private(set) var session: FilesAgentSession?
     private(set) var screenSession: ScreenAgentSession?
+    private(set) var appsSession: AppsAgentSession?
     /// The card's height right now (it changes with what the agent shows).
     private var cardHeight: CGFloat = 200
     /// The task box: what to do with a typed or spoken task, and whether the mic is listening.
@@ -41,6 +42,7 @@ final class AgentPanelController {
         if let previous = self.session, previous !== session, previous.phase != .done { previous.cancel() }
         self.session = session
         screenSession = nil
+        appsSession = nil
         setContent(AgentCardView(session: session, entry: entry, onClose: { [weak self] in self?.close() }))
     }
 
@@ -48,7 +50,17 @@ final class AgentPanelController {
     func attach(_ session: ScreenAgentSession) {
         screenSession = session
         self.session = nil
+        appsSession = nil
         setContent(ScreenAgentCardView(session: session, entry: entry, onClose: { [weak self] in self?.close() }))
+    }
+
+    /// A new Apps & windows agent task: the card is ready, but opens only from the robot.
+    func attach(_ session: AppsAgentSession) {
+        if let previous = appsSession, previous !== session, [.planning, .preview].contains(previous.phase) { previous.cancel() }
+        appsSession = session
+        self.session = nil
+        screenSession = nil
+        setContent(AppsAgentCardView(session: session, entry: entry, onClose: { [weak self] in self?.close() }))
     }
 
     /// Opens the card now (task history, Undo).
@@ -63,7 +75,7 @@ final class AgentPanelController {
     }
 
     func present() {
-        if session == nil, screenSession == nil {
+        if session == nil, screenSession == nil, appsSession == nil {
             setContent(AgentIdleCardView(entry: entry, onClose: { [weak self] in self?.close() }))
         }
         place()
@@ -85,6 +97,11 @@ final class AgentPanelController {
             if [.looking, .planning, .preview].contains(screenSession.phase) { screenSession.cancel() }
             stillWorking = [.stopping, .undoing].contains(screenSession.phase)
                 || { if case .running = screenSession.phase { return true } else { return false } }()
+        }
+        if let appsSession {
+            if [.planning, .preview].contains(appsSession.phase) { appsSession.cancel() }
+            stillWorking = [.stopping, .undoing].contains(appsSession.phase)
+                || { if case .running = appsSession.phase { return true } else { return false } }()
         }
         panel.orderOut(nil)
         AgentRobotController.shared.cardClosed(stillWorking: stillWorking)
@@ -257,7 +274,7 @@ private struct AgentIdleCardView: View {
     var body: some View {
         AgentCardChrome(chip: LocalMode.isOn ? "Agent · LOCAL MODE" : "Agent", chipTint: nil,
                         closeLabel: "Close", onClose: onClose) {
-            AgentTaskBox(entry: entry, prompt: "What should I do? I can click, type, fill, export and organise files for you.")
+            AgentTaskBox(entry: entry, prompt: "What should I do? I can click, type, fill, export, organise files and arrange apps for you.")
         }
     }
 }
@@ -416,6 +433,139 @@ private struct AgentCardView: View {
     }
 
 }
+/// The Apps & windows agent: preview of the steps with Start / Cancel,
+/// progress with Stop, then Done · Undo.
+private struct AppsAgentCardView: View {
+    @ObservedObject var session: AppsAgentSession
+    let entry: AgentTaskEntry
+    let onClose: () -> Void
+
+    var body: some View {
+        AgentCardChrome(chip: LocalMode.isOn ? AppsAgentSession.label + " · LOCAL MODE" : AppsAgentSession.label, chipTint: nil,
+                        closeLabel: "Close", onClose: onClose) {
+            content
+            if isFinished {
+                Divider()
+                AgentTaskBox(entry: entry, prompt: "Next task")
+            }
+        }
+    }
+
+    private var isFinished: Bool {
+        switch session.phase {
+        case .done, .undone, .failed: return true
+        default: return false
+        }
+    }
+
+    @ViewBuilder private var content: some View {
+        switch session.phase {
+        case .planning:
+            working("Planning…")
+        case .preview:
+            previewContent
+        case .running, .stopping:
+            VStack(alignment: .leading, spacing: 10) {
+                if case let .running(done, total) = session.phase {
+                    ProgressView(value: Double(done), total: Double(max(1, total)))
+                    Text(session.progressText).font(.system(size: 13)).foregroundStyle(.primary.opacity(0.8))
+                } else {
+                    ProgressView()
+                }
+                HStack {
+                    Spacer()
+                    agentCardButton("Stop", prominent: false) { session.stop() }
+                        .disabled(session.phase == .stopping)
+                }
+            }
+        case .done:
+            VStack(alignment: .leading, spacing: 14) {
+                Label(session.resultSummary, systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Spacer()
+                    if session.undoAvailable {
+                        agentCardButton("Undo", prominent: false) { session.undo() }
+                    }
+                    agentCardButton("Close", prominent: true, action: onClose)
+                }
+            }
+        case .undoing:
+            working("Undo…")
+        case .undone:
+            VStack(alignment: .leading, spacing: 14) {
+                Label("Put your apps and windows back.", systemImage: "arrow.uturn.backward.circle.fill")
+                    .font(.system(size: 14, weight: .medium)).foregroundStyle(.primary)
+                HStack { Spacer(); agentCardButton("Close", prominent: true, action: onClose) }
+            }
+        case .failed(let message):
+            VStack(alignment: .leading, spacing: 14) {
+                Label(message, systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(Color.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack { Spacer(); agentCardButton("Close", prominent: true, action: onClose) }
+            }
+        }
+    }
+
+    private var previewContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if !session.planSummary.isEmpty {
+                Text(session.planSummary).font(.system(size: 13)).foregroundStyle(.primary.opacity(0.75))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if session.preview.isEmpty {
+                Text("Nothing to do.").font(.system(size: 15, weight: .semibold)).foregroundStyle(.primary)
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(session.preview.operations) { operation in
+                        HStack(spacing: 8) {
+                            Image(systemName: operation.symbol)
+                                .font(.system(size: 12))
+                                .frame(width: 18)
+                                .foregroundStyle(operation.action == .quit ? Color.red.opacity(0.9) : Color.primary.opacity(0.7))
+                            Text(operation.description)
+                                .font(.system(size: 13))
+                                .foregroundStyle(.primary.opacity(0.9))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            }
+            if let warning = session.accessibilityWarning {
+                Text(warning)
+                    .font(.system(size: 11.5)).foregroundStyle(Color.orange.opacity(0.9))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !session.preview.dropped.isEmpty {
+                Text(session.preview.dropped.map { "Step \($0.index + 1) not used: \($0.reason)" }.joined(separator: "\n"))
+                    .font(.system(size: 11)).foregroundStyle(Color.orange.opacity(0.85))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Spacer()
+                agentCardButton(session.preview.isEmpty ? "Close" : "Cancel", prominent: false) {
+                    session.cancel()
+                    onClose()
+                }
+                if !session.preview.isEmpty {
+                    agentCardButton("Start", prominent: true) { session.confirm() }
+                }
+            }
+        }
+    }
+
+    private func working(_ text: String) -> some View {
+        HStack(spacing: 10) {
+            ProgressView().controlSize(.small)
+            Text(text).font(.system(size: 13.5)).foregroundStyle(.primary.opacity(0.85))
+        }
+    }
+}
+
 /// Preview of the screen steps with Start / Cancel, progress with Stop, then Done · Undo.
 private struct ScreenAgentCardView: View {
     @ObservedObject var session: ScreenAgentSession
