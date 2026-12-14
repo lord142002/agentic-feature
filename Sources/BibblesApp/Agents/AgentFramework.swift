@@ -515,9 +515,17 @@ struct AgentPlannerReply {
     let inputTokens: Int?
     let outputTokens: Int?
     let usedBackup: Bool
+    /// OpenRouter's own cost for the call: exact when a model's price depends on who hosts it.
+    var reportedCost: Double? = nil
 
     var estimatedCost: Double? {
-        ModelCatalog.estimatedCost(model: model.id, inputTokens: inputTokens, outputTokens: outputTokens)
+        reportedCost ?? ModelCatalog.estimatedCost(model: model.id, inputTokens: inputTokens, outputTokens: outputTokens)
+    }
+
+    /// `usage.cost` in an OpenRouter reply (in dollars).
+    static func reportedCost(in data: Data) -> Double? {
+        let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        return ((object?["usage"] as? [String: Any])?["cost"] as? NSNumber)?.doubleValue
     }
 }
 
@@ -604,7 +612,8 @@ enum AgentPlanner {
         if prefills(model), !text.trimmingCharacters(in: .whitespaces).hasPrefix("{") { text = "{" + text }
         let usage = LocalCostLog.usage(in: data)
         let reply = AgentPlannerReply(text: text, model: model, milliseconds: Int(Date().timeIntervalSince(started) * 1000),
-                                      inputTokens: usage.input, outputTokens: usage.output, usedBackup: backup)
+                                      inputTokens: usage.input, outputTokens: usage.output, usedBackup: backup,
+                                      reportedCost: model.provider == .openrouter ? AgentPlannerReply.reportedCost(in: data) : nil)
         LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: schemaName.replacingOccurrences(of: "_", with: " ") + (backup ? " (backup)" : ""),
                                                       model: model.id, inputTokens: usage.input, outputTokens: usage.output,
                                                       cost: reply.estimatedCost, milliseconds: reply.milliseconds))

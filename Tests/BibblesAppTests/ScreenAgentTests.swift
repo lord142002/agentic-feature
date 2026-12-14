@@ -1127,5 +1127,20 @@ final class ScreenAgentTests: XCTestCase {
         if case .control(let control) = snapshot.item(6) { XCTAssertEqual(control.title, "Link 5") } else { XCTFail() }
         XCTAssertNil(snapshot.item(5 + ScreenSnapshot.describedOffScreenInBrowser + 1))
     }
+
+    func testKimiK3IsAScreenAgentChoiceWithItsRealCost() {
+        XCTAssertTrue(ModelCatalog.choices(for: .screenAgent).contains(ModelCatalog.kimiK3))
+        XCTAssertEqual(ModelCatalog.kimiK3.id, "moonshotai/kimi-k3")
+        XCTAssertEqual(ModelCatalog.kimiK3.provider, .openrouter)
+        // Its price depends on the host: OpenRouter's own cost wins over the listed price.
+        let data = Data(#"{"choices":[],"usage":{"prompt_tokens":3000,"completion_tokens":200,"cost":0.0021}}"#.utf8)
+        XCTAssertEqual(AgentPlannerReply.reportedCost(in: data), 0.0021)
+        let reply = AgentPlannerReply(text: "{}", model: ModelCatalog.kimiK3, milliseconds: 1, inputTokens: 3000,
+                                      outputTokens: 200, usedBackup: false, reportedCost: 0.0021)
+        XCTAssertEqual(reply.estimatedCost, 0.0021)
+        let listed = AgentPlannerReply(text: "{}", model: ModelCatalog.kimiK3, milliseconds: 1, inputTokens: 1_000_000,
+                                       outputTokens: 0, usedBackup: false)
+        XCTAssertEqual(listed.estimatedCost ?? 0, 1.50, accuracy: 0.0001)
+    }
 }
 #endif
