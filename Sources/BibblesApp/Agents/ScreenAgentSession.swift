@@ -346,6 +346,11 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             self.totalStepsDone += roundResult.done - roundResult.waits
             self.log.executeMilliseconds = (self.log.executeMilliseconds ?? 0) + Int(Date().timeIntervalSince(roundStarted) * 1000)
             let outOfTime = Date().timeIntervalSince(self.startedAt) > Self.maxDuration
+            // A list opened that Bibbles couldn't pick from: look again before going on.
+            if roundResult.looksAgain {
+                self.planDone = false
+                self.history.append("Typing opened a list of suggestions that Bibbles couldn't pick from: click the right one first")
+            }
             let outOfBudget = self.totalStepsDone >= Self.maxTotalSteps
             if roundResult.stopped || roundResult.firstError != nil || self.planDone || self.round >= Self.maxRounds || outOfTime || outOfBudget {
                 if !self.planDone, self.round >= Self.maxRounds || outOfTime { self.result.stopped = true }

@@ -781,6 +781,13 @@ enum ScreenSuggestion {
         return nil
     }
 
+    /// A list item that is the place plus its details ("Pune, India", "Pune (PNQ)"), not the bare word.
+    static func isPlaceWithDetails(_ candidate: String, typed: String) -> Bool {
+        let text = ToolGateText.fold(candidate).trimmingCharacters(in: .whitespacesAndNewlines)
+        let wanted = ToolGateText.fold(typed).trimmingCharacters(in: .whitespacesAndNewlines)
+        return score(candidate, typed: typed) == 2 && text.count > wanted.count
+    }
+
     /// Only short single-line search words, never an email address or a message.
     static func worthPicking(_ typed: String) -> Bool {
         let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1407,6 +1414,8 @@ enum ScreenAX {
         case "AXRadioButton": return "tab/option"
         case "AXPopUpButton", "AXMenuButton": return "pop-up"
         case "AXLink": return "link"
+        case "AXCell": return "cell"
+        case "AXMenuItem": return "option"
         default: return "button"
         }
     }
@@ -1475,11 +1484,12 @@ enum ScreenAX {
         AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         let deadline = Date().addingTimeInterval(1.2)
         let menuItems = menus(of: appElement, deadline: deadline)
-        var found = controls(of: app, deadline: Date().addingTimeInterval(2.5)).map(\.control)
+        let isBrowser = browserBundles.contains(app.bundleIdentifier ?? "")
+        var found = controls(of: app, deadline: Date().addingTimeInterval(2.5), webPickers: isBrowser).map(\.control)
         // A browser that was just asked builds its page tree a moment later: look once more.
-        if found.count < 6, browserBundles.contains(app.bundleIdentifier ?? "") {
+        if found.count < 6, isBrowser {
             try? await Task.sleep(nanoseconds: 900_000_000)
-            found = controls(of: app, deadline: Date().addingTimeInterval(2.5)).map(\.control)
+            found = controls(of: app, deadline: Date().addingTimeInterval(2.5), webPickers: isBrowser).map(\.control)
         }
         let fields = FormFieldScanner().fields(in: app, limit: 40)
         var centers: [Int: CGPoint] = [:]
@@ -1517,9 +1527,13 @@ enum ScreenAX {
     nonisolated static let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
 
     /// Big web pages (Gmail) have deep trees: read them further than ordinary windows.
+    /// In a web page, calendar days ("Wed Dec 16 2026") and list options are things to click too.
+    nonisolated static let webPickerRoles: Set<String> = ["AXCell", "AXMenuItem"]
+
     static func controls(of app: NSRunningApplication, deadline: Date, roles: Set<String> = controlRoles,
                          limit: Int = 200, budget startBudget: Int = 15_000,
-                         maxDepth: Int = 60) -> [(control: ScreenControl, element: AXUIElement)] {
+                         maxDepth: Int = 60, webPickers: Bool = false) -> [(control: ScreenControl, element: AXUIElement)] {
+        let roles = webPickers ? roles.union(webPickerRoles) : roles
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         guard let window = element(appElement, kAXFocusedWindowAttribute) else { return [] }
@@ -1530,7 +1544,9 @@ enum ScreenAX {
             budget -= 1
             let role = string(node, kAXRoleAttribute) ?? ""
             if roles.contains(role) {
-                let name = title(node)
+                var name = title(node)
+                // A day cell without a label: its number ("16").
+                if name.isEmpty, webPickers, webPickerRoles.contains(role) { name = innerText(node, depth: 0) ?? "" }
                 if !name.isEmpty, (value(node, kAXEnabledAttribute) as? Bool) ?? true {
                     let isOn = role == "AXCheckBox" || role == "AXRadioButton" ? (value(node, kAXValueAttribute) as? NSNumber).map { $0.intValue == 1 } : nil
                     let options = role == "AXPopUpButton" ? children(node).flatMap(children).map(title).filter { !$0.isEmpty } : []
@@ -1538,7 +1554,8 @@ enum ScreenAX {
                 }
                 if role != "AXPopUpButton" { return }
             }
-            if ["AXTable", "AXOutline", "AXBrowser", "AXScrollBar", "AXMenuBar"].contains(role) { return }
+            // A web calendar is a table of days: look inside it on web pages.
+            if ["AXOutline", "AXBrowser", "AXScrollBar", "AXMenuBar"].contains(role) || (role == "AXTable" && !webPickers) { return }
             for child in children(node) { visit(child, depth: depth + 1) }
         }
         visit(window, depth: 0)
@@ -2177,7 +2194,10 @@ enum ScreenPlanValidator {
                     if let reason = blockedReason(item.title) { drop(index, reason); continue }
                     let asks = markedFinal || isFinal(item.title)
                     if let center = item.center {
-                        add(.click(center, label: item.title, final: asks), "Click “\(item.title)”", asksFirst: asks)
+                        // A calendar day or list option is clicked at its spot: searching the page
+                        // for "16" could press another "16" (a price, a date elsewhere).
+                        let byName = !ScreenAX.webPickerRoles.contains(item.role)
+                        add(.click(center, label: byName ? item.title : "", final: asks), "Click “\(item.title)”", asksFirst: asks)
                     } else {
                         add(.press(item.title), "Press “\(item.title)”", asksFirst: asks)
                     }
@@ -2472,7 +2492,7 @@ enum ScreenAgentPrompt {
         - save {"folder":"Desktop","name":"holi final"}: in an open save/export sheet; folder and name only when the user said them.
         - click {"x":512,"y":300,"label":"Search box"}: a point on the SCREENSHOT, x and y from 0 to 1000 (top-left is 0,0). Use it for things the description doesn't list (web pages, canvases). Aim at the centre of the target.
         - type {"text":"Hello Sam, …"}: types text where the cursor is (click the field first, with a label naming it, e.g. "Message body"). You may write new text (an email, a message, a search) when the user asked for it. Don't sign it with the user's name unless they asked.
-        - click {"element":7,"label":"Reply"}: the item numbered [7] in the description. Use this for anything listed with a number: it is exact. Use x/y only for things the description doesn't list. Search boxes on websites (From, To, a city, an airport) only take a place once its suggestion is picked: Bibbles clicks the matching suggestion right after typing; if the next screenshot still shows the list open or the box still empty, click the right suggestion yourself before going on. The screenshot has faint pink guide lines every 100, numbered on its top and left edges: use them to read x and y exactly, and click the centre of the thing itself, never its row's edge or a nearby tab.
+        - click {"element":7,"label":"Reply"}: the item numbered [7] in the description. Use this for anything listed with a number: it is exact. Use x/y only for things the description doesn't list. Search boxes on websites (From, To, a city, an airport) only take a place once its suggestion is picked: Bibbles clicks the matching suggestion right after typing; if the next screenshot still shows the list open or the box still empty, click the right suggestion yourself before going on. A click that OPENS something to choose from (a calendar or date picker, a dropdown, a travellers/class pop-up) ends your answer: set "done": false and choose from it in your next answer, when you can see it; never guess where a date or option will be. In a calendar, click the day by its element number (cells are listed as "cell: Wed Dec 16 2026" or "cell: 16") or its centre on the screenshot, after checking the month shown is the right one (use the next-month arrow if not). The screenshot has faint pink guide lines every 100, numbered on its top and left edges: use them to read x and y exactly, and click the centre of the thing itself, never its row's edge or a nearby tab.
         Always give click steps a "label" with the button's or field's visible name ("Reply", "Send", "Message body"): Bibbles presses it by that name when it can, which is exact.
         - key {"keys":"return"}: one key or shortcut: return, tab, escape, space, delete, arrows, pageup, pagedown, letters, digits, with cmd/shift/option/ctrl (e.g. "cmd+l", "cmd+n" for a new note or document). "keys" is always ONE text like "cmd+shift+n", never a list and never inside "notes" ("notes" is only for play).
         - play {"notes":[{"x":120,"y":820,"ms":350},{"key":"a","ms":350},{"keys":["a","j"],"ms":250},{"points":[{"x":300,"y":700},{"x":340,"y":700}],"ms":400},{"key":"d","ms":500,"hold":900},{"x":400,"y":300,"to":{"x":400,"y":620},"ms":500,"hold":180}]}: music on a piano, drums, guitar or any instrument on screen. "ms" is the time until the next note starts (0 = together with the next); "keys"/"points" are pressed together (chords, kick + hi-hat); "hold" keeps it down longer (ms, may overlap later notes); "to" drags while held (a guitar strum across the strings). Up to 400 notes. Compose an original piece that fits the request (theme, mood, style), 16-64 notes or beats, using only keys or pads you can see. Prefer keyboard keys when the page shows a key for each note (they are exact); clicks "together" land a few ms apart.
@@ -2567,6 +2587,9 @@ struct ScreenRunResult {
     var savedFile: URL?
     /// The app now in front after switching apps or opening a file (the next round works there).
     var switchedApp: NSRunningApplication?
+    /// A list opened that Bibbles couldn't pick from (a search box's suggestions):
+    /// this part ends here and the AI looks at the screen before going on.
+    var looksAgain = false
 }
 
 /// Runs checked actions one at a time on the main thread; Stop halts after
@@ -2708,34 +2731,51 @@ final class ScreenExecutor {
             }
             result.done += 1
             progress(result.done, actions.count)
+            if result.looksAgain { break }
         }
         return result
     }
 
     /// Search boxes (MakeMyTrip's From and To, a city, an airport) only take a
     /// place once its suggestion is clicked: wait for the list, click the match.
-    private func pickSuggestion(for text: String, box: AXUIElement, before: Set<String>) async {
-        guard ScreenSuggestion.worthPicking(text) else { return }
+    enum SuggestionOutcome { case picked, noList, notPicked }
+
+    /// - Returns: `.notPicked` when typing opened a list but no item matched: the AI must
+    ///   look at it (the part ends there), rather than go on with the box still empty.
+    @discardableResult
+    private func pickSuggestion(for text: String, box: AXUIElement, before: Set<String>) async -> SuggestionOutcome {
+        guard ScreenSuggestion.worthPicking(text) else { return .noList }
+        var sawList = false
         for attempt in 0..<5 {
             if attempt > 0 { try? await Task.sleep(nanoseconds: 350_000_000) }
-            if stopRequested || Task.isCancelled { return }
-            // Only what typing brought up, never text that was already on the page.
-            var best: (item: ScreenAX.Suggestion, score: Int)?
-            for item in ScreenAX.suggestions(near: box) where !before.contains(item.key) {
+            if stopRequested || Task.isCancelled { return .noList }
+            let items = ScreenAX.suggestions(near: box)
+            sawList = sawList || items.contains { !before.contains($0.key) } || items.contains { $0.inList }
+            var best: (item: ScreenAX.Suggestion, rank: Int)?
+            for item in items {
                 guard let score = ScreenSuggestion.score(item.text, typed: text),
                       ScreenSafety.neverWord(in: item.text) == nil, ScreenSafety.blockedWord(in: item.text) == nil else { continue }
-                if let current = best, current.score > score || (current.score == score && current.item.frame.minY <= item.frame.minY) {
+                // Best: what typing brought up. Next: a place already in the open list
+                // ("Pune, India" among popular cities when the box was filled without
+                // the site noticing), never a bare word from the page ("Pune" in results).
+                let isNew = !before.contains(item.key)
+                guard isNew || (item.inList && ScreenSuggestion.isPlaceWithDetails(item.text, typed: text)) else { continue }
+                let rank = score + (isNew ? 10 : 0)
+                if let current = best, current.rank > rank || (current.rank == rank && current.item.frame.minY <= item.frame.minY) {
                     continue
                 }
-                best = (item, score)
+                best = (item, rank)
             }
             guard let best else { continue }
             ScreenAX.scrollIntoView(best.item.element)
-            guard let point = ScreenAX.center(of: best.item.element) else { return }
+            guard let point = ScreenAX.center(of: best.item.element) else { return .notPicked }
             ScreenAX.click(at: point)
             try? await Task.sleep(nanoseconds: 500_000_000)
-            return
+            Diagnostics.log("screen_agent", ["event": "suggestion_picked", "new": best.rank >= 10, "items": items.count])
+            return .picked
         }
+        Diagnostics.log("screen_agent", ["event": "suggestion_not_picked", "list": sawList])
+        return sawList ? .notPicked : .noList
     }
 
     /// nil when it worked, otherwise the problem in plain words.
@@ -2859,7 +2899,7 @@ final class ScreenExecutor {
             case .suspectedNoop: result.unverified += 1
             case .unverifiable: break
             }
-            await pickSuggestion(for: text, box: field.element, before: shownBefore)
+            if await pickSuggestion(for: text, box: field.element, before: shownBefore) == .notPicked { result.looksAgain = true }
         case .click(let point, let label, let isFinalStep):
             // By name first: a real "Reply" button or "Message body" box is exact.
             if !label.isEmpty,
@@ -2913,7 +2953,7 @@ final class ScreenExecutor {
             let before = isSearchBox ? Set(ScreenAX.suggestions(near: target).map(\.key)) : []
             do { try inserter.paste(text, restoringClipboard: true) } catch { return "couldn't type the text" }
             try? await Task.sleep(nanoseconds: 450_000_000)
-            if isSearchBox { await pickSuggestion(for: text, box: target, before: before) }
+            if isSearchBox, await pickSuggestion(for: text, box: target, before: before) == .notPicked { result.looksAgain = true }
         case .key(let keys, let isFinalStep):
             guard let parsed = ScreenKeys.parse(keys) else { return "Bibbles doesn't press \(keys)" }
             if isFinalStep {

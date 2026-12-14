@@ -1142,5 +1142,28 @@ final class ScreenAgentTests: XCTestCase {
                                        outputTokens: 0, usedBackup: false)
         XCTAssertEqual(listed.estimatedCost ?? 0, 1.50, accuracy: 0.0001)
     }
+
+    @MainActor
+    func testCalendarDaysAreClickedAtTheirSpot() {
+        let day = CGPoint(x: 640, y: 420)
+        let screen = snapshot(fields: [],
+                              controls: [ScreenControl(role: "AXCell", title: "Wed Dec 16 2026", isOn: nil, options: [], center: day),
+                                         ScreenControl(role: "AXButton", title: "Search", isOn: nil, options: [], center: .zero)])
+        XCTAssertTrue(screen.describe(details: me).contains("cell: Wed Dec 16 2026"))
+        let preview = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: [.clickItem(1, label: "", final: false)]),
+                                                  snapshot: screen, request: "flights on 16 dec", details: me)
+        XCTAssertEqual(preview.lines.map(\.text), ["Click “Wed Dec 16 2026”"])
+        guard case .click(let point, let label, _)? = preview.actions.first else { return XCTFail("click") }
+        XCTAssertEqual(point, day)
+        XCTAssertEqual(label, "", "clicked at its spot, never searched by name")
+    }
+
+    func testOnlyPlacesWithDetailsArePickedFromAListThatWasAlreadyOpen() {
+        XCTAssertTrue(ScreenSuggestion.isPlaceWithDetails("Pune, India", typed: "pune"))
+        XCTAssertTrue(ScreenSuggestion.isPlaceWithDetails("New Delhi, India", typed: "New Delhi"))
+        XCTAssertFalse(ScreenSuggestion.isPlaceWithDetails("Pune", typed: "pune"), "a bare word on the page")
+        XCTAssertFalse(ScreenSuggestion.isPlaceWithDetails("Mumbai, India", typed: "pune"))
+        XCTAssertEqual(ScreenAX.kind("AXCell"), "cell")
+    }
 }
 #endif
