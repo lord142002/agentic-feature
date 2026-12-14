@@ -970,5 +970,29 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertTrue(preview.looksAgain, "Bibbles looks at the new window before planning the rest")
         XCTAssertTrue(preview.dropped.isEmpty, "nothing is skipped, only left for the next part")
     }
+
+    // MARK: Collecting several things (the sofascore "5th match" bug)
+
+    func testCoordinatesWrittenTogetherAreSplit() {
+        let text = #"{"summary":"x","steps":[{"action":"click","x":[500,250],"label":"Upcoming"},"#
+            + #"{"action":"click","x":"(120, 900)","label":"More"},{"action":"click","x":300,"label":"Lost y"}]}"#
+        let parsed = ScreenPlanParser.parse(text)
+        XCTAssertEqual(parsed.plan?.steps, [.click(x: 0.5, y: 0.25, label: "Upcoming", final: false),
+                                            .click(x: 0.12, y: 0.9, label: "More", final: false)])
+        XCTAssertEqual(parsed.dropped.map(\.index), [2], "a single x with no y is still dropped")
+    }
+
+    @MainActor
+    func testPlaceholderTextIsNotTyped() {
+        XCTAssertEqual(ScreenPlanValidator.unreadPlaceholder(in: "4. Lokomotiva — (next match visible below)"), "visible below")
+        XCTAssertEqual(ScreenPlanValidator.unreadPlaceholder(in: "5. (Not visible yet)"), "(not visible")
+        for ordinary in ["1. Atalanta vs Genoa — 23:00 (Serie A, Italy)", "Venue TBD, see below", "Let's meet (next Monday)"] {
+            XCTAssertNil(ScreenPlanValidator.unreadPlaceholder(in: ordinary), ordinary)
+        }
+        let plan = ScreenPlan(summary: "", steps: [.type("1. Atalanta vs Genoa\n2. (next match visible below)")])
+        let preview = ScreenPlanValidator.preview(plan, snapshot: snapshot(), request: "write the next 5 matches", details: me)
+        XCTAssertTrue(preview.lines.isEmpty)
+        XCTAssertTrue(preview.dropped.first?.reason.contains("scroll to read it") == true)
+    }
 }
 #endif
