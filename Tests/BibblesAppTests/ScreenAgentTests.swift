@@ -914,5 +914,48 @@ final class ScreenAgentTests: XCTestCase {
             XCTAssertNil(ScreenPlanMemory.recall(app: "com.apple.Safari", request: "task 0"), "the oldest are dropped")
         }
     }
+
+    // MARK: Shortcuts (the Notes "cmd+n" bug)
+
+    func testShortcutsAreReadInAnySpellingAndQuitStaysBlocked() {
+        for spelling in ["cmd+n", "Cmd+N", "⌘N", "command-n", "cmd n", "Command+N"] {
+            XCTAssertEqual(ScreenKeys.parse(spelling)?.code, 45, spelling)
+            XCTAssertEqual(ScreenKeys.parse(spelling)?.flags, .maskCommand, spelling)
+        }
+        XCTAssertEqual(ScreenKeys.parse("ctrl-shift-tab")?.flags, [.maskControl, .maskShift])
+        XCTAssertEqual(ScreenKeys.parse("cmd+-")?.code, 27, "the minus key itself")
+        for blocked in ["command+q", "Command-Q", "⌘Q", "cmd+backspace", "cmd+option+esc"] {
+            XCTAssertNil(ScreenKeys.parse(blocked), blocked)
+        }
+    }
+
+    func testAMisplacedShortcutIsRecovered() {
+        let text = #"{"summary":"note","steps":[{"action":"key","notes":[{"keys":["cmd","n"],"ms":0}],"path":[]},"#
+            + #"{"action":"key","path":["cmd","shift","n"]},{"action":"key","keys":["cmd","l"]},{"action":"key","keys":"cmd+q"}]}"#
+        let parsed = ScreenPlanParser.parse(text)
+        XCTAssertEqual(parsed.plan?.steps, [.key("cmd+n", final: false), .key("cmd+shift+n", final: false), .key("cmd+l", final: false)])
+        XCTAssertEqual(parsed.dropped.map(\.index), [3])
+        XCTAssertEqual(parsed.dropped.first?.reason, "“cmd+q” is never pressed (it quits or forces something)")
+    }
+
+    @MainActor
+    func testNothingIsTypedAfterASkippedStep() {
+        // A skipped step before typing: the text would land in the wrong place (the note already open).
+        let plan = ScreenPlan(summary: "", steps: [.fill(field: "Nickname", value: "Mo"),   // no such field: skipped
+                                                   .type("1. Kerala vs Punjab"), .key("return", final: false)])
+        let preview = ScreenPlanValidator.preview(plan, snapshot: snapshot(), request: "write the matches in a new note", details: me)
+        XCTAssertTrue(preview.lines.isEmpty)
+        XCTAssertEqual(preview.dropped.map(\.index), [0, 1, 2])
+        XCTAssertTrue(preview.dropped[1].reason.contains("an earlier step was skipped"))
+        // An unreadable step the parser dropped counts too; a sentence describing the next step doesn't.
+        let unreadable = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: [.type("hello")]), snapshot: snapshot(),
+                                                     request: "type hello", details: me,
+                                                     dropped: [AgentDroppedStep(index: 0, reason: "“key” is missing an allowed key")])
+        XCTAssertTrue(unreadable.lines.isEmpty)
+        let sentence = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: [.type("hello")]), snapshot: snapshot(),
+                                                   request: "type hello", details: me,
+                                                   dropped: [AgentDroppedStep(index: 0, reason: "the planner wrote a sentence, not a step: “Type hello”")])
+        XCTAssertEqual(sentence.lines.count, 1)
+    }
 }
 #endif

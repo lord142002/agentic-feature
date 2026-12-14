@@ -261,7 +261,7 @@ enum ScreenPlanParser {
             object["x"] = point["x"]
             object["y"] = point["y"]
         }
-        if name == "key", object["keys"] == nil { object["keys"] = object["key"] ?? object["shortcut"] }
+        if name == "key", let keys = recoveredKeys(object) { object["keys"] = keys }
         if name == "type", object["text"] == nil {
             object["text"] = object["value"] ?? object["content"] ?? object["message"] ?? object["body"] ?? object["string"]
         }
@@ -273,6 +273,34 @@ enum ScreenPlanParser {
         }
         if name == "press", object["target"] == nil { object["target"] = object["label"] ?? object["button"] }
         return object
+    }
+
+    /// A `key` step's shortcut as one "cmd+n" string, wherever the planner put it:
+    /// "keys" as text or a list, "key", "shortcut", "combo", "hotkey", a short
+    /// "value"/"text", a list in "path", or a `play`-style "notes" entry.
+    static func recoveredKeys(_ object: [String: Any]) -> String? {
+        func combo(_ value: Any?) -> String? {
+            if let text = value as? String {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty || trimmed.count > 30 ? nil : trimmed
+            }
+            if let parts = value as? [Any] {
+                let words = parts.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                return words.isEmpty || words.count > 5 ? nil : words.joined(separator: "+")
+            }
+            return nil
+        }
+        for field in ["keys", "key", "shortcut", "combo", "combination", "hotkey", "path", "value", "text"] {
+            if let found = combo(object[field]), ScreenKeys.parse(found) != nil { return found }
+        }
+        if let notes = object["notes"] as? [Any] {
+            for case let note as [String: Any] in notes.prefix(1) {
+                for field in ["keys", "key"] {
+                    if let found = combo(note[field]), ScreenKeys.parse(found) != nil { return found }
+                }
+            }
+        }
+        return combo(object["keys"]) ?? combo(object["key"]) ?? combo(object["shortcut"])
     }
 
     /// Why a step couldn't be used, in plain words.
@@ -295,7 +323,16 @@ enum ScreenPlanParser {
                                        "drag": "start and end points", "scroll": "a direction",
                                        "switch_app": "an app name", "remember": "text", "attach": "a file name",
                                        "open_file": "a file name", "compose_email": "recipients, a subject or a body"]
-        let had = raw.filter { !($0.value is NSNull) }.keys.filter { $0 != "action" }.sorted().prefix(5).joined(separator: ", ")
+        if name == "key", let keys = object["keys"] as? String {
+            return ScreenKeys.isBlocked(keys) ? "“\(keys.prefix(30))” is never pressed (it quits or forces something)"
+                : "“\(keys.prefix(30))” isn't a key Bibbles knows"
+        }
+        let had = raw.filter { entry in
+            if entry.value is NSNull { return false }
+            if let text = entry.value as? String { return !text.isEmpty }
+            if let list = entry.value as? [Any] { return !list.isEmpty }
+            return true
+        }.keys.filter { $0 != "action" }.sorted().prefix(5).joined(separator: ", ")
         return "“\(name)” is missing \(needs[name] ?? "details")" + (had.isEmpty ? "" : " (it had: \(had))")
     }
 
@@ -533,8 +570,46 @@ enum ScreenKeys {
     static let never: Set<String> = ["cmd+q", "cmd+option+escape", "cmd+shift+q", "cmd+option+shift+q", "ctrl+cmd+q",
                                      "cmd+delete", "cmd+shift+delete", "cmd+option+delete"]
 
+    static let modifiers: [String: String] = ["cmd": "cmd", "command": "cmd", "⌘": "cmd", "meta": "cmd", "super": "cmd",
+                                              "shift": "shift", "⇧": "shift",
+                                              "option": "option", "alt": "option", "opt": "option", "⌥": "option",
+                                              "ctrl": "ctrl", "control": "ctrl", "⌃": "ctrl"]
+    static let keyAliases: [String: String] = ["⏎": "return", "↩": "return", "⇥": "tab", "⎋": "escape", "⌫": "delete",
+                                               "arrowup": "up", "arrowdown": "down", "arrowleft": "left", "arrowright": "right",
+                                               "uparrow": "up", "downarrow": "down", "leftarrow": "left", "rightarrow": "right",
+                                               "↑": "up", "↓": "down", "←": "left", "→": "right", "spacebar": "space",
+                                               "page_up": "pageup", "page_down": "pagedown", "comma": ",", "period": ".",
+                                               "minus": "-", "equals": "=", "plus": "=", "slash": "/",
+                                               "backspace": "delete", "esc": "escape", "enter": "return"]
+
+    /// "Cmd+N", "⌘N", "command-n", "cmd n", "Ctrl+Shift+Tab" → "cmd+n" style parts.
+    static func normalizedParts(_ combo: String) -> [String] {
+        var text = combo.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        for symbol in ["⌘", "⇧", "⌥", "⌃"] { text = text.replacingOccurrences(of: symbol, with: symbol + "+") }
+        var parts: [String] = []
+        // "+" separates; so do spaces and a "-" right after a modifier ("command-n"), but "cmd+-" keeps its minus key.
+        for chunk in text.split(separator: "+", omittingEmptySubsequences: false).map(String.init) {
+            var rest = chunk.trimmingCharacters(in: .whitespaces)
+            while let dash = rest.firstIndex(where: { $0 == "-" || $0 == " " }), dash != rest.startIndex,
+                  modifiers[String(rest[..<dash])] != nil, rest.index(after: dash) != rest.endIndex {
+                parts.append(String(rest[..<dash]))
+                rest = String(rest[rest.index(after: dash)...]).trimmingCharacters(in: .whitespaces)
+            }
+            parts.append(rest)
+        }
+        if parts.count > 1, parts.last == "", parts.dropLast().last == "" { parts = Array(parts.dropLast(2)) + ["+"] }
+        parts = parts.filter { !$0.isEmpty }
+        return parts.enumerated().map { index, part in
+            index < parts.count - 1 ? (modifiers[part] ?? part) : (keyAliases[part] ?? part)
+        }
+    }
+
+    static func isBlocked(_ combo: String) -> Bool {
+        never.contains(normalizedParts(combo).joined(separator: "+"))
+    }
+
     static func parse(_ combo: String) -> (code: CGKeyCode, flags: CGEventFlags)? {
-        let parts = combo.lowercased().replacingOccurrences(of: " ", with: "").split(separator: "+").map(String.init)
+        let parts = normalizedParts(combo)
         guard let last = parts.last, let code = codes[last] else { return nil }
         guard !never.contains(parts.joined(separator: "+")) else { return nil }
         var flags: CGEventFlags = []
@@ -1663,9 +1738,27 @@ enum ScreenPlanValidator {
         let requestFolded = ToolGateText.fold(request)
         func drop(_ index: Int, _ reason: String) { preview.dropped.append(AgentDroppedStep(index: index, reason: reason)) }
         var currentIndex = 0
+        // Steps the parser couldn't read, as positions among the steps it kept.
+        // A sentence instead of a step usually just describes the next one, so it doesn't count.
+        let unreadable = initial.filter { !$0.reason.hasPrefix("the planner wrote a sentence") }
+            .map { skipped in skipped.index - initial.filter { $0.index < skipped.index }.count }
+        /// A step before this one was skipped (unreadable, or dropped below).
+        func skippedBefore(_ index: Int) -> Bool {
+            unreadable.contains { $0 <= index } || preview.dropped.dropFirst(initial.count).contains { $0.index < index }
+        }
         // A menu command, button, click or key before this step may open a new window.
         var screenChanged = false
         func add(_ action: ScreenAction, _ text: String, asksFirst: Bool = false) {
+            // Typing, filling or a shortcut after a skipped step would land in the wrong place
+            // (a skipped "cmd+n" means the text would go into the note that is already open).
+            switch action {
+            case .type, .fill, .key, .composeEmail:
+                if skippedBefore(currentIndex) {
+                    drop(currentIndex, "“\(text)” not done because an earlier step was skipped")
+                    return
+                }
+            default: break
+            }
             switch action {
             case .fill, .type, .wait, .remember, .toggle, .choose: break
             default: screenChanged = true
@@ -2040,7 +2133,7 @@ enum ScreenAgentPrompt {
         - type {"text":"Hello Sam, …"}: types text where the cursor is (click the field first, with a label naming it, e.g. "Message body"). You may write new text (an email, a message, a search) when the user asked for it. Don't sign it with the user's name unless they asked.
         - click {"element":7,"label":"Reply"}: the item numbered [7] in the description. Use this for anything listed with a number: it is exact. Use x/y only for things the description doesn't list.
         Always give click steps a "label" with the button's or field's visible name ("Reply", "Send", "Message body"): Bibbles presses it by that name when it can, which is exact.
-        - key {"keys":"return"}: one key or shortcut: return, tab, escape, space, delete, arrows, pageup, pagedown, letters, digits, with cmd/shift/option/ctrl (e.g. "cmd+l").
+        - key {"keys":"return"}: one key or shortcut: return, tab, escape, space, delete, arrows, pageup, pagedown, letters, digits, with cmd/shift/option/ctrl (e.g. "cmd+l", "cmd+n" for a new note or document). "keys" is always ONE text like "cmd+shift+n", never a list and never inside "notes" ("notes" is only for play).
         - play {"notes":[{"x":120,"y":820,"ms":350},{"key":"a","ms":350},{"keys":["a","j"],"ms":250},{"points":[{"x":300,"y":700},{"x":340,"y":700}],"ms":400},{"key":"d","ms":500,"hold":900},{"x":400,"y":300,"to":{"x":400,"y":620},"ms":500,"hold":180}]}: music on a piano, drums, guitar or any instrument on screen. "ms" is the time until the next note starts (0 = together with the next); "keys"/"points" are pressed together (chords, kick + hi-hat); "hold" keeps it down longer (ms, may overlap later notes); "to" drags while held (a guitar strum across the strings). Up to 400 notes. Compose an original piece that fits the request (theme, mood, style), 16-64 notes or beats, using only keys or pads you can see. Prefer keyboard keys when the page shows a key for each note (they are exact); clicks "together" land a few ms apart.
         - wait {"ms":1500}: wait for a page or window to load.
         - drag {"x":200,"y":500,"to_x":600,"to_y":500,"label":"Volume slider"}: press, move, release. Only when a click can't do it (sliders, moving an item, drawing).

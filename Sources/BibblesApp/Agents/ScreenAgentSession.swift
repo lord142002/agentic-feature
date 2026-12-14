@@ -235,6 +235,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 self.log.stepsValid += preview.actions.count
                 // After switching apps or opening a file, always look at the new window.
                 self.skipped += preview.dropped.map(\.reason)
+                // The next part's planner sees what was skipped and why, so it can do it another way.
+                self.history += preview.dropped.prefix(3).map { "Not done (skipped): " + $0.reason }
                 // (A filled new email is finished as it is: looking again could write it twice.)
                 let lookAtNewApp = preview.actions.last.map { action -> Bool in
                     if case .mailto = action { return false }
