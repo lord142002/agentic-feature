@@ -2059,6 +2059,10 @@ private struct DeveloperPage: View {
                           "Requests like \"Put Slack on the left and Chrome on the right\", \"Quit everything except Xcode\" or \"Set up my coding workspace\" open, quit, hide and arrange apps after a preview and Start. It never force-quits (apps can still ask to save), never quits Finder or Bibbles, and Undo puts apps and windows back for 30 minutes. Moving windows needs Accessibility access. Local mode only for now.",
                           isOn: controls.appsAgent, set: { controls.setAppsAgent($0) })
                 RowDivider()
+                toggleRow("Show agent robot",
+                          "The robot in the top-right corner: click it for the agent card, or to give it a task. Off: it stays hidden and appears only when an agent needs you (a plan to Start, a question or an error). The menu's Show Agent Robot still shows it.",
+                          isOn: controls.robotVisible, set: { controls.setRobotVisible($0) })
+                RowDivider()
                 SettingRow(title: "Run Agent Plan Test Set",
                            detail: "Plans \(AgentPlanTestSet.cases.count) Files requests (EN, ES, DE, FR, PT, JA, Hindi/Hinglish) against a fake folder summary on every planner with a saved key. Planning only, no files touched. Copies valid JSON %, allowed actions %, correct plan %, average and slowest ms and cost per plan.") {
                     PillButton(title: controls.agentTestRunning ? "Running…" : "Run", prominent: !controls.agentTestRunning,

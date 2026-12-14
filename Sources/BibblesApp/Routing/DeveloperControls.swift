@@ -28,6 +28,8 @@ final class DeveloperControls: ObservableObject {
     @Published private(set) var screenAgent = AgentSettings.screenEnabled
     /// "AI Agents (Apps & windows)", default OFF.
     @Published private(set) var appsAgent = AgentSettings.appsEnabled
+    /// "Show agent robot", default ON.
+    @Published private(set) var robotVisible = AgentRobotController.showsRobot
     @Published private(set) var contactsLoading = false
     @Published private(set) var agentTestRunning = false
     @Published private(set) var agentTestProgress: (done: Int, total: Int)?
@@ -56,6 +58,7 @@ final class DeveloperControls: ObservableObject {
         filesAgent = AgentSettings.filesEnabled
         screenAgent = AgentSettings.screenEnabled
         appsAgent = AgentSettings.appsEnabled
+        robotVisible = AgentRobotController.showsRobot
         models = Dictionary(uniqueKeysWithValues: ModelFeature.allCases.map { ($0, ModelCatalog.selected($0).id) })
         costCount = LocalCostLog.shared.entries.count
         costTotal = LocalCostLog.shared.totalCost
@@ -112,6 +115,13 @@ final class DeveloperControls: ObservableObject {
         AgentSettings.screenEnabled = on
         refresh()
         show(on ? "Screen agent on: \"click Export…\" or \"fill this with my details\" shows a preview first" : "Screen agent off: today's behaviour")
+    }
+
+    func setRobotVisible(_ on: Bool) {
+        AgentRobotController.showsRobot = on
+        AgentRobotController.shared.visibilitySettingChanged()
+        refresh()
+        show(on ? "Agent robot shown in the top-right corner" : "Agent robot hidden: it appears only when an agent needs you")
     }
 
     func setAppsAgent(_ on: Bool) {

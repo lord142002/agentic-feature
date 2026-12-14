@@ -2643,7 +2643,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     }
 
     @objc private func showAgentRobot() {
-        AgentRobotController.shared.showIdle()
+        AgentRobotController.shared.showIdle(force: true)
         agentPanel.present()
     }
 

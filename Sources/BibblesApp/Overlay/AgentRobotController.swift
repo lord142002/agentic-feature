@@ -42,6 +42,17 @@ final class AgentRobotController {
     private var errorSeen = false
     /// The user chose "Hide robot": it stays hidden until the agent needs them or a new task starts.
     private var userHidden = false
+    /// Shown from the menu ("Show Agent Robot") although the setting hides it.
+    private var forcedVisible = false
+
+    static let visibleKey = "bibbles.dev.agents.robotVisible"
+    /// Settings → Developer → "Show agent robot", default on. Off: the robot stays
+    /// hidden and appears only when an agent needs you (a plan to Start, a question,
+    /// an error), so a task can never get stuck waiting unseen.
+    nonisolated static var showsRobot: Bool {
+        get { UserDefaults.standard.object(forKey: visibleKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: visibleKey) }
+    }
     /// The look for the agent's current state (re-checked when the card closes).
     private var currentLook: (() -> Look)?
     private lazy var frames: [CGImage] = Self.loadFrames()
@@ -87,6 +98,7 @@ final class AgentRobotController {
     func follow(_ session: ScreenAgentSession) {
         errorSeen = false
         userHidden = false
+        forcedVisible = false
         currentLook = { [weak self, weak session] in
             guard let self, let session else { return .resting }
             return Self.look(screen: session.phase, asking: session.pendingConfirmation != nil, errorSeen: self.errorSeen)
@@ -110,6 +122,7 @@ final class AgentRobotController {
     func follow(_ session: AppsAgentSession) {
         errorSeen = false
         userHidden = false
+        forcedVisible = false
         currentLook = { [weak self, weak session] in
             guard let self, let session else { return .resting }
             return Self.look(apps: session.phase, errorSeen: self.errorSeen)
@@ -123,6 +136,7 @@ final class AgentRobotController {
     func follow(_ session: FilesAgentSession) {
         errorSeen = false
         userHidden = false
+        forcedVisible = false
         currentLook = { [weak self, weak session] in
             guard let self, let session else { return .resting }
             return Self.look(files: session.phase, errorSeen: self.errorSeen)
@@ -140,12 +154,20 @@ final class AgentRobotController {
     }
 
     /// No task yet: the robot rests in the corner, ready for one (click it).
-    func showIdle() {
+    /// `force`: shown even with "Show agent robot" off (the menu asked for it).
+    func showIdle(force: Bool = false) {
+        forcedVisible = force
         userHidden = false
         errorSeen = false
         watch = nil
         currentLook = { .resting }
         apply(.resting)
+    }
+
+    /// "Show agent robot" was switched: show or hide it for what the agent is doing now.
+    func visibilitySettingChanged() {
+        forcedVisible = false
+        if let look = currentLook?() { apply(look) } else if Self.showsRobot, AgentSettings.anyEnabled { showIdle() }
     }
 
     /// Right-click → "Hide robot".
@@ -169,7 +191,9 @@ final class AgentRobotController {
         hideWork = nil
         // Hidden by the user: only "the agent needs you" brings it back.
         if userHidden, look.badge { userHidden = false }
-        guard look.visible, !userHidden else {
+        // "Show agent robot" off: only when the agent needs you (or the menu asked).
+        let allowed = Self.showsRobot || look.badge || forcedVisible
+        guard look.visible, !userHidden, allowed else {
             // A short pause, so the robot doesn't flicker between an agent's parts.
             let work = DispatchWorkItem { [weak self] in self?.hide() }
             hideWork = work
