@@ -1580,16 +1580,34 @@ enum ScreenAX {
             .post(tap: .cghidEventTap)
     }
 
+    /// Where the user's own pointer is (global, top-left origin).
+    static var userPointer: CGPoint? { CGEvent(source: nil)?.location }
+
+    /// Puts the user's pointer back where it was: Bibbles acts with its own red
+    /// pointer and never takes the user's mouse. (A warp sends no mouse-moved
+    /// event, so the page doesn't see the pointer leave.)
+    static func restoreUserPointer(_ saved: CGPoint?) {
+        guard let saved else { return }
+        CGWarpMouseCursorPosition(saved)
+        CGAssociateMouseAndMouseCursorPosition(1)
+    }
+
     static func click(at point: CGPoint) {
+        let saved = userPointer
+        AgentPointerController.shared.move(to: point)
         let source = CGEventSource(stateID: .combinedSessionState)
         CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)?
             .post(tap: .cghidEventTap)
         mouse(at: point, down: true)
         mouse(at: point, down: false)
+        restoreUserPointer(saved)
     }
 
     /// Scrolls whatever is under `point` (wheel events, like a mouse). Negative `dy` scrolls down.
     static func scroll(at point: CGPoint, dx: Int32, dy: Int32) {
+        let saved = userPointer
+        AgentPointerController.shared.move(to: point)
+        defer { restoreUserPointer(saved) }
         let source = CGEventSource(stateID: .combinedSessionState)
         CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)?
             .post(tap: .cghidEventTap)
@@ -1911,7 +1929,10 @@ enum ScreenPlanValidator {
                 let fieldName = ScreenAX.normalized(field.label)
                 let isRecipients = ["to", "cc", "bcc"].contains(fieldName) || fieldName.hasPrefix("to ") || fieldName.contains("recipient")
                 let newTextAllowed = MailCompose.isComposeWindow(labels: snapshot.fields.map(\.label)) && !isRecipients
-                switch resolve(value, details: details, request: requestFolded, allowNewText: newTextAllowed) {
+                // Personal fields (name, email, phone, address…) stay strict; search boxes may add a word.
+                let closeWords = MyDetailsMatcher.key(forLabel: field.label) == nil && !isRecipients
+                switch resolve(value, details: details, request: requestFolded, allowNewText: newTextAllowed,
+                               closeWordsAllowed: closeWords) {
                 case .failure(let problem): drop(index, problem.reason)
                 case .success(let text):
                     add(.fill(field: field, text: text), "Type “\(text)” into “\(field.label)”")
@@ -2129,7 +2150,7 @@ enum ScreenPlanValidator {
     /// Placeholders become the saved details; any other words must be words
     /// the user said (the AI may never invent what Bibbles types).
     static func resolve(_ value: String, details: MyDetails, request requestFolded: String,
-                        allowNewText: Bool = false) -> Result<String, AgentPlanParser.StepProblem> {
+                        allowNewText: Bool = false, closeWordsAllowed: Bool = false) -> Result<String, AgentPlanParser.StepProblem> {
         var text = value
         var literal = value
         guard let pattern = try? NSRegularExpression(pattern: #"\{\{\s*([a-zA-Z]+)\s*\}\}"#) else { return .failure(.init(reason: "bad value")) }
@@ -2146,12 +2167,55 @@ enum ScreenPlanValidator {
         }
         let leftover = ToolGateText.fold(literal).trimmingCharacters(in: .whitespaces)
         // Fields: only saved details or the user's words. Typed text (an email,
-        // a message) may be new, and the user sees all of it first.
-        if !allowNewText, !leftover.isEmpty, !requestFolded.contains(leftover) {
+        // a message) may be new, and the user sees all of it first. Search boxes
+        // (From, To, a date) may add a word or two to what the user said.
+        if !allowNewText, !leftover.isEmpty, !requestFolded.contains(leftover),
+           !(closeWordsAllowed && isCloseToRequest(leftover, request: requestFolded)) {
             return .failure(.init(reason: "Bibbles only types your saved details or words you said"))
         }
         let result = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return result.isEmpty ? .failure(.init(reason: "nothing to type")) : .success(result)
+    }
+
+    static let dateWords: Set<String> = ["jan", "january", "feb", "february", "mar", "march", "apr", "april", "may", "jun", "june",
+                                         "jul", "july", "aug", "august", "sep", "sept", "september", "oct", "october", "nov",
+                                         "november", "dec", "december", "mon", "monday", "tue", "tues", "tuesday", "wed",
+                                         "wednesday", "thu", "thur", "thurs", "thursday", "fri", "friday", "sat", "saturday",
+                                         "sun", "sunday", "st", "nd", "rd", "th"]
+
+    /// Words, with letters and digits apart: "16dec" → ["16", "dec"].
+    static func searchWords(_ text: String) -> [String] {
+        var words: [String] = []
+        for chunk in text.split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
+            var current = ""
+            var digits: Bool?
+            for character in chunk {
+                let isDigit = character.isNumber
+                if let digits, digits != isDigit { words.append(current); current = "" }
+                current.append(character)
+                digits = isDigit
+            }
+            if !current.isEmpty { words.append(current) }
+        }
+        return words
+    }
+
+    /// A search box value close to the user's words: every word was said, is part of a
+    /// date ("16 Dec 2026" for "16dec"), or it keeps a said word and adds at most two short
+    /// ones ("New Delhi", "Pune, India"). Never a long new number (a phone, a card).
+    static func isCloseToRequest(_ value: String, request requestFolded: String) -> Bool {
+        let said = Set(searchWords(requestFolded))
+        let words = searchWords(ToolGateText.fold(value))
+        guard !words.isEmpty, words.count <= 6 else { return false }
+        func known(_ word: String) -> Bool {
+            if said.contains(word) || dateWords.contains(word) { return true }
+            if let number = Int(word) { return (1...31).contains(number) || (2020...2100).contains(number) && word.count == 4 }
+            return false
+        }
+        let unknown = words.filter { !known($0) }
+        if unknown.isEmpty { return words.contains { said.contains($0) } }
+        let keepsSaidWord = words.contains { $0.count >= 3 && Int($0) == nil && said.contains($0) }
+        return keepsSaidWord && unknown.count <= 2 && unknown.allSatisfy { $0.count <= 12 && Int($0) == nil }
     }
 
     /// Typed text: placeholders become saved details; a missing or unknown one
@@ -2638,13 +2702,17 @@ final class ScreenExecutor {
                 guard await confirm("Drag “\(name)”", app) else { return "you stopped before dragging “\(name)”" }
             }
             ScreenAX.click(at: from)
+            let savedPointer = ScreenAX.userPointer
             ScreenAX.mouse(at: from, down: true)
             for step in 1...12 {
                 let fraction = CGFloat(step) / 12
-                ScreenAX.mouseDrag(to: CGPoint(x: from.x + (to.x - from.x) * fraction, y: from.y + (to.y - from.y) * fraction))
+                let point = CGPoint(x: from.x + (to.x - from.x) * fraction, y: from.y + (to.y - from.y) * fraction)
+                ScreenAX.mouseDrag(to: point)
+                AgentPointerController.shared.move(to: point)
                 try? await Task.sleep(nanoseconds: 30_000_000)
             }
             ScreenAX.mouse(at: to, down: false)
+            ScreenAX.restoreUserPointer(savedPointer)
             try? await Task.sleep(nanoseconds: 300_000_000)
         case .wait(let ms):
             try? await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
@@ -2766,6 +2834,7 @@ final class ScreenExecutor {
         let start = Date()
         var heldKeys: Set<String> = []
         var mouseDown: CGPoint?
+        let savedPointer = ScreenAX.userPointer
         for item in timeline {
             if stopRequested || Task.isCancelled { break }
             let wait = Double(item.time) / 1_000 - Date().timeIntervalSince(start)
@@ -2780,6 +2849,7 @@ final class ScreenExecutor {
                 ScreenAX.postKey(parsed.code, flags: parsed.flags, down: false)
                 heldKeys.remove(key)
             case .mouseDown(let point):
+                AgentPointerController.shared.move(to: point)
                 ScreenAX.mouse(at: point, down: true)
                 mouseDown = point
             case .mouseDrag(let point):
@@ -2793,6 +2863,7 @@ final class ScreenExecutor {
             if let parsed = ScreenKeys.parse(key) { ScreenAX.postKey(parsed.code, flags: parsed.flags, down: false) }
         }
         if let point = mouseDown { ScreenAX.mouse(at: point, down: false) }
+        ScreenAX.restoreUserPointer(savedPointer)
     }
 
     /// ⌘⇧G, the folder path, Return: macOS's own "Go to folder" in save sheets.

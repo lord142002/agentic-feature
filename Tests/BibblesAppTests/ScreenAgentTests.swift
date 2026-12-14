@@ -1020,5 +1020,23 @@ final class ScreenAgentTests: XCTestCase {
                        "<div><b>Matches</b></div><div>1. A &lt;vs&gt; B &amp; C</div><div><br></div><div>End</div>")
         XCTAssertEqual(ScreenExecutor.appleScriptString(#"say "hi" \ bye"#), #"say \"hi\" \\ bye"#)
     }
+
+    func testSearchBoxesMayAddAWordOrADate() {
+        let request = ToolGateText.fold("open makemytrip on safari and search for flight from delhi to pune on 16dec and write the first 5 flights on notes")
+        for value in ["New Delhi", "Pune, India", "16 Dec 2026", "Tue, 16 Dec", "DEL - New Delhi"] {
+            XCTAssertTrue(ScreenPlanValidator.isCloseToRequest(value, request: request), value)
+        }
+        for value in ["John Smith", "Mumbai", "9876543210", "4111 1111 1111 1111", "hunter2"] {
+            XCTAssertFalse(ScreenPlanValidator.isCloseToRequest(value, request: request), value)
+        }
+        XCTAssertEqual(ScreenPlanValidator.searchWords("16dec, 2026"), ["16", "dec", "2026"])
+        if case .failure = ScreenPlanValidator.resolve("New Delhi", details: MyDetails(), request: request,
+                                                        closeWordsAllowed: true) {
+            XCTFail("a search box may add a word")
+        }
+        if case .success = ScreenPlanValidator.resolve("New Delhi", details: MyDetails(), request: request) {
+            XCTFail("other fields stay strict")
+        }
+    }
 }
 #endif
