@@ -151,6 +151,7 @@ struct ScreenHandoff: Equatable {
 }
 
 /// The code boxes on the page: one box, or a row of 4–8 one-character boxes.
+@MainActor
 struct ScreenCodeBoxes {
     var elements: [AXUIElement]
     var values: [String]

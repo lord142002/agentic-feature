@@ -524,7 +524,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         work = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 1_300_000_000)   // the next page loads
             guard let self, !Task.isCancelled else { return }
-            let scan = await Task.detached(priority: .userInitiated) { ScreenCodeBoxes.scan(in: app) }.value
+            let scan = ScreenCodeBoxes.scan(in: app)
             guard !Task.isCancelled else { return }
             if self.handoffsDone < 2, isBrowser && pressedSomething || scan.boxes != nil, scan.boxes?.isFilled != true,
                let handoff = ScreenHandoff.detect(screenText: scan.text, codeBoxes: scan.boxes?.elements.count ?? 0) {
@@ -559,7 +559,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 if waited > Self.handoffPause, !self.handoffPaused { self.pauseHandoff() }
                 if waited > Self.handoffWatchLimit { return }
                 guard handoff.kind == .code, self.handoffCountdown == nil, let app = self.app else { continue }
-                let boxes = await Task.detached(priority: .utility) { ScreenCodeBoxes.read(in: app) }.value
+                let boxes = ScreenCodeBoxes.read(in: app)
                 if boxes?.isFilled == true {
                     await self.countDownAndContinue()
                     return
@@ -615,7 +615,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         handoffNote = "Typing the \(code.count)-character code…"
         let inserter = self.inserter
         work = Task { [weak self] in
-            let boxes = await Task.detached(priority: .userInitiated) { ScreenCodeBoxes.read(in: app) }.value
+            let boxes = ScreenCodeBoxes.read(in: app)
             guard let self, !Task.isCancelled, self.phase == .needsYou else { return }
             guard let boxes, await boxes.type(code, in: app, inserter: inserter) else {
                 self.handoffNote = "Bibbles couldn't find the code box: click into it, then say the code again."
