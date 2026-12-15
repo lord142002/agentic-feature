@@ -704,6 +704,17 @@ private struct ScreenAgentCardView: View {
             }
         case .undoing:
             working(strings.undo + "…")
+        case .needsYou:
+            VStack(alignment: .leading, spacing: 12) {
+                Label("Almost done: " + (session.handoff?.ask ?? "your turn"), systemImage: "hand.raised.fill")
+                    .font(.system(size: 14, weight: .medium)).foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Spacer()
+                    agentCardButton("Stop here", prominent: false) { session.stopAtHandoff() }
+                    agentCardButton("Continue", prominent: true) { session.continueAfterHandoff() }
+                }
+            }
         case .undone:
             VStack(alignment: .leading, spacing: 14) {
                 Label("Undone. Typed fields, dark mode and files are back as they were.", systemImage: "arrow.uturn.backward.circle.fill")

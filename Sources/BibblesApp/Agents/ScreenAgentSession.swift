@@ -15,7 +15,14 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         case running(done: Int, total: Int)
         case stopping, done, undoing, undone
         case failed(String)
+        /// Almost done: the page needs something only the user has (a code, a CAPTCHA…).
+        case needsYou
     }
+
+    /// After this long waiting for the user, the island tucks away and the chat shows "Needs you" with Resume.
+    static let handoffPause: TimeInterval = 5 * 60
+    /// Watching the code boxes stops after this (Continue, Resume and "continue" still work).
+    static let handoffWatchLimit: TimeInterval = 30 * 60
 
     static let maxRounds = 15
     static let maxDuration: TimeInterval = 10 * 60
@@ -51,6 +58,22 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     @Published private(set) var card: AgentTaskCard?
     /// The planner's short name for the task (first answer).
     private var taskTitle: String?
+    /// What the user must do now (phase .needsYou).
+    @Published private(set) var handoff: ScreenHandoff?
+    /// "Verifying in 3 s…" once the code boxes are filled (nil: not counting).
+    @Published private(set) var handoffCountdown: Int?
+    /// Waited too long: the island tucked away; the chat shows Resume.
+    @Published private(set) var handoffPaused = false
+    /// A short line under the ask ("Typing the code…").
+    @Published private(set) var handoffNote: String?
+    private var handoffStarted: Date?
+    private var handoffWatch: Task<Void, Never>?
+    /// The user chose "Stop here": they finish it themselves.
+    private var handedOver = false
+    /// How many times the user has had a turn (the page is looked at again at most twice).
+    private var handoffsDone = 0
+    /// Waited too long: the chat keeps a "Needs you" card until the task goes on.
+    var onPaused: ((AgentTaskCard) -> Void)?
 
     private var executor: ScreenExecutor?
     private var result = ScreenRunResult()
@@ -95,13 +118,17 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// Still working or waiting: "stop" and "continue" said by voice apply to it.
     var isActive: Bool {
         switch phase {
-        case .looking, .planning, .preview, .running: return true
+        case .looking, .planning, .preview, .running, .needsYou: return true
         default: return false
         }
     }
 
     /// "stop" / "continue" said while the task is open. Returns true when handled.
     func handle(_ command: AgentVoiceCommand) -> Bool {
+        if phase == .needsYou {
+            if command == .proceed { continueAfterHandoff() } else { stopAtHandoff() }
+            return true
+        }
         if pendingConfirmation != nil {
             answerConfirmation(command == .proceed)
             if command == .stop { stop() }
@@ -146,6 +173,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         skipped = []
         result = ScreenRunResult()
         totalStepsDone = 0
+        handoff = nil
+        handoffPaused = false
+        handedOver = false
+        handoffsDone = 0
         firstPlan = nil
         usedMemory = false
         startBundleID = app?.bundleIdentifier
@@ -301,7 +332,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 self.checklist.update(with: plan)
                 if self.taskTitle == nil, let title = plan.title { self.taskTitle = title }
                 self.preview = preview
-                if preview.isEmpty, retryAfterSkip {
+                if let handoff = plan.needsUser, preview.isEmpty {
+                    // A code, a CAPTCHA…: the user's turn. Bibbles waits and carries on after.
+                    self.enterHandoff(handoff)
+                } else if preview.isEmpty, retryAfterSkip {
                     self.round += 1
                     self.planRound()
                 } else if preview.isEmpty, !isFirst {
@@ -425,7 +459,12 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     self.result.stopped = true
                     if self.result.firstError == nil { self.result.firstError = "reached the \(Self.maxTotalSteps)-step limit" }
                 }
-                self.finish()
+                if self.planDone, !self.result.stopped, self.result.firstError == nil {
+                    // "Done" — unless the page now waits for a code or a check only the user can do.
+                    self.finishOrHandOff(after: actions)
+                } else {
+                    self.finish()
+                }
             } else {
                 self.round += 1
                 self.planRound()
@@ -461,9 +500,148 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             work?.cancel()
             result.stopped = true
             finish()
+        case .needsYou:
+            stopAtHandoff()
         default:
             break
         }
+    }
+
+    // MARK: The user's turn (codes, CAPTCHAs, passwords…)
+
+    /// After a "done" part that pressed something in a browser (or a page with code boxes):
+    /// one look, no AI, for "Verify your email", a code, a CAPTCHA… Else the task is done.
+    private func finishOrHandOff(after actions: [ScreenAction]) {
+        guard let app, !app.isTerminated else { finish(); return }
+        let isBrowser = ScreenSnapshot.browserIDs.contains(app.bundleIdentifier ?? "")
+        let pressedSomething = actions.contains { action in
+            switch action {
+            case .press, .click, .key: return true
+            default: return false
+            }
+        }
+        phase = .looking
+        work = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_300_000_000)   // the next page loads
+            guard let self, !Task.isCancelled else { return }
+            let scan = await Task.detached(priority: .userInitiated) { ScreenCodeBoxes.scan(in: app) }.value
+            guard !Task.isCancelled else { return }
+            if self.handoffsDone < 2, isBrowser && pressedSomething || scan.boxes != nil, scan.boxes?.isFilled != true,
+               let handoff = ScreenHandoff.detect(screenText: scan.text, codeBoxes: scan.boxes?.elements.count ?? 0) {
+                self.enterHandoff(handoff)
+            } else {
+                self.finish()
+            }
+        }
+    }
+
+    private func enterHandoff(_ handoff: ScreenHandoff) {
+        self.handoff = handoff
+        handoffPaused = false
+        handoffCountdown = nil
+        handoffNote = nil
+        handoffStarted = Date()
+        checklist.addUserStep(handoff.userStep)
+        phase = .needsYou
+        NSSound(named: "Glass")?.play()
+        onWaiting?()
+        watchHandoff()
+    }
+
+    /// Watches the code boxes: once all are filled, counts down and carries on by itself.
+    private func watchHandoff() {
+        handoffWatch?.cancel()
+        handoffWatch = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self, !Task.isCancelled, self.phase == .needsYou, let handoff = self.handoff else { return }
+                let waited = Date().timeIntervalSince(self.handoffStarted ?? Date())
+                if waited > Self.handoffPause, !self.handoffPaused { self.pauseHandoff() }
+                if waited > Self.handoffWatchLimit { return }
+                guard handoff.kind == .code, self.handoffCountdown == nil, let app = self.app else { continue }
+                let boxes = await Task.detached(priority: .utility) { ScreenCodeBoxes.read(in: app) }.value
+                if boxes?.isFilled == true {
+                    await self.countDownAndContinue()
+                    return
+                }
+            }
+        }
+    }
+
+    /// "Got it, verifying in 3 s…" (Cancel stops it), then Bibbles presses Verify.
+    private func countDownAndContinue() async {
+        for second in stride(from: 3, through: 1, by: -1) {
+            handoffCountdown = second
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard handoffCountdown != nil, phase == .needsYou else { return }
+        }
+        handoffCountdown = nil
+        continueAfterHandoff()
+    }
+
+    /// Cancel on the countdown: Bibbles waits for Continue instead.
+    func cancelCountdown() {
+        handoffCountdown = nil
+        handoffWatch?.cancel()
+        handoffNote = "Press “I've entered it” or say “continue” when you're ready."
+    }
+
+    /// Continue (button, "continue", Resume, or the code boxes filled): Bibbles looks
+    /// again and finishes (Verify, Continue…). Waiting time doesn't count as work time.
+    func continueAfterHandoff() {
+        guard phase == .needsYou, let handoff else { return }
+        handoffWatch?.cancel()
+        handoffCountdown = nil
+        handoffNote = nil
+        if let handoffStarted { startedAt = startedAt.addingTimeInterval(Date().timeIntervalSince(handoffStarted)) }
+        history.append(handoff.doneByUser)
+        handoffsDone += 1
+        checklist.finishUserStep()
+        self.handoff = nil
+        handoffPaused = false
+        planDone = false
+        lookCarefully = true
+        round += 1
+        app?.activate(options: [.activateIgnoringOtherApps])
+        planRound()
+    }
+
+    /// "4 8 2 9 1 5" said while Bibbles waits for a code: typed into the code boxes, then Verify.
+    /// The code itself is never kept (not in the history, the log or the chat).
+    func typeSpokenCode(_ code: String) -> Bool {
+        guard phase == .needsYou, handoff?.acceptsSpokenCode == true, let app else { return false }
+        handoffWatch?.cancel()
+        handoffCountdown = nil
+        handoffNote = "Typing the \(code.count)-character code…"
+        let inserter = self.inserter
+        work = Task { [weak self] in
+            let boxes = await Task.detached(priority: .userInitiated) { ScreenCodeBoxes.read(in: app) }.value
+            guard let self, !Task.isCancelled, self.phase == .needsYou else { return }
+            guard let boxes, await boxes.type(code, in: app, inserter: inserter) else {
+                self.handoffNote = "Bibbles couldn't find the code box: click into it, then say the code again."
+                self.watchHandoff()
+                return
+            }
+            self.handoffNote = nil
+            self.continueAfterHandoff()
+        }
+        return true
+    }
+
+    /// "Stop here": the user finishes it themselves. Shown as "Your turn", not as a failure.
+    func stopAtHandoff() {
+        guard phase == .needsYou else { return }
+        handoffWatch?.cancel()
+        handoffCountdown = nil
+        handedOver = true
+        finish()
+    }
+
+    /// Waited 5 minutes: the island tucks away and the chat shows "Needs you" with Resume.
+    private func pauseHandoff() {
+        handoffPaused = true
+        let card = makeCard(wentWell: false, steps: max(0, result.done - result.waits - result.failed), forced: .waiting)
+        onPaused?(card)
     }
 
     /// Task memory: keep a plan that worked in one part; drop a remembered one that failed.
@@ -478,6 +656,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     }
 
     private func finish() {
+        handoffWatch?.cancel()
+        handoffCountdown = nil
         finishedAt = Date()
         updateTaskMemory()
         var sentences: [String] = []
@@ -489,7 +669,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         let other = result.done - result.waits - result.filled - result.failed
         if other > 0 {
             // Say which steps ran, so a task that ended early shows where it stopped.
-            let ran = history.filter { !$0.hasPrefix("Not done (skipped): ") && !$0.hasPrefix("Remember: ") && !ScreenAgentPrompt.isData($0) }
+            let ran = history.filter { !$0.hasPrefix("Not done (skipped): ") && !$0.hasPrefix("Remember: ") && !$0.hasPrefix("The user did this themselves") && !ScreenAgentPrompt.isData($0) }
             let listed = ran.prefix(5).map { $0.count > 60 ? String($0.prefix(60)) + "…" : $0 }.joined(separator: " → ")
             sentences.append("Did \(other) step\(other == 1 ? "" : "s")" + (round > 1 ? " in \(round) parts" : "")
                              + (listed.isEmpty ? "." : ": " + listed + (ran.count > 5 ? " → …" : "") + "."))
@@ -501,8 +681,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         if let problem = result.firstError { sentences.append("Stopped: \(problem).") }
         else if result.stopped { sentences.append(strings.stopped(result.done, result.total)) }
         // The task plan: all ticked when it finished well, else where it stopped.
-        let wentWell = result.firstError == nil && !result.stopped && planDone
-        if wentWell { checklist.complete() } else { checklist.stop() }
+        let wentWell = result.firstError == nil && !result.stopped && planDone && !handedOver
+        if wentWell { checklist.complete() } else if !handedOver { checklist.stop() }
+        if handedOver, let handoff { sentences.append("Almost done: your turn. \(handoff.ask).") }
         if !checklist.isEmpty, !wentWell, checklist.doneCount < checklist.items.count {
             sentences.append("Plan: \(checklist.doneCount) of \(checklist.items.count) done, stopped at “\(checklist.items[checklist.doneCount])”.")
         }
@@ -516,10 +697,12 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     }
 
     /// The clean result: what came out, in which app, the big steps with their times, a table preview.
-    private func makeCard(wentWell: Bool, steps: Int) -> AgentTaskCard {
+    private func makeCard(wentWell: Bool, steps: Int, forced: AgentTaskCard.Status? = nil) -> AgentTaskCard {
         let table = result.madeTables.last
         let status: AgentTaskCard.Status
-        if wentWell { status = .done }
+        if let forced { status = forced }
+        else if handedOver { status = .handedOver }
+        else if wentWell { status = .done }
         else if result.firstError != nil, result.done > 0 || !result.stopped { status = .failed }
         else if result.stopped, result.done == 0 { status = .cancelled }
         else { status = .stopped }
@@ -554,6 +737,11 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         if fromWeb { detail.append("from the web") }
         switch status {
         case .done: break
+        case .waiting, .handedOver:
+            let ask = handoff?.ask ?? ""
+            headline = ask.isEmpty ? "Almost done: your turn" : "Almost done: " + ask.prefix(1).lowercased() + ask.dropFirst()
+            detail = [status == .waiting ? "Paused, waiting for you · say “continue” or press Resume"
+                                          : "Bibbles stopped here so you can finish it"]
         case .cancelled:
             headline = "Cancelled before it started"
             detail = ["Nothing was changed"]
@@ -571,7 +759,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                                                 seconds: checklist.seconds(of: index, since: startedAt)))
             }
         } else {
-            let ran = history.filter { !$0.hasPrefix("Not done (skipped): ") && !$0.hasPrefix("Remember: ") && !ScreenAgentPrompt.isData($0) }
+            let ran = history.filter { !$0.hasPrefix("Not done (skipped): ") && !$0.hasPrefix("Remember: ") && !$0.hasPrefix("The user did this themselves") && !ScreenAgentPrompt.isData($0) }
             lines = ran.suffix(4).map { AgentTaskCard.Step(text: String($0.prefix(80)), done: true, seconds: nil) }
         }
         return AgentTaskCard(title: title, headline: headline, detail: detail.joined(separator: " · "), status: status,
@@ -604,6 +792,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
 
     func cancel() {
         answerConfirmation(false)
+        handoffWatch?.cancel()
         work?.cancel()
         executor?.stop()
     }

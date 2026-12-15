@@ -1541,5 +1541,64 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertTrue(ScreenTableReopen.excelFindScript(title: recipe.title).contains("Chelsea – Last 5 Matches"))
         XCTAssertNil(ScreenTableReopen.pick(["/tmp/nothing-here.xlsx", "/Users/me/.Trash/Book8.xlsx"]))
     }
+
+    // MARK: The user's turn (codes, CAPTCHAs…)
+
+    func testThePlannerHandsTheCodeToTheUser() {
+        let raw = #"{"summary":"Waiting for the code","done":false,"needs_user":{"kind":"code","ask":"Enter the 6-digit code sent to your email","then":"Click Verify"},"steps":[]}"#
+        let plan = ScreenPlanParser.parse(raw).plan
+        XCTAssertEqual(plan?.needsUser?.kind, .code)
+        XCTAssertEqual(plan?.needsUser?.then, "Click Verify")
+        XCTAssertEqual(plan?.needsUser?.userStep, "Enter the code (you)")
+        XCTAssertTrue(plan?.needsUser?.acceptsSpokenCode == true)
+        XCTAssertNil(ScreenPlanParser.parse(#"{"summary":"x","needs_user":null,"steps":[]}"#).plan?.needsUser)
+        XCTAssertEqual(ScreenHandoff.from("Solve the captcha")?.kind, .captcha)
+        XCTAssertFalse(ScreenHandoff.from("Solve the captcha")!.acceptsSpokenCode)
+    }
+
+    func testTheScreenShowsWhenTheUserIsNeeded() {
+        let code = ScreenHandoff.detect(screenText: "Verify your email\nWe sent a 6-digit code to sam@example.com", codeBoxes: 6)
+        XCTAssertEqual(code?.kind, .code)
+        XCTAssertEqual(code?.ask, "Enter the 6-digit code sent to sam@example.com")
+        XCTAssertEqual(ScreenHandoff.detect(screenText: "protected by reCAPTCHA · I'm not a robot")?.kind, .captcha)
+        XCTAssertEqual(ScreenHandoff.detect(screenText: "Check your inbox, we sent you a link")?.kind, .emailLink)
+        XCTAssertNil(ScreenHandoff.detect(screenText: "Flights from Mumbai to Pune · Book now"))
+    }
+
+    func testASpokenCodeIsTyped() {
+        XCTAssertEqual(ScreenHandoff.spokenCode("4 8 2 9 1 5"), "482915")
+        XCTAssertEqual(ScreenHandoff.spokenCode("the code is four eight two nine one five"), "482915")
+        XCTAssertEqual(ScreenHandoff.spokenCode("it's double five three one two zero"), "553120")
+        XCTAssertEqual(ScreenHandoff.spokenCode("char aath do nau ek paanch"), "482915")
+        XCTAssertNil(ScreenHandoff.spokenCode("continue"))
+        XCTAssertNil(ScreenHandoff.spokenCode("open excel and make 5 tables"))
+        XCTAssertNil(ScreenHandoff.spokenCode("12"))
+    }
+
+    func testTheUsersStepIsMarkedInThePlan() {
+        var list = ScreenChecklist()
+        var plan = ScreenPlan(summary: "", steps: [], done: false)
+        plan.checklist = ["Open the site", "Fill the form", "Press Sign up"]
+        plan.workingOn = 3
+        let start = Date(timeIntervalSince1970: 0)
+        list.update(with: plan, at: start)
+        list.addUserStep("Enter the code (you)", at: Date(timeIntervalSince1970: 10))
+        XCTAssertEqual(list.userStepIndex, 3)
+        XCTAssertEqual(list.state(of: 2), .done)
+        XCTAssertEqual(list.state(of: 3), .now)
+        list.finishUserStep(at: Date(timeIntervalSince1970: 40))
+        XCTAssertEqual(list.state(of: 3), .done)
+        XCTAssertEqual(list.seconds(of: 3, since: start), 30)
+        XCTAssertEqual(list.items.last, "Verify and finish")
+    }
+
+    func testAWaitingCardSaysItNeedsYou() throws {
+        var card = AgentTaskCard.fromSummary(question: "sign me up", summary: "Filled 4 fields.", app: "Safari", bundleID: nil)
+        card.status = .waiting
+        let data = try JSONEncoder().encode(card)
+        XCTAssertEqual(try JSONDecoder().decode(AgentTaskCard.self, from: data).status, .waiting)
+        XCTAssertEqual(AgentTaskCard.Status.waiting.label, "Needs you")
+        XCTAssertEqual(AgentTaskCard.Status.handedOver.label, "Your turn")
+    }
 }
 #endif

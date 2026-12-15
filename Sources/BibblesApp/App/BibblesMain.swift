@@ -268,6 +268,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     /// so Bibbles can mark exactly what it is explaining.
     private var pendingSelectionMark: Task<CGRect?, Never>?
     private var appActivationObserver: NSObjectProtocol?
+    private var resumeObserver: NSObjectProtocol?
     private let formScanner = FormFieldScanner()
     /// How long after a screenshot its on-screen marks may still be drawn.
     private static let markMaximumAge: TimeInterval = 30
@@ -2552,6 +2553,12 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != ownPID {
             lastExternalApp = front
         }
+        #if BIBBLES_DEVELOPER
+        resumeObserver = NotificationCenter.default.addObserver(forName: .bibblesResumeAgentTask, object: nil, queue: .main) { [weak self] note in
+            let messageID = note.userInfo?["message"] as? UUID
+            Task { @MainActor in self?.resumeAgentTask(messageID: messageID) }
+        }
+        #endif
         appActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
@@ -2607,12 +2614,24 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         overlay.hide()
         let session = ScreenAgentSession(text: transcript, app: lastExternalApp, inserter: textInserter, layer: layer)
         let label = session.strings.label
+        // Paused at a code for 5 minutes: the chat shows "Needs you" with Resume; the end replaces it.
+        var pausedReply: UUID?
+        session.onPaused = { [weak self] card in
+            guard let self else { return }
+            let text = [card.headline, card.detail].filter { !$0.isEmpty }.joined(separator: " · ")
+            if let pausedReply, self.chatStore.replaceReply(pausedReply, text: text, card: card) { return }
+            pausedReply = self.chatStore.recordExchange(userText: transcript, assistantText: text, card: card)
+        }
         session.onFinished = { [weak self, weak session] summary in
             guard let self else { return }
             // The reply keeps a clean result card; its text is the headline (copy, search, speech).
             let card = session?.card
             let text = card.map { [$0.headline, $0.detail].filter { !$0.isEmpty }.joined(separator: " · ") } ?? summary
-            self.chatStore.recordExchange(userText: transcript, assistantText: text, card: card)
+            if let reply = pausedReply, self.chatStore.replaceReply(reply, text: text, card: card) {
+                pausedReply = nil
+            } else {
+                self.chatStore.recordExchange(userText: transcript, assistantText: text, card: card)
+            }
             self.interaction.modelLabel = label
             if speak { self.voiceReply.speak(AgentSpeech.short(card?.headline ?? summary)) }
             // The island in the notch shows the result (with Undo): no second card.
@@ -2620,7 +2639,11 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         // Asked by voice: say when it waits, so "continue" can be said back.
         session.onWaiting = { [weak self, weak session] in
             guard speak, let self, let session else { return }
-            if let ask = session.pendingConfirmation {
+            if session.phase == .needsYou, let handoff = session.handoff {
+                self.voiceReply.speak(handoff.acceptsSpokenCode
+                    ? "Almost done. Bibbles needs the code. Type it, or say it and Bibbles will type it."
+                    : "Almost done. \(handoff.ask). Say continue when it's done.")
+            } else if let ask = session.pendingConfirmation {
                 self.voiceReply.speak("Bibbles needs your OK: \(ask). Say continue or stop.")
             } else {
                 self.voiceReply.speak(session.round == 1 ? "Ready. Say continue to start, or stop." : "Ready for the next part. Say continue.")
@@ -2660,8 +2683,33 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         session.start()
     }
 
+    /// Resume on a "Needs you" chat card: the waiting task looks again and finishes (Verify…).
+    /// If it has ended (Bibbles was restarted), the card says so.
+    private func resumeAgentTask(messageID: UUID?) {
+        if let session = activeScreenSession, session.phase == .needsYou {
+            chatPanel.hide()
+            agentIsland.reshow()
+            session.continueAfterHandoff()
+            return
+        }
+        guard let messageID, var card = chatStore.agentCard(of: messageID), card.status == .waiting else { return }
+        card.status = .stopped
+        card.detail = "This task has ended. Ask again to start it over."
+        chatStore.replaceReply(messageID, text: card.headline + " · " + card.detail, card: card)
+    }
+
     /// "stop" / "continue" said while an agent task is open. Anything else is a new request.
     private func handleAgentVoiceCommand(_ transcript: String) -> Bool {
+        // Waiting for a code: "4 8 2 9 1 5" is typed into the code boxes, then Verify.
+        if let session = activeScreenSession, session.phase == .needsYou, session.handoff?.acceptsSpokenCode == true,
+           let code = ScreenHandoff.spokenCode(transcript), session.typeSpokenCode(code) {
+            shouldSpeakNextAnswer = false
+            voiceReply.stop()
+            dismissTask?.cancel()
+            overlay.hide()
+            agentIsland.reshow()
+            return true
+        }
         guard let command = AgentVoiceCommand.parse(transcript) else { return false }
         var handled = false
         if let session = activeScreenSession, session.isActive {

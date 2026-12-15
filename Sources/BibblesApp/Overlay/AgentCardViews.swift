@@ -11,7 +11,7 @@ enum AgentCardStyle {
     static func tint(_ status: AgentTaskCard.Status) -> Color {
         switch status {
         case .done: return green
-        case .stopped: return amber
+        case .stopped, .waiting, .handedOver: return amber
         case .cancelled: return gray
         case .failed: return red
         }
@@ -116,9 +116,16 @@ struct AgentTablePreview: View {
     }
 }
 
+extension Notification.Name {
+    /// Resume on a "Needs you" card: the task waiting for a code carries on.
+    static let bibblesResumeAgentTask = Notification.Name("BibblesResumeAgentTask")
+}
+
 /// The agent's reply in the chat: what came out, a table preview, the steps on demand.
 struct AgentResultCardView: View {
     let card: AgentTaskCard
+    /// The chat reply holding the card (Resume names it).
+    var messageID: UUID? = nil
     @State private var showSteps = false
     /// Show table is finding, opening or making the sheet again.
     @State private var opening = false
@@ -170,7 +177,12 @@ struct AgentResultCardView: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
-                if let title = card.revealTitle, card.status != .cancelled {
+                if card.status == .waiting {
+                    chip("Resume", primary: true) {
+                        NotificationCenter.default.post(name: .bibblesResumeAgentTask, object: nil,
+                                                        userInfo: messageID.map { ["message": $0] })
+                    }
+                } else if let title = card.revealTitle, card.status != .cancelled {
                     if opening {
                         ProgressView().controlSize(.small)
                     }

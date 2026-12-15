@@ -221,20 +221,46 @@ final class ChatConversationStore: ObservableObject {
         recordExchange(userText: userText, assistantText: summary, card: card)
     }
 
-    func recordExchange(userText: String, assistantText: String, card: AgentTaskCard? = nil) {
+    /// Returns the reply's id (a paused agent task replaces it when it finishes).
+    @discardableResult
+    func recordExchange(userText: String, assistantText: String, card: AgentTaskCard? = nil) -> UUID? {
         let user = userText.trimmingCharacters(in: .whitespacesAndNewlines)
         let assistant = assistantText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !user.isEmpty, !assistant.isEmpty else { return }
+        guard !user.isEmpty, !assistant.isEmpty else { return nil }
         if selectedID == nil { createConversation() }
         guard let id = selectedID,
-              let index = conversations.firstIndex(where: { $0.id == id }) else { return }
+              let index = conversations.firstIndex(where: { $0.id == id }) else { return nil }
+        let reply = ChatMessage(role: .assistant, text: assistant, agentCard: card)
         conversations[index].messages.append(ChatMessage(role: .user, text: user))
-        conversations[index].messages.append(ChatMessage(role: .assistant, text: assistant, agentCard: card))
+        conversations[index].messages.append(reply)
         if conversations[index].messages.count == 2 {
             conversations[index].title = card.map { String($0.title.prefix(60)) } ?? String(user.prefix(42))
         }
         conversations[index].updatedAt = Date()
         persist()
+        return reply.id
+    }
+
+    /// Puts a new text and card on an earlier reply ("Needs you" → "Done"). False when it's gone.
+    @discardableResult
+    func replaceReply(_ messageID: UUID, text: String, card: AgentTaskCard?) -> Bool {
+        for index in conversations.indices {
+            guard let at = conversations[index].messages.firstIndex(where: { $0.id == messageID }) else { continue }
+            conversations[index].messages[at].text = text
+            conversations[index].messages[at].agentCard = card
+            conversations[index].updatedAt = Date()
+            persist()
+            return true
+        }
+        return false
+    }
+
+    /// The agent card on a reply (to change its status).
+    func agentCard(of messageID: UUID) -> AgentTaskCard? {
+        for conversation in conversations {
+            if let message = conversation.messages.first(where: { $0.id == messageID }) { return message.agentCard }
+        }
+        return nil
     }
 
     func beginScreenQuestion(_ question: String) -> UUID? {

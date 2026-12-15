@@ -22,6 +22,7 @@ final class AgentIslandController {
     private let panel: NSPanel
     private(set) var session: ScreenAgentSession?
     private var watch: AnyCancellable?
+    private var pausedWatch: AnyCancellable?
     private var hideWork: Task<Void, Never>?
     private var hovering = false
     private var contentHeight: CGFloat = 120
@@ -66,11 +67,16 @@ final class AgentIslandController {
         watch = session.$phase.sink { [weak self] phase in
             Task { @MainActor in self?.phaseChanged(phase) }
         }
+        // Waited 5 minutes for a code: tuck away (the chat shows Resume).
+        pausedWatch = session.$handoffPaused.dropFirst().sink { [weak self] paused in
+            Task { @MainActor in if paused { self?.hide() } }
+        }
         show()
     }
 
     /// Close (✕, Cancel or Close): before Start the task is cancelled, a waiting
     /// question is answered no; a running task keeps going with the island shown.
+    /// Waiting for the user's code it only tucks away: "continue" or Resume still work.
     func close() {
         guard let session else { hide(); return }
         if session.pendingConfirmation != nil { session.answerConfirmation(false) }
@@ -83,6 +89,13 @@ final class AgentIslandController {
             break
         }
         hide()
+    }
+
+    /// Brings the island back (Resume in the chat).
+    func reshow() {
+        guard session != nil else { return }
+        hideWork?.cancel()
+        show()
     }
 
     private func phaseChanged(_ phase: ScreenAgentSession.Phase) {
@@ -201,10 +214,16 @@ private struct AgentIslandView: View {
     private var mood: Mood {
         if session.pendingConfirmation != nil { return .needsYou }
         switch session.phase {
-        case .preview: return .needsYou
+        case .preview, .needsYou: return .needsYou
         case .undone: return .done
         case .done:
-            if let card = session.card { return card.status == .done ? .done : .failed }
+            if let card = session.card {
+                switch card.status {
+                case .done: return .done
+                case .waiting, .handedOver: return .needsYou
+                default: return .failed
+                }
+            }
             return session.resultSummary.contains("Stopped") ? .failed : .done
         case .failed: return .failed
         default: return .working
@@ -223,7 +242,9 @@ private struct AgentIslandView: View {
     private var moodWord: String {
         switch mood {
         case .working: return "Working"
-        case .needsYou: return "Needs you"
+        case .needsYou:
+            if session.phase == .done, let card = session.card { return card.status.label }
+            return "Needs you"
         case .done: return "Done"
         case .failed:
             if case .failed = session.phase { return "Problem" }
@@ -314,6 +335,8 @@ private struct AgentIslandView: View {
                 working("Stopping…")
             case .undoing:
                 working(session.strings.undo + "…", stoppable: false)
+            case .needsYou:
+                handoffView
             case .done:
                 finished
             case .undone:
@@ -363,7 +386,8 @@ private struct AgentIslandView: View {
             HStack(spacing: 4) {
                 ForEach(0..<checklist.items.count, id: \.self) { index in
                     Capsule()
-                        .fill(segmentColor(checklist.state(of: index)))
+                        .fill(index == checklist.userStepIndex && checklist.state(of: index) == .now
+                              ? Self.amber : segmentColor(checklist.state(of: index)))
                         .frame(height: 4)
                 }
             }
@@ -487,6 +511,101 @@ private struct AgentIslandView: View {
             }
         } else {
             message(session.resultSummary, icon: "checkmark.circle.fill")
+        }
+    }
+
+    // MARK: The user's turn
+
+    /// "Almost done": what the user does (enter the code…), the plan with their step
+    /// in amber, then "I've entered it, continue" / "Stop here" (or say the code).
+    @ViewBuilder private var handoffView: some View {
+        if let handoff = session.handoff {
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(alignment: .center, spacing: 11) {
+                    Image(systemName: Self.icon(for: handoff.kind))
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Self.amber)
+                        .frame(width: 36, height: 36)
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Self.amber.opacity(0.16)))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Almost done")
+                            .font(.system(size: 14.5, weight: .bold))
+                            .foregroundStyle(.white)
+                        Text(handoff.ask)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.white.opacity(0.72))
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                progress(done: 0, total: 0)
+                handoffSteps
+                if let seconds = session.handoffCountdown {
+                    HStack(spacing: 9) {
+                        ProgressView().controlSize(.small).tint(Self.green)
+                        Text("Got it, verifying in \(seconds) s…")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white)
+                        Spacer()
+                        pill(session.strings.cancel, primary: false) { session.cancelCountdown() }
+                    }
+                } else {
+                    if let note = session.handoffNote {
+                        Text(note)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Self.amber)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    HStack(spacing: 8) {
+                        pill("Stop here", primary: false) { session.stopAtHandoff() }
+                        pill(handoff.kind == .code ? "I've entered it, continue" : "Done, continue", primary: true) {
+                            session.continueAfterHandoff()
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    Text(handoff.acceptsSpokenCode
+                         ? "or say the code (“4 8 2 9 1 5”) and Bibbles types it · say “stop” to end"
+                         : "or say “continue” when it's done · “stop” to end")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.45))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    /// The last few plan steps: done ticked, the user's own step in amber.
+    @ViewBuilder private var handoffSteps: some View {
+        let checklist = session.checklist
+        if !checklist.isEmpty {
+            let start = max(0, checklist.items.count - 4)
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(start..<checklist.items.count, id: \.self) { index in
+                    let state = checklist.state(of: index)
+                    let mine = index == checklist.userStepIndex && state == .now
+                    HStack(spacing: 7) {
+                        Image(systemName: state == .done ? "checkmark.circle.fill" : (mine ? "person.crop.circle.fill" : "circle"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(state == .done ? Self.green : (mine ? Self.amber : Color.white.opacity(0.3)))
+                        Text(checklist.items[index])
+                            .font(.system(size: 12, weight: mine ? .semibold : .regular))
+                            .foregroundStyle(mine ? Self.amber : Color.white.opacity(state == .done ? 0.6 : 0.8))
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+        }
+    }
+
+    private static func icon(for kind: ScreenHandoff.Kind) -> String {
+        switch kind {
+        case .code: return "number"
+        case .captcha: return "checkmark.shield.fill"
+        case .password: return "lock.fill"
+        case .approve: return "iphone"
+        case .emailLink: return "envelope.fill"
+        case .other: return "hand.raised.fill"
         }
     }
 

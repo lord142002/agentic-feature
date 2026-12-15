@@ -107,6 +107,8 @@ struct ScreenPlan: Equatable {
     var workingOn: Int?
     /// A short name for the whole task ("Chelsea – last 5 matches table"), given on the first answer.
     var title: String?
+    /// The screen needs something only the user has (a code, a CAPTCHA…): Bibbles waits for them.
+    var needsUser: ScreenHandoff?
 }
 
 /// The task's plan, shown to the user and ticked off as Bibbles goes
@@ -165,6 +167,35 @@ struct ScreenChecklist: Equatable {
         let begin = doneAt[..<index].compactMap { $0 }.last ?? start
         return max(1, Int(end.timeIntervalSince(begin).rounded()))
     }
+
+    /// The page needs the user (a code, a CAPTCHA…): their step goes in after what's done and becomes "now".
+    mutating func addUserStep(_ text: String, at now: Date = Date()) {
+        let step = String(text.prefix(Self.maxLength))
+        if items.isEmpty {
+            items = [step]
+            doneAt = [nil]
+            current = 0
+            return
+        }
+        markDone(upTo: items.count, at: now)
+        items.append(step)
+        doneAt.append(nil)
+        current = items.count - 1
+        finished = false
+        failed = false
+    }
+
+    /// The user did their step; Bibbles carries on (Verify…).
+    mutating func finishUserStep(at now: Date = Date()) {
+        guard !items.isEmpty, current < items.count, items[current].hasSuffix("(you)") else { return }
+        markDone(upTo: current + 1, at: now)
+        items.append("Verify and finish")
+        doneAt.append(nil)
+        current += 1
+    }
+
+    /// Index of the user's own step, if any.
+    var userStepIndex: Int? { items.lastIndex { $0.hasSuffix("(you)") } }
 
     /// The task stopped or went wrong on the current item.
     mutating func stop() {
@@ -245,6 +276,8 @@ enum ScreenPlanParser {
             "type": "object",
             "required": ["summary", "steps"],
             "properties": ["summary": ["type": "string"], "done": ["type": "boolean"], "title": ["type": "string"],
+                           "needs_user": ["type": "object", "properties": ["kind": ["type": "string"], "ask": ["type": "string"],
+                                                                         "then": ["type": "string"]]],
                            "checklist": ["type": "array", "maxItems": ScreenChecklist.maxItems, "items": ["type": "string"]],
                            "working_on": ["type": "integer"],
                            "steps": ["type": "array", "maxItems": maxSteps, "items": step]]
@@ -293,8 +326,11 @@ enum ScreenPlanParser {
         let step: [String: Any] = ["type": "object", "additionalProperties": false, "required": Array(stepProperties.keys).sorted(),
                                    "properties": stepProperties]
         return [
-            "type": "object", "additionalProperties": false, "required": ["checklist", "done", "steps", "summary", "title", "working_on"],
+            "type": "object", "additionalProperties": false, "required": ["checklist", "done", "needs_user", "steps", "summary", "title", "working_on"],
             "properties": ["summary": ["type": "string"], "done": ["type": "boolean"], "title": nullable("string"),
+                           "needs_user": ["type": ["object", "null"], "additionalProperties": false, "required": ["ask", "kind", "then"],
+                                          "properties": ["kind": ["type": "string", "enum": ["code", "captcha", "password", "approve", "email_link", "other"]],
+                                                         "ask": ["type": "string"], "then": nullable("string")]],
                            "checklist": ["type": ["array", "null"], "items": ["type": "string"]],
                            "working_on": nullable("integer"),
                            "steps": ["type": "array", "items": step]]
@@ -333,6 +369,7 @@ enum ScreenPlanParser {
         if let title = (object["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
             plan.title = String(title.prefix(60))
         }
+        plan.needsUser = ScreenHandoff.from(object["needs_user"] ?? object["handoff"])
         return ScreenParseResult(plan: plan, dropped: dropped)
     }
 
@@ -2853,6 +2890,7 @@ enum ScreenAgentPrompt {
         "done": false when more steps will be needed after these (a new page or window must load first); Bibbles then looks again and asks you for the next steps. true when these steps finish the task.
         "checklist": the task plan. On your FIRST answer for a task that needs more than one look (several pages, apps or parts), write the whole task as 2 to 8 short big steps in the user's language, in order, and the user sees them ticked off. Each later answer shows it as "Task plan" with [done], [now] and [to do]: don't write it again (null), unless the plan must change (a way didn't work, or something new turned up); then write the whole new list. For a task done in one answer, leave it null.
         "title": on your FIRST answer only, a short name for the whole task, 2 to 6 words, in the user's language, like a file name a person would give it ("Chelsea – last 5 matches table", "Leave letter in Word", "Flights Mumbai → Pune"). null on later answers.
+        "needs_user": when the screen needs something ONLY the user has or may give — a one-time / verification code (email, SMS, authenticator), a CAPTCHA or "I'm not a robot", their password, approving a sign-in on their phone, a link in their email — never guess, invent or look for it: give {"kind":"code|captcha|password|approve|email_link|other","ask":"what the user must do, short, with where it was sent if the page says (\"Enter the 6-digit code sent to you@mail.com\")","then":"what you'll do after (\"Click Verify\")"}, "done": false and NO steps; the user is told, and you look again once they've done it. Otherwise null.
         "working_on": the number (from 1) of the checklist item these steps work on. Move it on only once the earlier items are really done. When a step went wrong or was skipped, stay on that item and try another way (keys instead of clicks, a direct web address, a menu) before going on; never mark something done that you didn't see done.
         Step actions (no others):
         - menu {"path":["File","Export as PDF…"]}: a menu bar path exactly as listed.

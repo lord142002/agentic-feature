@@ -8,6 +8,10 @@ import Foundation
 struct AgentTaskCard: Codable, Equatable {
     enum Status: String, Codable {
         case done, stopped, cancelled, failed
+        /// Paused at a code, CAPTCHA… waiting for the user (Resume carries on).
+        case waiting
+        /// The user chose "Stop here" at a code, CAPTCHA…: they finish it.
+        case handedOver = "handed_over"
 
         var label: String {
             switch self {
@@ -15,6 +19,8 @@ struct AgentTaskCard: Codable, Equatable {
             case .stopped: return "Stopped"
             case .cancelled: return "Cancelled"
             case .failed: return "Problem"
+            case .waiting: return "Needs you"
+            case .handedOver: return "Your turn"
             }
         }
     }

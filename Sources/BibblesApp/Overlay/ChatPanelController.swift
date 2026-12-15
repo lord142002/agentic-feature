@@ -592,7 +592,7 @@ private struct ChatWindowView: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(isAssistant ? AnyShapeStyle(ChatTheme.rainbow) : AnyShapeStyle(ChatTheme.faint))
                 if let card = message.agentCard {
-                    AgentResultCardView(card: card)
+                    AgentResultCardView(card: card, messageID: message.id)
                 } else {
                     Text(message.text.isEmpty ? " " : (isAssistant ? PlainText.clean(message.text, forAppBundleID: nil) : message.text))
                         .font(.system(size: 14.5))
