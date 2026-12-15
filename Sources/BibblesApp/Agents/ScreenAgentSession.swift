@@ -43,6 +43,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     @Published private(set) var round = 1
     /// What was done so far, one line per step.
     @Published private(set) var history: [String] = []
+    /// The task's big steps, ticked off as Bibbles goes (written by the planner on its first look).
+    @Published private(set) var checklist = ScreenChecklist()
 
     private var executor: ScreenExecutor?
     private var result = ScreenRunResult()
@@ -128,6 +130,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         work?.cancel()
         round = 1
         history = []
+        checklist = ScreenChecklist()
         skipped = []
         result = ScreenRunResult()
         totalStepsDone = 0
@@ -231,7 +234,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     let started = Date()
                     let models = [ModelCatalog.selected(.screenAgent), ModelCatalog.selected(.agentBackup)]
                     let userMessage = ScreenAgentPrompt.user(request: text, snapshot: snapshot.describe(details: details),
-                                                             history: self.history)
+                                                             history: self.history, checklist: self.checklist)
                     func ask(_ message: String) async throws -> (AgentPlannerReply, ScreenParseResult) {
                         try await AgentPlanner.planned(
                             system: ScreenAgentPrompt.system(replyLanguage: ToolGate.replyLanguageRule),
@@ -282,6 +285,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 self.planDone = plan.done && !lookAtNewApp && !preview.looksAgain && !retryAfterSkip
                 self.lookCarefully = lookAtNewApp || !preview.dropped.isEmpty || preview.looksAgain
                 if !plan.summary.isEmpty { self.planSummary = plan.summary }
+                self.checklist.update(with: plan)
                 self.preview = preview
                 if preview.isEmpty, retryAfterSkip {
                     self.round += 1
@@ -478,6 +482,12 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         if result.unverified > 0 { sentences.append("\(result.unverified) action\(result.unverified == 1 ? "" : "s") couldn't be verified.") }
         if let problem = result.firstError { sentences.append("Stopped: \(problem).") }
         else if result.stopped { sentences.append(strings.stopped(result.done, result.total)) }
+        // The task plan: all ticked when it finished well, else where it stopped.
+        let wentWell = result.firstError == nil && !result.stopped && planDone
+        if wentWell { checklist.complete() } else { checklist.stop() }
+        if !checklist.isEmpty, !wentWell, checklist.doneCount < checklist.items.count {
+            sentences.append("Plan: \(checklist.doneCount) of \(checklist.items.count) done, stopped at “\(checklist.items[checklist.doneCount])”.")
+        }
         resultSummary = sentences.isEmpty ? strings.nothing : sentences.joined(separator: " ")
         canUndo = !result.previousValues.isEmpty || result.darkModeBefore != nil
         phase = .done

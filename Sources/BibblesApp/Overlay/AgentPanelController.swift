@@ -566,6 +566,54 @@ private struct AppsAgentCardView: View {
     }
 }
 
+/// The task plan: big steps ticked off as Bibbles goes.
+private struct ScreenChecklistView: View {
+    let checklist: ScreenChecklist
+    /// Still running: the current item spins.
+    let working: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text("PLAN").font(.system(size: 10.5, weight: .bold)).tracking(0.8).foregroundStyle(.primary.opacity(0.5))
+                Spacer()
+                Text("\(checklist.doneCount) of \(checklist.items.count)")
+                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit()).foregroundStyle(.primary.opacity(0.5))
+            }
+            ForEach(Array(checklist.items.enumerated()), id: \.offset) { index, item in
+                let state = checklist.state(of: index)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    mark(state).frame(width: 14)
+                    Text(item)
+                        .font(.system(size: 12.5, weight: state == .now ? .semibold : .regular))
+                        .foregroundStyle(state == .waiting ? Color.primary.opacity(0.45) : Color.primary.opacity(0.9))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(0.045)))
+        .animation(.easeInOut(duration: 0.25), value: checklist)
+    }
+
+    @ViewBuilder private func mark(_ state: ScreenChecklist.State) -> some View {
+        switch state {
+        case .done:
+            Image(systemName: "checkmark.circle.fill").font(.system(size: 12)).foregroundStyle(Color.green)
+        case .now:
+            if working {
+                ProgressView().controlSize(.mini)
+            } else {
+                Image(systemName: "circle.dotted").font(.system(size: 12)).foregroundStyle(Color.accentColor)
+            }
+        case .failed:
+            Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Color.orange)
+        case .waiting:
+            Image(systemName: "circle").font(.system(size: 12)).foregroundStyle(.primary.opacity(0.3))
+        }
+    }
+}
+
 /// Preview of the screen steps with Start / Cancel, progress with Stop, then Done · Undo.
 private struct ScreenAgentCardView: View {
     @ObservedObject var session: ScreenAgentSession
@@ -577,6 +625,9 @@ private struct ScreenAgentCardView: View {
     var body: some View {
         AgentCardChrome(chip: strings.label + (session.madeOnMac ? " · ON THIS MAC" : LocalMode.isOn ? " · LOCAL MODE" : ""),
                         chipTint: nil, closeLabel: strings.close, onClose: onClose) {
+            if !session.checklist.isEmpty, session.pendingConfirmation == nil {
+                ScreenChecklistView(checklist: session.checklist, working: !isFinished)
+            }
             if let ask = session.pendingConfirmation {
                 confirmation(ask)
             } else {

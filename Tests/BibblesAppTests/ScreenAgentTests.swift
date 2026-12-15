@@ -1059,6 +1059,74 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertTrue(ScreenAgentPrompt.user(request: "flights on 28 dec", snapshot: "S", today: date).contains("Today: Tuesday 15 December 2026"))
     }
 
+    func testTheTaskPlanIsRead() {
+        let text = #"{"summary":"x","checklist":["Open MakeMyTrip in Safari"," Search Mumbai to Pune ",""],"working_on":1,"done":false,"steps":[]}"#
+        let plan = ScreenPlanParser.parse(text).plan
+        XCTAssertEqual(plan?.checklist, ["Open MakeMyTrip in Safari", "Search Mumbai to Pune"])
+        XCTAssertEqual(plan?.workingOn, 1)
+        // Items as objects, a numbered string, the number as text; strict mode's nulls read as nothing.
+        XCTAssertEqual(ScreenPlanParser.checklist(from: [["step": "Open"], ["title": "Search"]]), ["Open", "Search"])
+        XCTAssertEqual(ScreenPlanParser.checklist(from: "1. Open\n2) Search\n- Read"), ["Open", "Search", "Read"])
+        XCTAssertEqual(ScreenPlanParser.parse(#"{"summary":"x","working_on":"2","steps":[]}"#).plan?.workingOn, 2)
+        let none = ScreenPlanParser.parse(#"{"summary":"x","checklist":null,"working_on":null,"steps":[]}"#).plan
+        XCTAssertEqual(none?.checklist, [])
+        XCTAssertNil(none?.workingOn)
+        XCTAssertNotNil((ScreenPlanParser.strictSchema["properties"] as? [String: Any])?["checklist"])
+        XCTAssertEqual((ScreenPlanParser.strictSchema["required"] as? [String])?.contains("working_on"), true)
+    }
+
+    func testTheTaskPlanIsTickedOff() {
+        var list = ScreenChecklist()
+        var first = ScreenPlan(summary: "", steps: [], done: false)
+        first.checklist = ["Open MakeMyTrip", "Search flights", "Read 5 flights", "Make the table"]
+        first.workingOn = 1
+        list.update(with: first)
+        XCTAssertEqual((0..<4).map(list.state(of:)), [.now, .waiting, .waiting, .waiting])
+        // Later answers only move the mark; the list stays.
+        var later = ScreenPlan(summary: "", steps: [], done: false)
+        later.workingOn = 3
+        list.update(with: later)
+        XCTAssertEqual((0..<4).map(list.state(of:)), [.done, .done, .now, .waiting])
+        XCTAssertEqual(list.doneCount, 2)
+        XCTAssertEqual(list.forPlanner, "1. [done] Open MakeMyTrip; 2. [done] Search flights; 3. [now] Read 5 flights; 4. [to do] Make the table")
+        // A number past the end stays on the last item; a one-item list isn't a plan.
+        later.workingOn = 9
+        list.update(with: later)
+        XCTAssertEqual(list.state(of: 3), .now)
+        later.checklist = ["Only one"]
+        list.update(with: later)
+        XCTAssertEqual(list.items.count, 4)
+        // Stopped: the current item went wrong.
+        var stopped = list
+        stopped.stop()
+        XCTAssertEqual(stopped.state(of: 3), .failed)
+        XCTAssertTrue(stopped.forPlanner.contains("4. [went wrong] Make the table"))
+        // Finished: all ticked.
+        list.complete()
+        XCTAssertEqual((0..<4).map(list.state(of:)), [.done, .done, .done, .done])
+        XCTAssertEqual(list.doneCount, 4)
+        // A new list (the plan changed) starts again from its first item.
+        var changed = ScreenPlan(summary: "", steps: [], done: false)
+        changed.checklist = ["Open Google Flights", "Search", "Make the table"]
+        var redo = ScreenChecklist()
+        redo.update(with: first)
+        redo.update(with: changed)
+        XCTAssertEqual(redo.items.first, "Open Google Flights")
+        XCTAssertEqual(redo.state(of: 0), .now)
+    }
+
+    func testThePlannerSeesTheTaskPlan() {
+        XCTAssertTrue(ScreenAgentPrompt.user(request: "r", snapshot: "S").contains("Task plan: none yet"))
+        var list = ScreenChecklist()
+        var plan = ScreenPlan(summary: "", steps: [], done: false)
+        plan.checklist = ["Open", "Search"]
+        plan.workingOn = 2
+        list.update(with: plan)
+        XCTAssertTrue(ScreenAgentPrompt.user(request: "r", snapshot: "S", checklist: list)
+            .contains("Task plan: 1. [done] Open; 2. [now] Search"))
+        XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("\"checklist\""))
+    }
+
     func testLookUpAndMakeTableStepsAreRead() {
         let text = #"{"summary":"x","done":false,"steps":[{"action":"web_search","query":"Real Madrid last 5 matches"},"#
             + #"{"action":"make_table","title":"Real Madrid","app":"Excel","rows":[["Date","Score",""],["13 Dec 2026","5–0"]],"#
