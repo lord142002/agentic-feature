@@ -90,7 +90,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// Otherwise (same screen, all went fine) it is a routine look, planned with less thinking: faster.
     private var lookCarefully = true
     /// Told once per task how to let the browser read pages for Bibbles.
-    private var toldAboutPageReading = false
+    /// The browser said no to reading pages by script: Accessibility only from now on.
+    private static var browserScriptRefused = false
     static let maxSkipRetries = 2
     private var startedAt = Date()
     private var finishedAt: Date?
@@ -225,15 +226,26 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 let pendingShot = wantsScreenshot ? Task.detached(priority: .userInitiated) { await Self.capture(center: shotCenter) } : nil
                 var snapshot = await ScreenAX.snapshot(of: app)
                 snapshot.isBrowser = ScreenSnapshot.browserIDs.contains(app.bundleIdentifier ?? "")
-                // Like a browser extension: the browser reads its own page (exact items and text).
-                var pageReadingHint: String?
+                // The page, read through Accessibility (no setting for the user to turn on). Only when
+                // that finds little, the browser's own reading, if the user happens to allow it.
                 if snapshot.isBrowser, wantsScreenshot {
-                    switch BrowserPageReader.read(app) {
-                    case .page(let page, let webArea): snapshot.usePage(page, webArea: webArea)
-                    case .notAllowed(let howTo) where !self.toldAboutPageReading:
-                        self.toldAboutPageReading = true
-                        pageReadingHint = "Tip: let the browser read pages for Bibbles (exact clicks, fewer looks): " + howTo
-                    default: break
+                    let axPage = BrowserPageAX.read(app)
+                    if let axPage, BrowserPageAX.isUseful(axPage.page) {
+                        snapshot.usePage(axPage.page, webArea: axPage.webArea)
+                    } else {
+                        var readByBrowser = false
+                        if !Self.browserScriptRefused {
+                            switch BrowserPageReader.read(app) {
+                            case .page(let page, let webArea):
+                                snapshot.usePage(page, webArea: webArea)
+                                readByBrowser = true
+                            case .notAllowed:
+                                Self.browserScriptRefused = true   // don't ask again this run
+                            case .unavailable:
+                                break
+                            }
+                        }
+                        if !readByBrowser, let axPage { snapshot.usePage(axPage.page, webArea: axPage.webArea) }
                     }
                 }
                 let details = MyDetailsStore.load()
@@ -312,7 +324,6 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 }
                 var preview = ScreenPlanValidator.preview(plan, snapshot: snapshot, request: text, details: details, dropped: dropped,
                                                           knownFiles: self.knownFiles)
-                if let pageReadingHint { preview.notes.append(pageReadingHint) }
                 if isFirst, self.usedMemory { preview.notes.insert("Using the steps that worked last time (no AI needed)", at: 0) }
                 self.log.stepsPlanned += plan.steps.count + dropped.count
                 self.log.stepsDropped += preview.dropped.count

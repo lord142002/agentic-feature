@@ -153,3 +153,92 @@ enum BrowserPageReader {
         return best
     }
 }
+
+/// The page read through Accessibility, the way screen readers (and apps like it) read it:
+/// no browser setting to turn on, no "control Safari" prompt. Links, buttons, boxes and
+/// the visible text, each with its place on screen. Used first; the browser's own
+/// JavaScript reading only when a user happens to have it on and this finds little.
+@MainActor
+enum BrowserPageAX {
+    static let roles: [String: String] = [
+        "AXLink": "link", "AXButton": "button", "AXMenuButton": "button", "AXDisclosureTriangle": "button",
+        "AXCheckBox": "checkbox", "AXRadioButton": "radio", "AXPopUpButton": "pop-up", "AXComboBox": "combobox",
+        "AXTab": "tab", "AXMenuItem": "option", "AXSwitch": "switch"
+    ]
+
+    /// nil when there's no web area, or nothing could be read from it.
+    static func read(_ app: NSRunningApplication) -> (page: BrowserPage, webArea: CGRect)? {
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        guard let window = ScreenAX.element(appElement, kAXFocusedWindowAttribute),
+              let found = largestWebArea(in: window) else { return nil }
+        let (webArea, area) = found
+        var items: [BrowserPage.Item] = []
+        var words: [(rect: CGRect, text: String)] = []
+        var queue: [(AXUIElement, Int)] = [(area, 0)]
+        var visited = 0
+        let deadline = Date().addingTimeInterval(1.5)
+        let view = webArea.insetBy(dx: -1, dy: -1)
+        while !queue.isEmpty, visited < 3_000, Date() < deadline {
+            let (element, depth) = queue.removeFirst()
+            visited += 1
+            let role = ScreenAX.string(element, kAXRoleAttribute) ?? ""
+            if role == "AXStaticText" {
+                if let text = ScreenAX.string(element, kAXValueAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !text.isEmpty, let rect = ScreenAX.frame(of: element), rect.width >= 1, view.intersects(rect) {
+                    words.append((rect, String(text.prefix(300))))
+                }
+                continue
+            }
+            if var kind = roles[role], items.count < 300,
+               let rect = ScreenAX.frame(of: element), rect.width >= 4, rect.height >= 4, view.contains(CGPoint(x: rect.midX, y: rect.midY)) {
+                let subrole = ScreenAX.string(element, kAXSubroleAttribute) ?? ""
+                if subrole == "AXTabButton" { kind = "tab" }
+                let title = ScreenAX.title(element).replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                if !title.isEmpty {
+                    var checked: Bool?
+                    if kind == "checkbox" || kind == "radio" || kind == "switch" || kind == "tab" {
+                        checked = (ScreenAX.value(element, kAXValueAttribute) as? NSNumber).map { $0.intValue != 0 }
+                    }
+                    items.append(BrowserPage.Item(kind: kind, title: String(title.prefix(80)),
+                                                  rect: rect.offsetBy(dx: -webArea.minX, dy: -webArea.minY), checked: checked))
+                }
+            }
+            if depth < 60 { queue += ScreenAX.children(element).map { ($0, depth + 1) } }
+        }
+        items.sort { abs($0.rect.minY - $1.rect.minY) > 6 ? $0.rect.minY < $1.rect.minY : $0.rect.minX < $1.rect.minX }
+        words.sort { abs($0.rect.minY - $1.rect.minY) > 4 ? $0.rect.minY < $1.rect.minY : $0.rect.minX < $1.rect.minX }
+        var text = ""
+        var lastTop: CGFloat?
+        for word in words where text.count < BrowserPage.maxText {
+            if let lastTop { text += abs(word.rect.minY - lastTop) > 4 ? "\n" : " " }
+            text += word.text
+            lastTop = word.rect.minY
+        }
+        guard !items.isEmpty || !text.isEmpty else { return nil }
+        let page = BrowserPage(viewport: webArea.size, items: Array(items.prefix(BrowserPage.maxItems)),
+                               text: String(text.prefix(BrowserPage.maxText)))
+        return (page, webArea)
+    }
+
+    /// Enough to work from: the JavaScript reading isn't needed.
+    static func isUseful(_ page: BrowserPage) -> Bool { page.items.count >= 5 || page.text.count >= 200 }
+
+    private static func largestWebArea(in window: AXUIElement) -> (CGRect, AXUIElement)? {
+        var queue: [(AXUIElement, Int)] = [(window, 0)]
+        var best: (CGRect, AXUIElement)?
+        var visited = 0
+        while !queue.isEmpty, visited < 800 {
+            let (element, depth) = queue.removeFirst()
+            visited += 1
+            if ScreenAX.string(element, kAXRoleAttribute) == "AXWebArea" {
+                if let frame = ScreenAX.frame(of: element), frame.width * frame.height > (best.map { $0.0.width * $0.0.height } ?? 0) {
+                    best = (frame, element)
+                }
+                continue
+            }
+            if depth < 14 { queue += ScreenAX.children(element).map { ($0, depth + 1) } }
+        }
+        return best
+    }
+}
