@@ -28,8 +28,6 @@ final class DeveloperControls: ObservableObject {
     @Published private(set) var screenAgent = AgentSettings.screenEnabled
     /// "AI Agents (Apps & windows)", default OFF.
     @Published private(set) var appsAgent = AgentSettings.appsEnabled
-    /// "Show agent robot", default ON.
-    @Published private(set) var robotVisible = AgentRobotController.showsRobot
     /// "Ask before starting agent tasks", default OFF.
     @Published private(set) var askBeforeStart = AgentSettings.askBeforeStart
     @Published private(set) var contactsLoading = false
@@ -60,7 +58,6 @@ final class DeveloperControls: ObservableObject {
         filesAgent = AgentSettings.filesEnabled
         screenAgent = AgentSettings.screenEnabled
         appsAgent = AgentSettings.appsEnabled
-        robotVisible = AgentRobotController.showsRobot
         askBeforeStart = AgentSettings.askBeforeStart
         models = Dictionary(uniqueKeysWithValues: ModelFeature.allCases.map { ($0, ModelCatalog.selected($0).id) })
         costCount = LocalCostLog.shared.entries.count
@@ -124,13 +121,6 @@ final class DeveloperControls: ObservableObject {
         AgentSettings.askBeforeStart = on
         refresh()
         show(on ? "Agents show their plan and wait for Start" : "Agents start straight away (sending, paying and deleting still ask)")
-    }
-
-    func setRobotVisible(_ on: Bool) {
-        AgentRobotController.showsRobot = on
-        AgentRobotController.shared.visibilitySettingChanged()
-        refresh()
-        show(on ? "Agent robot shown in the top-right corner" : "Agent robot hidden: it appears only when an agent needs you")
     }
 
     func setAppsAgent(_ on: Bool) {

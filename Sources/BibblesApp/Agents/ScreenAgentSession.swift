@@ -63,6 +63,11 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     static let maxSkipRetries = 2
     private var startedAt = Date()
     private var finishedAt: Date?
+
+    /// How long the finished task took, in whole seconds (nil while it runs).
+    var elapsedSeconds: Int? {
+        finishedAt.map { max(1, Int($0.timeIntervalSince(startedAt).rounded())) }
+    }
     private var work: Task<Void, Never>?
     private var log = AgentLogEntry(route: "agent_screen")
     /// Total steps done across all rounds (for the step budget cap).

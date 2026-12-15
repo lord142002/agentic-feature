@@ -2,10 +2,9 @@
 import AppKit
 import SwiftUI
 
-/// The agent card (Files or Screen agent), styled like Bibbles' answer card.
-/// It no longer opens by itself: clicking the agent robot opens it right
-/// under the robot (the robot shows a red 1 when the agent needs you).
-/// Developer builds only.
+/// The agent card (Files or Apps & windows agent, and the task box), styled like
+/// Bibbles' answer card, in the top-right corner. Screen agent tasks show in the
+/// notch island instead (AgentIslandController). Developer builds only.
 @MainActor
 final class AgentPanelController {
     static let width: CGFloat = 440
@@ -37,7 +36,7 @@ final class AgentPanelController {
 
     var isVisible: Bool { panel.isVisible }
 
-    /// A new Files agent task: the card is ready, but opens only from the robot.
+    /// A new Files agent task.
     func attach(_ session: FilesAgentSession) {
         if let previous = self.session, previous !== session, previous.phase != .done { previous.cancel() }
         self.session = session
@@ -46,7 +45,7 @@ final class AgentPanelController {
         setContent(AgentCardView(session: session, entry: entry, onClose: { [weak self] in self?.close() }))
     }
 
-    /// A new Screen agent task: the card is ready, but opens only from the robot.
+    /// A Screen agent task (shown in the notch island; the card is used only if asked for).
     func attach(_ session: ScreenAgentSession) {
         screenSession = session
         self.session = nil
@@ -54,7 +53,7 @@ final class AgentPanelController {
         setContent(ScreenAgentCardView(session: session, entry: entry, onClose: { [weak self] in self?.close() }))
     }
 
-    /// A new Apps & windows agent task: the card is ready, but opens only from the robot.
+    /// A new Apps & windows agent task.
     func attach(_ session: AppsAgentSession) {
         if let previous = appsSession, previous !== session, [.planning, .preview].contains(previous.phase) { previous.cancel() }
         appsSession = session
@@ -69,7 +68,7 @@ final class AgentPanelController {
         present()
     }
 
-    /// Clicking the robot: open or close the card.
+    /// Open or close the card.
     func toggle() {
         if panel.isVisible { close() } else { present() }
     }
@@ -85,7 +84,7 @@ final class AgentPanelController {
     }
 
     /// Close: before Start it cancels (a question waiting for an OK is answered no);
-    /// a running task keeps going, with the robot in the corner.
+    /// a running task keeps going.
     func close() {
         var stillWorking = false
         if let session {
@@ -104,10 +103,10 @@ final class AgentPanelController {
                 || { if case .running = appsSession.phase { return true } else { return false } }()
         }
         panel.orderOut(nil)
-        AgentRobotController.shared.cardClosed(stillWorking: stillWorking)
+        _ = stillWorking
     }
 
-    /// Just hides the card (the robot was hidden); the task itself is not touched.
+    /// Just hides the card; the task itself is not touched.
     func hideCard() {
         panel.orderOut(nil)
     }
@@ -133,19 +132,16 @@ final class AgentPanelController {
         panel.setFrame(NSRect(x: panel.frame.minX, y: top - height, width: Self.width, height: height), display: true)
     }
 
-    /// Right under the robot (top right), or the top-right corner when it's not there.
+    static let margin: CGFloat = 14
+
+    /// The top-right corner of the screen with the pointer.
     private func place() {
         let height = cardHeight
-        if let robot = AgentRobotController.shared.frame, AgentRobotController.shared.isVisible {
-            panel.setFrame(NSRect(x: (robot.maxX - Self.width).rounded(), y: (robot.minY - 6 - height).rounded(),
-                                  width: Self.width, height: height), display: true)
-            return
-        }
         let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
         guard let frame = screen?.visibleFrame else { return }
-        panel.setFrame(NSRect(x: (frame.maxX - Self.width - AgentRobotController.margin).rounded(),
-                              y: (frame.maxY - AgentRobotController.margin - height).rounded(),
+        panel.setFrame(NSRect(x: (frame.maxX - Self.width - Self.margin).rounded(),
+                              y: (frame.maxY - Self.margin - height).rounded(),
                               width: Self.width, height: height), display: true)
     }
 }
@@ -266,7 +262,7 @@ private struct AgentTaskBox: View {
     }
 }
 
-/// The robot clicked with no task yet: just the task box.
+/// No task yet (New Agent Task…): just the task box.
 private struct AgentIdleCardView: View {
     @ObservedObject var entry: AgentTaskEntry
     let onClose: () -> Void

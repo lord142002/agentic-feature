@@ -109,7 +109,6 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             #if BIBBLES_DEVELOPER
             // A Files agent run that can still be undone: show its Done · Undo card.
             if let session = AgentUndoRegistry.shared.session(forAnswer: item.answer) {
-                AgentRobotController.shared.follow(session)
                 self.agentPanel.show(session)
                 return
             }
@@ -131,6 +130,8 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     )
     #if BIBBLES_DEVELOPER
     private lazy var agentPanel = AgentPanelController()
+    /// The notch island: where Screen agent (robot) tasks show their steps, questions and results.
+    private lazy var agentIsland = AgentIslandController()
     /// The agent task on screen, for "stop" / "continue" said by voice.
     private weak var activeScreenSession: ScreenAgentSession?
     private weak var activeFilesSession: FilesAgentSession?
@@ -380,12 +381,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         // A spoken answer's card waits for its voice (see showInSyncWithVoice).
         voiceReply.onSpeechStarted = { [weak self] in self?.releaseHeldAnswer() }
         #if BIBBLES_DEVELOPER
-        // The agent robot is the agent's home: click it to give a task.
-        AgentRobotController.shared.onClick = { [weak self] in self?.agentPanel.toggle() }
-        AgentRobotController.shared.onHide = { [weak self] in self?.agentPanel.hideCard() }
+        // The menu's New Agent Task… opens the task box (the robot is gone: tasks show in the notch).
         agentPanel.entry.onTask = { [weak self] task in self?.startAgentFromRobot(task) }
         agentPanel.entry.onToggleVoice = { [weak self] in self?.toggleRobotVoice() }
-        if AgentSettings.anyEnabled { AgentRobotController.shared.showIdle() }
         #endif
         chatStore.onAssistantReply = { [weak self] response, sources in
             guard let self else { return }
@@ -669,7 +667,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         addItem(to: menu, "Copy Last Answer", #selector(copyLastAnswer)).isEnabled = interaction.lastAnswer != nil
         #if BIBBLES_DEVELOPER
         if AgentSettings.anyEnabled {
-            addItem(to: menu, "Show Agent Robot", #selector(showAgentRobot))
+            addItem(to: menu, "New Agent Task…", #selector(showAgentRobot))
         }
         if AgentUndoRegistry.shared.latest != nil {
             addItem(to: menu, "Undo Last Agent Task", #selector(undoLastAgentTask))
@@ -2271,6 +2269,10 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     private func showTaskHistoryFromNotch() {
         guard notchHistoryEnabled, !chatPanel.isVisible, !taskHistory.isVisible,
               notchPill.isOnActiveSpace else { return }   // hidden in full-screen apps
+        #if BIBBLES_DEVELOPER
+        // A robot task is showing in the notch island: the history would cover it.
+        if agentIsland.isVisible { return }
+        #endif
         taskHistory.showBelowNotch(anchor: notchPill.frame)
     }
 
@@ -2514,10 +2516,8 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         activeFilesSession = session
         activeScreenSession = nil
         activeAppsSession = nil
-        AgentRobotController.shared.follow(session)
-        AgentRobotController.shared.onClick = { [weak self] in self?.agentPanel.toggle() }
-        AgentRobotController.shared.onHide = { [weak self] in self?.agentPanel.hideCard() }
         agentPanel.attach(session)
+        agentPanel.present()
         session.start()
     }
 
@@ -2537,7 +2537,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             self.chatStore.recordExchange(userText: transcript, assistantText: summary)
             self.interaction.modelLabel = label
             if speak { self.voiceReply.speak(AgentSpeech.short(summary)) }
-            self.showAgentResult(summary)
+            // The island in the notch shows the result (with Undo): no second card.
         }
         // Asked by voice: say when it waits, so "continue" can be said back.
         session.onWaiting = { [weak self, weak session] in
@@ -2551,10 +2551,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         activeScreenSession = session
         activeFilesSession = nil
         activeAppsSession = nil
-        AgentRobotController.shared.follow(session)
-        AgentRobotController.shared.onClick = { [weak self] in self?.agentPanel.toggle() }
-        AgentRobotController.shared.onHide = { [weak self] in self?.agentPanel.hideCard() }
-        agentPanel.attach(session)
+        // Robot tasks live in the notch: the island shows the step, asks, and shows the result.
+        agentPanel.hideCard()
+        agentIsland.follow(session)
         session.start()
     }
 
@@ -2578,10 +2577,8 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         activeAppsSession = session
         activeFilesSession = nil
         activeScreenSession = nil
-        AgentRobotController.shared.follow(session)
-        AgentRobotController.shared.onClick = { [weak self] in self?.agentPanel.toggle() }
-        AgentRobotController.shared.onHide = { [weak self] in self?.agentPanel.hideCard() }
         agentPanel.attach(session)
+        agentPanel.present()
         session.start()
     }
 
@@ -2604,7 +2601,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         return true
     }
 
-    /// The robot disappears when an agent is done: with the card closed, the
+    /// When a Files or Apps agent is done and its card is closed, the
     /// result shows in Bibbles' answer card (Undo stays in task history and the menu).
     private func showAgentResult(_ summary: String) {
         guard !agentPanel.isVisible else { return }
@@ -2642,16 +2639,13 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         }
     }
 
+    /// The task box: type or say a task for the agents.
     @objc private func showAgentRobot() {
-        AgentRobotController.shared.showIdle(force: true)
         agentPanel.present()
     }
 
     @objc private func undoLastAgentTask() {
         guard let session = AgentUndoRegistry.shared.latest else { return }
-        AgentRobotController.shared.follow(session)
-        AgentRobotController.shared.onClick = { [weak self] in self?.agentPanel.toggle() }
-        AgentRobotController.shared.onHide = { [weak self] in self?.agentPanel.hideCard() }
         agentPanel.show(session)
         session.undo()
     }

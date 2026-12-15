@@ -1,0 +1,520 @@
+#if BIBBLES_DEVELOPER
+import AppKit
+import Combine
+import SwiftUI
+
+/// The Screen agent lives in the notch: while a task runs, the notch grows down
+/// into a black island that shows the step and progress, asks when Bibbles needs
+/// the user (amber), and shows the result with Undo when done (green). It shrinks
+/// back into the notch a few seconds after the task ends (not while the pointer is on it).
+///
+/// The AI never sees it (screenshots leave Bibbles' windows out) and its clicks
+/// pass through it (see `ScreenAX.letThrough`).
+@MainActor
+final class AgentIslandController {
+    static let islandWidth: CGFloat = 440
+    /// Room around the island for its shadow.
+    static let margin: CGFloat = 18
+    /// How long a finished task stays before the island shrinks back.
+    static let doneLifetime: UInt64 = 12
+    static let failedLifetime: UInt64 = 30
+
+    private let panel: NSPanel
+    private(set) var session: ScreenAgentSession?
+    private var watch: AnyCancellable?
+    private var hideWork: Task<Void, Never>?
+    private var hovering = false
+    private var contentHeight: CGFloat = 120
+
+    init() {
+        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: Self.islandWidth + 2 * Self.margin, height: 140),
+                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        // Just above the notch bar, so the island grows out of it.
+        panel.level = NSWindow.Level(rawValue: NotchGeometry.overlayLevel.rawValue + 1)
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.isMovable = false
+        panel.appearance = NSAppearance(named: .darkAqua)
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+    }
+
+    var isVisible: Bool { panel.isVisible }
+    var frame: CGRect { panel.frame }
+
+    /// A new Screen agent task: the island shows it from now on.
+    func follow(_ session: ScreenAgentSession) {
+        self.session = session
+        hideWork?.cancel()
+        hovering = false
+        let screen = NotchGeometry.preferredScreen()
+        let notch = screen.flatMap(NotchGeometry.notchRect(on:))
+        let topInset = notch?.height ?? NSStatusBar.system.thickness
+        let view = AgentIslandView(session: session, topInset: topInset, notchWidth: notch?.width ?? 0,
+                                   onClose: { [weak self] in self?.close() },
+                                   onHover: { [weak self] inside in self?.hovering = inside })
+            .background(GeometryReader { proxy in
+                Color.clear.preference(key: IslandHeightKey.self, value: proxy.size.height)
+            })
+            .onPreferenceChange(IslandHeightKey.self) { [weak self] height in
+                Task { @MainActor in self?.resize(to: height) }
+            }
+            .frame(width: Self.islandWidth + 2 * Self.margin, alignment: .top)
+        panel.contentView = NotchHostingView(rootView: view)
+        watch = session.$phase.sink { [weak self] phase in
+            Task { @MainActor in self?.phaseChanged(phase) }
+        }
+        show()
+    }
+
+    /// Close (✕, Cancel or Close): before Start the task is cancelled, a waiting
+    /// question is answered no; a running task keeps going with the island shown.
+    func close() {
+        guard let session else { hide(); return }
+        if session.pendingConfirmation != nil { session.answerConfirmation(false) }
+        switch session.phase {
+        case .looking, .planning, .preview:
+            session.cancel()
+        case .running, .stopping, .undoing:
+            return
+        default:
+            break
+        }
+        hide()
+    }
+
+    private func phaseChanged(_ phase: ScreenAgentSession.Phase) {
+        hideWork?.cancel()
+        switch phase {
+        case .done, .undone: scheduleHide(after: Self.doneLifetime)
+        case .failed: scheduleHide(after: Self.failedLifetime)
+        default: show()
+        }
+    }
+
+    private func scheduleHide(after seconds: UInt64) {
+        hideWork = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+            // Still being read (the pointer is on it): wait while it stays there.
+            while !Task.isCancelled, self?.hovering == true {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.hide()
+        }
+    }
+
+    private func show() {
+        place()
+        if panel.isVisible {
+            // Perhaps fading out from the last task: bring it back to full.
+            panel.animator().alphaValue = 1
+            return
+        }
+        let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        panel.alphaValue = animate ? 0 : 1
+        panel.orderFrontRegardless()
+        if animate {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.18
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().alphaValue = 1
+            }
+        }
+    }
+
+    private func hide() {
+        hideWork?.cancel()
+        guard panel.isVisible else { return }
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.22
+            panel.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            Task { @MainActor in
+                guard let self, self.panel.alphaValue < 0.05 else { return }
+                self.panel.orderOut(nil)
+            }
+        })
+    }
+
+    private func resize(to height: CGFloat) {
+        let height = max(60, height.rounded(.up))
+        guard abs(height - contentHeight) > 0.5 else { return }
+        contentHeight = height
+        if panel.isVisible { place() }
+    }
+
+    /// Hangs from the top of the notch screen, centred on the notch.
+    private func place() {
+        guard let screen = NotchGeometry.preferredScreen() else { return }
+        let width = Self.islandWidth + 2 * Self.margin
+        let centre = NotchGeometry.notchRect(on: screen)?.midX ?? screen.frame.midX
+        let frame = NSRect(x: (centre - width / 2).rounded(), y: (screen.frame.maxY - contentHeight).rounded(),
+                           width: width, height: contentHeight)
+        if panel.frame != frame { panel.setFrame(frame, display: true) }
+    }
+}
+
+private struct IslandHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+/// Flat along the top (it meets the screen's edge), rounded at the bottom.
+private struct IslandShape: Shape {
+    var radius: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let r = min(radius, rect.height / 2, rect.width / 2)
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - r))
+        path.addArc(center: CGPoint(x: rect.maxX - r, y: rect.maxY - r), radius: r,
+                    startAngle: .degrees(0), endAngle: .degrees(90), clockwise: false)
+        path.addLine(to: CGPoint(x: rect.minX + r, y: rect.maxY))
+        path.addArc(center: CGPoint(x: rect.minX + r, y: rect.maxY - r), radius: r,
+                    startAngle: .degrees(90), endAngle: .degrees(180), clockwise: false)
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// What the island shows for each moment of a Screen agent task.
+private struct AgentIslandView: View {
+    @ObservedObject var session: ScreenAgentSession
+    /// The menu bar's height: the header sits there, beside the camera.
+    let topInset: CGFloat
+    /// The camera notch's width (0 without one): the header leaves it free.
+    let notchWidth: CGFloat
+    let onClose: () -> Void
+    let onHover: (Bool) -> Void
+
+    enum Mood { case working, needsYou, done, failed }
+
+    static let amber = Color(red: 1.0, green: 0.706, blue: 0.29)
+    static let green = Color(red: 0.133, green: 0.773, blue: 0.545)
+    static let red = Color(red: 1.0, green: 0.42, blue: 0.48)
+
+    private var mood: Mood {
+        if session.pendingConfirmation != nil { return .needsYou }
+        switch session.phase {
+        case .preview: return .needsYou
+        case .done, .undone: return session.resultSummary.contains("Stopped") ? .failed : .done
+        case .failed: return .failed
+        default: return .working
+        }
+    }
+
+    private var tint: Color {
+        switch mood {
+        case .working: return BibblesStyle.accent
+        case .needsYou: return Self.amber
+        case .done: return Self.green
+        case .failed: return Self.red
+        }
+    }
+
+    private var moodWord: String {
+        switch mood {
+        case .working: return "Working"
+        case .needsYou: return "Needs you"
+        case .done: return "Done"
+        case .failed:
+            if case .failed = session.phase { return "Problem" }
+            return "Stopped"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            header.frame(height: topInset)
+            content
+        }
+        .padding(.horizontal, 18)
+        .padding(.bottom, 16)
+        .frame(width: AgentIslandController.islandWidth, alignment: .leading)
+        .background(
+            IslandShape(radius: 24)
+                .fill(Color.black)
+                .shadow(color: .black.opacity(0.5), radius: 14, y: 8)
+        )
+        .contentShape(IslandShape(radius: 24))
+        .onHover(perform: onHover)
+        .padding(.horizontal, AgentIslandController.margin)
+        .padding(.bottom, AgentIslandController.margin)
+        .environment(\.colorScheme, .dark)
+        .animation(.easeOut(duration: 0.2), value: mood)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Bibbles agent")
+    }
+
+    // MARK: Header (beside the camera)
+
+    private var header: some View {
+        HStack(spacing: 7) {
+            Image(nsImage: BibblesBrandIcon.menuBarImage())
+                .renderingMode(.template)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(height: 14)
+                .foregroundStyle(.white)
+                .shadow(color: tint.opacity(0.7), radius: 4)
+            Text(moodWord)
+                .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                .foregroundStyle(tint)
+                .lineLimit(1)
+            Spacer(minLength: notchWidth + 12)
+            Text(counter)
+                .font(.system(size: 11.5, weight: .semibold, design: .rounded).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.6))
+                .lineLimit(1)
+        }
+    }
+
+    /// "2 / 4": plan steps when there is a plan, else this part's steps.
+    private var counter: String {
+        let checklist = session.checklist
+        if !checklist.isEmpty { return "\(checklist.doneCount) / \(checklist.items.count)" }
+        if case let .running(done, total) = session.phase { return "\(done) / \(total)" }
+        if let seconds = session.elapsedSeconds { return "\(seconds) s" }
+        return ""
+    }
+
+    // MARK: Content
+
+    @ViewBuilder private var content: some View {
+        if let ask = session.pendingConfirmation {
+            question(ask + "?", detail: "It may not be possible to undo this. You can also say “continue” or “stop”.",
+                     no: "Stop", yes: "Do it",
+                     onNo: { session.answerConfirmation(false) }, onYes: { session.answerConfirmation(true) })
+        } else {
+            switch session.phase {
+            case .looking:
+                working(session.round > 1 ? "Looking again…" : "Looking at the app…")
+            case .planning:
+                working(session.strings.planning)
+            case .preview:
+                approval
+            case .running(let done, let total):
+                let lines = session.preview.lines
+                let line = lines.isEmpty ? session.progressText : lines[min(done, lines.count - 1)].text
+                working(line, done: done, total: total)
+            case .stopping:
+                working("Stopping…")
+            case .undoing:
+                working(session.strings.undo + "…", stoppable: false)
+            case .done:
+                finished
+            case .undone:
+                message("Undone. Typed fields, dark mode and files are back as they were.", icon: "arrow.uturn.backward.circle.fill")
+            case .failed(let problem):
+                message(problem, icon: "exclamationmark.triangle.fill")
+            }
+        }
+    }
+
+    /// The step in progress, the plan's progress and Stop.
+    private func working(_ title: String, done: Int = 0, total: Int = 0, stoppable: Bool = true) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 9) {
+                ProgressView().controlSize(.small).tint(tint)
+                Text(title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 6)
+                if stoppable { pill(session.strings.stop, primary: false) { session.stop() } }
+            }
+            progress(done: done, total: total)
+            if let detail = workingDetail {
+                Text(detail)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.white.opacity(0.55))
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    /// "Plan: Search flights" or what this part does.
+    private var workingDetail: String? {
+        let checklist = session.checklist
+        if !checklist.isEmpty, checklist.doneCount < checklist.items.count {
+            return "Now: " + checklist.items[checklist.doneCount]
+        }
+        return session.planSummary.isEmpty ? nil : session.planSummary
+    }
+
+    /// One segment per plan step (ticked, current, to do), or this part's steps as a bar.
+    @ViewBuilder private func progress(done: Int, total: Int) -> some View {
+        let checklist = session.checklist
+        if !checklist.isEmpty {
+            HStack(spacing: 4) {
+                ForEach(0..<checklist.items.count, id: \.self) { index in
+                    Capsule()
+                        .fill(segmentColor(checklist.state(of: index)))
+                        .frame(height: 4)
+                }
+            }
+        } else if total > 0 {
+            GeometryReader { proxy in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.12))
+                    Capsule().fill(gradient)
+                        .frame(width: proxy.size.width * CGFloat(done) / CGFloat(max(1, total)))
+                }
+            }
+            .frame(height: 4)
+        }
+    }
+
+    private func segmentColor(_ state: ScreenChecklist.State) -> Color {
+        switch state {
+        case .done: return BibblesStyle.accent
+        case .now: return BibblesStyle.accent.opacity(0.45)
+        case .failed: return Self.red
+        case .waiting: return Color.white.opacity(0.12)
+        }
+    }
+
+    /// The plan, waiting for Start (or Continue for a later part).
+    @ViewBuilder private var approval: some View {
+        let preview = session.preview
+        if preview.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Nothing Bibbles can do safely here.")
+                    .font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
+                notes(preview.dropped.map { "Skipped: " + $0.reason }, color: Self.amber)
+                HStack { Spacer(); pill(session.strings.close, primary: true, action: onClose) }
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 9) {
+                Text((session.round > 1 ? "Part \(session.round): " : "") + (session.planSummary.isEmpty ? "Ready to start" : session.planSummary))
+                    .font(.system(size: 14.5, weight: .bold))
+                    .foregroundStyle(.white)
+                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(preview.lines.prefix(5)) { line in
+                        HStack(alignment: .firstTextBaseline, spacing: 7) {
+                            Text("\(line.id + 1).").foregroundStyle(.white.opacity(0.4))
+                            Text(line.text).foregroundStyle(.white.opacity(0.85)).lineLimit(2)
+                            Spacer(minLength: 0)
+                            if line.asksFirst {
+                                Image(systemName: "hand.raised.fill").font(.system(size: 9.5)).foregroundStyle(Self.amber)
+                            }
+                        }
+                        .font(.system(size: 12))
+                    }
+                    if preview.lines.count > 5 {
+                        Text("+ \(preview.lines.count - 5) more step\(preview.lines.count == 6 ? "" : "s")")
+                            .font(.system(size: 11.5)).foregroundStyle(.white.opacity(0.45))
+                    }
+                }
+                notes(preview.notes.prefix(2).map { "Note: " + $0 }, color: .white.opacity(0.55))
+                notes(preview.dropped.prefix(2).map { "Skipped: " + $0.reason }, color: Self.amber)
+                HStack(spacing: 8) {
+                    pill(session.strings.cancel, primary: false, action: onClose)
+                    pill(session.startTitle, primary: true) { session.confirm() }
+                    Spacer()
+                    Text("or say “continue”").font(.system(size: 11)).foregroundStyle(.white.opacity(0.45))
+                }
+                .padding(.top, 2)
+            }
+        }
+    }
+
+    /// The result, the plan ticked off, Show in Finder, Undo and Close.
+    private var finished: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(session.resultSummary)
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(.white)
+                .lineLimit(6)
+                .fixedSize(horizontal: false, vertical: true)
+            let checklist = session.checklist
+            if !checklist.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(checklist.items.enumerated()), id: \.offset) { index, item in
+                        HStack(spacing: 7) {
+                            let state = checklist.state(of: index)
+                            Image(systemName: state == .done ? "checkmark.circle.fill" : state == .failed ? "xmark.circle.fill" : "circle")
+                                .font(.system(size: 11))
+                                .foregroundStyle(state == .done ? Self.green : state == .failed ? Self.red : Color.white.opacity(0.3))
+                            Text(item).font(.system(size: 12)).foregroundStyle(.white.opacity(state == .waiting ? 0.45 : 0.85)).lineLimit(1)
+                        }
+                    }
+                }
+            }
+            HStack(spacing: 8) {
+                if let file = session.savedFile {
+                    pill("Show in Finder", primary: false) { NSWorkspace.shared.activateFileViewerSelecting([file]) }
+                }
+                if session.undoAvailable {
+                    pill("↶ " + session.strings.undo, primary: false) { session.undo() }
+                }
+                Spacer()
+                pill(session.strings.close, primary: true, action: onClose)
+            }
+        }
+    }
+
+    private func question(_ title: String, detail: String, no: String, yes: String,
+                          onNo: @escaping () -> Void, onYes: @escaping () -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.system(size: 14.5, weight: .bold))
+                .foregroundStyle(.white)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(detail)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.white.opacity(0.55))
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                pill(no, primary: false, action: onNo)
+                pill(yes, primary: true, action: onYes)
+                Spacer()
+            }
+            .padding(.top, 2)
+        }
+    }
+
+    private func message(_ text: String, icon: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(text, systemImage: icon)
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(.white)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack { Spacer(); pill(session.strings.close, primary: true, action: onClose) }
+        }
+    }
+
+    @ViewBuilder private func notes(_ lines: [String], color: Color) -> some View {
+        if !lines.isEmpty {
+            Text(lines.joined(separator: "\n"))
+                .font(.system(size: 11))
+                .foregroundStyle(color)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var gradient: LinearGradient {
+        LinearGradient(colors: [BibblesStyle.accent, BibblesStyle.accentSecondary], startPoint: .leading, endPoint: .trailing)
+    }
+
+    private func pill(_ title: String, primary: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(primary ? Color(red: 0.07, green: 0.06, blue: 0.14) : Color.white)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 6.5)
+                .background(Capsule().fill(primary ? AnyShapeStyle(gradient) : AnyShapeStyle(Color.white.opacity(0.13))))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+}
+#endif

@@ -2063,10 +2063,6 @@ private struct DeveloperPage: View {
                           "Off: Screen and Apps agent tasks start straight away (Stop still works). Sending, submitting, paying, buying and deleting always ask first, quitting apps waits for Start, and the Files agent always shows its preview. On: every task shows its plan and waits for Start.",
                           isOn: controls.askBeforeStart, set: { controls.setAskBeforeStart($0) })
                 RowDivider()
-                toggleRow("Show agent robot",
-                          "The robot in the top-right corner: click it for the agent card, or to give it a task. Off: it stays hidden and appears only when an agent needs you (a plan to Start, a question or an error). The menu's Show Agent Robot still shows it.",
-                          isOn: controls.robotVisible, set: { controls.setRobotVisible($0) })
-                RowDivider()
                 SettingRow(title: "Run Agent Plan Test Set",
                            detail: "Plans \(AgentPlanTestSet.cases.count) Files requests (EN, ES, DE, FR, PT, JA, Hindi/Hinglish) against a fake folder summary on every planner with a saved key. Planning only, no files touched. Copies valid JSON %, allowed actions %, correct plan %, average and slowest ms and cost per plan.") {
                     PillButton(title: controls.agentTestRunning ? "Running…" : "Run", prominent: !controls.agentTestRunning,
