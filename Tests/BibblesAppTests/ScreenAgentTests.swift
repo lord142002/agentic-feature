@@ -1016,6 +1016,30 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertTrue(unread.lines.isEmpty, "a placeholder is never written into a note")
     }
 
+    func testCopyToNoteStepsAreRead() {
+        let text = #"{"summary":"x","steps":[{"action":"copy_to_note","title":"df data"},"#
+            + #"{"action":"export_to_note","select_all":false},{"action":"copy_to_note","title":"  "}]}"#
+        XCTAssertEqual(ScreenPlanParser.parse(text).plan?.steps, [.copyToNote(title: "df data", selectAll: true),
+                                                                 .copyToNote(title: nil, selectAll: false),
+                                                                 .copyToNote(title: nil, selectAll: true)])
+    }
+
+    @MainActor
+    func testCopyToNoteIsPreviewed() {
+        let preview = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: [.copyToNote(title: "df data", selectAll: true)]),
+                                                  snapshot: snapshot(), request: "export the df sheet to notes", details: me)
+        XCTAssertEqual(preview.lines.map(\.text), ["Copy everything into a new note: “df data”"])
+    }
+
+    func testCopiedSpreadsheetBecomesNoteText() {
+        XCTAssertEqual(ScreenCopiedText.note(title: nil, copied: "Name\tAge\t\r\nAsha\t31\t\r\n\r\n", appName: "Microsoft Excel"),
+                       "Copied from Microsoft Excel\nName | Age\nAsha | 31")
+        XCTAssertEqual(ScreenCopiedText.note(title: "df", copied: "Hello\n  world  ", appName: nil), "df\nHello\nworld")
+        XCTAssertNil(ScreenCopiedText.note(title: nil, copied: " \n\t\n", appName: "Excel"))
+        let long = ScreenCopiedText.note(title: "df", copied: String(repeating: "a", count: ScreenCopiedText.maxCharacters + 10), appName: nil)
+        XCTAssertTrue(long?.hasSuffix("(cut at \(ScreenCopiedText.maxCharacters) characters)") ?? false)
+    }
+
     func testNoteHTMLAndAppleScriptEscaping() {
         XCTAssertEqual(ScreenExecutor.noteHTML("Matches\n1. A <vs> B & C\n\nEnd"),
                        "<div><b>Matches</b></div><div>1. A &lt;vs&gt; B &amp; C</div><div><br></div><div>End</div>")
