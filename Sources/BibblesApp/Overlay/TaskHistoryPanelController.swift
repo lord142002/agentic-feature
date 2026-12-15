@@ -558,27 +558,39 @@ private struct TaskHistoryView: View {
                     AgentAppIcon(card: card, size: 30)
                     cardText(card, date: item.date)
                 } else {
-                    Image(systemName: Self.symbol(for: item))
-                        .font(.system(size: 18, weight: .light))
-                        .foregroundStyle(.white.opacity(0.85))
-                        .frame(width: 28)
+                    // Answers look like agent rows: an icon tile, the question, a one-line answer, a kind chip.
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(item.kind.tint.opacity(0.16))
+                        .overlay(
+                            Image(systemName: Self.symbol(for: item))
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(item.kind.tint)
+                        )
+                        .frame(width: 30, height: 30)
                         .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    HStack(alignment: .center, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 4) {
                             Text(item.questionPreview)
                                 .font(.system(size: 14.5, weight: .medium))
                                 .foregroundStyle(.white)
                                 .lineLimit(1)
-                            Spacer(minLength: 6)
-                            Text(TaskHistory.timeLabel(for: item.date))
-                                .font(.system(size: 12))
-                                .foregroundStyle(.white.opacity(0.5))
-                                .fixedSize()
+                            Text(item.answerPreview)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(.white.opacity(0.55))
+                                .lineLimit(1)
                         }
-                        Text(item.answerPreview)
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(.white.opacity(0.55))
-                            .lineLimit(1)
+                        Spacer(minLength: 6)
+                        Text(item.kind.label)
+                            .font(.system(size: 11, weight: .bold, design: .rounded))
+                            .foregroundStyle(item.kind.tint)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(item.kind.tint.opacity(0.14)))
+                            .fixedSize()
+                        Text(TaskHistory.timeLabel(for: item.date))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.white.opacity(0.5))
+                            .fixedSize()
                     }
                 }
             }

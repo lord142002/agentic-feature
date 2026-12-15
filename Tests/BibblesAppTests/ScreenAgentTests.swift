@@ -1507,5 +1507,23 @@ final class ScreenAgentTests: XCTestCase {
         let legacy = #"{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","role":"assistant","text":"Hi","createdAt":0}"#
         XCTAssertNil(try JSONDecoder().decode(ChatMessage.self, from: Data(legacy.utf8)).agentCard)
     }
+
+    func testOldAgentRepliesGetCards() {
+        var chat = ChatConversation(title: "open excel and create a table of last 5 matches chelsea".prefix(42).description)
+        chat.messages = [ChatMessage(role: .user, text: "open excel and create a table of last 5 matches chelsea"),
+                         ChatMessage(role: .assistant, text: "Did 2 steps in 2 parts: Look up on the web: “Chelsea” → Make a table “Chelsea – Last 5 Matches” (6 rows × 5 columns)."),
+                         ChatMessage(role: .user, text: "what is this"),
+                         ChatMessage(role: .assistant, text: "Your screen shows Excel.")]
+        var list = [chat]
+        XCTAssertTrue(ChatConversationStore.addMissingCards(to: &list))
+        let card = list[0].messages[1].agentCard
+        XCTAssertEqual(card?.headline, "Made “Chelsea – Last 5 Matches” in Excel")
+        XCTAssertEqual(card?.status, .done)
+        XCTAssertEqual(card?.stepCount, 2)
+        XCTAssertEqual(list[0].title, "Chelsea – Last 5 Matches")
+        XCTAssertNil(list[0].messages[3].agentCard, "plain answers stay answers")
+        XCTAssertFalse(ChatConversationStore.addMissingCards(to: &list), "done once")
+        XCTAssertEqual(AgentTaskCard.fromSummary(question: "x", summary: "Cancelled. Nothing was changed.").status, .cancelled)
+    }
 }
 #endif

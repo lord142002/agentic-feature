@@ -2583,7 +2583,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         let label = session.strings.label
         session.onFinished = { [weak self] summary in
             guard let self else { return }
-            self.chatStore.recordExchange(userText: transcript, assistantText: summary)
+            self.chatStore.recordAction(userText: transcript, summary: summary, app: "Finder", bundleID: "com.apple.finder")
             self.interaction.modelLabel = label
             if speak { self.voiceReply.speak(AgentSpeech.short(summary)) }
             self.showAgentResult(summary)
@@ -2647,7 +2647,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         let session = AppsAgentSession(text: transcript, layer: layer)
         session.onFinished = { [weak self] summary in
             guard let self else { return }
-            self.chatStore.recordExchange(userText: transcript, assistantText: summary)
+            self.chatStore.recordAction(userText: transcript, summary: summary)
             self.interaction.modelLabel = AppsAgentSession.label
             if speak { self.voiceReply.speak(AgentSpeech.short(summary)) }
             self.showAgentResult(summary)
@@ -2755,7 +2755,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                 let toConfirm = plan.calls.filter { CommandAgent.needsConfirmation($0, command: transcript) }
                 if !toConfirm.isEmpty, !self.confirmActions(toConfirm.map(CommandAgent.describe)) {
                     let reply = "Cancelled. Nothing was changed."
-                    self.chatStore.recordExchange(userText: transcript, assistantText: reply)
+                    self.chatStore.recordAction(userText: transcript, summary: reply)
                     self.interaction.transition(to: .transcript(reply, isFinal: true))
                     self.overlay.showNearCursor()
                     self.scheduleDismissal(afterNanoseconds: 2_500_000_000)
@@ -2790,7 +2790,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                     }
                 }
                 let message = ([lead].compactMap { $0 } + messages).joined(separator: "\n")
-                self.chatStore.recordExchange(userText: transcript, assistantText: message)
+                self.chatStore.recordAction(userText: transcript, summary: message)
                 if showsDetails || messages.count > 1 || lead != nil {
                     self.interaction.transition(to: .answer(message))
                     self.interaction.setActions()

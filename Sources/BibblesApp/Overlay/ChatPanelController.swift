@@ -263,10 +263,12 @@ private struct ChatWindowView: View {
                 if let card {
                     AgentAppIcon(card: card, size: 20)
                 } else {
-                    Image(systemName: Self.symbol(for: item))
-                        .font(.system(size: 14))
-                        .foregroundStyle(.white.opacity(selected ? 0.9 : 0.62))
-                        .frame(width: 20)
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(Self.kind(of: item).tint.opacity(0.16))
+                        .overlay(Image(systemName: Self.symbol(for: item))
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Self.kind(of: item).tint))
+                        .frame(width: 20, height: 20)
                 }
                 VStack(alignment: .leading, spacing: 3) {
                     Text(item.title)
@@ -284,9 +286,15 @@ private struct ChatWindowView: View {
                                 .lineLimit(1)
                         }
                     } else {
-                        Text(Self.age(of: item.updatedAt))
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(ChatTheme.faint)
+                        // "● Answer · 21m ago", like agent rows.
+                        let kind = Self.kind(of: item)
+                        HStack(spacing: 5) {
+                            Circle().fill(kind.tint).frame(width: 6, height: 6)
+                            Text(kind.label + " · " + Self.age(of: item.updatedAt))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(ChatTheme.faint)
+                                .lineLimit(1)
+                        }
                     }
                 }
                 Spacer(minLength: 0)
@@ -314,13 +322,16 @@ private struct ChatWindowView: View {
         }
     }
 
+    /// What the conversation was (an answer, screen help, a web search…).
+    private static func kind(of conversation: ChatConversation) -> TaskHistoryItem.Kind {
+        guard let question = conversation.messages.first(where: { $0.role == .user })?.text else { return .ask }
+        let hasSources = conversation.messages.contains { $0.sources?.isEmpty == false }
+        return TaskHistory.kind(question: question, hasSources: hasSources)
+    }
+
     /// An icon for what the conversation was about.
     private static func symbol(for conversation: ChatConversation) -> String {
-        guard let question = conversation.messages.first(where: { $0.role == .user })?.text else {
-            return "bubble.left"
-        }
-        let hasSources = conversation.messages.contains { $0.sources?.isEmpty == false }
-        switch TaskHistory.kind(question: question, hasSources: hasSources) {
+        switch kind(of: conversation) {
         case .ask: return "bubble.left"
         case .screen: return "display"
         case .search: return "globe"

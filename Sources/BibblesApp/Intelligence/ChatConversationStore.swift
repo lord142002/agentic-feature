@@ -153,6 +153,7 @@ final class ChatConversationStore: ObservableObject {
         if let data = defaults.data(forKey: defaultsKey),
            let saved = try? JSONDecoder().decode([ChatConversation].self, from: data) {
             conversations = saved.sorted { $0.updatedAt > $1.updatedAt }
+            if Self.addMissingCards(to: &conversations) { persist() }
         }
         if conversations.isEmpty { createConversation() }
         else {
@@ -188,6 +189,36 @@ final class ChatConversationStore: ObservableObject {
         cancel(showStatus: false)
         conversations.removeAll()
         createConversation()
+    }
+
+    /// Agent and Mac-action replies saved before result cards existed get one,
+    /// so the chat and the task history show them the same way. Returns true when any changed.
+    nonisolated static func addMissingCards(to conversations: inout [ChatConversation]) -> Bool {
+        var changed = false
+        for c in conversations.indices {
+            var messages = conversations[c].messages
+            for m in messages.indices where m > 0 {
+                guard messages[m].role == .assistant, messages[m].agentCard == nil,
+                      messages[m - 1].role == .user,
+                      AgentTaskCard.looksLikeAgentReply(messages[m].text) else { continue }
+                let question = messages[m - 1].text
+                let card = AgentTaskCard.fromSummary(question: question, summary: messages[m].text)
+                messages[m].agentCard = card
+                // A title that was only the request's first words becomes the task's short title.
+                if m == 1, conversations[c].title == String(question.trimmingCharacters(in: .whitespacesAndNewlines).prefix(42)) {
+                    conversations[c].title = String(card.title.prefix(60))
+                }
+                changed = true
+            }
+            conversations[c].messages = messages
+        }
+        return changed
+    }
+
+    /// A Mac action or agent result given as text: saved with a card made from it.
+    func recordAction(userText: String, summary: String, app: String? = nil, bundleID: String? = nil) {
+        let card = AgentTaskCard.fromSummary(question: userText, summary: summary, app: app, bundleID: bundleID)
+        recordExchange(userText: userText, assistantText: summary, card: card)
     }
 
     func recordExchange(userText: String, assistantText: String, card: AgentTaskCard? = nil) {

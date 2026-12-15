@@ -110,22 +110,32 @@ struct AgentTaskCard: Codable, Equatable {
             let url = URL(fileURLWithPath: savedFile)
             if FileManager.default.fileExists(atPath: url.path) { NSWorkspace.shared.activateFileViewerSelecting([url]); return }
         }
-        if let bundleID, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+        if let url = appURL {
             NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
         }
     }
 
     /// The app's own icon, when the Mac has it.
     var appIcon: NSImage? {
-        guard let bundleID, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
-        return NSWorkspace.shared.icon(forFile: url.path)
+        appURL.map { NSWorkspace.shared.icon(forFile: $0.path) }
+    }
+
+    /// The app on this Mac: by its ID, or by its name in Applications ("Microsoft Excel").
+    var appURL: URL? {
+        if let bundleID, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) { return url }
+        guard let app, !app.isEmpty, !app.contains("/") else { return nil }
+        for folder in ["/Applications", "/System/Applications", "/System/Applications/Utilities"] {
+            let url = URL(fileURLWithPath: folder).appendingPathComponent(app + ".app")
+            if FileManager.default.fileExists(atPath: url.path) { return url }
+        }
+        return nil
     }
 
     /// What to call the reveal button ("Show table", "Show in Excel").
     var revealTitle: String? {
         if table != nil { return "Show table" }
         if savedFile != nil, bundleID == nil { return "Show in Finder" }
-        if let app, bundleID != nil { return "Show in \(app)" }
+        if let app, bundleID != nil || appURL != nil { return "Show in \(app)" }
         return nil
     }
 
@@ -162,5 +172,68 @@ struct AgentTaskCard: Codable, Equatable {
         let words = cut.split(separator: " ").dropLast()
         let short = words.isEmpty ? String(cut) : words.joined(separator: " ")
         return short.prefix(1).uppercased() + short.dropFirst() + "…"
+    }
+
+    // MARK: From a text result
+
+    /// Replies written by an agent or a Mac action (older ones had no card).
+    static func looksLikeAgentReply(_ text: String) -> Bool {
+        let reply = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !reply.isEmpty, reply.count <= 900 else { return false }
+        let patterns = [#"^Did \d+ steps?\b"#, #"^Filled \d+ fields?\b"#, #"^Saved .+ in "#, #"^Opened "#,
+                        #"^Cancelled\. Nothing was changed"#, #"^Stopped"#, #"^Moved \d+ "#, #"^Plan: \d+ of \d+"#]
+        return patterns.contains { reply.range(of: $0, options: .regularExpression) != nil }
+    }
+
+    /// A card made from a result's text: the Files and Apps agents, Mac actions,
+    /// and Screen agent replies saved before cards existed.
+    static func fromSummary(question: String, summary: String, app: String? = nil, bundleID: String? = nil) -> AgentTaskCard {
+        let text = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = text.lowercased()
+        let status: Status
+        if lower.hasPrefix("cancelled") { status = .cancelled }
+        else if lower.contains("stopped") || lower.contains("couldn't") || lower.contains("went wrong") { status = .stopped }
+        else { status = .done }
+
+        var steps = 0
+        if let range = text.range(of: #"Did (\d+) step"#, options: .regularExpression) {
+            steps = Int(text[range].filter(\.isNumber)) ?? 0
+        }
+        // "Make a table “Chelsea – Last 5 Matches”": the table is the result.
+        var tableTitle: String?
+        if let range = text.range(of: #"(Make|Made) a table “[^”]+”"#, options: .regularExpression) {
+            let found = text[range]
+            if let open = found.firstIndex(of: "“") {
+                tableTitle = String(found[found.index(after: open)...].dropLast())
+            }
+        }
+        var appName = app
+        var appID = bundleID
+        if tableTitle != nil, appName == nil {
+            appName = lower.contains("numbers") ? "Numbers" : "Excel"
+            appID = appName == "Numbers" ? "com.apple.iWork.Numbers" : "com.microsoft.Excel"
+        }
+        if appName == nil, let range = text.range(of: #"^Opened [^\n]+"#, options: .regularExpression) {
+            let name = text[range].dropFirst("Opened ".count).trimmingCharacters(in: .whitespaces)
+            if !name.contains("www."), !name.contains("://"), !name.contains("."), name.count <= 30 { appName = name }
+        }
+
+        var headline: String
+        var detail = ""
+        if let tableTitle {
+            headline = "Made “\(tableTitle)” in \(appName ?? "Excel")"
+            if lower.contains("on the web") { detail = "from the web" }
+        } else {
+            // "Did 3 steps in 2 parts: A → B → C." keeps the steps; one line otherwise.
+            var line = text.replacingOccurrences(of: #"^Did \d+ steps?( in \d+ parts)?:?\s*"#, with: "", options: .regularExpression)
+            line = line.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }.joined(separator: " · ")
+            if let stop = line.range(of: " Stopped:") { detail = String(line[stop.upperBound...]).trimmingCharacters(in: .whitespaces); line = String(line[..<stop.lowerBound]) }
+            headline = line.count > 90 ? String(line.prefix(89)) + "…" : line
+            if headline.isEmpty { headline = shortTitle(question) }
+        }
+        if status == .cancelled { headline = "Cancelled before it started"; detail = "Nothing was changed" }
+        return AgentTaskCard(title: tableTitle ?? shortTitle(question), headline: headline, detail: detail, status: status,
+                             app: appName, bundleID: appID, stepCount: steps)
     }
 }
