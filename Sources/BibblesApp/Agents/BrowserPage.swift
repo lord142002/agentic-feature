@@ -106,7 +106,8 @@ enum BrowserPageReader {
     }
 
     static let safariIDs: Set<String> = ["com.apple.Safari", "com.apple.SafariTechnologyPreview"]
-    static let chromiumIDs: Set<String> = ["com.google.Chrome", "com.microsoft.edgemac", "com.brave.Browser", "com.vivaldi.Vivaldi"]
+    static let chromiumIDs: Set<String> = ["com.google.Chrome", "com.microsoft.edgemac", "com.brave.Browser", "com.vivaldi.Vivaldi",
+                                           "company.thebrowser.Browser"]
 
     static func read(_ app: NSRunningApplication) -> Outcome {
         guard let id = app.bundleIdentifier, safariIDs.contains(id) || chromiumIDs.contains(id),
