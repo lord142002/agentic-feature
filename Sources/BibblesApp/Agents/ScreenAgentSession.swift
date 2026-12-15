@@ -43,6 +43,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     @Published private(set) var round = 1
     /// What was done so far, one line per step.
     @Published private(set) var history: [String] = []
+    /// Files this task listed or made: later steps may name them exactly.
+    private var knownFiles: [URL] = []
     /// The task's big steps, ticked off as Bibbles goes (written by the planner on its first look).
     @Published private(set) var checklist = ScreenChecklist()
 
@@ -131,6 +133,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         round = 1
         history = []
         checklist = ScreenChecklist()
+        knownFiles = []
         skipped = []
         result = ScreenRunResult()
         totalStepsDone = 0
@@ -263,7 +266,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     self.log.plannerModel = reply.model.id + (reply.usedBackup ? " (backup)" : "")
                     self.log.estimatedCost = (self.log.estimatedCost ?? 0) + (reply.estimatedCost ?? 0)
                 }
-                var preview = ScreenPlanValidator.preview(plan, snapshot: snapshot, request: text, details: details, dropped: dropped)
+                var preview = ScreenPlanValidator.preview(plan, snapshot: snapshot, request: text, details: details, dropped: dropped,
+                                                          knownFiles: self.knownFiles)
                 if let pageReadingHint { preview.notes.append(pageReadingHint) }
                 if isFirst, self.usedMemory { preview.notes.insert("Using the steps that worked last time (no AI needed)", at: 0) }
                 self.log.stepsPlanned += plan.steps.count + dropped.count
@@ -394,6 +398,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             self.history += lines.prefix(roundResult.done).filter { !$0.hasPrefix("Wait ") }
             // What a web search found: the next look plans with it (kept in full).
             self.history += roundResult.foundOnWeb
+            self.knownFiles += roundResult.knownFiles
             self.totalStepsDone += roundResult.done - roundResult.waits
             self.log.executeMilliseconds = (self.log.executeMilliseconds ?? 0) + Int(Date().timeIntervalSince(roundStarted) * 1000)
             let outOfTime = Date().timeIntervalSince(self.startedAt) > Self.maxDuration
@@ -429,6 +434,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         result.stopped = result.stopped || part.stopped
         result.firstError = result.firstError ?? part.firstError
         result.previousValues += part.previousValues
+        result.fileChanges += part.fileChanges
         result.darkModeBefore = result.darkModeBefore ?? part.darkModeBefore
         result.savedFile = part.savedFile ?? result.savedFile
     }
@@ -471,7 +477,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         let other = result.done - result.waits - result.filled - result.failed
         if other > 0 {
             // Say which steps ran, so a task that ended early shows where it stopped.
-            let ran = history.filter { !$0.hasPrefix("Not done (skipped): ") && !$0.hasPrefix("Remember: ") }
+            let ran = history.filter { !$0.hasPrefix("Not done (skipped): ") && !$0.hasPrefix("Remember: ") && !ScreenAgentPrompt.isData($0) }
             let listed = ran.prefix(5).map { $0.count > 60 ? String($0.prefix(60)) + "…" : $0 }.joined(separator: " → ")
             sentences.append("Did \(other) step\(other == 1 ? "" : "s")" + (round > 1 ? " in \(round) parts" : "")
                              + (listed.isEmpty ? "." : ": " + listed + (ran.count > 5 ? " → …" : "") + "."))
@@ -489,7 +495,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             sentences.append("Plan: \(checklist.doneCount) of \(checklist.items.count) done, stopped at “\(checklist.items[checklist.doneCount])”.")
         }
         resultSummary = sentences.isEmpty ? strings.nothing : sentences.joined(separator: " ")
-        canUndo = !result.previousValues.isEmpty || result.darkModeBefore != nil
+        canUndo = !result.previousValues.isEmpty || result.darkModeBefore != nil || !result.fileChanges.isEmpty
         phase = .done
         log.stopped = result.stopped
         AgentLog.shared.record(log)
@@ -501,8 +507,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         return Date().timeIntervalSince(finishedAt) < UndoLog.lifetime
     }
 
-    /// Puts typed fields back as they were, and dark mode. Clicks, typed
-    /// text and sent messages can't be undone.
+    /// Puts typed fields back as they were, dark mode, and files (new ones to the Trash,
+    /// moved or renamed ones back). Clicks, typed text and sent messages can't be undone.
     func undo() {
         guard undoAvailable, let executor, let app else { canUndo = false; return }
         let result = self.result

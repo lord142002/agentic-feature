@@ -65,6 +65,8 @@ enum ScreenStep: Equatable {
     case lookUp(String)
     /// A new spreadsheet (Excel, else Numbers) made directly with these rows, the first one the header.
     case makeTable(ScreenTableSpec)
+    /// Work on the Mac's files without the screen (list, read, write, move, rename, convert, sums).
+    case file(ScreenFileStep)
 }
 
 /// A point on the screenshot (0…1 from the top left).
@@ -211,7 +213,10 @@ enum ScreenPlanParser {
                 "on": ["type": "boolean"],
                 "option": ["type": "string"],
                 "tool": ["type": "string", "enum": Array(macTools).sorted()],
-                "input": ["type": "object"]
+                "input": ["type": "object"],
+                "files": ["type": "array", "items": ["type": "string"]], "to": ["type": "string"], "copy": ["type": "boolean"],
+                "new_name": ["type": "string"], "kind": ["type": "string"], "expression": ["type": "string"],
+                "max_size": ["type": "integer"], "query": ["type": "string"]
             ]
         ]
         return [
@@ -258,7 +263,10 @@ enum ScreenPlanParser {
             "text": nullable("string"), "keys": nullable("string"), "ms": nullable("integer"),
             "notes": ["type": ["array", "null"], "items": note],
             "direction": nullable("string"), "amount": nullable("integer"), "app": nullable("string"),
-            "recipients": nullable("string"), "subject": nullable("string"), "body": nullable("string")
+            "recipients": nullable("string"), "subject": nullable("string"), "body": nullable("string"),
+            "files": ["type": ["array", "null"], "items": ["type": "string"]], "to": nullable("string"), "copy": nullable("boolean"),
+            "new_name": nullable("string"), "kind": nullable("string"), "expression": nullable("string"),
+            "max_size": nullable("integer")
         ]
         let step: [String: Any] = ["type": "object", "additionalProperties": false, "required": Array(stepProperties.keys).sorted(),
                                    "properties": stepProperties]
@@ -327,8 +335,18 @@ enum ScreenPlanParser {
         return nil
     }
 
+    /// "files": ["a.pdf", "b.pdf"] (or one name as a string, or "name").
+    static func fileNames(_ object: [String: Any]) -> [String] {
+        let raw: [Any] = (object["files"] as? [Any]) ?? (object["names"] as? [Any])
+            ?? [object["files"] ?? object["name"]].compactMap { $0 }
+        return raw.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }.map { String($0.prefix(200)) }
+    }
+
     static let actions = ["menu", "press", "fill", "toggle", "choose", "mac", "save", "click", "type", "key", "play", "wait", "drag",
-                          "scroll", "switch_app", "remember", "attach", "open_file", "compose_email", "new_note", "copy_to_note", "look_up", "make_table"]
+                          "scroll", "switch_app", "remember", "attach", "open_file", "compose_email", "new_note", "copy_to_note", "look_up", "make_table",
+                          "list_files", "read_file", "write_file", "make_folder", "move_files", "copy_files", "rename_file",
+                          "convert_images", "calculate"]
     /// Small, unambiguous slips a model makes, mapped to Bibbles' own names.
     static let actionAliases = ["tap": "click", "left_click": "click", "mouse_click": "click", "double_click": "click",
                                 "type_text": "type", "input": "type", "write": "type", "keypress": "key", "press_key": "key",
@@ -343,7 +361,15 @@ enum ScreenPlanParser {
                                 "copy_to_notes": "copy_to_note", "paste_into_note": "copy_to_note",
                                 "web_search": "look_up", "search_web": "look_up", "lookup": "look_up", "research": "look_up",
                                 "make_sheet": "make_table", "create_table": "make_table", "create_spreadsheet": "make_table",
-                                "write_table": "make_table", "new_table": "make_table", "make_spreadsheet": "make_table"]
+                                "write_table": "make_table", "new_table": "make_table", "make_spreadsheet": "make_table",
+                                "list_folder": "list_files", "list_directory": "list_files", "ls": "list_files",
+                                "read_document": "read_file", "read_text": "read_file", "read_pdf": "read_file",
+                                "create_file": "write_file", "save_file": "write_file", "new_file": "write_file", "save_text": "write_file",
+                                "new_folder": "make_folder", "create_folder": "make_folder", "mkdir": "make_folder",
+                                "move_file": "move_files", "move": "move_files", "copy_file": "copy_files",
+                                "rename": "rename_file", "rename_files": "rename_file",
+                                "convert_image": "convert_images", "convert": "convert_images", "resize_images": "convert_images",
+                                "calc": "calculate", "compute": "calculate", "math": "calculate"]
 
     /// Accepts safe variations: "type"/"kind"/"step" for "action", known aliases,
     /// "coordinate": [x, y] or "point": {x, y}, "key" for "keys", "url" for open_url;
@@ -619,6 +645,33 @@ enum ScreenPlanParser {
                                               subtitle: text("subtitle").map { String($0.prefix(120)) },
                                               note: text("note").map { String($0.prefix(200)) },
                                               sources: sources.prefix(4).map { String($0.prefix(80)) }))
+        case "list_files":
+            return .file(.listFiles(folder: text("folder") ?? text("path") ?? "Downloads", kind: text("kind") ?? text("type")))
+        case "read_file":
+            return text("name").map { .file(.readFile(name: $0, folder: text("folder"))) }
+        case "write_file":
+            guard let name = text("name"), let body = (object["text"] as? String) ?? (object["body"] as? String),
+                  !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return .file(.writeFile(name: name, folder: text("folder"), text: String(body.prefix(ScreenFileTools.maxTextWritten))))
+        case "make_folder":
+            return text("name").map { .file(.makeFolder(name: $0, folder: text("folder"))) }
+        case "move_files", "copy_files":
+            guard let to = text("to") ?? text("destination") ?? text("target") else { return nil }
+            let names = fileNames(object)
+            guard !names.isEmpty else { return nil }
+            let copy = object["action"] as? String == "copy_files" || (object["copy"] as? Bool ?? false)
+            return .file(.moveFiles(names: names, folder: text("folder"), to: to, copy: copy))
+        case "rename_file":
+            guard let name = text("name"), let newName = text("new_name") ?? text("to") ?? text("value") else { return nil }
+            return .file(.renameFile(name: name, folder: text("folder"), newName: newName))
+        case "convert_images":
+            let names = fileNames(object)
+            guard !names.isEmpty, let format = text("to") ?? text("format") else { return nil }
+            let size = (object["max_size"] as? NSNumber)?.intValue
+            return .file(.convertImages(names: names, folder: text("folder"), format: format, maxSize: size))
+        case "calculate":
+            guard let expression = text("expression") ?? text("text") ?? text("value") else { return nil }
+            return .file(.calculate(expression))
         case "copy_to_note":
             let title = (object["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let selectAll = (object["select_all"] as? Bool) ?? (object["selectAll"] as? Bool) ?? true
@@ -2113,6 +2166,16 @@ enum ScreenAction {
     case lookUp(String)
     /// A new spreadsheet made with these rows (Excel, Numbers, or a CSV file).
     case makeTable(ScreenTableSpec)
+    /// A checked file step, done without the screen.
+    case file(ScreenFileTask)
+
+    /// Done without the screen: the user's app needn't come to the front.
+    var isOffScreen: Bool {
+        switch self {
+        case .file, .lookUp, .remember: return true
+        default: return false
+        }
+    }
 
     /// Ends the round: the next steps are planned for the app now in front.
     var changesApp: Bool {
@@ -2127,6 +2190,7 @@ enum ScreenAction {
         switch self {
         case .fill: return true
         case .mac(let call): return call.name == "set_dark_mode"
+        case .file(let task): return task.changesFiles
         default: return false
         }
     }
@@ -2158,6 +2222,7 @@ enum ScreenAction {
         case .copyToNote: return "copyToNote"
         case .lookUp: return "lookUp"
         case .makeTable: return "makeTable"
+        case .file: return "file"
         }
     }
 }
@@ -2187,6 +2252,7 @@ struct ScreenPreview {
         lines.contains(where: \.asksFirst) || actions.contains {
             switch $0 {
             case .fill, .type, .attach, .composeEmail, .mailto, .newNote, .copyToNote, .makeTable: return true
+            case .file(let task): return task.changesFiles
             default: return false
             }
         }
@@ -2210,9 +2276,14 @@ enum ScreenPlanValidator {
     /// with the reason.
     @MainActor
     static func preview(_ plan: ScreenPlan, snapshot: ScreenSnapshot, request: String, details: MyDetails,
-                        dropped initial: [AgentDroppedStep] = []) -> ScreenPreview {
+                        dropped initial: [AgentDroppedStep] = [], knownFiles: [URL] = []) -> ScreenPreview {
         var preview = ScreenPreview(dropped: initial)
         var opensDialog = false
+        // Folders a make_folder of this answer makes (a later move may go into them).
+        var madeFolders: [URL] = []
+        // A step that gives the planner something to read (look_up, list_files, read_file, calculate):
+        // only more of those may follow, then Bibbles looks again with what they gave.
+        var waitsForData = false
         let requestFolded = ToolGateText.fold(request)
         func drop(_ index: Int, _ reason: String) { preview.dropped.append(AgentDroppedStep(index: index, reason: reason)) }
         var currentIndex = 0
@@ -2235,7 +2306,7 @@ enum ScreenPlanValidator {
                 return
             }
             switch action {
-            case .fill, .type, .wait, .remember, .toggle, .choose: break
+            case .fill, .type, .wait, .remember, .toggle, .choose, .file: break
             default: screenChanged = true
             }
             // A final action (Send…) never follows a skipped step: it could send an empty or wrong message.
@@ -2272,6 +2343,15 @@ enum ScreenPlanValidator {
             currentIndex = index
             // After switching apps or opening a file, Bibbles looks at the new window before planning more.
             if preview.actions.last?.changesApp == true || preview.looksAgain { break }
+            if waitsForData {
+                let isData: Bool
+                switch step {
+                case .lookUp: isData = true
+                case .file(let fileStep): isData = fileStep.givesData
+                default: isData = false
+                }
+                if !isData { break }
+            }
             switch step {
             case .menu(let path):
                 if let reason = blockedReason(path.last ?? "") { drop(index, reason); continue }
@@ -2467,7 +2547,15 @@ enum ScreenPlanValidator {
             case .lookUp(let query):
                 add(.lookUp(query), "Look up on the web: “\(query)”")
                 // What it finds is planned with on the next look: nothing after it in this answer.
-                preview.looksAgain = true
+                waitsForData = true
+            case .file(let fileStep):
+                switch ScreenFileTools.check(fileStep, request: requestFolded, known: knownFiles, madeFolders: madeFolders) {
+                case .failure(let problem): drop(index, problem.reason)
+                case .success(let (task, line)):
+                    if case .makeFolder(let url) = task { madeFolders.append(url.standardizedFileURL) }
+                    add(.file(task), line)
+                    if fileStep.givesData { waitsForData = true }
+                }
             case .makeTable(let spec):
                 let rows = spec.rows
                 let size = "\(rows.count) row\(rows.count == 1 ? "" : "s") × \(rows.map(\.count).max() ?? 0) columns"
@@ -2489,6 +2577,10 @@ enum ScreenPlanValidator {
                 let shown = typed.replacingOccurrences(of: "\n", with: " · ")
                 add(.newNote(typed), "New note in Notes: “\(shown.count > 140 ? String(shown.prefix(140)) + "…" : shown)”")
             case .attach(let name, let folder):
+                if let made = knownFile(name, in: knownFiles) {
+                    add(.attach(made), "Attach “\(made.lastPathComponent)” from \(ScreenSaveLocation.display(made.deletingLastPathComponent()))")
+                    continue
+                }
                 switch ScreenFileFinder.find(name: name, folder: folder, request: requestFolded, opening: false) {
                 case .failure(let problem): drop(index, problem.reason)
                 case .success(let url):
@@ -2549,6 +2641,10 @@ enum ScreenPlanValidator {
                 guard !parts.isEmpty else { drop(index, "nothing to write into the email"); continue }
                 add(.composeEmail(parts), "Write the email — " + described.joined(separator: " · "))
             case .openFile(let name, let folder):
+                if let made = knownFile(name, in: knownFiles), !ScreenFileFinder.runnable.contains(made.pathExtension.lowercased()) {
+                    add(.openFile(made), "Open “\(made.lastPathComponent)” from \(ScreenSaveLocation.display(made.deletingLastPathComponent()))")
+                    continue
+                }
                 switch ScreenFileFinder.find(name: name, folder: folder, request: requestFolded, opening: true) {
                 case .failure(let problem): drop(index, problem.reason)
                 case .success(let url):
@@ -2556,6 +2652,7 @@ enum ScreenPlanValidator {
                 }
             }
         }
+        if waitsForData { preview.looksAgain = true }
         // After opening a website, an app or a file, or switching apps, the next steps are for a
         // window Bibbles hasn't seen yet: run up to there, then look again and plan the rest.
         // (Otherwise a "cmd+n" meant for Notes lands in Safari, which is still in front.)
@@ -2570,6 +2667,12 @@ enum ScreenPlanValidator {
             if !preview.notes.contains(note) { preview.notes.append(note) }
         }
         return preview
+    }
+
+    /// A file this task listed or made, named exactly (still there).
+    static func knownFile(_ name: String, in known: [URL]) -> URL? {
+        let wanted = ToolGateText.fold((name as NSString).lastPathComponent)
+        return known.last { ToolGateText.fold($0.lastPathComponent) == wanted && FileManager.default.fileExists(atPath: $0.path) }
     }
 
     /// Placeholders become the saved details; any other words must be words
@@ -2746,6 +2849,16 @@ enum ScreenAgentPrompt {
         - make_table {"title":"Real Madrid – Last 5 Matches","subtitle":"Men's first team · all competitions","app":"Excel","rows":[["Date","Competition","Venue","Opponent","Score","Result"],["13 Dec 2026","La Liga","Home","Osasuna","5–0","W"]],"note":"Score shows Real Madrid's goals first.","sources":["LaLiga.com","ESPN"]}: makes a NEW, designed spreadsheet in Excel (or Numbers when the user named it or Excel isn't installed) and shows it: title, subtitle, styled header, banded rows, columns aligned by what they hold, and status words (W/D/L, Win/Loss, Yes/No, Done/Pending, Paid/Unpaid…) coloured green, amber or red. Use it from ANY app whenever the user wants a table or sheet made, for any subject: Bibbles opens the app itself, so don't open the app first, and never type a table cell by cell. The first row is the header (short names). One value per cell; dates like "13 Dec 2026"; a status column in such words where it helps. Give a short title in title case, a one-line subtitle (what it covers), a note only when something needs explaining, and sources (site names) when the facts came from look_up.
         - copy_to_note {"title":"df data","select_all":true}: copies from the front app with the keyboard (Cmd+A when select_all, then Cmd+C) and puts EXACTLY what was copied in a new note (spreadsheet cells become "a | b | c"). Use it, not new_note, when the user wants a whole sheet, document, table or page exported, copied or moved to Notes: it is exact for any size, so never read such data off the screenshot or scroll through it. Use "select_all": false after selecting just the part they want (drag over it, or click its first cell and shift-click its last). Click inside the content first if a text box or the address bar may have the cursor. Bibbles confirms the note itself.
         - remember {"text":"Invoice total: ₹4,250"}: keeps a fact you can see now for later steps in another app (it appears in "Already done"). Copy it exactly from the screen; never guess.
+        Off-screen tools: they work on the Mac's files directly, with no clicking, so they are fast and the user can keep working. For anything about files and folders use them, never clicks in Finder:
+        - list_files {"folder":"Downloads","kind":"pdf"}: the folder's files, newest first, with type, size and date (kind optional: pdf, image, document, spreadsheet, video, audio, archive, or an extension). You get the list on the next look.
+        - read_file {"name":"Invoice March.pdf","folder":"Downloads"}: the text of a PDF, Word, RTF, web, text or CSV file, on the next look. Read only what the task needs.
+        - write_file {"name":"Trip plan.md","folder":"Desktop","text":"…"}: a NEW .txt, .md, .csv, .html or .json file with this text (default folder Desktop).
+        - make_folder {"name":"Invoices","folder":"Desktop"}
+        - move_files {"files":["a.pdf","b.pdf"],"folder":"Downloads","to":"Desktop/Invoices"}; copy_files the same, to copy. A folder that isn't there yet: make_folder first, in the same answer.
+        - rename_file {"name":"IMG_2041.jpg","folder":"Downloads","new_name":"Goa beach.jpg"}
+        - convert_images {"files":["IMG_2041.heic"],"folder":"Downloads","to":"jpg","max_size":1600}: new copies in jpg, png, heic or tiff beside the originals (max_size: the longest side in pixels, optional).
+        - calculate {"expression":"(4250 * 3) * 1.18"}: exact arithmetic (+ - * / ^, brackets, 18% = 0.18), on the next look. Use it for every total, sum, average, difference or percentage instead of working it out yourself.
+        Files are named exactly as list_files showed them, or with words the user said; folders are Desktop, Documents, Downloads or a path inside them ("Documents/Taxes"). They never delete or replace anything (a taken name gets " 2"), and the user can undo them. list_files, read_file, calculate and look_up give you their results on the next look, so after them put only more of these, with "done": false.
         - open_file {"name":"holi7","folder":"Downloads"}: opens a file on the Mac in its usual app. name = words of the file name the user said; folder only when the user said it. Make it the LAST step and set "done": false.
         - attach {"name":"resume","folder":"Downloads"}: attaches the newest file whose name has these words. In Apple Mail just click the message body first. On websites (Gmail, Outlook) first click the paperclip / "Attach files" button in one answer, then "attach" in the same answer right after it: Bibbles fills the file window. Bibbles finds the file on the Mac; never write a path.
         - compose_email {"recipients":"sam@x.com","subject":"Invoice total","body":"Hi Sam,\n\n…"}: writes an email in the open compose window (Apple Mail, Gmail, Outlook). Bibbles puts each part in its own box (To, Subject, message). ALWAYS use this for emails, never fill/type for them. recipients: only addresses the user said. Write the full body yourself, following what the user asked for. You can use it from ANY app: when no compose window is open, Bibbles opens a new message in the user's mail app with every part filled in, so never switch to Mail or open a new message first. In Gmail or Outlook on the web, click Compose first and set "done": false.
@@ -2799,12 +2912,19 @@ enum ScreenAgentPrompt {
 
     static let recentHistory = 12
 
+    /// What a step gave to read (the web, a folder, a file, a sum): kept in full, never folded into counts.
+    static func isData(_ line: String) -> Bool {
+        ["Found on the web", "Files in ", "Text of “", "Calculated: ", "Wrote the file "].contains { line.hasPrefix($0) }
+    }
+
     /// Long tasks: the latest steps in full, older ones as counts per kind, so
     /// the message stays short. Remembered facts are always kept word for word.
     static func compactHistory(_ history: [String]) -> String {
         guard !history.isEmpty else { return "nothing yet" }
         func short(_ line: String) -> String {
-            let limit = line.hasPrefix("Found on the web") ? maxFoundLength + 120 : 160
+            let limit = line.hasPrefix("Text of “") ? ScreenFileTools.maxTextRead + 200
+                : line.hasPrefix("Files in ") ? 5_000
+                : isData(line) ? maxFoundLength + 120 : 160
             return line.count > limit ? String(line.prefix(limit)) + "…" : line
         }
         guard history.count > recentHistory else { return history.map(short).joined(separator: "; ") }
@@ -2812,7 +2932,7 @@ enum ScreenAgentPrompt {
         var counts: [(kind: String, count: Int)] = []
         var facts: [String] = []
         for line in older {
-            if line.hasPrefix("Remember: ") || line.hasPrefix("Found on the web") { facts.append(short(line)); continue }
+            if line.hasPrefix("Remember: ") || isData(line) { facts.append(short(line)); continue }
             let kind = String(line.prefix { $0 != " " && $0 != "“" })
             if let at = counts.firstIndex(where: { $0.kind == kind }) { counts[at].count += 1 } else { counts.append((kind, 1)) }
         }
@@ -2842,8 +2962,12 @@ struct ScreenRunResult {
     var done = 0
     /// Pauses among `done`: they are not steps.
     var waits = 0
-    /// What look_up steps found, for the next look.
+    /// What look_up and file steps found (a search, a folder's files, a file's text, a sum), for the next look.
     var foundOnWeb: [String] = []
+    /// For Undo: files made, moved or renamed.
+    var fileChanges: [ScreenFileChange] = []
+    /// Files listed or made: later steps may name them exactly.
+    var knownFiles: [URL] = []
     var total = 0
     var failed = 0
     var stopped = false
@@ -2977,8 +3101,11 @@ final class ScreenExecutor {
         consecutiveFailures = 0
         lastFailedActionKind = nil
         documentFolder = ScreenAX.documentURL(of: app)?.deletingLastPathComponent()
-        _ = await bringToFront(app)
-        try? await Task.sleep(nanoseconds: 200_000_000)
+        // Work on files and the web needs no screen: the user keeps whatever they are doing.
+        if !actions.allSatisfy(\.isOffScreen) {
+            _ = await bringToFront(app)
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
         for action in actions {
             if stopRequested || Task.isCancelled { result.stopped = true; break }
             if result.done - result.waits >= stepBudget {
@@ -3292,6 +3419,13 @@ final class ScreenExecutor {
             }
         case .makeTable(let spec):
             if let problem = await ScreenTable.make(spec) { return problem }
+        case .file(let task):
+            let outcome = await ScreenFileTools.run(task)
+            result.foundOnWeb += outcome.found
+            result.fileChanges += outcome.changes
+            result.knownFiles += outcome.known
+            if let made = outcome.made { result.savedFile = made }
+            if let problem = outcome.problem { return problem }
         case .copyToNote(let title, let selectAll):
             if let problem = await copyIntoNote(title: title, selectAll: selectAll, appName: app.localizedName) { return problem }
             try? await Task.sleep(nanoseconds: 600_000_000)
@@ -3549,9 +3683,10 @@ final class ScreenExecutor {
     /// Puts typed fields back as they were and dark mode as it was. Clicks
     /// and menu commands can't be undone.
     func undo(_ result: ScreenRunResult, in app: NSRunningApplication) async -> Int {
+        var restored = ScreenFileTools.undo(result.fileChanges)
+        guard !result.previousValues.isEmpty || result.darkModeBefore != nil else { return restored }
         _ = await bringToFront(app)
         try? await Task.sleep(nanoseconds: 200_000_000)
-        var restored = 0
         for (field, previous) in result.previousValues.reversed() {
             if previous.isEmpty {
                 AXUIElementSetAttributeValue(field.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)

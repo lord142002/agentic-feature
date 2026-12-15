@@ -1059,6 +1059,65 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertTrue(ScreenAgentPrompt.user(request: "flights on 28 dec", snapshot: "S", today: date).contains("Today: Tuesday 15 December 2026"))
     }
 
+    func testFileStepsAreRead() {
+        let text = #"{"summary":"x","done":false,"steps":[{"action":"list_files","folder":"Downloads","kind":"pdf"},"#
+            + #"{"action":"read_file","name":"Invoice.pdf","folder":"Downloads"},{"action":"mkdir","name":"Invoices","folder":"Desktop"},"#
+            + #"{"action":"copy_files","files":["a.pdf","b.pdf"],"to":"Desktop/Invoices"},{"action":"move","files":"c.pdf","to":"Desktop"},"#
+            + #"{"action":"rename","name":"IMG_1.jpg","new_name":"Goa.jpg"},{"action":"convert_images","files":["a.heic"],"to":"jpg","max_size":1600},"#
+            + #"{"action":"write_file","name":"Plan.md","text":"Plan: day 1"},{"action":"calc","expression":"2+2"}]}"#
+        XCTAssertEqual(ScreenPlanParser.parse(text).plan?.steps, [
+            .file(.listFiles(folder: "Downloads", kind: "pdf")),
+            .file(.readFile(name: "Invoice.pdf", folder: "Downloads")),
+            .file(.makeFolder(name: "Invoices", folder: "Desktop")),
+            .file(.moveFiles(names: ["a.pdf", "b.pdf"], folder: nil, to: "Desktop/Invoices", copy: true)),
+            .file(.moveFiles(names: ["c.pdf"], folder: nil, to: "Desktop", copy: false)),
+            .file(.renameFile(name: "IMG_1.jpg", folder: nil, newName: "Goa.jpg")),
+            .file(.convertImages(names: ["a.heic"], folder: nil, format: "jpg", maxSize: 1600)),
+            .file(.writeFile(name: "Plan.md", folder: nil, text: "Plan: day 1")),
+            .file(.calculate("2+2"))
+        ])
+        let steps = (ScreenPlanParser.strictSchema["properties"] as? [String: Any])?["steps"] as? [String: Any]
+        let stepFields = (steps?["items"] as? [String: Any])?["properties"] as? [String: Any]
+        XCTAssertNotNil(stepFields?["new_name"])
+        XCTAssertNotNil(stepFields?["files"])
+    }
+
+    @MainActor
+    func testStepsThatGiveDataEndTheAnswer() {
+        // A sum and a web search may go together; the table that needs them waits for the next look.
+        let plan = ScreenPlan(summary: "", steps: [.file(.calculate("4250 * 3")), .lookUp("GST rate India"),
+                                                   .makeTable(ScreenTableSpec(title: "T", rows: [["a"]]))], done: true)
+        let preview = ScreenPlanValidator.preview(plan, snapshot: snapshot(), request: "total with gst in a table", details: me)
+        XCTAssertEqual(preview.lines.map(\.text), ["Calculate 4250 * 3", "Look up on the web: “GST rate India”"])
+        XCTAssertTrue(preview.looksAgain)
+        XCTAssertFalse(preview.needsApproval)
+        XCTAssertTrue(preview.actions.allSatisfy(\.isOffScreen))
+        // A sum Bibbles can't work out is skipped, with why.
+        let bad = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: [.file(.calculate("18% of the total"))]),
+                                              snapshot: snapshot(), request: "x", details: me)
+        XCTAssertTrue(bad.isEmpty)
+        XCTAssertEqual(bad.dropped.first?.reason, "Bibbles couldn't work out “18% of the total”")
+    }
+
+    func testExactSums() {
+        XCTAssertEqual(ScreenCalculator.evaluate("(4250 * 3) * 1.18").map(ScreenCalculator.format), "15045")
+        XCTAssertEqual(ScreenCalculator.evaluate("₹4,250 + 750"), 5_000)
+        XCTAssertEqual(ScreenCalculator.evaluate("200 * 18%"), 36)
+        XCTAssertEqual(ScreenCalculator.evaluate("7 × 6 ÷ 2 − 1"), 20)
+        XCTAssertNil(ScreenCalculator.evaluate("1/0"))
+        XCTAssertNil(ScreenCalculator.evaluate("2 +"))
+        XCTAssertNil(ScreenCalculator.evaluate("18% of the total"))
+        XCTAssertEqual(ScreenCalculator.format(1.0 / 3), "0.333333")
+    }
+
+    func testFileResultsAreKeptForTheNextLook() {
+        let text = "Text of “Invoice.pdf”: " + String(repeating: "a", count: 5_000)
+        let history = (0..<20).map { "Press “Next” \($0)" }
+        let compact = ScreenAgentPrompt.compactHistory([text, "Calculated: 2+2 = 4"] + history)
+        XCTAssertTrue(compact.contains(text))
+        XCTAssertTrue(compact.contains("Calculated: 2+2 = 4"))
+    }
+
     func testTheTaskPlanIsRead() {
         let text = #"{"summary":"x","checklist":["Open MakeMyTrip in Safari"," Search Mumbai to Pune ",""],"working_on":1,"done":false,"steps":[]}"#
         let plan = ScreenPlanParser.parse(text).plan

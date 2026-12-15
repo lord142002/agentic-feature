@@ -710,7 +710,7 @@ private struct ScreenAgentCardView: View {
             working(strings.undo + "…")
         case .undone:
             VStack(alignment: .leading, spacing: 14) {
-                Label("Undone. Typed fields and dark mode are back as they were.", systemImage: "arrow.uturn.backward.circle.fill")
+                Label("Undone. Typed fields, dark mode and files are back as they were.", systemImage: "arrow.uturn.backward.circle.fill")
                     .font(.system(size: 14, weight: .medium)).foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack { Spacer(); agentCardButton(strings.close, prominent: true, action: onClose) }
