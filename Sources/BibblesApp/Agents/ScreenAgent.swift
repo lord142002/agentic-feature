@@ -784,6 +784,48 @@ enum ScreenGeometry {
     static var primaryHeight: CGFloat { NSScreen.screens.first?.frame.height ?? 0 }
 }
 
+/// One line of text read on the screenshot, at its centre (0…1000).
+struct ScreenTextLine: Equatable {
+    var text: String
+    var x: Int
+    var y: Int
+}
+
+/// Apple's text recognition for the Screen agent: exact words and spots for what
+/// Accessibility doesn't describe, so clicks on them aren't guessed from the picture.
+enum ScreenOCR {
+    /// Enough for a busy page; each line costs a few words per look.
+    static let maxLines = 80
+    static let maxLineLength = 80
+    /// How close (0…1000) a listed item must be to count as the same thing.
+    static let sameSpot = 40
+
+    /// Read lines → centres on the screenshot, top to bottom. Unsure or one-letter reads are left out.
+    static func lines(from observations: [OCRObservation], minimumConfidence: Float = 0.4) -> [ScreenTextLine] {
+        var seen = Set<String>()
+        return observations.compactMap { observation -> ScreenTextLine? in
+            let text = observation.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard observation.confidence >= minimumConfidence, text.filter({ !$0.isWhitespace }).count >= 2 else { return nil }
+            let box = observation.normalizedRect
+            let x = Int(((box.x + box.width / 2) * 1_000).rounded()), y = Int(((box.y + box.height / 2) * 1_000).rounded())
+            guard (0...1_000).contains(x), (0...1_000).contains(y), seen.insert("\(text)|\(x / 10)|\(y / 10)").inserted else { return nil }
+            return ScreenTextLine(text: String(text.prefix(maxLineLength)), x: x, y: y)
+        }.sorted { ($0.y, $0.x) < ($1.y, $1.x) }
+    }
+
+    /// The lines that aren't already a listed button or field at the same spot.
+    static func unlisted(_ lines: [ScreenTextLine], listed: [(text: String, x: Int, y: Int)]) -> [ScreenTextLine] {
+        let folded = listed.map { (ToolGateText.fold($0.text), $0.x, $0.y) }
+        let kept = lines.filter { line in
+            let text = ToolGateText.fold(line.text)
+            return !folded.contains { name, x, y in
+                abs(x - line.x) <= sameSpot && abs(y - line.y) <= sameSpot && !name.isEmpty && (name.contains(text) || text.contains(name))
+            }
+        }
+        return Array(kept.prefix(maxLines))
+    }
+}
+
 /// A search box's suggestion list (MakeMyTrip's From/To, an airport, a city):
 /// typing is not enough, the matching suggestion must be clicked.
 enum ScreenSuggestion {
@@ -1357,6 +1399,9 @@ struct ScreenSnapshot {
     }
     /// Height of the main display (converts positions); 0 leaves positions out.
     var primaryHeight: CGFloat = 0
+    /// Words Apple's text recognition read on the screenshot (on the Mac, free), with exact
+    /// positions: things Accessibility doesn't list (Excel cells, canvases, some web pages).
+    var screenText: [ScreenTextLine] = []
 
     /// " @ 512,300": where it is on the screenshot (0…1000), so clicks on web pages are exact.
     func position(_ point: CGPoint?) -> String {
@@ -1414,6 +1459,21 @@ struct ScreenSnapshot {
             return "[\(shownControls.count + index + 1)] field: \(field.label)\(position(fieldCenters[field.id])) [\(state)]"
         }
         let tokens = details.availableKeys.map(\.token).joined(separator: " ")
+        var listed: [(text: String, x: Int, y: Int)] = []
+        if let frame = screenFrame, primaryHeight > 0 {
+            func add(_ text: String, _ point: CGPoint?) {
+                guard let point, let spot = ScreenGeometry.screenshotPoint(of: point, displayFrame: frame, primaryHeight: primaryHeight) else { return }
+                listed.append((text, spot.x, spot.y))
+            }
+            shownControls.forEach { add($0.title, $0.center) }
+            fields.prefix(Self.describedFields).forEach { add($0.label, fieldCenters[$0.id]) }
+        }
+        let textLines = screenFrame == nil ? [] : ScreenOCR.unlisted(screenText, listed: listed).map { "“\($0.text)” @ \($0.x),\($0.y)" }
+        let textSection = textLines.isEmpty ? "" : """
+
+        Text on screen not listed above (read by the Mac; "@ x,y" is its centre on the screenshot, 0-1000: exact, so click it with {"x":…,"y":…} and the text as label):
+        \(textLines.joined(separator: "\n"))
+        """
         let positionsNote = screenFrame != nil && primaryHeight > 0
             ? "([n] is the item's number for click {\"element\": n}. \"@ x,y\" is where it is on the screenshot, 0-1000; items without it are off screen: scroll to them or press them by name."
                 + (isBrowser ? " Only the first few off-screen items of this page are listed: scroll to see the rest." : "") + ")"
@@ -1426,7 +1486,7 @@ struct ScreenSnapshot {
         \(controlLines.isEmpty ? "(none)" : controlLines.joined(separator: "\n"))
         Fields:
         \(fieldLines.isEmpty ? "(none)" : fieldLines.joined(separator: "\n"))
-        Saved details available as placeholders: \(tokens.isEmpty ? "(none)" : tokens)
+        Saved details available as placeholders: \(tokens.isEmpty ? "(none)" : tokens)\(textSection)
         \(positionsNote)
         """
     }
@@ -2573,7 +2633,7 @@ enum ScreenAgentPrompt {
         - attach {"name":"resume","folder":"Downloads"}: attaches the newest file whose name has these words. In Apple Mail just click the message body first. On websites (Gmail, Outlook) first click the paperclip / "Attach files" button in one answer, then "attach" in the same answer right after it: Bibbles fills the file window. Bibbles finds the file on the Mac; never write a path.
         - compose_email {"recipients":"sam@x.com","subject":"Invoice total","body":"Hi Sam,\n\n…"}: writes an email in the open compose window (Apple Mail, Gmail, Outlook). Bibbles puts each part in its own box (To, Subject, message). ALWAYS use this for emails, never fill/type for them. recipients: only addresses the user said. Write the full body yourself, following what the user asked for. You can use it from ANY app: when no compose window is open, Bibbles opens a new message in the user's mail app with every part filled in, so never switch to Mail or open a new message first. In Gmail or Outlook on the web, click Compose first and set "done": false.
         For other forms, put text into a listed field with fill and its exact label.
-        Items: the description numbers every button and field it can see ([n]) and gives "@ x,y" (0-1000 on the screenshot) for those on screen. To click a listed item use {"element": n} with its exact name as the label.
+        Items: the description numbers every button and field it can see ([n]) and gives "@ x,y" (0-1000 on the screenshot) for those on screen. To click a listed item use {"element": n} with its exact name as the label. "Text on screen" lists words the Mac read on the screenshot with their exact centres: to click such text (a cell, a result, a date, a link Accessibility missed) use its x and y rather than estimating from the picture, and read values (prices, times, numbers) from it, as it is exact.
         - mac {"tool":"open_website","input":{"url":"https://…"}} | set_dark_mode {"mode":"on|off|toggle"} | set_volume {"action":"set|up|down|mute|unmute","level":0-100} | set_brightness {"action":"up|down"} | open_app {"name"}.
         Prefer menu, press, fill and save (exact) over click (approximate). For Mac-wide dark mode, volume or brightness use one mac step.
         To use the user's own details write ONLY placeholders: {{firstName}} {{lastName}} {{fullName}} {{email}} {{phone}} {{street}} {{city}} {{postalCode}} {{country}} {{company}} {{jobTitle}} {{website}}. You never see the values. Never fill passwords, card, bank, ID or one-time-code fields.

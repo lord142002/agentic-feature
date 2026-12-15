@@ -196,9 +196,14 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 } else {
                     // A screenshot lets the planner click what Accessibility can't describe.
                     // "open the holi7 file in Downloads" needs none: faster and cheaper.
-                    let capture: (jpeg: Data, frame: CGRect)?
+                    let capture: (jpeg: Data, frame: CGRect, image: CGImage)?
                     if isFirst && ScreenQuickPlan.isOpenRequest(text) { capture = nil } else { capture = await Self.screenshot(of: app) }
                     snapshot.screenFrame = capture?.frame
+                    if let image = capture?.image {
+                        // Exact words and spots, read on the Mac (no AI call), from the picture without the grid.
+                        let observations = (try? await VisionOCRService().recognizeText(in: image, accurate: true)) ?? []
+                        snapshot.screenText = ScreenOCR.lines(from: observations)
+                    }
                     self.phase = .planning
                     let started = Date()
                     let models = [ModelCatalog.selected(.screenAgent), ModelCatalog.selected(.agentBackup)]
@@ -282,14 +287,14 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     }
 
     /// The screen under the app's window, as JPEG, plus where that display is.
-    private static func screenshot(of app: NSRunningApplication) async -> (jpeg: Data, frame: CGRect)? {
+    private static func screenshot(of app: NSRunningApplication) async -> (jpeg: Data, frame: CGRect, image: CGImage)? {
         guard CGPreflightScreenCaptureAccess() else { return nil }
         let center = windowCenter(of: app) ?? NSEvent.mouseLocation
         guard let capture = try? await ScreenCaptureService().captureDisplayOverview(cursor: center, maximumLongEdgePixels: 1_600),
               let jpeg = NSBitmapImageRep(cgImage: ScreenGrid.overlay(capture.image) ?? capture.image)
                 .representation(using: .jpeg, properties: [.compressionFactor: 0.85])
         else { return nil }
-        return (jpeg, capture.descriptor.displayFrameInQuartzPoints)
+        return (jpeg, capture.descriptor.displayFrameInQuartzPoints, capture.image)
     }
 
     /// The front window's centre in AppKit coordinates (picks the display to capture).
