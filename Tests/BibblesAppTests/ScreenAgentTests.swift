@@ -1594,6 +1594,17 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(list.items.last, "Verify and finish")
     }
 
+    func testAQuestionGetsAnAnswerReadFromTheScreen() {
+        let raw = #"{"summary":"Checked the favorites","done":true,"answer":"Your favorites: hello and Meeting Notes.","steps":[]}"#
+        XCTAssertEqual(ScreenPlanParser.parse(raw).plan?.answer, "Your favorites: hello and Meeting Notes.")
+        XCTAssertNil(ScreenPlanParser.parse(#"{"summary":"x","answer":null,"steps":[]}"#).plan?.answer)
+        XCTAssertEqual((ScreenPlanParser.strictSchema["required"] as? [String])?.contains("answer"), true)
+        let system = ScreenAgentPrompt.system(replyLanguage: "")
+        XCTAssertTrue(system.contains("\"answer\""))
+        XCTAssertTrue(system.contains("press escape before return"))
+        XCTAssertTrue(ScreenAgentSession.checkLine.hasPrefix("CHECK before finishing"))
+    }
+
     func testAWaitingCardSaysItNeedsYou() throws {
         var card = AgentTaskCard.fromSummary(question: "sign me up", summary: "Filled 4 fields.", app: "Safari", bundleID: nil)
         card.status = .waiting

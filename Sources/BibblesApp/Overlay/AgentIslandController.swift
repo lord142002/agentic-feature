@@ -469,7 +469,7 @@ private struct AgentIslandView: View {
                         Text(card.headline)
                             .font(.system(size: 14.5, weight: .bold))
                             .foregroundStyle(.white)
-                            .lineLimit(2)
+                            .lineLimit(5)
                             .fixedSize(horizontal: false, vertical: true)
                         if !card.detail.isEmpty {
                             Text(card.detail)
@@ -487,7 +487,7 @@ private struct AgentIslandView: View {
                     }
                 }
                 if !card.steps.isEmpty {
-                    AgentStepList(steps: Array(card.steps.prefix(5)), fontSize: 12.5)
+                    AgentStepList(steps: Array(card.steps.prefix(ScreenChecklist.maxItems + 1)), fontSize: 12.5)
                 }
                 HStack(spacing: 8) {
                     if session.undoAvailable {

@@ -72,6 +72,17 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private var handedOver = false
     /// How many times the user has had a turn (the page is looked at again at most twice).
     private var handoffsDone = 0
+    /// Looks taken only to check the work before saying Done (at most 2 a task).
+    private var checks = 0
+    /// The next look is such a check.
+    private var checking = false
+    /// The answer to a question in the request, read from the screen ("Your favorites: …").
+    @Published private(set) var answer: String?
+    /// Told to the planner before Done: the screen must show every part of the task.
+    static let checkLine = "CHECK before finishing: you said the task is done. Look at this screen and confirm that every item "
+        + "of the task plan and of the request is really visible as done (the item in the list, the star filled, the right "
+        + "page or result open, the text on the page). If anything is missing or wrong, give the steps to do it now. "
+        + "If everything is right, answer done:true with NO steps, and the answer if the user asked something."
     /// Waited too long: the chat keeps a "Needs you" card until the task goes on.
     var onPaused: ((AgentTaskCard) -> Void)?
     /// The page needs a code: Bibbles opens the mic so the user can say it.
@@ -182,6 +193,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         handoffPaused = false
         handedOver = false
         handoffsDone = 0
+        checks = 0
+        checking = false
+        answer = nil
         firstPlan = nil
         usedMemory = false
         startBundleID = app?.bundleIdentifier
@@ -344,6 +358,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 self.planDone = plan.done && !lookAtNewApp && !preview.looksAgain && !retryAfterSkip
                 self.lookCarefully = lookAtNewApp || !preview.dropped.isEmpty || preview.looksAgain
                 if !plan.summary.isEmpty { self.planSummary = plan.summary }
+                let wasCheck = self.checking
+                self.checking = false
+                if let answer = plan.answer { self.answer = answer }
                 self.checklist.update(with: plan)
                 if self.taskTitle == nil, let title = plan.title { self.taskTitle = title }
                 self.preview = preview
@@ -356,7 +373,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 } else if preview.isEmpty, !isFirst {
                     // "Done" with nothing left to do: unless the page now waits for a code, a CAPTCHA…
                     if plan.done, self.result.firstError == nil, !self.result.stopped {
-                        self.finishOrHandOff(after: [], seenText: snapshot.pageText)
+                        self.finishOrHandOff(after: [], seenText: snapshot.pageText, checked: wasCheck)
                     } else {
                         self.finish()
                     }
@@ -532,7 +549,18 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// After a "done" part that pressed something in a browser (or a page with code boxes):
     /// one look, no AI, for "Verify your email", a code, a CAPTCHA… Else the task is done.
     /// `seenText`: the page text the planner just saw (when it said done with nothing left).
-    private func finishOrHandOff(after actions: [ScreenAction], seenText: String = "") {
+    private func finishOrHandOff(after actions: [ScreenAction], seenText: String = "", checked: Bool = false) {
+        // A longer task: look once more and check the screen shows it all before saying Done.
+        if !checked, shouldCheck {
+            checks += 1
+            checking = true
+            history.append(Self.checkLine)
+            planDone = false
+            lookCarefully = true
+            round += 1
+            planRound()
+            return
+        }
         guard let app, !app.isTerminated, handoffsDone < 2 else { finish(); return }
         let isBrowser = ScreenSnapshot.browserIDs.contains(app.bundleIdentifier ?? "")
         phase = .looking
@@ -553,6 +581,12 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             }
             self?.finish()
         }
+    }
+
+    /// Tasks of several parts or plan items, planned by the AI, with time and looks left.
+    private var shouldCheck: Bool {
+        checks < 2 && !madeOnMac && (checklist.items.count >= 2 || round > 1) && round < Self.maxRounds
+            && Date().timeIntervalSince(startedAt) < Self.maxDuration - 30
     }
 
     private func enterHandoff(_ handoff: ScreenHandoff) {
@@ -696,7 +730,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         let other = result.done - result.waits - result.filled - result.failed
         if other > 0 {
             // Say which steps ran, so a task that ended early shows where it stopped.
-            let ran = history.filter { !$0.hasPrefix("Not done (skipped): ") && !$0.hasPrefix("Remember: ") && !$0.hasPrefix("The user did this themselves") && !ScreenAgentPrompt.isData($0) }
+            let ran = history.filter { !$0.hasPrefix("Not done (skipped): ") && !$0.hasPrefix("Remember: ") && !$0.hasPrefix("The user did this themselves") && !$0.hasPrefix("CHECK before finishing") && !ScreenAgentPrompt.isData($0) }
             let listed = ran.prefix(5).map { $0.count > 60 ? String($0.prefix(60)) + "…" : $0 }.joined(separator: " → ")
             sentences.append("Did \(other) step\(other == 1 ? "" : "s")" + (round > 1 ? " in \(round) parts" : "")
                              + (listed.isEmpty ? "." : ": " + listed + (ran.count > 5 ? " → …" : "") + "."))
@@ -714,6 +748,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         if !checklist.isEmpty, !wentWell, checklist.doneCount < checklist.items.count {
             sentences.append("Plan: \(checklist.doneCount) of \(checklist.items.count) done, stopped at “\(checklist.items[checklist.doneCount])”.")
         }
+        if let answer, wentWell { sentences.insert(answer, at: 0) }
         resultSummary = sentences.isEmpty ? strings.nothing : sentences.joined(separator: " ")
         canUndo = !result.previousValues.isEmpty || result.darkModeBefore != nil || !result.fileChanges.isEmpty
         card = makeCard(wentWell: wentWell, steps: max(0, other) + result.filled)
@@ -762,6 +797,11 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             headline = summary.isEmpty ? title : summary
         }
         if fromWeb { detail.append("from the web") }
+        if let answer, wentWell || status == .done {
+            // Asked "which…" / "tell me…": the answer leads, what was done follows.
+            detail.insert(headline, at: 0)
+            headline = answer
+        }
         switch status {
         case .done: break
         case .waiting, .handedOver:
@@ -786,7 +826,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                                                 seconds: checklist.seconds(of: index, since: startedAt)))
             }
         } else {
-            let ran = history.filter { !$0.hasPrefix("Not done (skipped): ") && !$0.hasPrefix("Remember: ") && !$0.hasPrefix("The user did this themselves") && !ScreenAgentPrompt.isData($0) }
+            let ran = history.filter { !$0.hasPrefix("Not done (skipped): ") && !$0.hasPrefix("Remember: ") && !$0.hasPrefix("The user did this themselves") && !$0.hasPrefix("CHECK before finishing") && !ScreenAgentPrompt.isData($0) }
             lines = ran.suffix(4).map { AgentTaskCard.Step(text: String($0.prefix(80)), done: true, seconds: nil) }
         }
         return AgentTaskCard(title: title, headline: headline, detail: detail.joined(separator: " · "), status: status,
