@@ -308,7 +308,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         guard CGPreflightScreenCaptureAccess() else { return nil }
         guard let capture = try? await ScreenCaptureService().captureDisplayOverview(cursor: center, maximumLongEdgePixels: 1_600),
               let jpeg = NSBitmapImageRep(cgImage: ScreenGrid.overlay(capture.image) ?? capture.image)
-                .representation(using: .jpeg, properties: [.compressionFactor: 0.85])
+                .representation(using: .jpeg, properties: [.compressionFactor: 1.0])
         else { return nil }
         return (jpeg, capture.descriptor.displayFrameInQuartzPoints)
     }
