@@ -1061,15 +1061,18 @@ final class ScreenAgentTests: XCTestCase {
 
     func testLookUpAndMakeTableStepsAreRead() {
         let text = #"{"summary":"x","done":false,"steps":[{"action":"web_search","query":"Real Madrid last 5 matches"},"#
-            + #"{"action":"make_table","title":"Real Madrid","app":"Excel","rows":[["Date","Score",""],["13 Dec 2026","5–0"]]}]}"#
+            + #"{"action":"make_table","title":"Real Madrid","app":"Excel","rows":[["Date","Score",""],["13 Dec 2026","5–0"]],"#
+            + #""subtitle":"All competitions","sources":["ESPN","LaLiga.com"]}]}"#
         XCTAssertEqual(ScreenPlanParser.parse(text).plan?.steps, [.lookUp("Real Madrid last 5 matches"),
-                                                                 .makeTable(title: "Real Madrid", rows: [["Date", "Score"], ["13 Dec 2026", "5–0"]], app: "Excel")])
+                                                                 .makeTable(ScreenTableSpec(title: "Real Madrid", rows: [["Date", "Score"], ["13 Dec 2026", "5–0"]],
+                                                                                            app: "Excel", subtitle: "All competitions",
+                                                                                            sources: ["ESPN", "LaLiga.com"]))])
     }
 
     @MainActor
     func testNothingIsPlannedAfterALookUp() {
         let plan = ScreenPlan(summary: "", steps: [.lookUp("Real Madrid last 5 matches"),
-                                                   .makeTable(title: "T", rows: [["a"]], app: nil)], done: true)
+                                                   .makeTable(ScreenTableSpec(title: "T", rows: [["a"]]))], done: true)
         let preview = ScreenPlanValidator.preview(plan, snapshot: snapshot(), request: "table of real madrid matches", details: me)
         XCTAssertEqual(preview.lines.map(\.text), ["Look up on the web: “Real Madrid last 5 matches”"])
         XCTAssertTrue(preview.looksAgain, "the table is made on the next look, with what was found")
@@ -1082,12 +1085,39 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(ScreenTable.rows(from: "Date, Score\n13 Dec, 5-0\n\n"), [["Date", "Score"], ["13 Dec", "5-0"]])
         XCTAssertEqual(ScreenTable.rows(from: [["a"]] as [Any], header: ["H1", "H2"] as [Any]), [["H1", "H2"], ["a", ""]])
         XCTAssertEqual([1, 6, 26, 27].map(ScreenTable.columnLetters), ["A", "F", "Z", "AA"])
-        XCTAssertTrue(ScreenTable.excelScript([["Date", "Score"], ["13 Dec", "5–0"]])
-            .contains(#"set value of range "A1:B2" of theSheet to {{"Date", "Score"}, {"13 Dec", "5–0"}}"#))
+        XCTAssertTrue(ScreenTable.excelScript(ScreenTableSpec(title: "T", rows: [["Date", "Score"], ["13 Dec", "5–0"]]))
+            .contains(#"set value of range "A5:B6" of theSheet to {{"DATE", "SCORE"}, {"13 Dec", "5–0"}}"#))
         XCTAssertEqual(ScreenTable.target(preferred: nil, hasExcel: true, hasNumbers: true), .excel)
         XCTAssertEqual(ScreenTable.target(preferred: "Numbers", hasExcel: true, hasNumbers: true), .numbers)
         XCTAssertEqual(ScreenTable.target(preferred: "Excel", hasExcel: false, hasNumbers: false), .csv)
         XCTAssertEqual(ScreenTable.csv([["a,b", "c"]]), "\"a,b\",c\n")
+    }
+
+    func testEachColumnIsStyledByWhatItHolds() {
+        XCTAssertEqual(ScreenTable.kind(header: "Result", values: ["W", "L", "D"]), .status)
+        XCTAssertEqual(ScreenTable.kind(header: "Status", values: ["Paid", "Unpaid", ""]), .status)
+        XCTAssertEqual(ScreenTable.kind(header: "Date", values: ["13 Dec 2026", "9 Dec 2026"]), .date)
+        XCTAssertEqual(ScreenTable.kind(header: "Price", values: ["₹ 3,450", "₹12,999", "4.5%"]), .number)
+        XCTAssertEqual(ScreenTable.kind(header: "Score", values: ["5–0", "4–2"]), .short)
+        XCTAssertEqual(ScreenTable.kind(header: "Opponent", values: ["Osasuna", "Athletic Club"]), .text)
+        XCTAssertEqual(ScreenTable.sheetName("Real Madrid: last 5 [all]"), "Real Madrid  last 5  all")
+    }
+
+    func testTheSheetIsLaidOutWithTitleTableAndFooter() {
+        let spec = ScreenTableSpec(title: "Real Madrid – Last 5", rows: [["Date", "Result"], ["13 Dec 2026", "W"], ["9 Dec 2026", "L"]],
+                                   subtitle: "All competitions", note: "Score shows Real Madrid's goals first.", sources: ["ESPN"])
+        let layout = ScreenTable.Layout(spec: spec)
+        XCTAssertEqual(layout.lastData, 7)
+        XCTAssertEqual(layout.noteRow, 9)
+        XCTAssertEqual(layout.sourcesRow, 10)
+        let date = DateComponents(calendar: Calendar(identifier: .gregorian), timeZone: .current, year: 2026, month: 12, day: 15, hour: 12).date!
+        let script = ScreenTable.excelScript(spec, today: date)
+        XCTAssertTrue(script.contains(#"set value of range "A2" of theSheet to "All competitions  ·  Made by Bibbles  ·  15 Dec 2026""#))
+        XCTAssertTrue(script.contains(#"set value of range "A10" of theSheet to "Sources: ESPN""#))
+        XCTAssertTrue(script.contains(#"set color of interior object of range "B6" of theSheet to {225, 246, 235}"#), "a win is green")
+        XCTAssertTrue(script.contains(#"set color of interior object of range "B7" of theSheet to {253, 231, 236}"#), "a loss is red")
+        // Every bit of styling is optional: if Excel refuses one, the table is still made.
+        XCTAssertEqual(script.components(separatedBy: "try\n").count, script.components(separatedBy: "end try").count)
     }
 
     func testWhatTheWebFoundIsKeptInFull() {

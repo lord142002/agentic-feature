@@ -64,7 +64,7 @@ enum ScreenStep: Equatable {
     /// given to the next look in "Already done".
     case lookUp(String)
     /// A new spreadsheet (Excel, else Numbers) made directly with these rows, the first one the header.
-    case makeTable(title: String, rows: [[String]], app: String?)
+    case makeTable(ScreenTableSpec)
 }
 
 /// A point on the screenshot (0…1 from the top left).
@@ -501,7 +501,16 @@ enum ScreenPlanParser {
                                         header: object["header"] ?? object["headers"] ?? object["columns"])
             guard !rows.isEmpty else { return nil }
             let title = text("title") ?? text("name") ?? "Table"
-            return .makeTable(title: String(title.prefix(80)), rows: rows, app: text("app"))
+            let sources: [String]
+            if let list = object["sources"] as? [Any] {
+                sources = list.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            } else {
+                sources = text("sources").map { [$0] } ?? text("source").map { [$0] } ?? []
+            }
+            return .makeTable(ScreenTableSpec(title: String(title.prefix(80)), rows: rows, app: text("app"),
+                                              subtitle: text("subtitle").map { String($0.prefix(120)) },
+                                              note: text("note").map { String($0.prefix(200)) },
+                                              sources: sources.prefix(4).map { String($0.prefix(80)) }))
         case "copy_to_note":
             let title = (object["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let selectAll = (object["select_all"] as? Bool) ?? (object["selectAll"] as? Bool) ?? true
@@ -1995,7 +2004,7 @@ enum ScreenAction {
     /// A web search; what it finds goes to the next look.
     case lookUp(String)
     /// A new spreadsheet made with these rows (Excel, Numbers, or a CSV file).
-    case makeTable(title: String, rows: [[String]], app: String?)
+    case makeTable(ScreenTableSpec)
 
     /// Ends the round: the next steps are planned for the app now in front.
     var changesApp: Bool {
@@ -2351,9 +2360,10 @@ enum ScreenPlanValidator {
                 add(.lookUp(query), "Look up on the web: “\(query)”")
                 // What it finds is planned with on the next look: nothing after it in this answer.
                 preview.looksAgain = true
-            case .makeTable(let title, let rows, let app):
+            case .makeTable(let spec):
+                let rows = spec.rows
                 let size = "\(rows.count) row\(rows.count == 1 ? "" : "s") × \(rows.map(\.count).max() ?? 0) columns"
-                add(.makeTable(title: title, rows: rows, app: app), "Make a table “\(title)” (\(size)) in \(ScreenTable.appName(preferred: app))")
+                add(.makeTable(spec), "Make a table “\(spec.title)” (\(size)) in \(ScreenTable.appName(preferred: spec.app))")
             case .copyToNote(let title, let selectAll):
                 add(.copyToNote(title: title, selectAll: selectAll),
                     (selectAll ? "Copy everything" : "Copy the selection") + " into a new note" + (title.map { ": “\($0)”" } ?? ""))
@@ -2623,7 +2633,7 @@ enum ScreenAgentPrompt {
         - switch_app {"app":"Mail"}: brings another app to the front (opens it if needed). Use it for tasks across apps ("take the total from this PDF and email it to Sam"). Make it the LAST step and set "done": false: Bibbles looks at that app next.
         - new_note {"text":"Next 5 matches\n1. Atalanta vs Genoa, 23:00\n2. …"}: creates a NEW note in Apple Notes with this text (the first line is its title) and shows it. Use it from ANY app whenever the user wants something written down in a note: never switch to Notes, click New Note, press cmd+n or type for that. Write it in the same answer as your last "remember", once you have everything.
         - look_up {"query":"Real Madrid last 5 matches results"}: when the task needs facts that aren't on screen and change (scores, results, news, prices, weather, schedules), Bibbles searches the web and gives you what it found in "Already done" on the next look. Make it the LAST step of your answer with "done": false. Never make such facts up, and never open a browser to search when look_up can.
-        - make_table {"title":"Real Madrid – last 5 matches","app":"Excel","rows":[["Date","Competition","Venue","Opponent","Score","Result"],["13 Dec 2026","La Liga","Home","Osasuna","5–0","W"]]}: makes a NEW spreadsheet with these rows (the first row is the bold header) in Excel (or Numbers when the user named it or Excel isn't installed) and shows it. Use it from ANY app whenever the user wants a table or sheet made: Bibbles opens the app itself, so don't open the app first, and never type a table cell by cell.
+        - make_table {"title":"Real Madrid – Last 5 Matches","subtitle":"Men's first team · all competitions","app":"Excel","rows":[["Date","Competition","Venue","Opponent","Score","Result"],["13 Dec 2026","La Liga","Home","Osasuna","5–0","W"]],"note":"Score shows Real Madrid's goals first.","sources":["LaLiga.com","ESPN"]}: makes a NEW, designed spreadsheet in Excel (or Numbers when the user named it or Excel isn't installed) and shows it: title, subtitle, styled header, banded rows, columns aligned by what they hold, and status words (W/D/L, Win/Loss, Yes/No, Done/Pending, Paid/Unpaid…) coloured green, amber or red. Use it from ANY app whenever the user wants a table or sheet made, for any subject: Bibbles opens the app itself, so don't open the app first, and never type a table cell by cell. The first row is the header (short names). One value per cell; dates like "13 Dec 2026"; a status column in such words where it helps. Give a short title in title case, a one-line subtitle (what it covers), a note only when something needs explaining, and sources (site names) when the facts came from look_up.
         - copy_to_note {"title":"df data","select_all":true}: copies from the front app with the keyboard (Cmd+A when select_all, then Cmd+C) and puts EXACTLY what was copied in a new note (spreadsheet cells become "a | b | c"). Use it, not new_note, when the user wants a whole sheet, document, table or page exported, copied or moved to Notes: it is exact for any size, so never read such data off the screenshot or scroll through it. Use "select_all": false after selecting just the part they want (drag over it, or click its first cell and shift-click its last). Click inside the content first if a text box or the address bar may have the cursor. Bibbles confirms the note itself.
         - remember {"text":"Invoice total: ₹4,250"}: keeps a fact you can see now for later steps in another app (it appears in "Already done"). Copy it exactly from the screen; never guess.
         - open_file {"name":"holi7","folder":"Downloads"}: opens a file on the Mac in its usual app. name = words of the file name the user said; folder only when the user said it. Make it the LAST step and set "done": false.
@@ -3167,8 +3177,8 @@ final class ScreenExecutor {
             case .success(let found): result.foundOnWeb.append("Found on the web for “\(query)”: " + found)
             case .failure(let problem): return problem.message
             }
-        case .makeTable(let title, let rows, let app):
-            if let problem = await ScreenTable.make(title: title, rows: rows, preferred: app) { return problem }
+        case .makeTable(let spec):
+            if let problem = await ScreenTable.make(spec) { return problem }
         case .copyToNote(let title, let selectAll):
             if let problem = await copyIntoNote(title: title, selectAll: selectAll, appName: app.localizedName) { return problem }
             try? await Task.sleep(nanoseconds: 600_000_000)

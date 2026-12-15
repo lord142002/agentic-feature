@@ -96,32 +96,214 @@ enum ScreenTable {
         NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) != nil
     }
 
-    static func excelScript(_ rows: [[String]]) -> String {
-        let width = rows.first?.count ?? 1
-        let last = columnLetters(width)
+    // MARK: Look
+
+    /// What a column holds, from its header and values: decides alignment, format and colour.
+    enum ColumnKind: Equatable { case text, number, date, short, status }
+
+    static let goodWords: Set<String> = ["w", "win", "won", "yes", "done", "pass", "passed", "up", "open", "active", "paid",
+                                         "complete", "completed", "available", "in stock", "on time", "✓", "✔", "✅"]
+    static let badWords: Set<String> = ["l", "loss", "lost", "no", "fail", "failed", "down", "closed", "overdue", "unpaid",
+                                        "cancelled", "canceled", "out of stock", "delayed", "✗", "✘", "❌"]
+    static let midWords: Set<String> = ["d", "draw", "drawn", "pending", "maybe", "partial", "in progress", "waiting", "n/a", "tbd"]
+
+    enum Mood { case good, bad, mid }
+
+    static func mood(of value: String) -> Mood? {
+        let folded = value.trimmingCharacters(in: .whitespaces).lowercased()
+        if goodWords.contains(folded) { return .good }
+        if badWords.contains(folded) { return .bad }
+        if midWords.contains(folded) { return .mid }
+        return nil
+    }
+
+    static func isNumber(_ value: String) -> Bool {
+        let stripped = value.replacingOccurrences(of: #"[\s,₹$€£¥%+]"#, with: "", options: .regularExpression)
+        return !stripped.isEmpty && Double(stripped.replacingOccurrences(of: "−", with: "-")) != nil
+    }
+
+    static func isDate(_ value: String) -> Bool {
+        value.range(of: #"^(\d{1,2}[ \-/.]([A-Za-z]{3,9}|\d{1,2})([ \-/.,]+\d{2,4})?|\d{4}-\d{2}-\d{2}|[A-Za-z]{3,9} \d{1,2},? \d{4})$"#,
+                    options: .regularExpression) != nil
+    }
+
+    static func kind(header: String, values: [String]) -> ColumnKind {
+        let filled = values.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        guard !filled.isEmpty else { return .text }
+        func share(_ test: (String) -> Bool) -> Double { Double(filled.filter(test).count) / Double(filled.count) }
+        if filled.allSatisfy({ mood(of: $0) != nil }) { return .status }
+        if share(isDate) >= 0.6 { return .date }
+        if share(isNumber) >= 0.8 { return .number }
+        if filled.allSatisfy({ $0.count <= 7 }) { return .short }
+        return .text
+    }
+
+    static func rgb(_ red: Int, _ green: Int, _ blue: Int) -> String { "{\(red), \(green), \(blue)}" }
+
+    // Bibbles' own look: a violet title, a thin accent stripe, a soft lavender header, light banding,
+    // and coloured status pills. Different from a dark banner, and it fits any table.
+    static let ink = rgb(43, 36, 82)
+    static let violet = rgb(91, 70, 214)
+    static let stripe = rgb(161, 140, 255)
+    static let lavender = rgb(238, 234, 255)
+    static let band = rgb(249, 248, 255)
+    static let muted = rgb(112, 108, 140)
+    static let moodColors: [Mood: (text: String, fill: String)] = [
+        .good: (rgb(22, 128, 82), rgb(225, 246, 235)),
+        .bad: (rgb(196, 48, 76), rgb(253, 231, 236)),
+        .mid: (rgb(176, 112, 20), rgb(255, 243, 220))
+    ]
+
+    static func shortDate(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "d MMM yyyy"
+        return formatter.string(from: date)
+    }
+
+    /// Where things go on the sheet (1-based rows).
+    struct Layout: Equatable {
+        let titleRow = 1, subtitleRow = 2, stripeRow = 3, header = 5
+        let width: Int
+        let lastData: Int
+        var noteRow: Int?
+        var sourcesRow: Int?
+
+        init(spec: ScreenTableSpec) {
+            width = spec.rows.first?.count ?? 1
+            lastData = header + max(spec.rows.count - 1, 0)
+            var next = lastData + 2
+            if spec.note != nil { noteRow = next; next += 1 }
+            if !spec.sources.isEmpty { sourcesRow = next }
+        }
+    }
+
+    static func excelScript(_ spec: ScreenTableSpec, today: Date = Date()) -> String {
+        let rows = spec.rows
+        let layout = Layout(spec: spec)
+        let last = columnLetters(layout.width)
+        let h = layout.header, end = layout.lastData
+        func range(_ address: String) -> String { "range \"\(address)\" of theSheet" }
+        func text(_ value: String) -> String { "\"" + ScreenExecutor.appleScriptString(value) + "\"" }
+        var styled: [String] = []
+        func style(_ line: String) { styled.append("try\n" + line + "\nend try") }
+
+        let header = rows.first.map { $0.map { $0.uppercased() } } ?? []
+        let body = Array(rows.dropFirst())
+        let subtitle = [spec.subtitle, "Made by Bibbles", shortDate(today)].compactMap { $0 }.joined(separator: "  ·  ")
+        var values = [
+            "set value of \(range("A\(layout.titleRow)")) to \(text(spec.title))",
+            "set value of \(range("A\(layout.subtitleRow)")) to \(text(subtitle))",
+            "set value of \(range("A\(h):\(last)\(end)")) to \(appleScriptList([header] + body))"
+        ]
+        if let row = layout.noteRow, let note = spec.note { values.append("set value of \(range("A\(row)")) to \(text(note))") }
+        if let row = layout.sourcesRow {
+            values.append("set value of \(range("A\(row)")) to \(text("Sources: " + spec.sources.joined(separator: "  ·  ")))")
+        }
+
+        // The whole sheet: clean canvas, one modern font.
+        style("set display gridlines of active window to false")
+        style("set name of theSheet to \(text(sheetName(spec.title)))")
+        style("set name of font object of \(range("A1:\(last)\((layout.sourcesRow ?? layout.noteRow ?? end))")) to \"Avenir Next\"")
+        // Title and subtitle.
+        style("set font size of font object of \(range("A1")) to 22")
+        style("set bold of font object of \(range("A1")) to true")
+        style("set color of font object of \(range("A1")) to \(violet)")
+        style("set row height of \(range("A1")) to 36")
+        style("set font size of font object of \(range("A2")) to 11")
+        style("set italic of font object of \(range("A2")) to true")
+        style("set color of font object of \(range("A2")) to \(muted)")
+        // The accent stripe under the title.
+        style("set color of interior object of \(range("A3:\(last)3")) to \(stripe)")
+        style("set row height of \(range("A3")) to 5")
+        style("set row height of \(range("A4")) to 10")
+        // Header.
+        style("set color of interior object of \(range("A\(h):\(last)\(h)")) to \(lavender)")
+        style("set bold of font object of \(range("A\(h):\(last)\(h)")) to true")
+        style("set color of font object of \(range("A\(h):\(last)\(h)")) to \(violet)")
+        style("set font size of font object of \(range("A\(h):\(last)\(h)")) to 11")
+        style("set row height of \(range("A\(h)")) to 28")
+        style("set theEdge to get border (\(range("A\(h):\(last)\(h)"))) which border edge bottom\nset weight of theEdge to border weight medium\nset color of theEdge to \(stripe)")
+        if end > h {
+            // Rows: roomy, centred vertically, light banding, ink text.
+            style("set row height of \(range("A\(h + 1):A\(end)")) to 24")
+            style("set vertical alignment of \(range("A\(h):\(last)\(end)")) to vertical alignment center")
+            style("set color of font object of \(range("A\(h + 1):\(last)\(end)")) to \(ink)")
+            for row in stride(from: h + 2, through: end, by: 2) {
+                style("set color of interior object of \(range("A\(row):\(last)\(row)")) to \(band)")
+            }
+            style("set theEdge to get border (\(range("A\(end):\(last)\(end)"))) which border edge bottom\nset weight of theEdge to border weight thin\nset color of theEdge to \(lavender)")
+        }
+        // Columns: alignment, formats and status pills from what each holds.
+        for column in 0..<layout.width {
+            let letter = columnLetters(column + 1)
+            let cells = body.map { column < $0.count ? $0[column] : "" }
+            let span = range("\(letter)\(h):\(letter)\(end)")
+            switch kind(header: header[safe: column] ?? "", values: cells) {
+            case .number:
+                style("set horizontal alignment of \(span) to horizontal align right")
+            case .date:
+                style("set horizontal alignment of \(span) to horizontal align center")
+                if end > h { style("set number format of \(range("\(letter)\(h + 1):\(letter)\(end)")) to \"d mmm yyyy\"") }
+            case .short:
+                style("set horizontal alignment of \(span) to horizontal align center")
+                if end > h { style("set bold of font object of \(range("\(letter)\(h + 1):\(letter)\(end)")) to true") }
+            case .status:
+                style("set horizontal alignment of \(span) to horizontal align center")
+                for (index, value) in cells.enumerated() {
+                    guard let mood = mood(of: value), let colors = moodColors[mood] else { continue }
+                    let cell = range("\(letter)\(h + 1 + index)")
+                    style("set color of interior object of \(cell) to \(colors.fill)")
+                    style("set color of font object of \(cell) to \(colors.text)")
+                    style("set bold of font object of \(cell) to true")
+                }
+            case .text:
+                style("set horizontal alignment of \(span) to horizontal align left")
+                if column == 0, end > h { style("set bold of font object of \(range("A\(h + 1):A\(end)")) to true") }
+            }
+        }
+        // Footer: the note and the sources, small and quiet.
+        for row in [layout.noteRow, layout.sourcesRow].compactMap({ $0 }) {
+            style("set font size of font object of \(range("A\(row)")) to 10")
+            style("set italic of font object of \(range("A\(row)")) to true")
+            style("set color of font object of \(range("A\(row)")) to \(muted)")
+        }
+        // Widths: fitted to the table (not the title), plus breathing room.
+        style("autofit columns of \(range("A\(h):\(last)\(end)"))")
+        for column in 1...layout.width {
+            style("set column width of column \(column) of theSheet to ((column width of column \(column) of theSheet) + 4)")
+        }
+        style("select \(range("A1"))")
+
         return """
         tell application id "\(excelID)"
-            activate
-            set newBook to make new workbook
-            set theSheet to active sheet of newBook
-            set value of range "A1:\(last)\(rows.count)" of theSheet to \(appleScriptList(rows))
-            try
-                set bold of font object of range "A1:\(last)1" of theSheet to true
-            end try
-            try
-                autofit columns of range "A1:\(last)\(rows.count)" of theSheet
-            end try
+        activate
+        set newBook to make new workbook
+        set theSheet to active sheet of newBook
+        \(values.joined(separator: "\n"))
+        \(styled.joined(separator: "\n"))
         end tell
         """
     }
 
-    static func numbersScript(_ rows: [[String]]) -> String {
+    /// Excel sheet names: up to 31 characters, none of : \ / ? * [ ].
+    static func sheetName(_ title: String) -> String {
+        let cleaned = title.components(separatedBy: CharacterSet(charactersIn: ":\\/?*[]")).joined(separator: " ")
+            .trimmingCharacters(in: .whitespaces)
+        return cleaned.isEmpty ? "Table" : String(cleaned.prefix(31))
+    }
+
+    static func numbersScript(_ spec: ScreenTableSpec) -> String {
+        let rows = spec.rows
         let width = rows.first?.count ?? 1
         var lines = [
             "tell application id \"\(numbersID)\"",
             "    activate",
             "    set newDoc to make new document",
             "    tell table 1 of active sheet of newDoc",
+            "        try",
+            "            set name to \"\(ScreenExecutor.appleScriptString(spec.title))\"",
+            "        end try",
             "        set row count to \(max(rows.count, 2))",
             "        set column count to \(max(width, 1))"
         ]
@@ -145,16 +327,16 @@ enum ScreenTable {
 
     /// Makes the sheet and shows it. nil when it worked; otherwise what went wrong.
     @MainActor
-    static func make(title: String, rows: [[String]], preferred: String?) async -> String? {
-        switch target(preferred: preferred, hasExcel: installed(excelID), hasNumbers: installed(numbersID)) {
-        case .excel: return await run(excelScript(rows), app: "Excel")
-        case .numbers: return await run(numbersScript(rows), app: "Numbers")
+    static func make(_ spec: ScreenTableSpec) async -> String? {
+        switch target(preferred: spec.app, hasExcel: installed(excelID), hasNumbers: installed(numbersID)) {
+        case .excel: return await run(excelScript(spec), app: "Excel")
+        case .numbers: return await run(numbersScript(spec), app: "Numbers")
         case .csv:
             let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
                 ?? FileManager.default.homeDirectoryForCurrentUser
-            let safe = title.components(separatedBy: CharacterSet(charactersIn: "/:\\?%*|\"<>")).joined(separator: "-")
+            let safe = spec.title.components(separatedBy: CharacterSet(charactersIn: "/:\\?%*|\"<>")).joined(separator: "-")
             let url = folder.appendingPathComponent((safe.isEmpty ? "Table" : safe) + ".csv")
-            do { try csv(rows).write(to: url, atomically: true, encoding: .utf8) } catch { return "couldn't save the table" }
+            do { try csv(spec.rows).write(to: url, atomically: true, encoding: .utf8) } catch { return "couldn't save the table" }
             NSWorkspace.shared.open(url)
             return nil
         }
@@ -174,4 +356,21 @@ enum ScreenTable {
             return "\(app) didn't make the table (" + (error[NSAppleScript.errorMessage] as? String ?? "error \(number)") + ")"
         }.value
     }
+}
+
+/// A make_table step: the rows (the first is the header), plus the words around the table.
+struct ScreenTableSpec: Equatable {
+    var title: String
+    var rows: [[String]]
+    var app: String? = nil
+    /// One short line under the title ("Competitive matches · as of 15 Dec").
+    var subtitle: String? = nil
+    /// A line under the table explaining something ("Score is Real Madrid's goals first").
+    var note: String? = nil
+    /// Where the facts came from (site names).
+    var sources: [String] = []
+}
+
+extension Array {
+    subscript(safe index: Int) -> Element? { indices.contains(index) ? self[index] : nil }
 }
