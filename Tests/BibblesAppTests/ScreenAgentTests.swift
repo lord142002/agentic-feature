@@ -1651,6 +1651,13 @@ final class ScreenAgentTests: XCTestCase {
         if case .success(let text) = Composio.result(in: ["successful": true, "data": ["id": "p1"]]) {
             XCTAssertEqual(text, #"{"id":"p1"}"#)
         } else { XCTFail("a good tool must succeed") }
+        let invalid: [String: Any] = ["error": ["message": "Invalid request data provided",
+                                                "errors": [["path": ["arguments", "parent_id"], "message": "Required"]]]]
+        XCTAssertEqual(Composio.problem(status: 400, object: invalid).message, "Invalid request data provided · arguments.parent_id: Required")
+        let guide = Composio.argumentGuide(in: ["input_parameters": ["required": ["parent_id"], "properties": [
+            "parent_id": ["type": "string", "description": "The parent page"],
+            "children": ["type": "array", "items": ["type": "object", "properties": ["content": [:], "type": [:]]]]]]])
+        XCTAssertEqual(guide, "- parent_id (string, required): The parent page\n- children (array of {content, type}): ")
         XCTAssertNil(Composio.arguments(from: "not json"))
         XCTAssertEqual(Composio.arguments(from: nil)?.isEmpty, true)
         let request = DeveloperKeyTester.request(for: .composio, key: "test")

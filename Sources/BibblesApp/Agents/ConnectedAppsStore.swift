@@ -158,10 +158,26 @@ final class ConnectedAppsStore: ObservableObject {
             return .failure(.init(message: "“\(tool)” belongs to an app that isn't connected"))
         }
         let body: [String: Any] = ["user_id": Self.userID, "connected_account_id": account, "arguments": arguments]
+        let outcome: Result<String, Composio.Problem>
         switch await Composio.send(Composio.request("tools/execute/\(tool)", method: "POST", body: body, key: key)) {
-        case .success(let reply): return Composio.result(in: reply)
-        case .failure(let problem): return .failure(problem)
+        case .success(let reply): outcome = Composio.result(in: reply)
+        case .failure(let problem): outcome = .failure(problem)
         }
+        guard case .failure(let problem) = outcome else { return outcome }
+        // Wrong arguments are the usual cause: give the planner the action's full arguments to fix them.
+        guard case .success(let tool) = await Composio.send(Composio.request("tools/\(tool)", key: key)) else { return outcome }
+        let guide = Composio.argumentGuide(in: tool)
+        return .failure(.init(message: problem.message + (guide.isEmpty ? "" : "\nIts arguments:\n" + guide)))
+    }
+
+    /// Failed actions in this task: the first failure is sent back to the planner to fix, the second stops.
+    private var failedTools: [String: Date] = [:]
+
+    /// True when this action already failed in the last few minutes (so this is the second try).
+    func failedBefore(_ tool: String, now: Date = Date()) -> Bool {
+        failedTools = failedTools.filter { now.timeIntervalSince($0.value) < 300 }
+        defer { failedTools[tool] = now }
+        return failedTools[tool] != nil
     }
 
     private func save() { UserDefaults.standard.set(accounts, forKey: Self.accountsKey) }

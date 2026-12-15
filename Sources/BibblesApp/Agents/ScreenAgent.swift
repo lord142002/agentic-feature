@@ -3583,7 +3583,12 @@ final class ScreenExecutor {
             let parsed = Composio.arguments(from: arguments) ?? [:]
             switch await ConnectedAppsStore.shared.run(tool: tool, arguments: parsed) {
             case .success(let reply): result.foundOnWeb.append("Connected app \(appName), \(tool) done: " + reply)
-            case .failure(let problem): return "\(appName): \(problem.message)"
+            case .failure(let problem):
+                // One retry with better arguments: the planner sees the error and the action's arguments.
+                let firstLine = problem.message.components(separatedBy: "\n").first ?? problem.message
+                if ConnectedAppsStore.shared.failedBefore(tool) { return "\(appName): \(firstLine)" }
+                result.foundOnWeb.append("Connected app \(appName), \(tool) FAILED: \(problem.message)\n"
+                    + "Fix the arguments from this and try app_action once more, or use another action or the screen.")
             }
         case .makeTable(let spec):
             if let problem = await ScreenTable.make(spec) { return problem }

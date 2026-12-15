@@ -86,15 +86,36 @@ enum Composio {
     }
 
     static func problem(status: Int, object: [String: Any]) -> Problem {
-        let detail = ((object["error"] as? [String: Any])?["message"] as? String) ?? (object["error"] as? String)
-            ?? (object["message"] as? String) ?? ""
+        let detail = errorDetail(object)
         switch status {
         case 401, 403: return Problem(message: "the Composio key was refused (check it in Settings → Developer)")
         case 402: return Problem(message: "the Composio account is out of credit")
         case 404: return Problem(message: "Composio doesn't know that" + (detail.isEmpty ? "" : ": " + detail))
         case 429: return Problem(message: "Composio is busy (rate limit): try again in a minute")
-        default: return Problem(message: "Composio said no (http \(status))" + (detail.isEmpty ? "" : ": " + String(detail.prefix(200))))
+        default: return Problem(message: detail.isEmpty ? "Composio said no (http \(status))" : String(detail.prefix(600)))
         }
+    }
+
+    /// Everything useful in an error reply: the message, each field error, the suggested fix.
+    static func errorDetail(_ object: [String: Any]) -> String {
+        let error = object["error"] as? [String: Any] ?? object
+        var parts: [String] = []
+        func add(_ value: Any?) {
+            switch value {
+            case let text as String:
+                let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty, !parts.contains(text) { parts.append(text) }
+            case let list as [Any]: list.prefix(6).forEach(add)
+            case let item as [String: Any]:
+                let path = (item["path"] as? [Any])?.map { "\($0)" }.joined(separator: ".") ?? item["field"] as? String ?? item["loc"].map { "\($0)" }
+                let message = item["message"] as? String ?? item["msg"] as? String
+                if let message { add(path.map { "\($0): \(message)" } ?? message) }
+            default: break
+            }
+        }
+        add(error["message"] ?? (object["error"] as? String) ?? object["message"])
+        for key in ["errors", "details", "detail", "validation_errors", "suggested_fix"] { add(error[key] ?? object[key]) }
+        return parts.joined(separator: " · ")
     }
 
     // MARK: Reading replies
@@ -146,18 +167,42 @@ enum Composio {
             let properties = input["properties"] as? [String: Any] ?? [:]
             let arguments = properties.keys.sorted { (required.contains($0) ? 0 : 1, $0) < (required.contains($1) ? 0 : 1, $1) }
                 .prefix(12).map { name -> String in
-                    let type = ((properties[name] as? [String: Any])?["type"] as? String) ?? "any"
+                    let type = typeName(properties[name] as? [String: Any] ?? [:])
                     return "\(name) (\(type)\(required.contains(name) ? ", required" : ""))"
                 }
             return "\(slug): \(about.prefix(160))" + (arguments.isEmpty ? "" : " · arguments: " + arguments.joined(separator: ", "))
         }
     }
 
+    /// "string", "array of {content, type}": what goes in an argument.
+    static func typeName(_ spec: [String: Any]) -> String {
+        let type = spec["type"] as? String ?? "any"
+        guard type == "array", let items = spec["items"] as? [String: Any] else { return type }
+        let fields = (items["properties"] as? [String: Any])?.keys.sorted().prefix(8).joined(separator: ", ")
+        return "array of " + (fields.map { "{\($0)}" } ?? (items["type"] as? String ?? "any"))
+    }
+
+    /// One tool's arguments in full, for fixing a call that failed: name, type, required, what it is.
+    static func argumentGuide(in tool: [String: Any]) -> String {
+        let input = tool["input_parameters"] as? [String: Any] ?? [:]
+        let required = Set(input["required"] as? [String] ?? [])
+        let properties = input["properties"] as? [String: Any] ?? [:]
+        let lines = properties.keys.sorted { (required.contains($0) ? 0 : 1, $0) < (required.contains($1) ? 0 : 1, $1) }
+            .prefix(20).map { name -> String in
+                let spec = properties[name] as? [String: Any] ?? [:]
+                var type = typeName(spec)
+                if let options = spec["enum"] as? [Any] { type += " one of " + options.prefix(8).map { "\($0)" }.joined(separator: "/") }
+                let about = ((spec["description"] as? String) ?? "").replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                return "- \(name) (\(type)\(required.contains(name) ? ", required" : "")): \(about.prefix(180))"
+            }
+        return lines.joined(separator: "\n")
+    }
+
     /// A tool's reply as text for the planner (or why it failed).
     static func result(in object: [String: Any]) -> Result<String, Problem> {
         if (object["successful"] as? Bool) == false {
-            let error = (object["error"] as? String) ?? "the app said no"
-            return .failure(Problem(message: String(error.prefix(300))))
+            let detail = errorDetail(object)
+            return .failure(Problem(message: String((detail.isEmpty ? "the app said no" : detail).prefix(600))))
         }
         let data = object["data"] ?? [:]
         let text: String
