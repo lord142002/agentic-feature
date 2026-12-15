@@ -94,10 +94,12 @@ struct AgentTaskCard: Codable, Equatable {
     var savedFile: String?
     /// The full table, to show it again when its sheet was closed or deleted.
     var recipe: TableRecipe?
+    /// A link to what the task made in a connected app (a Notion page).
+    var link: String?
 
     init(title: String, headline: String, detail: String = "", status: Status, app: String? = nil,
          bundleID: String? = nil, seconds: Int? = nil, stepCount: Int = 0, steps: [Step] = [],
-         table: Table? = nil, sources: [String] = [], savedFile: String? = nil, recipe: TableRecipe? = nil) {
+         table: Table? = nil, sources: [String] = [], savedFile: String? = nil, link: String? = nil, recipe: TableRecipe? = nil) {
         self.title = title
         self.headline = headline
         self.detail = detail
@@ -111,6 +113,7 @@ struct AgentTaskCard: Codable, Equatable {
         self.sources = sources
         self.savedFile = savedFile
         self.recipe = recipe
+        self.link = link
     }
 
     /// The table to make again: the full recipe, or the preview when it holds every row
@@ -139,6 +142,11 @@ struct AgentTaskCard: Codable, Equatable {
 
     /// Brings the result's app to the front, or shows the saved file.
     func reveal() {
+        if let link, let url = URL(string: link), url.scheme == "https" {
+            // The Mac app opens its own links when it's installed (Notion does).
+            NSWorkspace.shared.open(url)
+            return
+        }
         if let bundleID, let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first {
             running.activate(options: [.activateIgnoringOtherApps])
             return
@@ -171,6 +179,7 @@ struct AgentTaskCard: Codable, Equatable {
     /// What to call the reveal button ("Show table", "Show in Excel").
     var revealTitle: String? {
         if table != nil { return "Show table" }
+        if link != nil { return "Open in \(app ?? "browser")" }
         if savedFile != nil, bundleID == nil { return "Show in Finder" }
         if let app, bundleID != nil || appURL != nil { return "Show in \(app)" }
         return nil

@@ -1658,6 +1658,18 @@ final class ScreenAgentTests: XCTestCase {
             "parent_id": ["type": "string", "description": "The parent page"],
             "children": ["type": "array", "items": ["type": "object", "properties": ["content": [:], "type": [:]]]]]]])
         XCTAssertEqual(guide, "- parent_id (string, required): The parent page\n- children (array of {content, type}): ")
+        let search: [String: Any] = ["successful": true, "data": ["response_data": ["results": [
+            ["object": "page", "id": "p1", "parent": ["type": "database_id", "database_id": "db1"],
+             "properties": ["Name": ["type": "title", "title": [["plain_text": "Mohit"]]]]],
+            ["object": "page", "id": "p2", "parent": ["type": "workspace", "workspace": true], "title": [["plain_text": "Home"]]],
+        ]]]]
+        if case .success(let text) = Composio.result(in: search) {
+            XCTAssertEqual(text, "2 results:\npage · “Mohit” · id p1 · a row in a database (db1): can't hold new pages\n"
+                + "page · “Home” · id p2 · top level · CAN hold new pages")
+        } else { XCTFail("a search must list its results") }
+        XCTAssertEqual(Composio.resultLink(in: ["data": ["url": "https://www.notion.so/Plan-1"]])?.host, "www.notion.so")
+        XCTAssertNil(Composio.resultLink(in: ["data": ["url": "javascript:alert(1)"]]))
+        XCTAssertEqual(ConnectedApp.named("notion")?.macApp, "notion.id")
         XCTAssertNil(Composio.arguments(from: "not json"))
         XCTAssertEqual(Composio.arguments(from: nil)?.isEmpty, true)
         let request = DeveloperKeyTester.request(for: .composio, key: "test")

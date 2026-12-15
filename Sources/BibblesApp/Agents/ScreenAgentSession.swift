@@ -525,6 +525,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         result.fileChanges += part.fileChanges
         result.darkModeBefore = result.darkModeBefore ?? part.darkModeBefore
         result.savedFile = part.savedFile ?? result.savedFile
+        result.connectedApp = part.connectedApp ?? result.connectedApp
+        result.connectedLink = part.connectedLink ?? result.connectedLink
         result.madeTables += part.madeTables
         result.foundOnWeb += part.foundOnWeb
     }
@@ -779,6 +781,11 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             else if appName == "Numbers" { bundleID = ScreenTable.numbersID }
             else { appName = nil; bundleID = nil }
         }
+        if table == nil, let connected = result.connectedApp {
+            // Done through the app's API: the card is about that app, not whatever was in front.
+            appName = connected.name
+            bundleID = connected.macApp
+        }
         let preview = table.map { AgentTaskCard.Table(title: $0.title, rows: $0.rows) }
         let title = taskTitle ?? table?.title ?? AgentTaskCard.shortTitle(request.text)
         let fromWeb = result.foundOnWeb.contains { $0.hasPrefix("Found on the web") }
@@ -834,6 +841,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         return AgentTaskCard(title: title, headline: headline, detail: detail.joined(separator: " · "), status: status,
                              app: appName, bundleID: bundleID, seconds: elapsedSeconds, stepCount: steps, steps: lines,
                              table: preview, sources: table?.sources ?? [], savedFile: result.savedFile?.path,
+                             link: result.connectedLink?.absoluteString,
                              recipe: table.map { AgentTaskCard.TableRecipe(title: $0.title, rows: $0.rows, app: $0.app,
                                                                            subtitle: $0.subtitle, note: $0.note, sources: $0.sources) })
     }

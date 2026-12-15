@@ -152,20 +152,22 @@ final class ConnectedAppsStore: ObservableObject {
     }
 
     /// "app_action": runs one action for this user's account.
-    func run(tool: String, arguments: [String: Any]) async -> Result<String, Composio.Problem> {
+    func run(tool: String, arguments: [String: Any]) async -> Result<(text: String, link: URL?), Composio.Problem> {
         guard let key else { return .failure(.init(message: "add a Composio key in Settings → Developer")) }
         guard let app = ConnectedApp.owner(ofTool: tool), let account = accounts[app.slug] else {
             return .failure(.init(message: "“\(tool)” belongs to an app that isn't connected"))
         }
         let body: [String: Any] = ["user_id": Self.userID, "connected_account_id": account, "arguments": arguments]
         let outcome: Result<String, Composio.Problem>
+        var link: URL?
         switch await Composio.send(Composio.request("tools/execute/\(tool)", method: "POST", body: body, key: key)) {
-        case .success(let reply): outcome = Composio.result(in: reply)
+        case .success(let reply): outcome = Composio.result(in: reply); link = Composio.resultLink(in: reply)
         case .failure(let problem): outcome = .failure(problem)
         }
-        guard case .failure(let problem) = outcome else { return outcome }
+        if case .success(let text) = outcome { return .success((text, link)) }
+        guard case .failure(let problem) = outcome else { return .failure(.init(message: "the app said no")) }
         // Wrong arguments are the usual cause: give the planner the action's full arguments to fix them.
-        guard case .success(let tool) = await Composio.send(Composio.request("tools/\(tool)", key: key)) else { return outcome }
+        guard case .success(let tool) = await Composio.send(Composio.request("tools/\(tool)", key: key)) else { return .failure(problem) }
         let guide = Composio.argumentGuide(in: tool)
         return .failure(.init(message: problem.message + (guide.isEmpty ? "" : "\nIts arguments:\n" + guide)))
     }

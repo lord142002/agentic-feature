@@ -12,17 +12,19 @@ struct ConnectedApp: Identifiable, Equatable {
     let slug: String
     let name: String
     let about: String
+    /// The Mac app's bundle ID, when the service has one (shown on the card).
+    var macApp: String? = nil
     var id: String { slug }
 
     static let all: [ConnectedApp] = [
-        ConnectedApp(slug: "notion", name: "Notion", about: "Create, find and edit pages and databases."),
+        ConnectedApp(slug: "notion", name: "Notion", about: "Create, find and edit pages and databases.", macApp: "notion.id"),
         ConnectedApp(slug: "gmail", name: "Gmail", about: "Search, read and draft emails (sending asks you first)."),
         ConnectedApp(slug: "googlecalendar", name: "Google Calendar", about: "Find free time, read and create events."),
         ConnectedApp(slug: "googledrive", name: "Google Drive", about: "Find, read and organise files."),
         ConnectedApp(slug: "googledocs", name: "Google Docs", about: "Create and edit documents."),
         ConnectedApp(slug: "googlesheets", name: "Google Sheets", about: "Read and write spreadsheets."),
-        ConnectedApp(slug: "slack", name: "Slack", about: "Read channels, find messages (posting asks you first)."),
-        ConnectedApp(slug: "linear", name: "Linear", about: "Find and create issues and projects."),
+        ConnectedApp(slug: "slack", name: "Slack", about: "Read channels, find messages (posting asks you first).", macApp: "com.tinyspeck.slackmacgap"),
+        ConnectedApp(slug: "linear", name: "Linear", about: "Find and create issues and projects.", macApp: "com.linear"),
         ConnectedApp(slug: "github", name: "GitHub", about: "Search repos, issues and pull requests.")
     ]
 
@@ -205,15 +207,84 @@ enum Composio {
             return .failure(Problem(message: String((detail.isEmpty ? "the app said no" : detail).prefix(600))))
         }
         let data = object["data"] ?? [:]
+        if let lines = listing(data) {
+            return .success("\(lines.count) result\(lines.count == 1 ? "" : "s"):\n" + lines.joined(separator: "\n"))
+        }
         let text: String
         if JSONSerialization.isValidJSONObject(data),
-           let json = try? JSONSerialization.data(withJSONObject: data, options: [.sortedKeys]),
+           let json = try? JSONSerialization.data(withJSONObject: data, options: [.sortedKeys, .withoutEscapingSlashes]),
            let string = String(data: json, encoding: .utf8) {
             text = string
         } else {
             text = "\(data)"
         }
         return .success(text.count > maxResult ? String(text.prefix(maxResult)) + "…" : text)
+    }
+
+    /// Search-style replies (Notion pages, databases, people) as one line per item: kind, title, id, where it
+    /// sits and whether a new page can go inside it. Raw JSON hides that, and gets cut off.
+    static func listing(_ data: Any) -> [String]? {
+        guard let items = firstList(in: data, depth: 0), !items.isEmpty else { return nil }
+        return items.prefix(15).map(describe)
+    }
+
+    private static func firstList(in value: Any, depth: Int) -> [[String: Any]]? {
+        guard depth <= 4 else { return nil }
+        if let list = value as? [[String: Any]] {
+            return list.contains { $0["id"] != nil && ($0["object"] != nil || $0["parent"] != nil) } ? list : nil
+        }
+        guard let object = value as? [String: Any] else { return nil }
+        for key in ["results", "items", "data", "response_data", "pages"] {
+            if let inner = object[key], let found = firstList(in: inner, depth: depth + 1) { return found }
+        }
+        return nil
+    }
+
+    static func describe(_ item: [String: Any]) -> String {
+        var parts: [String] = []
+        let kind = item["object"] as? String
+        if let kind { parts.append(kind) }
+        if let title = title(of: item) { parts.append("“\(title.prefix(80))”") }
+        if let id = item["id"] as? String { parts.append("id \(id)") }
+        if let parent = item["parent"] as? [String: Any], let type = parent["type"] as? String {
+            switch type {
+            case "workspace": parts.append("top level")
+            case "page_id": parts.append("inside page \(parent["page_id"] as? String ?? "")")
+            case "database_id", "data_source_id":
+                parts.append("a row in a database (\(parent[type] as? String ?? "")): can't hold new pages")
+            case "block_id": parts.append("inside a block")
+            default: parts.append("in a \(type)")
+            }
+            if kind == "page", type == "workspace" || type == "page_id" { parts.append("CAN hold new pages") }
+        }
+        if (item["in_trash"] as? Bool) == true || (item["archived"] as? Bool) == true { parts.append("in the trash") }
+        if let url = item["url"] as? String { parts.append(url) }
+        return parts.joined(separator: " · ")
+    }
+
+    /// A Notion-style title (rich text runs, or a "title" property), or a plain name.
+    static func title(of item: [String: Any]) -> String? {
+        func plain(_ value: Any?) -> String? {
+            if let text = value as? String { return text.isEmpty ? nil : text }
+            guard let runs = value as? [[String: Any]] else { return nil }
+            let text = runs.compactMap { $0["plain_text"] as? String ?? ($0["text"] as? [String: Any])?["content"] as? String }.joined()
+            return text.isEmpty ? nil : text
+        }
+        if let title = plain(item["title"]) { return title }
+        for case let property as [String: Any] in (item["properties"] as? [String: Any] ?? [:]).values
+        where property["type"] as? String == "title" {
+            if let title = plain(property["title"]) { return title }
+        }
+        return plain(item["name"])
+    }
+
+    /// The link to what an action made or changed ("url" in its reply), to open from the card.
+    static func resultLink(in object: [String: Any]) -> URL? {
+        var data = object["data"] as? [String: Any] ?? [:]
+        if let inner = data["response_data"] as? [String: Any] { data = inner }
+        guard let raw = data["url"] as? String ?? data["public_url"] as? String, let url = URL(string: raw),
+              url.scheme == "https" else { return nil }
+        return url
     }
 
     /// Arguments the planner wrote as an object or as a JSON string.
