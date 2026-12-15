@@ -23,9 +23,9 @@ enum RouterPrompt {
     fix_code: fix, debug or improve selected or visible code, or a code error in the user's editor.
     translate: translate selected text or text on screen into another language.
     screen: needs to SEE the screen: what is this, where is X, explain this error/setting/chart/page, how do I do X in this app.
-    search: needs live or changing information from the web: news, prices, rates, scores, weather, today, latest, current versions, opening hours.
+    search: an ANSWER that needs live or changing information from the web: news, prices, rates, scores, results, fixtures, weather, today, latest, current versions, opening hours.
     deep: a genuinely hard task: complex debugging without visible code, multi-step maths or logic, long analysis, careful comparison, strategy, big documents.
-    command: an action on the Mac: open/quit an app or website, play/pause/skip music, volume, brightness, dark mode, lock screen, reminders, calendar events.
+    command: ONE quick action on the Mac and nothing more: open or quit one app or website, play/pause/skip music, volume, brightness, dark mode, lock screen, reminders, calendar events.
     form_fill: fill in a form that is on screen (sign-up, checkout, application, contact form).
     file_action: find, rename, move, organise or create files or folders on the Mac.
     unclear: you cannot tell what the user wants.
@@ -40,6 +40,8 @@ enum RouterPrompt {
     - Talking ABOUT a task is not asking for it: "I can't write today, I'm tired" -> simple.
     - Questions about how something works in general (no "this", no app on screen) -> simple; only use screen when seeing the screen is needed.
     - Use deep only when the work is clearly hard; ordinary questions are simple.
+    - simple vs deep: simple = answered well in a few sentences (facts, definitions, how-to, advice, ideas, short explanations, small sums); deep = needs long careful reasoning or a long structured answer (proofs, multi-step maths, debugging, planning, comparing many options, analysing a big text).
+    - Open + more: \"open Spotify\" alone is command; \"open X and do/make/write something\" is a bigger task, never command.
 
     Confidence: 0.9+ when clear, 0.6-0.8 when two routes are plausible, below 0.5 when guessing.
 
@@ -152,7 +154,11 @@ enum RouterPrompt {
         prompt
             .replacingOccurrences(of: "form_fill: fill in a form that is on screen (sign-up, checkout, application, contact form).",
                                   with: "form_fill: fill in a form that is on screen (sign-up, checkout, application, contact form) with text the user dictates now.\n"
-                                    + "agent_screen: DO something on screen for the user, in any app or website: click or press buttons and menu items, export or save as, switch options, fill a form with the user's SAVED details (\"my details\"), write and send an email in Mail or a message in Messages, use a website (search, navigate, scroll, fill it in), work across two apps (\"take the total from this PDF and email it to Sam\"), attach a file from the Mac to a mail (\"attach my latest resume from Downloads\"), open a file and do something with it, or play music on a piano or instrument shown on screen. A command to do it now (\"export this to PDF\", \"click Save\") is agent_screen even when it says \"this\"; asking where something is or how to do it stays screen; Mac-wide dark mode, volume and brightness stay command.")
+                                    + "agent_screen: DO something on screen for the user, in any app or website: click or press buttons and menu items, export or save as, switch options, fill a form with the user's SAVED details (\"my details\"), write and send an email in Mail or a message in Messages, use a website (search, navigate, scroll, fill it in), work across two apps (\"take the total from this PDF and email it to Sam\"), attach a file from the Mac to a mail (\"attach my latest resume from Downloads\"), open a file and do something with it, or play music on a piano or instrument shown on screen. A command to do it now (\"export this to PDF\", \"click Save\") is agent_screen even when it says \"this\"; asking where something is or how to do it stays screen; Mac-wide dark mode, volume and brightness stay command. Also: open an app and MAKE or CHANGE something in it: a table, sheet, chart or list in Excel or Numbers, a document in Word or Pages, slides in Keynote or PowerPoint, a note in Notes, an event or email; also when the content must first be looked up on the web (\"open Excel and make a table of Chelsea's last 5 matches\", \"put today's top 10 crypto prices in a Numbers sheet\", \"write a 5-slide deck about solar power in Keynote\"). Bibbles does the whole job itself, start to finish.")
+            .replacingOccurrences(of: "- Use deep only when the work is clearly hard; ordinary questions are simple.\n",
+                                  with: "- Use deep only when the work is clearly hard; ordinary questions are simple.\n"
+                                    + "- DO vs ANSWER: when the user wants Bibbles to DO work in an app, a website or across apps (open, make, create, fill, type, build, send, export, click), it is agent_screen, even when it also needs web data or careful thinking. simple, deep and search only ANSWER in Bibbles' chat.\n"
+                                    + "- Web data that must go INTO an app, a sheet, a document or a message is agent_screen, not search.\n")
             .replacingOccurrences(of: #""fill this out with my usual details" -> {"route":"form_fill","confidence":0.9}"#,
                                   with: #""fill this out with my usual details" -> {"route":"agent_screen","confidence":0.9}"# + "\n"
                                     + #""hit Export and save this as a PDF" -> {"route":"agent_screen","confidence":0.9}"# + "\n"
@@ -164,6 +170,14 @@ enum RouterPrompt {
                                     + #""take the total from this invoice and email it to Soham" -> {"route":"agent_screen","confidence":0.88}"# + "\n"
                                     + #""attach my latest resume from Downloads to this mail" -> {"route":"agent_screen","confidence":0.9}"# + "\n"
                                     + #""scroll down and click Load more" -> {"route":"agent_screen","confidence":0.88}"# + "\n"
+                                    + #""open excel and create a table of last 5 matches chelsea" -> {"route":"agent_screen","confidence":0.93}"# + "\n"
+                                    + #""make a budget sheet in Numbers for my trip to Goa" -> {"route":"agent_screen","confidence":0.92}"# + "\n"
+                                    + #""open word and write a leave application for 2 days" -> {"route":"agent_screen","confidence":0.92}"# + "\n"
+                                    + #""find the iPhone 17 prices and put them in a table in Excel" -> {"route":"agent_screen","confidence":0.92}"# + "\n"
+                                    + #""Erstelle in Keynote drei Folien über erneuerbare Energie" -> {"route":"agent_screen","confidence":0.9}"# + "\n"
+                                    + #""notes mein aaj ki shopping list bana do" -> {"route":"agent_screen","confidence":0.9}"# + "\n"
+                                    + #""what were Chelsea's last 5 results" -> {"route":"search","confidence":0.92}"# + "\n"
+                                    + #""how do I make a table in Excel" -> {"route":"simple","confidence":0.88}"# + "\n"
                                     + #""how do I export this as a PDF" -> {"route":"screen","confidence":0.88}"#)
     }
     #endif

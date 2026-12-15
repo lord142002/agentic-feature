@@ -87,6 +87,8 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         onVisibilityChanged: { [weak self] in self?.updateEscapeCapture() }
     )
     private lazy var chatStore = ChatConversationStore()
+    /// A chat-window request waiting for the router.
+    private var chatRoutingTask: Task<Void, Never>?
     private lazy var chatPanel = ChatPanelController(
         store: chatStore,
         onDismiss: { [weak self] in self?.closeChatPanel() },
@@ -1297,9 +1299,11 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
 
     private func submitFromChat(_ text: String, documents: [ChatDocument], searchWeb: Bool = false) -> Bool {
         #if BIBBLES_DEVELOPER
-        DeepEffort.current = .medium   // chat messages don't go through the router
+        DeepEffort.current = .medium   // until the router says otherwise
         #endif
         pendingVisualQuestion = nil
+        chatRoutingTask?.cancel()
+        chatRoutingTask = nil
         let question = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !question.isEmpty || !documents.isEmpty else { return false }
         stopWalkthrough()
@@ -1312,6 +1316,77 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             chatStore.send(question)
             return true
         }
+        // Typed requests are routed like spoken ones: the router (Jev in Local
+        // mode) decides agent task, screen, web search, light or deep answer.
+        // Attached documents are always a chat question about them.
+        guard documents.isEmpty, HybridRouter.pathActive else {
+            return submitFromChatByKeywords(question, documents: documents)
+        }
+        var flags = RouterFlags()
+        flags.frontmostApp = lastExternalApp?.localizedName
+        chatStore.statusMessage = "Thinking…"
+        chatRoutingTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let decision = await HybridRouter.decide(text: question, flags: flags, intentRouter: self.intentRouter,
+                                                     useRouter: HybridRouter.isEnabled,
+                                                     improvements: HybridRouter.keywordImprovementsEnabled)
+            guard !Task.isCancelled else { return }
+            self.chatRoutingTask = nil
+            if self.chatStore.statusMessage == "Thinking…" { self.chatStore.statusMessage = nil }
+            #if BIBBLES_DEVELOPER
+            if let effort = decision.routerEffort { DeepEffort.current = effort }
+            #endif
+            let ran = self.runRoutedFromChat(decision, question: question)
+            ToolGateLog.shared.recordRouting(decision, text: question, finalRoute: ran.route, tier: ran.tier)
+        }
+        return true
+    }
+
+    /// Runs a chat-window request the router decided. Text answers stay in the
+    /// chat; agent tasks, Mac actions and screen questions start as they would by voice.
+    private func runRoutedFromChat(_ decision: RoutingDecision, question: String) -> (route: String, tier: String) {
+        let deepAllowed = ToolGate.mode(for: .deep, preference: ClaudeAPI.preference,
+                                        deepTasksLeft: ToolGate.deepTasksLeft) == .deep
+        switch decision.override {
+        #if BIBBLES_DEVELOPER
+        case .agentScreen?:
+            // The agent works in other apps: get the chat out of its way.
+            chatPanel.hide()
+            startScreenAgent(question, layer: "chat")
+            return ("agent_screen (chat)", "agent")
+        case .agentFiles?:
+            startFilesAgent(question, layer: "chat")
+            return ("agent_files (chat)", "agent")
+        case .agentApps?:
+            chatPanel.hide()
+            startAppsAgent(question, layer: "chat")
+            return ("agent_apps (chat)", "agent")
+        #endif
+        case .command?, .fileAction?:
+            performFileAction(question)
+            return ((decision.override?.rawValue ?? "command") + " (chat)", "agent")
+        case .search?:
+            chatStore.send(question, useWebSearch: true)
+            return ("search (chat)", "search")
+        case .screen?:
+            understandScreen(question: question, inChat: true)
+            return ("screen (chat)", "vision")
+        case .deep?:
+            chatStore.send(question, routeOverride: .deep)
+            return ("deep (chat)", deepAllowed ? "deep" : "light")
+        case .simple?:
+            chatStore.send(question, routeOverride: .simple)
+            return ("simple (chat)", "light")
+        default:
+            // write, edit, fixes, translate, form fill, unclear or no answer:
+            // today's chat behaviour.
+            _ = submitFromChatByKeywords(question, documents: [])
+            return ("today:chat", "today")
+        }
+    }
+
+    /// The chat window's keyword routing (attachments, or the router off).
+    private func submitFromChatByKeywords(_ question: String, documents: [ChatDocument]) -> Bool {
         switch intentRouter.route(transcript: question, mode: .command) {
         case .screen:
             guard documents.isEmpty else {
