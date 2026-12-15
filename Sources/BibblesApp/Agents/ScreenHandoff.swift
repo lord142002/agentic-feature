@@ -35,6 +35,12 @@ struct ScreenHandoff: Equatable {
     /// The code can be typed by Bibbles when the user says it.
     var acceptsSpokenCode: Bool { kind == .code }
 
+    /// "Enter the 6-digit code…" → 6 (so listening can stop as soon as it's all said).
+    var expectedLength: Int? {
+        guard let range = ask.range(of: #"\b([4-8])-digit"#, options: .regularExpression) else { return nil }
+        return Int(ask[range].prefix(1))
+    }
+
     /// For the next look: what the user did, and what's left.
     var doneByUser: String {
         "The user did this themselves: \(ask). Now finish the task: if the button that sends it (Verify, Continue, Next, Submit) "

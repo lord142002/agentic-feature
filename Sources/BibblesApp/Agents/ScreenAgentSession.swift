@@ -74,6 +74,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private var handoffsDone = 0
     /// Waited too long: the chat keeps a "Needs you" card until the task goes on.
     var onPaused: ((AgentTaskCard) -> Void)?
+    /// The page needs a code: Bibbles opens the mic so the user can say it.
+    var onListenForCode: (() -> Void)?
+    /// The mic is open for the code (set by whoever listens).
+    @Published var listeningForCode = false
 
     private var executor: ScreenExecutor?
     private var result = ScreenRunResult()
@@ -551,6 +555,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         NSSound(named: "Glass")?.play()
         onWaiting?()
         watchHandoff()
+        if handoff.acceptsSpokenCode { onListenForCode?() }
     }
 
     /// Watches the code boxes: once all are filled, counts down and carries on by itself.
@@ -582,6 +587,12 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         }
         handoffCountdown = nil
         continueAfterHandoff()
+    }
+
+    /// "Say the code" in the island: open the mic again.
+    func listenForCode() {
+        guard phase == .needsYou, handoff?.acceptsSpokenCode == true, !listeningForCode else { return }
+        onListenForCode?()
     }
 
     /// Cancel on the countdown: Bibbles waits for Continue instead.

@@ -140,6 +140,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     private weak var activeAppsSession: AppsAgentSession?
     /// The robot's mic is listening: the next thing said is an agent task (no router).
     private var robotVoiceStarted: Date?
+    /// The mic is open only for a code the page asks for (nothing else is acted on).
+    private var codeListening = false
+    private var codeListenTask: Task<Void, Never>?
     #endif
     /// The "Welcome to Bibbles" guide (first launch, the notch's info button, Help).
     private lazy var welcomeWindow: WelcomeWindowController = WelcomeWindowController(
@@ -484,6 +487,12 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             self.latency.end("ptt_release_to_final")
             self.latency.appendCompletedSample()
             self.latestPartialTranscript = transcript
+            #if BIBBLES_DEVELOPER
+            if self.codeListening {
+                self.finishCodeListening(transcript)
+                return
+            }
+            #endif
             if self.activeSpeechMode == .command, self.submitFocusedQuestion(transcript) { return }
             self.interaction.transition(to: .transcript(transcript, isFinal: true))
             self.overlay.showNearCursor()
@@ -563,6 +572,11 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             #if BIBBLES_DEVELOPER
             self.robotVoiceStarted = nil
             self.agentPanel.entry.listening = false
+            if self.codeListening {
+                self.codeListening = false
+                self.codeListenTask?.cancel()
+                self.activeScreenSession?.listeningForCode = false
+            }
             #endif
             if self.activeSpeechMode == .command, self.submitFocusedQuestion(self.latestPartialTranscript) {
                 self.voiceMeter.end()
@@ -2616,6 +2630,10 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         let label = session.strings.label
         // Paused at a code for 5 minutes: the chat shows "Needs you" with Resume; the end replaces it.
         var pausedReply: UUID?
+        session.onListenForCode = { [weak self, weak session] in
+            guard let self, let session else { return }
+            self.startCodeListening(for: session)
+        }
         session.onPaused = { [weak self] card in
             guard let self else { return }
             let text = [card.headline, card.detail].filter { !$0.isEmpty }.joined(separator: " · ")
@@ -2681,6 +2699,58 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         agentPanel.attach(session)
         agentPanel.present()
         session.start()
+    }
+
+    /// The page asks for a code: the mic opens by itself (after Bibbles has finished
+    /// speaking, so it doesn't hear itself) for up to 40 s. It closes as soon as a whole
+    /// code is heard, when the user types the code, or when the task moves on.
+    private func startCodeListening(for session: ScreenAgentSession) {
+        guard !codeListening, !speechTurnIsActive, session.phase == .needsYou else { return }
+        codeListenTask?.cancel()
+        codeListenTask = Task { @MainActor [weak self, weak session] in
+            // Let "Bibbles needs the code…" finish first.
+            var waited = 0
+            while self?.voiceReply.isActive == true, waited < 40 {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                waited += 1
+            }
+            guard let self, let session, !Task.isCancelled, session.phase == .needsYou,
+                  !self.speechTurnIsActive, session.handoffCountdown == nil else { return }
+            self.codeListening = true
+            session.listeningForCode = true
+            self.handle(.pushToTalkBegan)
+            let expected = session.handoff?.expectedLength
+            let started = Date()
+            var lastCode: String?
+            var sameSince = Date()
+            while !Task.isCancelled, self.codeListening {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                let code = ScreenHandoff.spokenCode(self.latestPartialTranscript)
+                if code != lastCode { lastCode = code; sameSince = Date() }
+                let whole = code.map { expected == nil || $0.count >= expected! } ?? false
+                let settled = code != nil && Date().timeIntervalSince(sameSince) > 1.5
+                let said = AgentVoiceCommand.parse(self.latestPartialTranscript) != nil
+                let moved = session.phase != .needsYou || session.handoffCountdown != nil
+                if whole || settled || said || moved || Date().timeIntervalSince(started) > 40 {
+                    self.handle(.pushToTalkEnded)
+                    return
+                }
+            }
+        }
+    }
+
+    /// What was heard while listening for the code: the code (typed), "continue" / "stop", else nothing.
+    private func finishCodeListening(_ transcript: String) {
+        codeListening = false
+        codeListenTask?.cancel()
+        voiceMeter.end()
+        overlay.hide()
+        interaction.transition(to: .idle)
+        guard let session = activeScreenSession else { return }
+        session.listeningForCode = false
+        guard session.phase == .needsYou else { return }
+        if let code = ScreenHandoff.spokenCode(transcript), session.typeSpokenCode(code) { return }
+        if let command = AgentVoiceCommand.parse(transcript) { _ = session.handle(command) }
     }
 
     /// Resume on a "Needs you" chat card: the waiting task looks again and finishes (Verify…).

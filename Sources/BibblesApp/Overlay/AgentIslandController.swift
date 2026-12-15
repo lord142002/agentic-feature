@@ -556,15 +556,28 @@ private struct AgentIslandView: View {
                             .foregroundStyle(Self.amber)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                    if session.listeningForCode {
+                        HStack(spacing: 7) {
+                            Image(systemName: "mic.fill")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(Self.red)
+                            Text("Listening… say the code, like “4 8 2 9 1 5”")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.85))
+                        }
+                    }
                     HStack(spacing: 8) {
                         pill("Stop here", primary: false) { session.stopAtHandoff() }
+                        if handoff.acceptsSpokenCode, !session.listeningForCode {
+                            pill("🎙 Say the code", primary: false) { session.listenForCode() }
+                        }
                         pill(handoff.kind == .code ? "I've entered it, continue" : "Done, continue", primary: true) {
                             session.continueAfterHandoff()
                         }
                         Spacer(minLength: 0)
                     }
                     Text(handoff.acceptsSpokenCode
-                         ? "or say the code (“4 8 2 9 1 5”) and Bibbles types it · say “stop” to end"
+                         ? "Type it on the page, or say it and Bibbles types it · say “stop” to end"
                          : "or say “continue” when it's done · “stop” to end")
                         .font(.system(size: 11))
                         .foregroundStyle(.white.opacity(0.45))

@@ -1573,6 +1573,8 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertNil(ScreenHandoff.spokenCode("continue"))
         XCTAssertNil(ScreenHandoff.spokenCode("open excel and make 5 tables"))
         XCTAssertNil(ScreenHandoff.spokenCode("12"))
+        XCTAssertEqual(ScreenHandoff(kind: .code, ask: "Enter the 6-digit code sent to a@b.com").expectedLength, 6)
+        XCTAssertNil(ScreenHandoff(kind: .code, ask: "Enter the code they sent you").expectedLength)
     }
 
     func testTheUsersStepIsMarkedInThePlan() {
