@@ -1016,6 +1016,49 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertTrue(unread.lines.isEmpty, "a placeholder is never written into a note")
     }
 
+    func testBrowserPageItemsBecomeExactlyPlacedControls() throws {
+        let json = #"{"w":1000,"h":700,"items":[{"k":"day","t":"Mon Dec 28 2026","x":100,"y":50,"w":40,"h":20,"c":false},"#
+            + #"{"k":"weird","t":"IndiGo 6E 5123 ₹ 3,450","x":0,"y":200,"w":1000,"h":60,"c":null},{"k":"link","t":"  ","x":0,"y":0,"w":5,"h":5}],"#
+            + #""text":"From\nMumbai"}"#
+        let page = try XCTUnwrap(BrowserPage.parse(json))
+        XCTAssertEqual(page.items.map(\.kind), ["day", "item"], "unknown kinds become items; nameless ones are left out")
+        XCTAssertEqual(page.text, "From\nMumbai")
+        // A page zoomed to 125%: 1000 CSS px shown in 1250 points, the page starting 100 points down.
+        let controls = page.controls(in: CGRect(x: 0, y: 100, width: 1250, height: 875))
+        XCTAssertEqual(controls.first?.center, CGPoint(x: 150, y: 175))
+        XCTAssertEqual(controls.first?.role, "web:day")
+        XCTAssertEqual(controls.first?.isOn, false)
+        XCTAssertEqual(ScreenAX.kind("web:day"), "page day")
+        XCTAssertNil(BrowserPage.parse("not json"))
+    }
+
+    func testThePageReplacesWhatAccessibilitySawInsideIt() throws {
+        let page = try XCTUnwrap(BrowserPage.parse(#"{"w":1000,"h":700,"items":[{"k":"button","t":"Search","x":10,"y":10,"w":80,"h":20}],"text":"Search"}"#))
+        var shot = snapshot(controls: [ScreenControl(role: "AXButton", title: "Back", isOn: nil, options: [], center: CGPoint(x: 20, y: 40)),
+                                       ScreenControl(role: "AXLink", title: "Search", isOn: nil, options: [], center: CGPoint(x: 50, y: 120)),
+                                       ScreenControl(role: "AXLink", title: "Far below", isOn: nil, options: [], center: nil)])
+        shot.usePage(page, webArea: CGRect(x: 0, y: 100, width: 1000, height: 700))
+        XCTAssertEqual(shot.controls.map(\.title), ["Search", "Back", "Far below"])
+        XCTAssertEqual(shot.controls.first?.role, "web:button")
+        XCTAssertTrue(shot.describe(details: me).contains("Visible page text (read by the browser, exact):\nSearch"))
+    }
+
+    @MainActor
+    func testPageItemsAreClickedAtTheirSpot() throws {
+        var shot = snapshot()
+        shot.controls = [ScreenControl(role: "web:day", title: "Mon Dec 28 2026", isOn: nil, options: [], center: CGPoint(x: 150, y: 175))]
+        let preview = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: [.clickItem(1, label: "Mon Dec 28 2026", final: false)]),
+                                                  snapshot: shot, request: "flights on 28 dec", details: me)
+        guard case .click(let point, let label, _)? = preview.actions.first else { return XCTFail("click") }
+        XCTAssertEqual(point, CGPoint(x: 150, y: 175))
+        XCTAssertEqual(label, "", "a page item is clicked at its spot, never searched for by name")
+    }
+
+    func testTheRequestCarriesTodaysDate() {
+        let date = DateComponents(calendar: Calendar(identifier: .gregorian), timeZone: .current, year: 2026, month: 12, day: 15, hour: 12).date!
+        XCTAssertTrue(ScreenAgentPrompt.user(request: "flights on 28 dec", snapshot: "S", today: date).contains("Today: Tuesday 15 December 2026"))
+    }
+
     func testCopyToNoteStepsAreRead() {
         let text = #"{"summary":"x","steps":[{"action":"copy_to_note","title":"df data"},"#
             + #"{"action":"export_to_note","select_all":false},{"action":"copy_to_note","title":"  "}]}"#

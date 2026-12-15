@@ -40,7 +40,7 @@
     <key>NSCalendarsWriteOnlyAccessUsageDescription</key>
     <string>Bibbles adds calendar events when you ask it to.</string>
     <key>NSAppleEventsUsageDescription</key>
-    <string>Bibbles controls Spotify and Music playback, switches dark mode through System Events, and creates notes in Notes only when you ask it to.</string>
+    <string>Bibbles controls Spotify and Music playback, switches dark mode through System Events, creates notes in Notes, and reads the page in your browser during a task, only when you ask it to.</string>
     <key>NSAppleMusicUsageDescription</key>
     <string>Bibbles searches and plays Apple Music when you ask for a song or genre.</string>
     <key>NSScreenCaptureUsageDescription</key>

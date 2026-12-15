@@ -54,6 +54,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// The next look needs full thought: a new app or page, or the last part went wrong.
     /// Otherwise (same screen, all went fine) it is a routine look, planned with less thinking: faster.
     private var lookCarefully = true
+    /// Told once per task how to let the browser read pages for Bibbles.
+    private var toldAboutPageReading = false
     static let maxSkipRetries = 2
     private var startedAt = Date()
     private var finishedAt: Date?
@@ -173,6 +175,17 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 let pendingShot = wantsScreenshot ? Task.detached(priority: .userInitiated) { await Self.capture(center: shotCenter) } : nil
                 var snapshot = await ScreenAX.snapshot(of: app)
                 snapshot.isBrowser = ScreenSnapshot.browserIDs.contains(app.bundleIdentifier ?? "")
+                // Like a browser extension: the browser reads its own page (exact items and text).
+                var pageReadingHint: String?
+                if snapshot.isBrowser, wantsScreenshot {
+                    switch BrowserPageReader.read(app) {
+                    case .page(let page, let webArea): snapshot.usePage(page, webArea: webArea)
+                    case .notAllowed(let howTo) where !self.toldAboutPageReading:
+                        self.toldAboutPageReading = true
+                        pageReadingHint = "Tip: let the browser read pages for Bibbles (exact clicks, fewer looks): " + howTo
+                    default: break
+                    }
+                }
                 let details = MyDetailsStore.load()
                 self.log.filesScanned += snapshot.fields.count + snapshot.controls.count
                 let plan: ScreenPlan
@@ -248,6 +261,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     self.log.estimatedCost = (self.log.estimatedCost ?? 0) + (reply.estimatedCost ?? 0)
                 }
                 var preview = ScreenPlanValidator.preview(plan, snapshot: snapshot, request: text, details: details, dropped: dropped)
+                if let pageReadingHint { preview.notes.append(pageReadingHint) }
                 if isFirst, self.usedMemory { preview.notes.insert("Using the steps that worked last time (no AI needed)", at: 0) }
                 self.log.stepsPlanned += plan.steps.count + dropped.count
                 self.log.stepsDropped += preview.dropped.count
