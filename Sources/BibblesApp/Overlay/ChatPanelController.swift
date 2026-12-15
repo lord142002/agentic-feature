@@ -259,19 +259,35 @@ private struct ChatWindowView: View {
             store.selectedID = item.id
         } label: {
             HStack(spacing: 13) {
-                Image(systemName: Self.symbol(for: item))
-                    .font(.system(size: 14))
-                    .foregroundStyle(.white.opacity(selected ? 0.9 : 0.62))
-                    .frame(width: 20)
+                let card = item.messages.last(where: { $0.agentCard != nil })?.agentCard
+                if let card {
+                    AgentAppIcon(card: card, size: 20)
+                } else {
+                    Image(systemName: Self.symbol(for: item))
+                        .font(.system(size: 14))
+                        .foregroundStyle(.white.opacity(selected ? 0.9 : 0.62))
+                        .frame(width: 20)
+                }
                 VStack(alignment: .leading, spacing: 3) {
                     Text(item.title)
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(.white.opacity(selected ? 1 : 0.86))
                         .lineLimit(1)
                         .truncationMode(.tail)
-                    Text(Self.age(of: item.updatedAt))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(ChatTheme.faint)
+                    if let card {
+                        // "● Excel · Done · 1m ago"
+                        HStack(spacing: 5) {
+                            Circle().fill(AgentCardStyle.tint(card.status)).frame(width: 6, height: 6)
+                            Text([card.app, card.status.label, Self.age(of: item.updatedAt)].compactMap { $0 }.joined(separator: " · "))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(ChatTheme.faint)
+                                .lineLimit(1)
+                        }
+                    } else {
+                        Text(Self.age(of: item.updatedAt))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(ChatTheme.faint)
+                    }
                 }
                 Spacer(minLength: 0)
             }
@@ -564,12 +580,16 @@ private struct ChatWindowView: View {
                 Text(isAssistant ? "Bibbles" : "You")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(isAssistant ? AnyShapeStyle(ChatTheme.rainbow) : AnyShapeStyle(ChatTheme.faint))
-                Text(message.text.isEmpty ? " " : (isAssistant ? PlainText.clean(message.text, forAppBundleID: nil) : message.text))
-                    .font(.system(size: 14.5))
-                    .foregroundStyle(ChatTheme.text.opacity(0.92))
-                    .lineSpacing(4.5)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let card = message.agentCard {
+                    AgentResultCardView(card: card)
+                } else {
+                    Text(message.text.isEmpty ? " " : (isAssistant ? PlainText.clean(message.text, forAppBundleID: nil) : message.text))
+                        .font(.system(size: 14.5))
+                        .foregroundStyle(ChatTheme.text.opacity(0.92))
+                        .lineSpacing(4.5)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 if let sources = message.sources, !sources.isEmpty {
                     HStack(spacing: 8) {
                         ForEach(sources) { source in

@@ -105,6 +105,8 @@ struct ScreenPlan: Equatable {
     var checklist: [String] = []
     /// Which checklist item (from 1) these steps work on.
     var workingOn: Int?
+    /// A short name for the whole task ("Chelsea – last 5 matches table"), given on the first answer.
+    var title: String?
 }
 
 /// The task's plan, shown to the user and ticked off as Bibbles goes
@@ -122,26 +124,46 @@ struct ScreenChecklist: Equatable {
     private(set) var current = 0
     private(set) var finished = false
     private(set) var failed = false
+    /// When each item was seen done (for "9 s" beside it).
+    private(set) var doneAt: [Date?] = []
 
     var isEmpty: Bool { items.isEmpty }
 
     /// A new list replaces the old one (the planner changed its plan); working_on moves the mark.
-    mutating func update(with plan: ScreenPlan) {
+    mutating func update(with plan: ScreenPlan, at now: Date = Date()) {
         let list = Self.cleaned(plan.checklist)
         if list.count >= 2, list != items {
             items = list
             current = 0
+            doneAt = Array(repeating: nil, count: list.count)
         }
         guard !items.isEmpty else { return }
-        if let number = plan.workingOn { current = min(max(number - 1, 0), items.count - 1) }
+        if let number = plan.workingOn {
+            let next = min(max(number - 1, 0), items.count - 1)
+            markDone(upTo: next, at: now)
+            current = next
+        }
     }
 
     /// The task finished well: every item is ticked.
-    mutating func complete() {
+    mutating func complete(at now: Date = Date()) {
         guard !items.isEmpty else { return }
+        markDone(upTo: items.count, at: now)
         finished = true
         failed = false
         current = items.count
+    }
+
+    private mutating func markDone(upTo end: Int, at now: Date) {
+        if doneAt.count != items.count { doneAt = Array(repeating: nil, count: items.count) }
+        for index in 0..<min(end, items.count) where doneAt[index] == nil { doneAt[index] = now }
+    }
+
+    /// Seconds item `index` took: from the item before it (or the task's start) to when it was done.
+    func seconds(of index: Int, since start: Date) -> Int? {
+        guard index < doneAt.count, let end = doneAt[index] else { return nil }
+        let begin = doneAt[..<index].compactMap { $0 }.last ?? start
+        return max(1, Int(end.timeIntervalSince(begin).rounded()))
     }
 
     /// The task stopped or went wrong on the current item.
@@ -222,7 +244,7 @@ enum ScreenPlanParser {
         return [
             "type": "object",
             "required": ["summary", "steps"],
-            "properties": ["summary": ["type": "string"], "done": ["type": "boolean"],
+            "properties": ["summary": ["type": "string"], "done": ["type": "boolean"], "title": ["type": "string"],
                            "checklist": ["type": "array", "maxItems": ScreenChecklist.maxItems, "items": ["type": "string"]],
                            "working_on": ["type": "integer"],
                            "steps": ["type": "array", "maxItems": maxSteps, "items": step]]
@@ -271,8 +293,8 @@ enum ScreenPlanParser {
         let step: [String: Any] = ["type": "object", "additionalProperties": false, "required": Array(stepProperties.keys).sorted(),
                                    "properties": stepProperties]
         return [
-            "type": "object", "additionalProperties": false, "required": ["checklist", "done", "steps", "summary", "working_on"],
-            "properties": ["summary": ["type": "string"], "done": ["type": "boolean"],
+            "type": "object", "additionalProperties": false, "required": ["checklist", "done", "steps", "summary", "title", "working_on"],
+            "properties": ["summary": ["type": "string"], "done": ["type": "boolean"], "title": nullable("string"),
                            "checklist": ["type": ["array", "null"], "items": ["type": "string"]],
                            "working_on": nullable("integer"),
                            "steps": ["type": "array", "items": step]]
@@ -308,6 +330,9 @@ enum ScreenPlanParser {
         var plan = ScreenPlan(summary: String(summary.prefix(300)), steps: steps, done: done)
         plan.checklist = checklist(from: object["checklist"] ?? object["task_plan"] ?? object["todo"])
         plan.workingOn = number(object["working_on"] ?? object["current_step"] ?? object["now"])
+        if let title = (object["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            plan.title = String(title.prefix(60))
+        }
         return ScreenParseResult(plan: plan, dropped: dropped)
     }
 
@@ -2824,9 +2849,10 @@ enum ScreenAgentPrompt {
     static func system(replyLanguage: String) -> String {
         """
         You operate the user's Mac for Bibbles, like a careful person at the keyboard. You get the user's request, a TEXT description of the front app (menus, buttons, checkboxes, pop-ups, fields, saved-detail placeholders), what was already done, and usually a SCREENSHOT of the screen. Return ONE JSON object only:
-        {"summary":"one short sentence","checklist":["Open MakeMyTrip in Safari","Search Mumbai to Pune on 28 Dec","Read the first 5 flights","Make the Excel table"],"working_on":1,"done":false,"steps":[...]}
+        {"summary":"one short sentence","title":"Flights Mumbai → Pune","checklist":["Open MakeMyTrip in Safari","Search Mumbai to Pune on 28 Dec","Read the first 5 flights","Make the Excel table"],"working_on":1,"done":false,"steps":[...]}
         "done": false when more steps will be needed after these (a new page or window must load first); Bibbles then looks again and asks you for the next steps. true when these steps finish the task.
         "checklist": the task plan. On your FIRST answer for a task that needs more than one look (several pages, apps or parts), write the whole task as 2 to 8 short big steps in the user's language, in order, and the user sees them ticked off. Each later answer shows it as "Task plan" with [done], [now] and [to do]: don't write it again (null), unless the plan must change (a way didn't work, or something new turned up); then write the whole new list. For a task done in one answer, leave it null.
+        "title": on your FIRST answer only, a short name for the whole task, 2 to 6 words, in the user's language, like a file name a person would give it ("Chelsea – last 5 matches table", "Leave letter in Word", "Flights Mumbai → Pune"). null on later answers.
         "working_on": the number (from 1) of the checklist item these steps work on. Move it on only once the earlier items are really done. When a step went wrong or was skipped, stay on that item and try another way (keys instead of clicks, a direct web address, a menu) before going on; never mark something done that you didn't see done.
         Step actions (no others):
         - menu {"path":["File","Export as PDF…"]}: a menu bar path exactly as listed.
@@ -2983,6 +3009,8 @@ struct ScreenRunResult {
     var savedFile: URL?
     /// The app now in front after switching apps or opening a file (the next round works there).
     var switchedApp: NSRunningApplication?
+    /// Tables make_table made (shown as a preview at the end).
+    var madeTables: [ScreenTableSpec] = []
     /// A list opened that Bibbles couldn't pick from (a search box's suggestions):
     /// this part ends here and the AI looks at the screen before going on.
     var looksAgain = false
@@ -3419,6 +3447,7 @@ final class ScreenExecutor {
             }
         case .makeTable(let spec):
             if let problem = await ScreenTable.make(spec) { return problem }
+            result.madeTables.append(spec)
         case .file(let task):
             let outcome = await ScreenFileTools.run(task)
             result.foundOnWeb += outcome.found

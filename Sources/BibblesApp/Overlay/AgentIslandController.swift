@@ -202,7 +202,10 @@ private struct AgentIslandView: View {
         if session.pendingConfirmation != nil { return .needsYou }
         switch session.phase {
         case .preview: return .needsYou
-        case .done, .undone: return session.resultSummary.contains("Stopped") ? .failed : .done
+        case .undone: return .done
+        case .done:
+            if let card = session.card { return card.status == .done ? .done : .failed }
+            return session.resultSummary.contains("Stopped") ? .failed : .done
         case .failed: return .failed
         default: return .working
         }
@@ -224,6 +227,7 @@ private struct AgentIslandView: View {
         case .done: return "Done"
         case .failed:
             if case .failed = session.phase { return "Problem" }
+            if let card = session.card { return card.status.label }
             return "Stopped"
         }
     }
@@ -277,6 +281,10 @@ private struct AgentIslandView: View {
     /// "2 / 4": plan steps when there is a plan, else this part's steps.
     private var counter: String {
         let checklist = session.checklist
+        if session.phase == .done, let seconds = session.elapsedSeconds {
+            let time = AgentTaskCard.duration(seconds)
+            return checklist.isEmpty ? time : "\(time) · \(checklist.doneCount) of \(checklist.items.count)"
+        }
         if !checklist.isEmpty { return "\(checklist.doneCount) / \(checklist.items.count)" }
         if case let .running(done, total) = session.phase { return "\(done) / \(total)" }
         if let seconds = session.elapsedSeconds { return "\(seconds) s" }
@@ -426,39 +434,68 @@ private struct AgentIslandView: View {
         }
     }
 
-    /// The result, the plan ticked off, Show in Finder, Undo and Close.
-    private var finished: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(session.resultSummary)
-                .font(.system(size: 13.5, weight: .medium))
-                .foregroundStyle(.white)
-                .lineLimit(6)
-                .fixedSize(horizontal: false, vertical: true)
-            let checklist = session.checklist
-            if !checklist.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(Array(checklist.items.enumerated()), id: \.offset) { index, item in
-                        HStack(spacing: 7) {
-                            let state = checklist.state(of: index)
-                            Image(systemName: state == .done ? "checkmark.circle.fill" : state == .failed ? "xmark.circle.fill" : "circle")
-                                .font(.system(size: 11))
-                                .foregroundStyle(state == .done ? Self.green : state == .failed ? Self.red : Color.white.opacity(0.3))
-                            Text(item).font(.system(size: 12)).foregroundStyle(.white.opacity(state == .waiting ? 0.45 : 0.85)).lineLimit(1)
+    /// The result: what came out (headline + app icon), table size, the plan with times,
+    /// then Undo, Close and Show table / Show in <app>.
+    @ViewBuilder private var finished: some View {
+        if let card = session.card {
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(alignment: .center, spacing: 11) {
+                    AgentAppIcon(card: card, size: 38)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(card.headline)
+                            .font(.system(size: 14.5, weight: .bold))
+                            .foregroundStyle(.white)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if !card.detail.isEmpty {
+                            Text(card.detail)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.white.opacity(0.55))
+                                .lineLimit(2)
                         }
                     }
                 }
-            }
-            HStack(spacing: 8) {
-                if let file = session.savedFile {
-                    pill("Show in Finder", primary: false) { NSWorkspace.shared.activateFileViewerSelecting([file]) }
+                if let table = card.table, card.status == .done {
+                    HStack(spacing: 7) {
+                        tile("\(table.totalRows)", "rows")
+                        tile("\(table.header.count)", "columns")
+                        if !card.sources.isEmpty { tile("\(card.sources.count)", card.sources.count == 1 ? "source" : "sources") }
+                    }
                 }
-                if session.undoAvailable {
-                    pill("↶ " + session.strings.undo, primary: false) { session.undo() }
+                if !card.steps.isEmpty {
+                    AgentStepList(steps: Array(card.steps.prefix(5)), fontSize: 12.5)
                 }
-                Spacer()
-                pill(session.strings.close, primary: true, action: onClose)
+                HStack(spacing: 8) {
+                    if session.undoAvailable {
+                        pill("↶ " + session.strings.undo, primary: false) { session.undo() }
+                    }
+                    if let file = session.savedFile, card.table == nil {
+                        pill("Show in Finder", primary: false) { NSWorkspace.shared.activateFileViewerSelecting([file]) }
+                    }
+                    Spacer()
+                    if let reveal = card.revealTitle, card.status == .done, !(card.savedFile != nil && card.bundleID == nil) {
+                        pill(session.strings.close, primary: false, action: onClose)
+                        pill(reveal, primary: true) { card.reveal(); onClose() }
+                    } else {
+                        pill(session.strings.close, primary: true, action: onClose)
+                    }
+                }
             }
+        } else {
+            message(session.resultSummary, icon: "checkmark.circle.fill")
         }
+    }
+
+    /// "5 rows" in a small box.
+    private func tile(_ value: String, _ label: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(value).font(.system(size: 14, weight: .bold).monospacedDigit()).foregroundStyle(.white)
+            Text(label).font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.5))
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.white.opacity(0.07)))
     }
 
     private func question(_ title: String, detail: String, no: String, yes: String,

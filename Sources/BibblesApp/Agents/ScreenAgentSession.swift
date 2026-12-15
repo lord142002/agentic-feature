@@ -47,6 +47,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private var knownFiles: [URL] = []
     /// The task's big steps, ticked off as Bibbles goes (written by the planner on its first look).
     @Published private(set) var checklist = ScreenChecklist()
+    /// The finished task's result for the island, the chat and the task history.
+    @Published private(set) var card: AgentTaskCard?
+    /// The planner's short name for the task (first answer).
+    private var taskTitle: String?
 
     private var executor: ScreenExecutor?
     private var result = ScreenRunResult()
@@ -295,6 +299,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 self.lookCarefully = lookAtNewApp || !preview.dropped.isEmpty || preview.looksAgain
                 if !plan.summary.isEmpty { self.planSummary = plan.summary }
                 self.checklist.update(with: plan)
+                if self.taskTitle == nil, let title = plan.title { self.taskTitle = title }
                 self.preview = preview
                 if preview.isEmpty, retryAfterSkip {
                     self.round += 1
@@ -442,6 +447,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         result.fileChanges += part.fileChanges
         result.darkModeBefore = result.darkModeBefore ?? part.darkModeBefore
         result.savedFile = part.savedFile ?? result.savedFile
+        result.madeTables += part.madeTables
+        result.foundOnWeb += part.foundOnWeb
     }
 
     func stop() {
@@ -501,10 +508,75 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         }
         resultSummary = sentences.isEmpty ? strings.nothing : sentences.joined(separator: " ")
         canUndo = !result.previousValues.isEmpty || result.darkModeBefore != nil || !result.fileChanges.isEmpty
+        card = makeCard(wentWell: wentWell, steps: max(0, other) + result.filled)
         phase = .done
         log.stopped = result.stopped
         AgentLog.shared.record(log)
         onFinished?(resultSummary)
+    }
+
+    /// The clean result: what came out, in which app, the big steps with their times, a table preview.
+    private func makeCard(wentWell: Bool, steps: Int) -> AgentTaskCard {
+        let table = result.madeTables.last
+        let status: AgentTaskCard.Status
+        if wentWell { status = .done }
+        else if result.firstError != nil, result.done > 0 || !result.stopped { status = .failed }
+        else if result.stopped, result.done == 0 { status = .cancelled }
+        else { status = .stopped }
+
+        var appName = app?.localizedName
+        var bundleID = app?.bundleIdentifier
+        if let table {
+            appName = ScreenTable.appName(preferred: table.app)
+            if appName == "Excel" { bundleID = ScreenTable.excelID }
+            else if appName == "Numbers" { bundleID = ScreenTable.numbersID }
+            else { appName = nil; bundleID = nil }
+        }
+        let preview = table.map { AgentTaskCard.Table(title: $0.title, rows: $0.rows) }
+        let title = taskTitle ?? table?.title ?? AgentTaskCard.shortTitle(request.text)
+        let fromWeb = result.foundOnWeb.contains { $0.hasPrefix("Found on the web") }
+
+        var headline: String
+        var detail: [String] = []
+        if let table {
+            headline = "Made “\(table.title)” in \(appName ?? "a CSV file")"
+            if let tally = AgentTaskCard.tally(preview) { detail.append(tally) }
+            else if let preview { detail.append("\(preview.totalRows) rows · \(preview.header.count) columns") }
+        } else if let file = result.savedFile {
+            headline = "Saved \(file.lastPathComponent)"
+            detail.append("in " + ScreenSaveLocation.display(file.deletingLastPathComponent()))
+        } else if result.filled > 0 {
+            headline = "Filled \(result.filled) field\(result.filled == 1 ? "" : "s")" + (appName.map { " in \($0)" } ?? "")
+        } else {
+            let summary = planSummary.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+            headline = summary.isEmpty ? title : summary
+        }
+        if fromWeb { detail.append("from the web") }
+        switch status {
+        case .done: break
+        case .cancelled:
+            headline = "Cancelled before it started"
+            detail = ["Nothing was changed"]
+        case .stopped, .failed:
+            let at = checklist.doneCount < checklist.items.count ? checklist.items[checklist.doneCount] : nil
+            if let at { headline = "Stopped at “\(at)”" }
+            else if status == .stopped { headline = "Stopped after \(steps) step\(steps == 1 ? "" : "s")" }
+            if let problem = result.firstError { detail = [problem.prefix(1).uppercased() + problem.dropFirst()] }
+        }
+
+        var lines: [AgentTaskCard.Step] = []
+        if !checklist.isEmpty {
+            for (index, item) in checklist.items.enumerated() {
+                lines.append(AgentTaskCard.Step(text: item, done: checklist.state(of: index) == .done,
+                                                seconds: checklist.seconds(of: index, since: startedAt)))
+            }
+        } else {
+            let ran = history.filter { !$0.hasPrefix("Not done (skipped): ") && !$0.hasPrefix("Remember: ") && !ScreenAgentPrompt.isData($0) }
+            lines = ran.suffix(4).map { AgentTaskCard.Step(text: String($0.prefix(80)), done: true, seconds: nil) }
+        }
+        return AgentTaskCard(title: title, headline: headline, detail: detail.joined(separator: " · "), status: status,
+                             app: appName, bundleID: bundleID, seconds: elapsedSeconds, stepCount: steps, steps: lines,
+                             table: preview, sources: table?.sources ?? [], savedFile: result.savedFile?.path)
     }
 
     var undoAvailable: Bool {

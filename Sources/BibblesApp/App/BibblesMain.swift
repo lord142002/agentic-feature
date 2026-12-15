@@ -2607,11 +2607,14 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         overlay.hide()
         let session = ScreenAgentSession(text: transcript, app: lastExternalApp, inserter: textInserter, layer: layer)
         let label = session.strings.label
-        session.onFinished = { [weak self] summary in
+        session.onFinished = { [weak self, weak session] summary in
             guard let self else { return }
-            self.chatStore.recordExchange(userText: transcript, assistantText: summary)
+            // The reply keeps a clean result card; its text is the headline (copy, search, speech).
+            let card = session?.card
+            let text = card.map { [$0.headline, $0.detail].filter { !$0.isEmpty }.joined(separator: " · ") } ?? summary
+            self.chatStore.recordExchange(userText: transcript, assistantText: text, card: card)
             self.interaction.modelLabel = label
-            if speak { self.voiceReply.speak(AgentSpeech.short(summary)) }
+            if speak { self.voiceReply.speak(AgentSpeech.short(card?.headline ?? summary)) }
             // The island in the notch shows the result (with Undo): no second card.
         }
         // Asked by voice: say when it waits, so "continue" can be said back.

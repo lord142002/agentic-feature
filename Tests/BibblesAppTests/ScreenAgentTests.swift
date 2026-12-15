@@ -1465,5 +1465,47 @@ final class ScreenAgentTests: XCTestCase {
         // Music notes stay music notes.
         XCTAssertNil(ScreenPlanParser.writtenText([["key": "a", "ms": 300]]))
     }
+
+    // MARK: Result card
+
+    func testThePlannerNamesTheTask() {
+        let plan = ScreenPlanParser.parse(#"{"summary":"Look up","title":"Chelsea – last 5 matches table","steps":[{"action":"look_up","query":"Chelsea last 5"}]}"#).plan
+        XCTAssertEqual(plan?.title, "Chelsea – last 5 matches table")
+        XCTAssertNil(ScreenPlanParser.parse(#"{"summary":"x","title":null,"steps":[]}"#).plan?.title)
+    }
+
+    func testEachPlanStepKeepsItsTime() {
+        var list = ScreenChecklist()
+        var plan = ScreenPlan(summary: "", steps: [], done: false)
+        plan.checklist = ["Look up the matches", "Make the table"]
+        plan.workingOn = 1
+        let start = Date(timeIntervalSince1970: 0)
+        list.update(with: plan, at: Date(timeIntervalSince1970: 2))
+        plan.checklist = []
+        plan.workingOn = 2
+        list.update(with: plan, at: Date(timeIntervalSince1970: 9))
+        list.complete(at: Date(timeIntervalSince1970: 38))
+        XCTAssertEqual(list.seconds(of: 0, since: start), 9)
+        XCTAssertEqual(list.seconds(of: 1, since: start), 29)
+    }
+
+    func testTheResultCountsStatusWords() {
+        let table = AgentTaskCard.Table(title: "Chelsea", rows: [["Date", "Opponent", "Result"], ["12 Dec", "City", "D"],
+                                                                 ["5 Dec", "Liverpool", "W"], ["2 Dec", "Palace", "W"],
+                                                                 ["27 Nov", "Forest", "L"], ["21 Nov", "Leeds", "L"]])
+        XCTAssertEqual(AgentTaskCard.tally(table), "2 W · 1 D · 2 L")
+        XCTAssertNil(AgentTaskCard.tally(AgentTaskCard.Table(title: "x", rows: [["Name", "Company"], ["a", "Apple"], ["b", "Google"]])))
+        XCTAssertEqual(AgentTaskCard.duration(80), "1 min 20 s")
+    }
+
+    func testOldRepliesStillLoad() throws {
+        let card = AgentTaskCard(title: "Chelsea table", headline: "Made it", status: .done, app: "Excel", seconds: 38, stepCount: 2)
+        let message = ChatMessage(role: .assistant, text: "Made it", agentCard: card)
+        let decoded = try JSONDecoder().decode(ChatMessage.self, from: JSONEncoder().encode(message))
+        XCTAssertEqual(decoded.agentCard, card)
+        XCTAssertEqual(card.meta, "Excel · 2 steps · 38 s")
+        let legacy = #"{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","role":"assistant","text":"Hi","createdAt":0}"#
+        XCTAssertNil(try JSONDecoder().decode(ChatMessage.self, from: Data(legacy.utf8)).agentCard)
+    }
 }
 #endif

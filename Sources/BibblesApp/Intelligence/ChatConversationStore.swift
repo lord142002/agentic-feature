@@ -8,13 +8,17 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     var text: String
     var sources: [WebSearchSource]?
     let createdAt: Date
+    /// An agent task's result (title, steps, table preview), shown as a card.
+    var agentCard: AgentTaskCard?
 
-    init(id: UUID = UUID(), role: Role, text: String, sources: [WebSearchSource]? = nil, createdAt: Date = Date()) {
+    init(id: UUID = UUID(), role: Role, text: String, sources: [WebSearchSource]? = nil, createdAt: Date = Date(),
+         agentCard: AgentTaskCard? = nil) {
         self.id = id
         self.role = role
         self.text = text
         self.sources = sources
         self.createdAt = createdAt
+        self.agentCard = agentCard
     }
 }
 
@@ -186,7 +190,7 @@ final class ChatConversationStore: ObservableObject {
         createConversation()
     }
 
-    func recordExchange(userText: String, assistantText: String) {
+    func recordExchange(userText: String, assistantText: String, card: AgentTaskCard? = nil) {
         let user = userText.trimmingCharacters(in: .whitespacesAndNewlines)
         let assistant = assistantText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !user.isEmpty, !assistant.isEmpty else { return }
@@ -194,9 +198,9 @@ final class ChatConversationStore: ObservableObject {
         guard let id = selectedID,
               let index = conversations.firstIndex(where: { $0.id == id }) else { return }
         conversations[index].messages.append(ChatMessage(role: .user, text: user))
-        conversations[index].messages.append(ChatMessage(role: .assistant, text: assistant))
+        conversations[index].messages.append(ChatMessage(role: .assistant, text: assistant, agentCard: card))
         if conversations[index].messages.count == 2 {
-            conversations[index].title = String(user.prefix(42))
+            conversations[index].title = card.map { String($0.title.prefix(60)) } ?? String(user.prefix(42))
         }
         conversations[index].updatedAt = Date()
         persist()
