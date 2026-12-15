@@ -1108,6 +1108,18 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertNotNil(system?.first?["cache_control"])
     }
 
+    func testRoutineLooksThinkLess() throws {
+        func effort(_ model: ModelChoice, careful: Bool) throws -> String? {
+            let body = StubURLProtocol.json(of: try AgentPlanner.request(model: model, system: "S", user: "U", careful: careful))
+            return ((body["output_config"] ?? body["reasoning"]) as? [String: Any])?["effort"] as? String
+        }
+        XCTAssertEqual(try effort(ModelCatalog.sonnet55, careful: true), "medium")
+        XCTAssertEqual(try effort(ModelCatalog.sonnet55, careful: false), "low")
+        XCTAssertEqual(try effort(ModelCatalog.gpt5Mini, careful: true), "low")
+        XCTAssertEqual(try effort(ModelCatalog.gpt5Mini, careful: false), "minimal")
+        XCTAssertEqual(try effort(ModelCatalog.gemini38Flash, careful: false), "low", "only OpenAI models have a minimal level")
+    }
+
     func testPlansWithSmallSlipsAreStillRead() {
         // Prose after the object.
         let prose = ScreenPlanParser.parse(#"{"summary":"Open","done":true,"steps":[{"action":"wait","ms":500}]} This waits {briefly}."#)

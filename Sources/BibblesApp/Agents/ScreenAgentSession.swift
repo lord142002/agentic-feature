@@ -51,6 +51,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private var skipped: [String] = []
     /// Times the AI was asked again because a step of its plan was skipped.
     private var skipRetries = 0
+    /// The next look needs full thought: a new app or page, or the last part went wrong.
+    /// Otherwise (same screen, all went fine) it is a routine look, planned with less thinking: faster.
+    private var lookCarefully = true
     static let maxSkipRetries = 2
     private var startedAt = Date()
     private var finishedAt: Date?
@@ -164,6 +167,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     if !self.preview.isEmpty { self.confirm() }
                     return
                 }
+                // The screenshot is taken while Accessibility is read (both take time), not after it.
+                let wantsScreenshot = !(isFirst && (ScreenQuickPlan.isOpenRequest(text) || ScreenAgentDetector.isDetailsFill(text)))
+                let shotCenter = Self.windowCenter(of: app) ?? NSEvent.mouseLocation
+                let pendingShot = wantsScreenshot ? Task.detached(priority: .userInitiated) { await Self.capture(center: shotCenter) } : nil
                 var snapshot = await ScreenAX.snapshot(of: app)
                 snapshot.isBrowser = ScreenSnapshot.browserIDs.contains(app.bundleIdentifier ?? "")
                 let details = MyDetailsStore.load()
@@ -197,7 +204,15 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     // A screenshot lets the planner click what Accessibility can't describe.
                     // "open the holi7 file in Downloads" needs none: faster and cheaper.
                     let capture: (jpeg: Data, frame: CGRect)?
-                    if isFirst && ScreenQuickPlan.isOpenRequest(text) { capture = nil } else { capture = await Self.screenshot(of: app) }
+                    if isFirst && ScreenQuickPlan.isOpenRequest(text) {
+                        capture = nil
+                    } else if let pendingShot, !(snapshot.isBrowser && snapshot.controls.count < 6) {
+                        capture = await pendingShot.value
+                    } else {
+                        // The page was still loading when the early screenshot was taken: take it again.
+                        capture = await Self.screenshot(of: app)
+                    }
+                    let careful = isFirst || self.lookCarefully
                     snapshot.screenFrame = capture?.frame
                     self.phase = .planning
                     let started = Date()
@@ -210,7 +225,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                             user: message, models: models, schema: ScreenPlanParser.schema, schemaName: "screen_plan",
                             strictSchema: ScreenPlanParser.strictSchema,
                             maxTokens: 4_000, timeLimit: 45, image: capture?.jpeg,
-                            session: .shared) { raw -> ScreenParseResult? in
+                            careful: careful || message != userMessage, session: .shared) { raw -> ScreenParseResult? in
                             let candidate = ScreenPlanParser.parse(raw)
                             return candidate.isValid ? candidate : nil
                         }
@@ -251,6 +266,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     && self.round < Self.maxRounds
                 if retryAfterSkip, plan.done || preview.isEmpty { self.skipRetries += 1 }
                 self.planDone = plan.done && !lookAtNewApp && !preview.looksAgain && !retryAfterSkip
+                self.lookCarefully = lookAtNewApp || !preview.dropped.isEmpty || preview.looksAgain
                 if !plan.summary.isEmpty { self.planSummary = plan.summary }
                 self.preview = preview
                 if preview.isEmpty, retryAfterSkip {
@@ -283,8 +299,13 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
 
     /// The screen under the app's window, as JPEG, plus where that display is.
     private static func screenshot(of app: NSRunningApplication) async -> (jpeg: Data, frame: CGRect)? {
-        guard CGPreflightScreenCaptureAccess() else { return nil }
         let center = windowCenter(of: app) ?? NSEvent.mouseLocation
+        return await Task.detached(priority: .userInitiated) { await capture(center: center) }.value
+    }
+
+    /// Capture, grid and JPEG off the main thread, so reading Accessibility can go on meanwhile.
+    nonisolated private static func capture(center: CGPoint) async -> (jpeg: Data, frame: CGRect)? {
+        guard CGPreflightScreenCaptureAccess() else { return nil }
         guard let capture = try? await ScreenCaptureService().captureDisplayOverview(cursor: center, maximumLongEdgePixels: 1_600),
               let jpeg = NSBitmapImageRep(cgImage: ScreenGrid.overlay(capture.image) ?? capture.image)
                 .representation(using: .jpeg, properties: [.compressionFactor: 0.85])
@@ -357,6 +378,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             self.log.executeMilliseconds = (self.log.executeMilliseconds ?? 0) + Int(Date().timeIntervalSince(roundStarted) * 1000)
             let outOfTime = Date().timeIntervalSince(self.startedAt) > Self.maxDuration
             // A list opened that Bibbles couldn't pick from: look again before going on.
+            if roundResult.looksAgain || roundResult.failed > 0 || roundResult.switchedApp != nil { self.lookCarefully = true }
             if roundResult.looksAgain {
                 self.planDone = false
                 self.history.append("Typing opened a list of suggestions that Bibbles couldn't pick from: click the right one first")
