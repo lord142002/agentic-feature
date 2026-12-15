@@ -1059,6 +1059,43 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertTrue(ScreenAgentPrompt.user(request: "flights on 28 dec", snapshot: "S", today: date).contains("Today: Tuesday 15 December 2026"))
     }
 
+    func testLookUpAndMakeTableStepsAreRead() {
+        let text = #"{"summary":"x","done":false,"steps":[{"action":"web_search","query":"Real Madrid last 5 matches"},"#
+            + #"{"action":"make_table","title":"Real Madrid","app":"Excel","rows":[["Date","Score",""],["13 Dec 2026","5–0"]]}]}"#
+        XCTAssertEqual(ScreenPlanParser.parse(text).plan?.steps, [.lookUp("Real Madrid last 5 matches"),
+                                                                 .makeTable(title: "Real Madrid", rows: [["Date", "Score"], ["13 Dec 2026", "5–0"]], app: "Excel")])
+    }
+
+    @MainActor
+    func testNothingIsPlannedAfterALookUp() {
+        let plan = ScreenPlan(summary: "", steps: [.lookUp("Real Madrid last 5 matches"),
+                                                   .makeTable(title: "T", rows: [["a"]], app: nil)], done: true)
+        let preview = ScreenPlanValidator.preview(plan, snapshot: snapshot(), request: "table of real madrid matches", details: me)
+        XCTAssertEqual(preview.lines.map(\.text), ["Look up on the web: “Real Madrid last 5 matches”"])
+        XCTAssertTrue(preview.looksAgain, "the table is made on the next look, with what was found")
+    }
+
+    func testTablesFromEveryShapeThePlannerWrites() {
+        XCTAssertEqual(ScreenTable.rows(from: [["Date", "Score"], ["9 Dec", 4]] as [Any]), [["Date", "Score"], ["9 Dec", "4"]])
+        XCTAssertEqual(ScreenTable.rows(from: [["Date": "13 Dec", "Score": "5–0"], ["Date": "9 Dec", "Opp": "Arsenal"]] as [Any]),
+                       [["Date", "Score", "Opp"], ["13 Dec", "5–0", ""], ["9 Dec", "", "Arsenal"]])
+        XCTAssertEqual(ScreenTable.rows(from: "Date, Score\n13 Dec, 5-0\n\n"), [["Date", "Score"], ["13 Dec", "5-0"]])
+        XCTAssertEqual(ScreenTable.rows(from: [["a"]] as [Any], header: ["H1", "H2"] as [Any]), [["H1", "H2"], ["a", ""]])
+        XCTAssertEqual([1, 6, 26, 27].map(ScreenTable.columnLetters), ["A", "F", "Z", "AA"])
+        XCTAssertTrue(ScreenTable.excelScript([["Date", "Score"], ["13 Dec", "5–0"]])
+            .contains(#"set value of range "A1:B2" of theSheet to {{"Date", "Score"}, {"13 Dec", "5–0"}}"#))
+        XCTAssertEqual(ScreenTable.target(preferred: nil, hasExcel: true, hasNumbers: true), .excel)
+        XCTAssertEqual(ScreenTable.target(preferred: "Numbers", hasExcel: true, hasNumbers: true), .numbers)
+        XCTAssertEqual(ScreenTable.target(preferred: "Excel", hasExcel: false, hasNumbers: false), .csv)
+        XCTAssertEqual(ScreenTable.csv([["a,b", "c"]]), "\"a,b\",c\n")
+    }
+
+    func testWhatTheWebFoundIsKeptInFull() {
+        let found = "Found on the web for “Real Madrid”: " + String(repeating: "13 Dec RMA 5-0 OSA; ", count: 40)
+        let history = [found] + (1...14).map { "Click “Step \($0)”" }
+        XCTAssertTrue(ScreenAgentPrompt.compactHistory(history).contains(String(found.prefix(600))))
+    }
+
     func testCopyToNoteStepsAreRead() {
         let text = #"{"summary":"x","steps":[{"action":"copy_to_note","title":"df data"},"#
             + #"{"action":"export_to_note","select_all":false},{"action":"copy_to_note","title":"  "}]}"#

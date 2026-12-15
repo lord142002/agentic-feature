@@ -388,6 +388,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             if let switched = roundResult.switchedApp { self.app = switched }
             // Pauses are not steps: left out of the count and of what the next look reads.
             self.history += lines.prefix(roundResult.done).filter { !$0.hasPrefix("Wait ") }
+            // What a web search found: the next look plans with it (kept in full).
+            self.history += roundResult.foundOnWeb
             self.totalStepsDone += roundResult.done - roundResult.waits
             self.log.executeMilliseconds = (self.log.executeMilliseconds ?? 0) + Int(Date().timeIntervalSince(roundStarted) * 1000)
             let outOfTime = Date().timeIntervalSince(self.startedAt) > Self.maxDuration
