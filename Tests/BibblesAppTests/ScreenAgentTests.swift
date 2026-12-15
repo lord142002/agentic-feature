@@ -1605,6 +1605,59 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertTrue(ScreenAgentSession.checkLine.hasPrefix("CHECK before finishing"))
     }
 
+    func testConnectedAppStepsAreRead() {
+        let raw = #"{"summary":"Find Notion actions","done":false,"steps":[{"action":"find_app_action","app":"Notion","query":"create page"}]}"#
+        XCTAssertEqual(ScreenPlanParser.parse(raw).plan?.steps, [.findAppAction(app: "Notion", query: "create page")])
+        let run = #"{"summary":"Make the page","done":false,"steps":[{"action":"app_action","app_tool":"notion_create_notion_page","arguments_json":"{\"title\":\"Plan\"}"}]}"#
+        XCTAssertEqual(ScreenPlanParser.parse(run).plan?.steps, [.appAction(tool: "NOTION_CREATE_NOTION_PAGE", arguments: #"{"title":"Plan"}"#)])
+        let object = #"{"summary":"x","done":false,"steps":[{"action":"app_action","app_tool":"GMAIL_SEND_EMAIL","arguments":{"to":"a@b.com"}}]}"#
+        XCTAssertEqual(ScreenPlanParser.parse(object).plan?.steps, [.appAction(tool: "GMAIL_SEND_EMAIL", arguments: #"{"to":"a@b.com"}"#)])
+        let bad = #"{"summary":"x","done":false,"steps":[{"action":"app_action","app_tool":"rm -rf"}]}"#
+        XCTAssertEqual(ScreenPlanParser.parse(bad).plan?.steps ?? [], [])
+        let strict = ScreenPlanParser.strictSchema
+        XCTAssertTrue(String(describing: strict).contains("arguments_json"))
+        XCTAssertEqual(ScreenAgentPrompt.connectedApps([]), "")
+        XCTAssertTrue(ScreenAgentPrompt.connectedApps([ConnectedApp.named("notion")!]).contains("find_app_action"))
+    }
+
+    func testConnectedAppsKnowTheirTools() {
+        XCTAssertEqual(ConnectedApp.owner(ofTool: "GOOGLECALENDAR_CREATE_EVENT")?.slug, "googlecalendar")
+        XCTAssertEqual(ConnectedApp.owner(ofTool: "GOOGLEDOCS_CREATE_DOCUMENT")?.slug, "googledocs")
+        XCTAssertNil(ConnectedApp.owner(ofTool: "DROPBOX_UPLOAD"))
+        XCTAssertTrue(ConnectedApp.asksFirst("GMAIL_SEND_EMAIL"))
+        XCTAssertTrue(ConnectedApp.asksFirst("NOTION_ARCHIVE_NOTION_PAGE"))
+        XCTAssertFalse(ConnectedApp.asksFirst("NOTION_CREATE_NOTION_PAGE"))
+        XCTAssertEqual(ScreenPlanValidator.toolTitle("NOTION_CREATE_NOTION_PAGE", app: ConnectedApp.named("notion")), "create notion page")
+    }
+
+    func testComposioRepliesAreRead() {
+        let link: [String: Any] = ["redirect_url": "https://connect.composio.dev/link/x", "connected_account_id": "ca_1"]
+        XCTAssertEqual(Composio.link(in: link)?.account, "ca_1")
+        XCTAssertNil(Composio.link(in: ["redirect_url": "http://evil.test", "connected_account_id": "ca_1"]))
+        let accounts: [String: Any] = ["items": [
+            ["id": "ca_1", "status": "ACTIVE", "toolkit": ["slug": "notion"]],
+            ["id": "ca_2", "status": "INITIATED", "toolkit": ["slug": "gmail"]],
+        ]]
+        XCTAssertEqual(Composio.activeAccounts(in: accounts), ["notion": "ca_1"])
+        let tools: [String: Any] = ["items": [[
+            "slug": "NOTION_CREATE_NOTION_PAGE", "description": "Creates a page",
+            "input_parameters": ["required": ["parent_id"], "properties": ["title": ["type": "string"], "parent_id": ["type": "string"]]],
+        ]]]
+        XCTAssertEqual(Composio.toolLines(in: tools),
+                       ["NOTION_CREATE_NOTION_PAGE: Creates a page · arguments: parent_id (string, required), title (string)"])
+        if case .failure(let problem) = Composio.result(in: ["successful": false, "error": "no access"]) {
+            XCTAssertEqual(problem.message, "no access")
+        } else { XCTFail("a failed tool must fail") }
+        if case .success(let text) = Composio.result(in: ["successful": true, "data": ["id": "p1"]]) {
+            XCTAssertEqual(text, #"{"id":"p1"}"#)
+        } else { XCTFail("a good tool must succeed") }
+        XCTAssertNil(Composio.arguments(from: "not json"))
+        XCTAssertEqual(Composio.arguments(from: nil)?.isEmpty, true)
+        let request = DeveloperKeyTester.request(for: .composio, key: "test")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "x-api-key"), "test")
+        XCTAssertEqual(request.url?.host, "backend.composio.dev")
+    }
+
     func testAWaitingCardSaysItNeedsYou() throws {
         var card = AgentTaskCard.fromSummary(question: "sign me up", summary: "Filled 4 fields.", app: "Safari", bundleID: nil)
         card.status = .waiting

@@ -2015,6 +2015,7 @@ private struct LocalModeBadge: View {
 @MainActor
 private struct DeveloperPage: View {
     @ObservedObject private var controls = DeveloperControls.shared
+    @ObservedObject private var connected = ConnectedAppsStore.shared
     @State private var detailsDraft = MyDetailsStore.load()
 
     var body: some View {
@@ -2130,6 +2131,32 @@ private struct DeveloperPage: View {
                     keyRow(slot)
                 }
             }
+            SectionLabel(text: "Connected apps (Composio)")
+            Card {
+                if !controls.hasKey(.composio) {
+                    Text("Add a Composio key above (dashboard.composio.dev → Settings → API Keys), then connect apps here. Agents then use them through their own API, off-screen, instead of clicking.")
+                        .font(.system(size: 13)).foregroundStyle(.white.opacity(0.55))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 22).padding(.vertical, 16)
+                } else {
+                    ForEach(Array(ConnectedApp.all.enumerated()), id: \.element.id) { index, app in
+                        if index > 0 { RowDivider() }
+                        connectedAppRow(app)
+                    }
+                    RowDivider()
+                    SettingRow(title: "Check connections",
+                               detail: "Asks Composio which apps are active for this Mac. Sending, deleting or sharing always asks you first.") {
+                        PillButton(title: "Refresh", symbol: "arrow.clockwise") { connected.refresh() }
+                    }
+                    if let message = connected.message {
+                        Text(message)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(connected.messageIsError ? Color(red: 1, green: 0.65, blue: 0.59) : Color(red: 0.52, green: 0.88, blue: 0.72))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 22).padding(.bottom, 16)
+                    }
+                }
+            }
             SectionLabel(text: "Router test set")
             Card {
                 SettingRow(title: "Run Router Test Set",
@@ -2207,6 +2234,23 @@ private struct DeveloperPage: View {
             .frame(width: 210)
             .disabled(choices.count < 2)
             .accessibilityLabel("\(feature.title) model")
+        }
+    }
+
+    /// One app: what agents can do with it, connected or not, Connect / Disconnect.
+    private func connectedAppRow(_ app: ConnectedApp) -> some View {
+        let isConnected = connected.isConnected(app.slug)
+        let isConnecting = connected.connecting.contains(app.slug)
+        return SettingRow(title: app.name, detail: app.about) {
+            HStack(spacing: 10) {
+                StatusBadge(ready: isConnected, readyText: "Connected ✓", missingText: isConnecting ? "Signing in…" : "Not connected")
+                if isConnected {
+                    PillButton(title: "Disconnect") { connected.disconnect(app) }
+                } else {
+                    PillButton(title: isConnecting ? "Waiting…" : "Connect", prominent: !isConnecting) { connected.connect(app) }
+                        .disabled(isConnecting)
+                }
+            }
         }
     }
 

@@ -67,6 +67,10 @@ enum ScreenStep: Equatable {
     case makeTable(ScreenTableSpec)
     /// Work on the Mac's files without the screen (list, read, write, move, rename, convert, sums).
     case file(ScreenFileStep)
+    /// A connected app's actions that match (name, what it does, arguments), for the next look.
+    case findAppAction(app: String, query: String)
+    /// One action in a connected app, through its API ("NOTION_CREATE_NOTION_PAGE", arguments as JSON).
+    case appAction(tool: String, arguments: String)
 }
 
 /// A point on the screenshot (0…1 from the top left).
@@ -271,7 +275,8 @@ enum ScreenPlanParser {
                 "input": ["type": "object"],
                 "files": ["type": "array", "items": ["type": "string"]], "to": ["type": "string"], "copy": ["type": "boolean"],
                 "new_name": ["type": "string"], "kind": ["type": "string"], "expression": ["type": "string"],
-                "max_size": ["type": "integer"], "query": ["type": "string"]
+                "max_size": ["type": "integer"], "query": ["type": "string"],
+                "app_tool": ["type": "string"], "arguments": ["type": "object"], "arguments_json": ["type": "string"]
             ]
         ]
         return [
@@ -324,7 +329,8 @@ enum ScreenPlanParser {
             "recipients": nullable("string"), "subject": nullable("string"), "body": nullable("string"),
             "files": ["type": ["array", "null"], "items": ["type": "string"]], "to": nullable("string"), "copy": nullable("boolean"),
             "new_name": nullable("string"), "kind": nullable("string"), "expression": nullable("string"),
-            "max_size": nullable("integer")
+            "max_size": nullable("integer"),
+            "app_tool": nullable("string"), "arguments_json": nullable("string")
         ]
         let step: [String: Any] = ["type": "object", "additionalProperties": false, "required": Array(stepProperties.keys).sorted(),
                                    "properties": stepProperties]
@@ -415,7 +421,7 @@ enum ScreenPlanParser {
     static let actions = ["menu", "press", "fill", "toggle", "choose", "mac", "save", "click", "type", "key", "play", "wait", "drag",
                           "scroll", "switch_app", "remember", "attach", "open_file", "compose_email", "new_note", "copy_to_note", "look_up", "make_table",
                           "list_files", "read_file", "write_file", "make_folder", "move_files", "copy_files", "rename_file",
-                          "convert_images", "calculate"]
+                          "convert_images", "calculate", "find_app_action", "app_action"]
     /// Small, unambiguous slips a model makes, mapped to Bibbles' own names.
     static let actionAliases = ["tap": "click", "left_click": "click", "mouse_click": "click", "double_click": "click",
                                 "type_text": "type", "input": "type", "write": "type", "keypress": "key", "press_key": "key",
@@ -428,6 +434,8 @@ enum ScreenPlanParser {
                                 "add_note": "new_note", "note_create": "new_note",
                                 "copy_into_note": "copy_to_note", "paste_to_note": "copy_to_note", "export_to_note": "copy_to_note",
                                 "copy_to_notes": "copy_to_note", "paste_into_note": "copy_to_note",
+                                "find_app_actions": "find_app_action", "app_tools": "find_app_action", "list_app_actions": "find_app_action",
+                                "run_app_action": "app_action", "use_app": "app_action", "app_tool": "app_action",
                                 "web_search": "look_up", "search_web": "look_up", "lookup": "look_up", "research": "look_up",
                                 "make_sheet": "make_table", "create_table": "make_table", "create_spreadsheet": "make_table",
                                 "write_table": "make_table", "new_table": "make_table", "make_spreadsheet": "make_table",
@@ -582,7 +590,8 @@ enum ScreenPlanParser {
                                        "switch_app": "an app name", "remember": "text", "attach": "a file name",
                                        "open_file": "a file name", "compose_email": "recipients, a subject or a body",
                                        "new_note": "the note's text", "copy_to_note": "nothing",
-                                       "look_up": "what to search for", "make_table": "rows"]
+                                       "look_up": "what to search for", "make_table": "rows",
+                                       "find_app_action": "a connected app and what to do", "app_action": "an app action name from find_app_action"]
         if name == "key", let keys = object["keys"] as? String {
             return ScreenKeys.isBlocked(keys) ? "“\(keys.prefix(30))” is never pressed (it quits or forces something)"
                 : "“\(keys.prefix(30))” isn't a key Bibbles knows"
@@ -741,6 +750,15 @@ enum ScreenPlanParser {
         case "calculate":
             guard let expression = text("expression") ?? text("text") ?? text("value") else { return nil }
             return .file(.calculate(expression))
+        case "find_app_action":
+            guard let app = text("app") ?? text("name"), let query = text("query") ?? text("text") ?? text("target") else { return nil }
+            return .findAppAction(app: app, query: query)
+        case "app_action":
+            guard let tool = (text("app_tool") ?? text("tool"))?.uppercased(),
+                  tool.range(of: #"^[A-Z0-9]+(_[A-Z0-9]+)+$"#, options: .regularExpression) != nil,
+                  let arguments = Composio.arguments(from: ["arguments", "arguments_json", "input"].lazy
+                      .compactMap { object[$0] }.first { !($0 is NSNull) }) else { return nil }
+            return .appAction(tool: tool, arguments: Composio.json(arguments))
         case "copy_to_note":
             let title = (object["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let selectAll = (object["select_all"] as? Bool) ?? (object["selectAll"] as? Bool) ?? true
@@ -2237,11 +2255,15 @@ enum ScreenAction {
     case makeTable(ScreenTableSpec)
     /// A checked file step, done without the screen.
     case file(ScreenFileTask)
+    /// A connected app's matching actions, for the next look.
+    case findAppAction(ConnectedApp, query: String)
+    /// One connected-app action through its API; `asksFirst` for sending, deleting, sharing…
+    case appAction(tool: String, arguments: String, asksFirst: Bool)
 
     /// Done without the screen: the user's app needn't come to the front.
     var isOffScreen: Bool {
         switch self {
-        case .file, .lookUp, .remember: return true
+        case .file, .lookUp, .remember, .findAppAction, .appAction: return true
         default: return false
         }
     }
@@ -2292,6 +2314,8 @@ enum ScreenAction {
         case .lookUp: return "lookUp"
         case .makeTable: return "makeTable"
         case .file: return "file"
+        case .findAppAction: return "findAppAction"
+        case .appAction: return "appAction"
         }
     }
 }
@@ -2329,6 +2353,12 @@ struct ScreenPreview {
 }
 
 enum ScreenPlanValidator {
+    /// "NOTION_CREATE_NOTION_PAGE" → "create notion page" (for the preview and questions).
+    static func toolTitle(_ tool: String, app: ConnectedApp?) -> String {
+        var words = tool.lowercased().split(separator: "_").map(String.init)
+        if let app, words.first == app.slug { words.removeFirst() }
+        return words.joined(separator: " ")
+    }
     /// Words a planner writes when it didn't read something yet ("(next match visible below)").
     /// Only phrases that mean "not read yet": ordinary writing ("see below", "TBD", "next Monday") still types.
     static let placeholderPhrases = ["visible below", "more below", "scroll to see", "scroll down to see",
@@ -2415,7 +2445,7 @@ enum ScreenPlanValidator {
             if waitsForData {
                 let isData: Bool
                 switch step {
-                case .lookUp: isData = true
+                case .lookUp, .findAppAction, .appAction: isData = true
                 case .file(let fileStep): isData = fileStep.givesData
                 default: isData = false
                 }
@@ -2616,6 +2646,21 @@ enum ScreenPlanValidator {
             case .lookUp(let query):
                 add(.lookUp(query), "Look up on the web: “\(query)”")
                 // What it finds is planned with on the next look: nothing after it in this answer.
+                waitsForData = true
+            case .findAppAction(let name, let query):
+                guard let app = ConnectedApp.named(name) else { drop(index, "“\(name)” isn't an app Bibbles can connect"); continue }
+                guard ConnectedAppsStore.shared.isConnected(app.slug) else {
+                    drop(index, "\(app.name) isn't connected: use the screen instead"); continue
+                }
+                add(.findAppAction(app, query: query), "Find \(app.name) actions: “\(query)”")
+                waitsForData = true
+            case .appAction(let tool, let arguments):
+                guard let app = ConnectedApp.owner(ofTool: tool), ConnectedAppsStore.shared.isConnected(app.slug) else {
+                    drop(index, "“\(tool)” isn't an action of a connected app: use find_app_action first, or the screen"); continue
+                }
+                let asks = ConnectedApp.asksFirst(tool)
+                add(.appAction(tool: tool, arguments: arguments, asksFirst: asks), "\(app.name): \(ScreenPlanValidator.toolTitle(tool, app: app))",
+                    asksFirst: asks)
                 waitsForData = true
             case .file(let fileStep):
                 switch ScreenFileTools.check(fileStep, request: requestFolded, known: knownFiles, madeFolders: madeFolders) {
@@ -2890,6 +2935,17 @@ enum ScreenCopiedText {
 // MARK: - Prompt
 
 enum ScreenAgentPrompt {
+    /// The rule for connected apps, only when some are connected ("" otherwise).
+    static func connectedApps(_ apps: [ConnectedApp]) -> String {
+        guard !apps.isEmpty else { return "" }
+        let names = apps.map { "\($0.name) (\($0.slug))" }.joined(separator: ", ")
+        return """
+
+        CONNECTED APPS (through their own API: exact, off-screen, nothing to click): \(names).
+        For work inside these apps (or their websites), prefer them to clicking: first {"action":"find_app_action","app":"notion","query":"create page"} lists matching actions with their arguments; then {"action":"app_action","app_tool":"NOTION_CREATE_NOTION_PAGE","arguments_json":"{\\"title\\":\\"Plan\\"}"} runs one (arguments_json is the arguments as a JSON string; give an argument only if its name is in the list). Each must be the LAST step of its answer with "done": false; what it returns shows in "Already done" next time, so read ids from there for the next action. Use only tool names listed by find_app_action — never invent one. Use the screen for what no action can do (like Notion favorites), or when an action fails twice. Sending, deleting and sharing actions are confirmed with the user by Bibbles: just plan them.
+        """
+    }
+
     static func system(replyLanguage: String) -> String {
         """
         You operate the user's Mac for Bibbles, like a careful person at the keyboard. You get the user's request, a TEXT description of the front app (menus, buttons, checkboxes, pop-ups, fields, saved-detail placeholders), what was already done, and usually a SCREENSHOT of the screen. Return ONE JSON object only:
@@ -2988,7 +3044,7 @@ enum ScreenAgentPrompt {
 
     /// What a step gave to read (the web, a folder, a file, a sum): kept in full, never folded into counts.
     static func isData(_ line: String) -> Bool {
-        ["Found on the web", "Files in ", "Text of “", "Calculated: ", "Wrote the file "].contains { line.hasPrefix($0) }
+        ["Found on the web", "Files in ", "Text of “", "Calculated: ", "Wrote the file ", "Connected app "].contains { line.hasPrefix($0) }
     }
 
     /// Long tasks: the latest steps in full, older ones as counts per kind, so
@@ -3510,6 +3566,24 @@ final class ScreenExecutor {
             switch await Self.lookUp(query) {
             case .success(let found): result.foundOnWeb.append("Found on the web for “\(query)”: " + found)
             case .failure(let problem): return problem.message
+            }
+        case .findAppAction(let connectedApp, let query):
+            switch await ConnectedAppsStore.shared.findActions(app: connectedApp, query: query) {
+            case .success(let lines):
+                result.foundOnWeb.append("Connected app \(connectedApp.name), actions for “\(query)” (use these names exactly):\n" + lines)
+            case .failure(let problem): return problem.message
+            }
+        case .appAction(let tool, let arguments, let asksFirst):
+            let appName = ConnectedApp.owner(ofTool: tool)?.name ?? "the app"
+            if asksFirst {
+                guard await confirm("\(appName): \(ScreenPlanValidator.toolTitle(tool, app: ConnectedApp.owner(ofTool: tool)))", app) else {
+                    return "you stopped before \(tool)"
+                }
+            }
+            let parsed = Composio.arguments(from: arguments) ?? [:]
+            switch await ConnectedAppsStore.shared.run(tool: tool, arguments: parsed) {
+            case .success(let reply): result.foundOnWeb.append("Connected app \(appName), \(tool) done: " + reply)
+            case .failure(let problem): return "\(appName): \(problem.message)"
             }
         case .makeTable(let spec):
             if let problem = await ScreenTable.make(spec) { return problem }
