@@ -251,6 +251,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                         if !Self.browserScriptRefused {
                             switch BrowserPageReader.read(app) {
                             case .page(let page, let webArea):
+                                ScreenWebElements.clear()   // the script's items are clicked at their spot
                                 snapshot.usePage(page, webArea: webArea)
                                 readByBrowser = true
                             case .notAllowed:

@@ -169,6 +169,7 @@ enum BrowserPageAX {
 
     /// nil when there's no web area, or nothing could be read from it.
     static func read(_ app: NSRunningApplication) -> (page: BrowserPage, webArea: CGRect)? {
+        ScreenWebElements.clear()
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         guard let window = ScreenAX.element(appElement, kAXFocusedWindowAttribute),
@@ -203,6 +204,7 @@ enum BrowserPageAX {
                     }
                     items.append(BrowserPage.Item(kind: kind, title: String(title.prefix(80)),
                                                   rect: rect.offsetBy(dx: -webArea.minX, dy: -webArea.minY), checked: checked))
+                    ScreenWebElements.remember(element, title: String(title.prefix(80)), at: CGPoint(x: rect.midX, y: rect.midY))
                 }
             }
             if depth < 60 { queue += ScreenAX.children(element).map { ($0, depth + 1) } }
@@ -241,5 +243,46 @@ enum BrowserPageAX {
             if depth < 14 { queue += ScreenAX.children(element).map { ($0, depth + 1) } }
         }
         return best
+    }
+}
+
+/// The page items Accessibility found on the last look, by where they were. A click
+/// planned at one of those spots goes to the item itself: scrolled into view and
+/// clicked where it is now (the page may have moved), or pressed directly when
+/// something covers it (a banner, a pop-up). Never a stale spot on the screenshot.
+@MainActor
+enum ScreenWebElements {
+    private static var items: [String: (element: AXUIElement, title: String)] = [:]
+
+    static func key(_ point: CGPoint) -> String { "\(Int(point.x.rounded())),\(Int(point.y.rounded()))" }
+
+    static func clear() { items = [:] }
+
+    static func remember(_ element: AXUIElement, title: String, at point: CGPoint) {
+        guard items.count < 400 else { return }
+        items[key(point)] = (element, title)
+    }
+
+    /// The item planned at this spot (within a point either way).
+    static func item(at point: CGPoint) -> (element: AXUIElement, title: String)? {
+        for dx in -1...1 {
+            for dy in -1...1 {
+                if let found = items[key(CGPoint(x: point.x + CGFloat(dx), y: point.y + CGFloat(dy)))] { return found }
+            }
+        }
+        return nil
+    }
+
+    /// The element (or something inside it) is what a click at `point` would hit.
+    static func isOnTop(_ element: AXUIElement, at point: CGPoint) -> Bool {
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success,
+              var current = hit else { return false }
+        for _ in 0..<6 {
+            if CFEqual(current, element) { return true }
+            guard let parent = ScreenAX.element(current, kAXParentAttribute) else { return false }
+            current = parent
+        }
+        return false
     }
 }

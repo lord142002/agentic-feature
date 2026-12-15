@@ -3403,6 +3403,24 @@ final class ScreenExecutor {
                 }
                 return nil
             }
+            // A page item read through Accessibility: the item itself, wherever it is now.
+            if let web = ScreenWebElements.item(at: point) {
+                let name = web.title
+                if ScreenSafety.neverWord(in: name) != nil { return "“\(name)” is never pressed by Bibbles" }
+                if isFinalStep || ScreenSafety.blockedWord(in: name) != nil {
+                    guard await confirm("Click “\(name)”", app) else { return "you stopped before “\(name)”" }
+                }
+                ScreenAX.scrollIntoView(web.element)
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                if let now = ScreenAX.center(of: web.element), ScreenWebElements.isOnTop(web.element, at: now) {
+                    ScreenAX.click(at: now)          // a real click, where it is now
+                } else if !ScreenAX.press(web.element) {
+                    guard let now = ScreenAX.center(of: web.element) else { return "couldn't click “\(name)”: it's gone from the page" }
+                    ScreenAX.click(at: now)
+                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                return nil
+            }
             // Otherwise the point on the screenshot. Whatever is really under it decides, not only the plan's label.
             let underneath = ScreenAX.titleAt(point) ?? ""
             if ScreenSafety.neverWord(in: underneath) != nil || ScreenSafety.neverWord(in: label) != nil {
