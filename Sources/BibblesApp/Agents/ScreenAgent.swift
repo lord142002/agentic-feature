@@ -3149,7 +3149,7 @@ final class ScreenExecutor {
         guard let body = ScreenCopiedText.note(title: title, copied: pasteboard.string(forType: .string) ?? "", appName: appName) else {
             return "what was copied has no text"
         }
-        Diagnostics.log("Screen agent: copied \(body.count) characters into a note")
+        Diagnostics.log("screen_agent", ["event": "copied_to_note", "characters": body.count])
         return Self.createNote(body)
     }
 
