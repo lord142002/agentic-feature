@@ -339,7 +339,12 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     self.round += 1
                     self.planRound()
                 } else if preview.isEmpty, !isFirst {
-                    self.finish()
+                    // "Done" with nothing left to do: unless the page now waits for a code, a CAPTCHA…
+                    if plan.done, self.result.firstError == nil, !self.result.stopped {
+                        self.finishOrHandOff(after: [], seenText: snapshot.pageText)
+                    } else {
+                        self.finish()
+                    }
                 } else if preview.isEmpty || (AgentSettings.askBeforeStart && (isFirst || preview.needsApproval)) {
                     self.phase = .preview
                     if !preview.isEmpty { self.onWaiting?() }
@@ -511,27 +516,27 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
 
     /// After a "done" part that pressed something in a browser (or a page with code boxes):
     /// one look, no AI, for "Verify your email", a code, a CAPTCHA… Else the task is done.
-    private func finishOrHandOff(after actions: [ScreenAction]) {
-        guard let app, !app.isTerminated else { finish(); return }
+    /// `seenText`: the page text the planner just saw (when it said done with nothing left).
+    private func finishOrHandOff(after actions: [ScreenAction], seenText: String = "") {
+        guard let app, !app.isTerminated, handoffsDone < 2 else { finish(); return }
         let isBrowser = ScreenSnapshot.browserIDs.contains(app.bundleIdentifier ?? "")
-        let pressedSomething = actions.contains { action in
-            switch action {
-            case .press, .click, .key: return true
-            default: return false
-            }
-        }
         phase = .looking
         work = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 1_300_000_000)   // the next page loads
-            guard let self, !Task.isCancelled else { return }
-            let scan = ScreenCodeBoxes.scan(in: app)
-            guard !Task.isCancelled else { return }
-            if self.handoffsDone < 2, isBrowser && pressedSomething || scan.boxes != nil, scan.boxes?.isFilled != true,
-               let handoff = ScreenHandoff.detect(screenText: scan.text, codeBoxes: scan.boxes?.elements.count ?? 0) {
-                self.enterHandoff(handoff)
-            } else {
-                self.finish()
+            // The next page may still be loading: look twice before calling it done.
+            for attempt in 0..<2 {
+                try? await Task.sleep(nanoseconds: attempt == 0 ? 1_200_000_000 : 1_500_000_000)
+                guard let self, !Task.isCancelled else { return }
+                let scan = ScreenCodeBoxes.scan(in: app)
+                guard !Task.isCancelled else { return }
+                let text = attempt == 0 ? seenText + "\n" + scan.text : scan.text
+                if isBrowser || scan.boxes != nil, scan.boxes?.isFilled != true,
+                   let handoff = ScreenHandoff.detect(screenText: text, codeBoxes: scan.boxes?.elements.count ?? 0) {
+                    self.enterHandoff(handoff)
+                    return
+                }
+                if !isBrowser { break }
             }
+            self?.finish()
         }
     }
 
