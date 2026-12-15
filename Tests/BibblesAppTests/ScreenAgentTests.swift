@@ -1525,5 +1525,21 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertFalse(ChatConversationStore.addMissingCards(to: &list), "done once")
         XCTAssertEqual(AgentTaskCard.fromSummary(question: "x", summary: "Cancelled. Nothing was changed.").status, .cancelled)
     }
+
+    func testShowTableCanMakeTheSheetAgain() {
+        let rows = [["Date", "Opponent", "Result"], ["12 Dec", "City", "D"], ["5 Dec", "Liverpool", "W"]]
+        let recipe = AgentTaskCard.TableRecipe(title: "Chelsea – Last 5 Matches", rows: rows, app: "Excel", subtitle: "All competitions")
+        let card = AgentTaskCard(title: "t", headline: "h", status: .done, table: .init(title: "Chelsea – Last 5 Matches", rows: rows),
+                                 recipe: recipe)
+        XCTAssertEqual(card.tableToRebuild, recipe)
+        // Older cards: the preview is enough when it holds every row, not when rows were cut.
+        let old = AgentTaskCard(title: "t", headline: "h", status: .done, table: .init(title: "x", rows: rows))
+        XCTAssertEqual(old.tableToRebuild?.rows, rows)
+        let cut = AgentTaskCard(title: "t", headline: "h", status: .done,
+                                table: .init(title: "x", rows: [["h"]] + (1...10).map { ["\($0)"] }))
+        XCTAssertNil(cut.tableToRebuild)
+        XCTAssertTrue(ScreenTableReopen.excelFindScript(title: recipe.title).contains("Chelsea – Last 5 Matches"))
+        XCTAssertNil(ScreenTableReopen.pick(["/tmp/nothing-here.xlsx", "/Users/me/.Trash/Book8.xlsx"]))
+    }
 }
 #endif

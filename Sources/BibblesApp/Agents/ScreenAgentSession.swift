@@ -576,7 +576,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         }
         return AgentTaskCard(title: title, headline: headline, detail: detail.joined(separator: " · "), status: status,
                              app: appName, bundleID: bundleID, seconds: elapsedSeconds, stepCount: steps, steps: lines,
-                             table: preview, sources: table?.sources ?? [], savedFile: result.savedFile?.path)
+                             table: preview, sources: table?.sources ?? [], savedFile: result.savedFile?.path,
+                             recipe: table.map { AgentTaskCard.TableRecipe(title: $0.title, rows: $0.rows, app: $0.app,
+                                                                           subtitle: $0.subtitle, note: $0.note, sources: $0.sources) })
     }
 
     var undoAvailable: Bool {

@@ -475,7 +475,11 @@ private struct AgentIslandView: View {
                     Spacer()
                     if let reveal = card.revealTitle, card.status == .done, !(card.savedFile != nil && card.bundleID == nil) {
                         pill(session.strings.close, primary: false, action: onClose)
-                        pill(reveal, primary: true) { card.reveal(); onClose() }
+                        pill(reveal, primary: true) {
+                            if card.tableToRebuild != nil { Task { @MainActor in _ = await ScreenTableReopen.show(card) } }
+                            else { card.reveal() }
+                            onClose()
+                        }
                     } else {
                         pill(session.strings.close, primary: true, action: onClose)
                     }

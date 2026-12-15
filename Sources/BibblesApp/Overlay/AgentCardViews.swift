@@ -120,6 +120,10 @@ struct AgentTablePreview: View {
 struct AgentResultCardView: View {
     let card: AgentTaskCard
     @State private var showSteps = false
+    /// Show table is finding, opening or making the sheet again.
+    @State private var opening = false
+    /// What Show table did ("made again from this chat").
+    @State private var openNote: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -167,10 +171,37 @@ struct AgentResultCardView: View {
                 }
                 Spacer(minLength: 0)
                 if let title = card.revealTitle, card.status != .cancelled {
-                    chip(title, primary: true) { card.reveal() }
+                    if opening {
+                        ProgressView().controlSize(.small)
+                    }
+                    chip(opening ? "Opening…" : title, primary: true) { reveal() }
+                        .disabled(opening)
                 }
             }
+            if let openNote {
+                Text(openNote)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.white.opacity(0.5))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
+    }
+
+    /// The sheet if it's open, the saved copy, else the table made again from this chat.
+    private func reveal() {
+        #if BIBBLES_DEVELOPER
+        if card.tableToRebuild != nil {
+            opening = true
+            openNote = nil
+            Task { @MainActor in
+                let outcome = await ScreenTableReopen.show(card)
+                opening = false
+                openNote = outcome.note
+            }
+            return
+        }
+        #endif
+        card.reveal()
     }
 
     private func chip(_ title: String, primary: Bool = false, action: @escaping () -> Void) -> some View {

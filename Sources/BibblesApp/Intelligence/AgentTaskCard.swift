@@ -47,6 +47,26 @@ struct AgentTaskCard: Codable, Equatable {
         var body: [[String]] { Array(rows.dropFirst()) }
     }
 
+    /// Everything needed to make the table again without the web: all rows and the words around them.
+    struct TableRecipe: Codable, Equatable {
+        static let maxRows = 201
+        var title: String
+        var rows: [[String]]
+        var app: String?
+        var subtitle: String?
+        var note: String?
+        var sources: [String]
+
+        init(title: String, rows: [[String]], app: String? = nil, subtitle: String? = nil, note: String? = nil, sources: [String] = []) {
+            self.title = title
+            self.rows = Array(rows.prefix(Self.maxRows))
+            self.app = app
+            self.subtitle = subtitle
+            self.note = note
+            self.sources = sources
+        }
+    }
+
     /// Short name of the task ("Chelsea – last 5 matches table").
     var title: String
     /// One line of what came out ("Made “Chelsea – Last 5 Matches” in Excel").
@@ -66,10 +86,12 @@ struct AgentTaskCard: Codable, Equatable {
     var sources: [String]
     /// A file the task saved (path).
     var savedFile: String?
+    /// The full table, to show it again when its sheet was closed or deleted.
+    var recipe: TableRecipe?
 
     init(title: String, headline: String, detail: String = "", status: Status, app: String? = nil,
          bundleID: String? = nil, seconds: Int? = nil, stepCount: Int = 0, steps: [Step] = [],
-         table: Table? = nil, sources: [String] = [], savedFile: String? = nil) {
+         table: Table? = nil, sources: [String] = [], savedFile: String? = nil, recipe: TableRecipe? = nil) {
         self.title = title
         self.headline = headline
         self.detail = detail
@@ -82,6 +104,15 @@ struct AgentTaskCard: Codable, Equatable {
         self.table = table
         self.sources = sources
         self.savedFile = savedFile
+        self.recipe = recipe
+    }
+
+    /// The table to make again: the full recipe, or the preview when it holds every row
+    /// (cards saved before recipes existed).
+    var tableToRebuild: TableRecipe? {
+        if let recipe { return recipe }
+        guard let table, !table.body.isEmpty, table.totalRows == table.body.count else { return nil }
+        return TableRecipe(title: table.title, rows: table.rows, app: app, sources: sources)
     }
 
     /// "Excel · 2 steps · 38 s" (task history and the chat sidebar).
