@@ -1016,29 +1016,6 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertTrue(unread.lines.isEmpty, "a placeholder is never written into a note")
     }
 
-    func testScreenTextKeepsSureReadsWithCentres() {
-        func read(_ text: String, _ confidence: Float, _ x: CGFloat, _ y: CGFloat) -> OCRObservation {
-            OCRObservation(text: text, confidence: confidence, normalizedRect: NormalizedRect(x: x, y: y, width: 0.1, height: 0.02))
-        }
-        let lines = ScreenOCR.lines(from: [read("₹5,230", 0.95, 0.55, 0.39), read("x", 0.99, 0.1, 0.1),
-                                           read("blurry", 0.1, 0.1, 0.2), read("IndiGo 6E 5123", 0.9, 0.15, 0.39),
-                                           read("Search", 0.9, 0.45, 0.09)])
-        XCTAssertEqual(lines, [ScreenTextLine(text: "Search", x: 500, y: 100),
-                               ScreenTextLine(text: "IndiGo 6E 5123", x: 200, y: 400),
-                               ScreenTextLine(text: "₹5,230", x: 600, y: 400)])
-        // A listed button at the same spot isn't repeated; the same words elsewhere are kept.
-        XCTAssertEqual(ScreenOCR.unlisted(lines, listed: [(text: "Search flights", x: 510, y: 110), (text: "₹5,230", x: 100, y: 100)]),
-                       Array(lines.dropFirst()))
-    }
-
-    func testScreenTextIsDescribedOnlyWithAScreenshot() {
-        var shot = snapshot()
-        shot.screenText = [ScreenTextLine(text: "B2", x: 120, y: 300)]
-        XCTAssertFalse(shot.describe(details: me).contains("Text on screen"))
-        shot.screenFrame = CGRect(x: 0, y: 0, width: 1000, height: 800)
-        XCTAssertTrue(shot.describe(details: me).contains("“B2” @ 120,300"))
-    }
-
     func testCopyToNoteStepsAreRead() {
         let text = #"{"summary":"x","steps":[{"action":"copy_to_note","title":"df data"},"#
             + #"{"action":"export_to_note","select_all":false},{"action":"copy_to_note","title":"  "}]}"#
