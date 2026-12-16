@@ -163,11 +163,11 @@ async function createCheckout(user, url, env, requestedPlan) {
 
 const DEFAULT_PLANS = [
   { id: "alpha", name: "Alpha", tagline: "Try Bibbles free", free: true,
-    features: ["Voice, typed chat and dictation", "Screen help", "Monthly starter allowance"] },
+    features: ["Voice, typed chat and dictation", "Screen help", "A taste of agent tasks", "Monthly starter allowance"] },
   { id: "sigma", name: "Sigma", tagline: "For everyday work",
-    features: ["Everything in Alpha", "More monthly asks", "Deep tasks"] },
+    features: ["Everything in Alpha", "More monthly asks", "Deep tasks", "Agent tasks in your apps"] },
   { id: "omega", name: "Omega", tagline: "For power users", highlight: true,
-    features: ["Everything in Sigma", "Highest monthly limits", "Most deep tasks"] },
+    features: ["Everything in Sigma", "Highest monthly limits", "Most deep tasks", "Most agent tasks"] },
 ];
 
 /** Plans from `PLANS` in wrangler.toml (array or JSON string), else the defaults. */
