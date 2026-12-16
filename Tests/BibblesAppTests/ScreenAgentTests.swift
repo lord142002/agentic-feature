@@ -1670,6 +1670,12 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(Composio.resultLink(in: ["data": ["url": "https://www.notion.so/Plan-1"]])?.host, "www.notion.so")
         XCTAssertNil(Composio.resultLink(in: ["data": ["url": "javascript:alert(1)"]]))
         XCTAssertEqual(ConnectedApp.named("notion")?.macApp, "notion.id")
+        let mail: [String: Any] = ["successful": true, "data": ["messages": [[
+            "messageId": "m1", "threadId": "t1", "sender": "Asha <asha@x.com>", "messageTimestamp": "2026-12-15T09:00:00Z",
+            "subject": "Invoice", "labelIds": ["UNREAD"], "preview": ["body": "Please pay\n by Friday"]]]]]
+        if case .success(let text) = Composio.result(in: mail) {
+            XCTAssertEqual(text, "1 result:\nemail · from Asha <asha@x.com> · 2026-12-15T09:00:00Z · “Invoice” · Please pay by Friday · unread · id m1 · thread t1")
+        } else { XCTFail("emails must be listed") }
         XCTAssertNil(Composio.arguments(from: "not json"))
         XCTAssertEqual(Composio.arguments(from: nil)?.isEmpty, true)
         let request = DeveloperKeyTester.request(for: .composio, key: "test")

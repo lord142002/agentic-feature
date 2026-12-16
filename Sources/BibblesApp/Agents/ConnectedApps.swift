@@ -231,16 +231,18 @@ enum Composio {
     private static func firstList(in value: Any, depth: Int) -> [[String: Any]]? {
         guard depth <= 4 else { return nil }
         if let list = value as? [[String: Any]] {
-            return list.contains { $0["id"] != nil && ($0["object"] != nil || $0["parent"] != nil) } ? list : nil
+            return list.contains { ($0["id"] != nil && ($0["object"] != nil || $0["parent"] != nil)) || $0["messageId"] != nil }
+                ? list : nil
         }
         guard let object = value as? [String: Any] else { return nil }
-        for key in ["results", "items", "data", "response_data", "pages"] {
+        for key in ["results", "items", "data", "response_data", "pages", "messages"] {
             if let inner = object[key], let found = firstList(in: inner, depth: depth + 1) { return found }
         }
         return nil
     }
 
     static func describe(_ item: [String: Any]) -> String {
+        if item["messageId"] != nil { return describeEmail(item) }
         var parts: [String] = []
         let kind = item["object"] as? String
         if let kind { parts.append(kind) }
@@ -259,6 +261,24 @@ enum Composio {
         }
         if (item["in_trash"] as? Bool) == true || (item["archived"] as? Bool) == true { parts.append("in the trash") }
         if let url = item["url"] as? String { parts.append(url) }
+        return parts.joined(separator: " · ")
+    }
+
+    /// One email: who, when, subject, the start of the text, its ids (to reply or read it in full).
+    static func describeEmail(_ item: [String: Any]) -> String {
+        let preview = item["preview"] as? [String: Any]
+        let subject = item["subject"] as? String ?? preview?["subject"] as? String ?? ""
+        let body = (preview?["body"] as? String ?? item["messageText"] as? String ?? item["snippet"] as? String ?? "")
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        var parts = ["email"]
+        if let from = item["sender"] as? String ?? item["from"] as? String { parts.append("from \(from)") }
+        if let date = item["messageTimestamp"] as? String ?? item["date"] as? String { parts.append(date) }
+        parts.append("“\(subject.prefix(120))”")
+        if !body.isEmpty { parts.append(String(body.prefix(240))) }
+        if let labels = item["labelIds"] as? [String], labels.contains("UNREAD") { parts.append("unread") }
+        if let attachments = item["attachmentList"] as? [Any], !attachments.isEmpty { parts.append("\(attachments.count) attachment(s)") }
+        parts.append("id \(item["messageId"] ?? "")")
+        if let thread = item["threadId"] { parts.append("thread \(thread)") }
         return parts.joined(separator: " · ")
     }
 
