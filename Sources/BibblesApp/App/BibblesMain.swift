@@ -2651,7 +2651,12 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                 self.chatStore.recordExchange(userText: transcript, assistantText: text, card: card)
             }
             self.interaction.modelLabel = label
-            if speak { self.voiceReply.speak(AgentSpeech.short(card?.headline ?? summary)) }
+            // An answer to a question ("how many followers do I have?") is said out loud even when it was
+            // typed: the chat hides while the agent works, so the notch and the voice are where it shows.
+            let answered = card?.status == .done && session?.answer?.isEmpty == false
+            if speak || (answered && self.voiceRepliesEnabled) {
+                self.voiceReply.speak(AgentSpeech.short(card?.headline ?? summary))
+            }
             // The island in the notch shows the result (with Undo): no second card.
         }
         // Asked by voice: say when it waits, so "continue" can be said back.
