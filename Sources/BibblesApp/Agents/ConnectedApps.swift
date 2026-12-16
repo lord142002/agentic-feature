@@ -32,6 +32,9 @@ struct ConnectedApp: Identifiable, Equatable {
         ConnectedApp(slug: "googlesheets", name: "Google Sheets", about: "Read and write spreadsheets.", words: ["google sheet", "google sheets", "gsheet"]),
         ConnectedApp(slug: "slack", name: "Slack", about: "Read channels, find messages (posting asks you first).", macApp: "com.tinyspeck.slackmacgap", words: ["slack"]),
         ConnectedApp(slug: "linear", name: "Linear", about: "Find and create issues and projects.", macApp: "com.linear", words: ["linear issue", "linear issues", "in linear", "on linear"]),
+        ConnectedApp(slug: "instagram", name: "Instagram",
+                     about: "Post photos, read and reply to comments and DMs, see insights (Business or Creator accounts; posting asks you first).",
+                     words: ["instagram", "insta", "ig", "reel", "reels"]),
         ConnectedApp(slug: "github", name: "GitHub", about: "Search repos, issues and pull requests.", words: ["github", "pull request", "pull requests"])
     ]
 
@@ -62,7 +65,7 @@ enum ConnectedAppRouting {
     /// Doing or reading words: a request to work with the app, not a question about it.
     static let doingWords = ["draft", "write", "send", "compose", "reply", "forward", "read", "check", "find", "search",
                              "show", "summarize", "summarise", "list", "make", "create", "add", "schedule", "book", "delete",
-                             "archive", "move", "put", "save", "update", "edit", "tell me", "what are", "what's", "whats",
+                             "archive", "move", "put", "save", "update", "edit", "post", "publish", "upload", "share", "caption", "how many", "how much", "tell me", "what are", "what's", "whats",
                              "any new", "latest", "last", "my", "myself", "likho", "bhejo", "bhej", "banao", "dikhao",
                              "kar do", "karo", "padho", "batao"]
 

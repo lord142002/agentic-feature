@@ -1706,6 +1706,11 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(names("how does email work"), [])
         XCTAssertEqual(names("open Safari"), [])
         XCTAssertEqual(ConnectedAppRouting.apps(for: "send a mail to myself", among: []).count, 0)
+        let withInstagram = apps + [ConnectedApp.named("instagram")!]
+        XCTAssertEqual(ConnectedAppRouting.apps(for: "post this photo on insta", among: withInstagram).map(\.name), ["Instagram"])
+        XCTAssertEqual(ConnectedAppRouting.apps(for: "reply to the comments on my last Instagram post", among: withInstagram).map(\.name), ["Instagram"])
+        XCTAssertTrue(ConnectedApp.asksFirst("INSTAGRAM_CREATE_MEDIA_CONTAINER") == false)
+        XCTAssertTrue(ConnectedApp.asksFirst("INSTAGRAM_PUBLISH_MEDIA"))
         XCTAssertTrue(ScreenAgentPrompt.connectedApps(apps, request: "draft a mail to Sam").contains("THIS REQUEST IS FOR GMAIL"))
         XCTAssertFalse(ScreenAgentPrompt.connectedApps(apps, request: "open Safari").contains("THIS REQUEST"))
     }
