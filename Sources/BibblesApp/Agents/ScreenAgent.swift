@@ -3159,6 +3159,9 @@ final class ScreenExecutor {
     /// Asks before a final action (Send, Buy, Delete…); tests replace it.
     /// The session sets this: the question waits in the agent card (the robot shows a red 1).
     var confirm: @MainActor (String, NSRunningApplication) async -> Bool = { action, app in ScreenConfirm.ask(action, in: app) }
+    /// Said just before `confirm` for an action in a connected app: the files it sends (shown as
+    /// thumbnails so the user sees what goes out) and that it isn't in the app on screen.
+    var aboutNextConfirm: @MainActor (_ files: [URL], _ connectedApp: String?) -> Void = { _, _ in }
 
     init(inserter: FocusedTextInserter) { self.inserter = inserter }
 
@@ -3606,6 +3609,7 @@ final class ScreenExecutor {
             if asksFirst || !files.isEmpty {
                 let title = ScreenPlanValidator.toolTitle(tool, app: ConnectedApp.owner(ofTool: tool))
                 let sending = files.isEmpty ? "" : " (sends " + files.map(\.lastPathComponent).joined(separator: ", ") + " from your Mac)"
+                aboutNextConfirm(files, appName)
                 guard await confirm("\(appName): \(title)\(sending)", app) else {
                     return "you stopped before \(tool)"
                 }

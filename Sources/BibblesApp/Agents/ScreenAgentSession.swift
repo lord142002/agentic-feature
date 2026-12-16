@@ -127,6 +127,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// A final action (Send, Buy…) waiting for the user's OK, in the user's words
     /// ("Press “Send” in Mail"). The robot shows a red 1; the card asks.
     @Published private(set) var pendingConfirmation: String?
+    /// Files the waiting action sends from the Mac (thumbnails in the question).
+    @Published private(set) var pendingFiles: [URL] = []
+    private var nextConfirm: (files: [URL], connectedApp: String?) = ([], nil)
     private var confirmation: CheckedContinuation<Bool, Never>?
 
     var onFinished: ((String) -> Void)?
@@ -438,7 +441,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// Waits for the user's answer in the card (or by voice); Stop or Cancel answers no.
     private func askUser(_ action: String, in app: NSRunningApplication) async -> Bool {
         answerConfirmation(false)   // never two questions at once
-        pendingConfirmation = action + " in " + (app.localizedName ?? "this app")
+        // A connected-app action runs through the app's API, not in the app on screen ("… in Finder").
+        pendingConfirmation = nextConfirm.connectedApp != nil ? action : action + " in " + (app.localizedName ?? "this app")
+        pendingFiles = nextConfirm.files
+        nextConfirm = ([], nil)
         onWaiting?()
         let yes = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             confirmation = continuation
@@ -453,6 +459,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         guard let waiting = confirmation else { pendingConfirmation = nil; return }
         confirmation = nil
         pendingConfirmation = nil
+        pendingFiles = []
         waiting.resume(returning: yes)
     }
 
@@ -467,6 +474,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             guard let self else { return false }
             return await self.askUser(action, in: app)
         }
+        executor.aboutNextConfirm = { [weak self] files, connectedApp in self?.nextConfirm = (files, connectedApp) }
         self.executor = executor
         let actions = preview.actions
         let lines = preview.lines.map(\.text)

@@ -649,6 +649,7 @@ private struct ScreenAgentCardView: View {
             Label("Bibbles needs your OK", systemImage: "hand.raised.fill")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Color.orange)
+            if !session.pendingFiles.isEmpty { AgentFileThumbnails(files: session.pendingFiles) }
             Text(action + "?")
                 .font(.system(size: 15, weight: .semibold))
                 .fixedSize(horizontal: false, vertical: true)

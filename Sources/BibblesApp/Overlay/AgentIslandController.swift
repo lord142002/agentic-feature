@@ -316,9 +316,12 @@ private struct AgentIslandView: View {
 
     @ViewBuilder private var content: some View {
         if let ask = session.pendingConfirmation {
-            question(ask + "?", detail: "It may not be possible to undo this. You can also say “continue” or “stop”.",
-                     no: "Stop", yes: "Do it",
-                     onNo: { session.answerConfirmation(false) }, onYes: { session.answerConfirmation(true) })
+            VStack(alignment: .leading, spacing: 10) {
+                if !session.pendingFiles.isEmpty { AgentFileThumbnails(files: session.pendingFiles) }
+                question(ask + "?", detail: "It may not be possible to undo this. You can also say “continue” or “stop”.",
+                         no: "Stop", yes: "Do it",
+                         onNo: { session.answerConfirmation(false) }, onYes: { session.answerConfirmation(true) })
+            }
         } else {
             switch session.phase {
             case .looking:

@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import SwiftUI
 
 /// Colours shared by the agent result in the island, the chat and the task history.
@@ -257,5 +258,52 @@ struct AgentStepList: View {
                 }
             }
         }
+    }
+}
+
+/// Small previews of the files an action is about to send (a photo to post, an attachment), so the
+/// user sees exactly what goes out before saying "Do it". Photos show the picture; other files their icon.
+struct AgentFileThumbnails: View {
+    let files: [URL]
+
+    var body: some View {
+        HStack(spacing: 10) {
+            ForEach(files.prefix(4), id: \.self) { file in
+                VStack(spacing: 4) {
+                    Image(nsImage: Self.preview(of: file))
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: 64, height: 64)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
+                    Text(file.lastPathComponent)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.white.opacity(0.6))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(width: 72)
+                }
+            }
+            if files.count > 4 {
+                Text("+\(files.count - 4)")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.7))
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Sends " + files.map(\.lastPathComponent).joined(separator: ", "))
+    }
+
+    /// A small, rotated-right picture for photos (read at thumbnail size, not the whole file); the
+    /// file's icon otherwise.
+    static func preview(of file: URL) -> NSImage {
+        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                        kCGImageSourceCreateThumbnailWithTransform: true,
+                                        kCGImageSourceThumbnailMaxPixelSize: 256]
+        if let source = CGImageSourceCreateWithURL(file as CFURL, nil),
+           let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+            return NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+        }
+        return NSWorkspace.shared.icon(forFile: file.path)
     }
 }
