@@ -396,6 +396,24 @@ enum AppWindows {
         return moved || sized
     }
 
+    static func isFullScreen(_ window: AXUIElement) -> Bool {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(window, "AXFullScreen" as CFString, &value) == .success else { return false }
+        return (value as? Bool) ?? false
+    }
+
+    @discardableResult
+    static func setFullScreen(_ window: AXUIElement, _ fullScreen: Bool) -> Bool {
+        AXUIElementSetAttributeValue(window, "AXFullScreen" as CFString,
+                                     (fullScreen ? kCFBooleanTrue : kCFBooleanFalse) as CFTypeRef) == .success
+    }
+
+    /// Within a few points (apps round sizes to their own steps).
+    nonisolated static func isClose(_ a: CGRect, to b: CGRect, tolerance: CGFloat = 24) -> Bool {
+        abs(a.minX - b.minX) <= tolerance && abs(a.minY - b.minY) <= tolerance &&
+            abs(a.width - b.width) <= tolerance && abs(a.height - b.height) <= tolerance
+    }
+
     static func isMinimized(_ window: AXUIElement) -> Bool {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &value) == .success else { return false }
@@ -518,25 +536,56 @@ final class AppsExecutor {
             guard AXIsProcessTrusted() else { throw AppsAgentError.accessibility }
             let app = try await launchOrFind(target, into: &result)
             if app.isHidden { _ = app.unhide() }
-            var window = AppWindows.frontWindow(of: app.processIdentifier)
-            if window == nil {
-                // A freshly launched app needs a moment for its first window.
-                _ = await waitUntil({ AppWindows.frontWindow(of: app.processIdentifier) != nil })
-                window = AppWindows.frontWindow(of: app.processIdentifier)
+            _ = app.activate(options: [])
+            var window = await waitForWindow(of: app)
+            if window == nil, let url = app.bundleURL ?? target.url {
+                // Running with no window open (Safari, Brave after closing the
+                // last window): opening the app again asks it for a new window.
+                let configuration = NSWorkspace.OpenConfiguration()
+                configuration.activates = true
+                _ = try? await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
+                window = await waitForWindow(of: app)
             }
             guard let window else { throw AppsAgentError("has no window to place") }
             if AppWindows.isMinimized(window) {
                 AppWindows.setMinimized(window, false)
                 result.undoSteps.append(.minimize(window))
+                try? await Task.sleep(nanoseconds: 400_000_000)
+            }
+            if AppWindows.isFullScreen(window) {
+                // A full-screen window lives in its own Space and ignores moves.
+                AppWindows.setFullScreen(window, false)
+                _ = await waitUntil({ !AppWindows.isFullScreen(window) })
+                try? await Task.sleep(nanoseconds: 900_000_000)  // the exit animation
             }
             guard let screen = AppWindows.targetScreen else { throw AppsAgentError("no display found") }
             if let old = AppWindows.frame(of: window) { result.undoSteps.append(.restoreFrame(window: window, frame: old)) }
             let frame = WindowLayout.frame(for: operation.position ?? .full, in: screen.visibleFrame)
-            guard AppWindows.setFrame(window, WindowLayout.accessibilityFrame(frame, primaryHeight: AppWindows.primaryHeight)) else {
-                throw AppsAgentError("didn't let Bibbles move its window")
+            let wanted = WindowLayout.accessibilityFrame(frame, primaryHeight: AppWindows.primaryHeight)
+            // A window that is still opening can put itself back where it was,
+            // so place it, look, and place it again until it stays.
+            var placed = false
+            for _ in 0..<4 {
+                AppWindows.setFrame(window, wanted)
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                if let now = AppWindows.frame(of: window), AppWindows.isClose(now, to: wanted) { placed = true; break }
+            }
+            if !placed {
+                // Some apps keep a minimum width: being at the right place is enough.
+                guard let now = AppWindows.frame(of: window),
+                      abs(now.minX - wanted.minX) < 40, abs(now.minY - wanted.minY) < 40 else {
+                    throw AppsAgentError("didn't let Bibbles move its window")
+                }
             }
             return app
         }
+    }
+
+    /// The app's window, waiting a moment for a freshly launched one.
+    private func waitForWindow(of app: NSRunningApplication) async -> AXUIElement? {
+        if let window = AppWindows.frontWindow(of: app.processIdentifier) { return window }
+        _ = await waitUntil({ AppWindows.frontWindow(of: app.processIdentifier) != nil })
+        return AppWindows.frontWindow(of: app.processIdentifier)
     }
 
     private func running(_ target: AppsTarget) -> NSRunningApplication? {
