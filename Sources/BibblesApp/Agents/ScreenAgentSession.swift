@@ -314,7 +314,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     func ask(_ message: String) async throws -> (AgentPlannerReply, ScreenParseResult) {
                         try await AgentPlanner.planned(
                             system: ScreenAgentPrompt.system(replyLanguage: ToolGate.replyLanguageRule)
-                                + ScreenAgentPrompt.connectedApps(ConnectedAppsStore.shared.connectedApps),
+                                + ScreenAgentPrompt.connectedApps(ConnectedAppsStore.shared.connectedApps, request: text),
                             user: message, models: models, schema: ScreenPlanParser.schema, schemaName: "screen_plan",
                             strictSchema: ScreenPlanParser.strictSchema,
                             maxTokens: 4_000, timeLimit: 45, image: capture?.jpeg,

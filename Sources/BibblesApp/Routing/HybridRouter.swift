@@ -418,6 +418,19 @@ enum HybridRouter {
         if AgentSettings.anyEnabled { timeout = max(timeout, agentsTimeout) }
         #endif
         let strength = intentRouter.decide(transcript: text, mode: .command).strength
+        #if BIBBLES_DEVELOPER
+        // A request for a connected app (Gmail, Notion…) goes to the screen agent, which uses the app's
+        // actions, before keywords can send it to Apple Mail or a text file.
+        if AgentSettings.screenEnabled {
+            let apps = await MainActor.run { ConnectedAppsStore.shared.connectedApps }
+            if let app = ConnectedAppRouting.app(for: text, among: apps) {
+                var decision = RoutingDecision(source: .keyword, override: .agentScreen, keywordStrength: strength,
+                                               reason: "connected app: \(app.name)")
+                decision.decisionMilliseconds = Int(Date().timeIntervalSince(started) * 1000)
+                return decision
+            }
+        }
+        #endif
         var decision: RoutingDecision
         switch keywordVerdict(for: text, flags: flags, intentRouter: intentRouter, improvements: improvements) {
         case .keep(let kept):

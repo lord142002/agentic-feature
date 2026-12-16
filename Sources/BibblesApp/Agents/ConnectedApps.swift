@@ -14,18 +14,25 @@ struct ConnectedApp: Identifiable, Equatable {
     let about: String
     /// The Mac app's bundle ID, when the service has one (shown on the card).
     var macApp: String? = nil
+    /// Words that make a request about this app ("email" → Gmail), whole words only.
+    var words: [String] = []
+    /// Naming one of these means the user wants that Mac app instead ("in Apple Mail").
+    var localNames: [String] = []
+    /// Bibbles' own steps this app does better when connected (ScreenAction kind names; "writeFile"
+    /// for a text file): dropped when the request is about this app.
+    var replaces: Set<String> = []
     var id: String { slug }
 
     static let all: [ConnectedApp] = [
-        ConnectedApp(slug: "notion", name: "Notion", about: "Create, find and edit pages and databases.", macApp: "notion.id"),
-        ConnectedApp(slug: "gmail", name: "Gmail", about: "Search, read and draft emails (sending asks you first)."),
-        ConnectedApp(slug: "googlecalendar", name: "Google Calendar", about: "Find free time, read and create events."),
-        ConnectedApp(slug: "googledrive", name: "Google Drive", about: "Find, read and organise files."),
-        ConnectedApp(slug: "googledocs", name: "Google Docs", about: "Create and edit documents."),
-        ConnectedApp(slug: "googlesheets", name: "Google Sheets", about: "Read and write spreadsheets."),
-        ConnectedApp(slug: "slack", name: "Slack", about: "Read channels, find messages (posting asks you first).", macApp: "com.tinyspeck.slackmacgap"),
-        ConnectedApp(slug: "linear", name: "Linear", about: "Find and create issues and projects.", macApp: "com.linear"),
-        ConnectedApp(slug: "github", name: "GitHub", about: "Search repos, issues and pull requests.")
+        ConnectedApp(slug: "notion", name: "Notion", about: "Create, find and edit pages and databases.", macApp: "notion.id", words: ["notion"]),
+        ConnectedApp(slug: "gmail", name: "Gmail", about: "Search, read and draft emails (sending asks you first).", words: ["gmail", "email", "emails", "e-mail", "mail", "mails", "inbox", "draft", "drafts", "unread"], localNames: ["apple mail", "mail app", "in mail", "outlook", "spark", "airmail"], replaces: ["composeEmail", "mailto", "writeFile"]),
+        ConnectedApp(slug: "googlecalendar", name: "Google Calendar", about: "Find free time, read and create events.", words: ["google calendar", "calendar", "event", "events", "meeting", "meetings", "free time", "schedule"], localNames: ["apple calendar", "calendar app", "fantastical", "ical", "reminder", "reminders"]),
+        ConnectedApp(slug: "googledrive", name: "Google Drive", about: "Find, read and organise files.", words: ["google drive", "drive"]),
+        ConnectedApp(slug: "googledocs", name: "Google Docs", about: "Create and edit documents.", words: ["google doc", "google docs", "gdoc"], replaces: ["writeFile"]),
+        ConnectedApp(slug: "googlesheets", name: "Google Sheets", about: "Read and write spreadsheets.", words: ["google sheet", "google sheets", "gsheet"]),
+        ConnectedApp(slug: "slack", name: "Slack", about: "Read channels, find messages (posting asks you first).", macApp: "com.tinyspeck.slackmacgap", words: ["slack"]),
+        ConnectedApp(slug: "linear", name: "Linear", about: "Find and create issues and projects.", macApp: "com.linear", words: ["linear issue", "linear issues", "in linear", "on linear"]),
+        ConnectedApp(slug: "github", name: "GitHub", about: "Search repos, issues and pull requests.", words: ["github", "pull request", "pull requests"])
     ]
 
     static func named(_ text: String) -> ConnectedApp? {
@@ -46,6 +53,31 @@ struct ConnectedApp: Identifiable, Equatable {
     static func asksFirst(_ tool: String) -> Bool {
         let parts = Set(tool.uppercased().split(separator: "_").map(String.init))
         return askFirstWords.contains { parts.contains($0) }
+    }
+}
+
+/// Which connected app a request is about, so it goes there and not to Bibbles' own way
+/// (Apple Mail, a text file). One rule for every app: each app lists its words.
+enum ConnectedAppRouting {
+    /// Doing or reading words: a request to work with the app, not a question about it.
+    static let doingWords = ["draft", "write", "send", "compose", "reply", "forward", "read", "check", "find", "search",
+                             "show", "summarize", "summarise", "list", "make", "create", "add", "schedule", "book", "delete",
+                             "archive", "move", "put", "save", "update", "edit", "tell me", "what are", "what's", "whats",
+                             "any new", "latest", "last", "my", "myself", "likho", "bhejo", "bhej", "banao", "dikhao",
+                             "kar do", "karo", "padho", "batao"]
+
+    /// The connected app the request is mainly about (one named outright first), or nil.
+    static func app(for text: String, among apps: [ConnectedApp]) -> ConnectedApp? { self.apps(for: text, among: apps).first }
+
+    /// Every connected app the request is about ("my email subjects into Notion" → Notion, Gmail), apps named
+    /// outright first. Empty when it isn't about one, and an app is left out when the user named a Mac app instead.
+    static func apps(for text: String, among apps: [ConnectedApp]) -> [ConnectedApp] {
+        let folded = " " + text.lowercased().replacingOccurrences(of: #"[^\p{L}\p{N}@.'-]+"#, with: " ", options: .regularExpression) + " "
+        func has(_ phrase: String) -> Bool { folded.contains(" " + phrase + " ") }
+        guard doingWords.contains(where: has) else { return [] }
+        let named = apps.filter { has($0.name.lowercased()) || has($0.slug) }
+        let byWords = apps.filter { app in !named.contains(app) && app.words.contains(where: has) }
+        return (named + byWords).filter { app in !app.localNames.contains(where: has) }
     }
 }
 

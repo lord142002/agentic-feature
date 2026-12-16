@@ -1683,6 +1683,21 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(request.url?.host, "backend.composio.dev")
     }
 
+    func testRequestsForAConnectedAppGoThere() {
+        let apps = ["notion", "gmail"].compactMap { ConnectedApp.named($0) }
+        func names(_ text: String) -> [String] { ConnectedAppRouting.apps(for: text, among: apps).map(\.name) }
+        XCTAssertEqual(names("draft a mail to Asha saying I'm late"), ["Gmail"])
+        XCTAssertEqual(names("send a mail to myself"), ["Gmail"])
+        XCTAssertEqual(names("mujhe ek mail likho boss ko"), ["Gmail"])
+        XCTAssertEqual(names("put my last 3 email subjects in my Notion page"), ["Notion", "Gmail"])
+        XCTAssertEqual(names("write an email in Apple Mail to Sam"), [])
+        XCTAssertEqual(names("how does email work"), [])
+        XCTAssertEqual(names("open Safari"), [])
+        XCTAssertEqual(ConnectedAppRouting.apps(for: "send a mail to myself", among: []).count, 0)
+        XCTAssertTrue(ScreenAgentPrompt.connectedApps(apps, request: "draft a mail to Sam").contains("THIS REQUEST IS FOR GMAIL"))
+        XCTAssertFalse(ScreenAgentPrompt.connectedApps(apps, request: "open Safari").contains("THIS REQUEST"))
+    }
+
     func testAWaitingCardSaysItNeedsYou() throws {
         var card = AgentTaskCard.fromSummary(question: "sign me up", summary: "Filled 4 fields.", app: "Safari", bundleID: nil)
         card.status = .waiting

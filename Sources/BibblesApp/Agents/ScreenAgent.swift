@@ -2396,7 +2396,16 @@ enum ScreenPlanValidator {
         }
         // A menu command, button, click or key before this step may open a new window.
         var screenChanged = false
+        // A request about a connected app goes there, not to Bibbles' own way (Apple Mail, a text file).
+        let requestApps = ConnectedAppRouting.apps(for: request, among: ConnectedAppsStore.shared.connectedApps)
         func add(_ action: ScreenAction, _ text: String, asksFirst: Bool = false) {
+            var kind = action.kindName
+            if case .file(.writeFile) = action { kind = "writeFile" }
+            if let connectedApp = requestApps.first(where: { $0.replaces.contains(kind) }) {
+                drop(currentIndex, "\(connectedApp.name) is connected: use find_app_action \(connectedApp.slug), not “\(text)”")
+                preview.looksAgain = true
+                return
+            }
             // Nothing runs after a skipped step: later steps rely on it (typing would land in the
             // wrong place; "Search" would search with the old city). Bibbles looks again instead.
             if skippedBefore(currentIndex) {
@@ -2936,14 +2945,22 @@ enum ScreenCopiedText {
 
 enum ScreenAgentPrompt {
     /// The rule for connected apps, only when some are connected ("" otherwise).
-    static func connectedApps(_ apps: [ConnectedApp]) -> String {
+    static func connectedApps(_ apps: [ConnectedApp], request: String = "") -> String {
         guard !apps.isEmpty else { return "" }
         let names = apps.map { "\($0.name) (\($0.slug))" }.joined(separator: ", ")
+        let claimed = ConnectedAppRouting.apps(for: request, among: apps)
+        let about = claimed.isEmpty ? "" : {
+            let list = claimed.map(\.name).joined(separator: " and ")
+            return "\nTHIS REQUEST IS FOR \(list.uppercased()) (connected): do it with their actions (find_app_action first). "
+                + "Never use compose_email, mailto, Apple Mail, Notes, a text file or clicking for that part. "
+                + "\"Draft\" means a draft in the connected mail app; \"send to myself\" means to the user's own address there "
+                + "(find it with an action, e.g. the profile)."
+        }()
         return """
 
         CONNECTED APPS (through their own API: exact, off-screen, nothing to click): \(names).
         For work inside these apps (or their websites), prefer them to clicking: first {"action":"find_app_action","app":"notion","query":"create page"} lists matching actions with their arguments; then {"action":"app_action","app_tool":"NOTION_CREATE_NOTION_PAGE","arguments_json":"{\\"title\\":\\"Plan\\"}"} runs one (arguments_json is the arguments as a JSON string; give an argument only if its name is in the list). Each must be the LAST step of its answer with "done": false; what it returns shows in "Already done" next time, so read ids from there for the next action. Use only tool names listed by find_app_action — never invent one, and use only ids from results you were given. To make a new page, its parent must be a result marked "CAN hold new pages" (a page the user named first, else a top-level one); never a database row, a person or a People record. If no result can hold it, search again (an empty query lists recent pages). An action shown as done in "Already done" is done — never run it again or add the same content again. Use the screen for what no action can do (like Notion favorites), or when an action fails twice. Sending, deleting and sharing actions are confirmed with the user by Bibbles: just plan them.
-        """
+        """ + about
     }
 
     static func system(replyLanguage: String) -> String {
