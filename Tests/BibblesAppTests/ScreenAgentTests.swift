@@ -1702,6 +1702,9 @@ final class ScreenAgentTests: XCTestCase {
             "child_image_files": ["type": "array", "items": ["type": "object", "properties": ["s3key": [:]]]],
             "caption": ["type": "string"]]]]
         XCTAssertEqual(Composio.fileArguments(in: tool), ["image_file": false, "child_image_files": true])
+        let lines = Composio.toolLines(in: ["items": [["slug": "INSTAGRAM_CREATE_MEDIA_CONTAINER"].merging(tool) { a, _ in a }]])
+        XCTAssertTrue(lines.first?.contains("image_file (FILE: give a path on the Mac") == true)
+        XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("Never use it for work Bibbles can do itself"))
         let home = URL(fileURLWithPath: "/Users/m")
         XCTAssertEqual(Composio.fileURL("~/Desktop/insta.png", home: home)?.path, "/Users/m/Desktop/insta.png")
         XCTAssertNil(Composio.fileURL("/Users/m/Library/Keychains/login", home: home))

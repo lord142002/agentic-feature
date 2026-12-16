@@ -200,6 +200,9 @@ enum Composio {
         "message": ["message", "messages", "email", "emails"], "make": ["create", "add", "new"], "new": ["create", "new"],
         "write": ["create", "draft", "compose"], "add": ["add", "create", "append", "insert"], "change": ["update", "edit"],
         "edit": ["update", "edit"], "remove": ["delete", "remove", "trash"], "page": ["page", "pages"],
+        "post": ["post", "publish", "media", "create", "container"], "upload": ["upload", "media", "file", "create"],
+        "photo": ["photo", "image", "media"], "image": ["image", "photo", "media"], "picture": ["image", "photo", "media"],
+        "attach": ["attachment", "attachments", "file"], "attachment": ["attachment", "attachments", "file"],
     ]
 
     /// A tool list sorted by how well each tool's name and description fit the words of `query` (best 8).
@@ -245,6 +248,14 @@ enum Composio {
 
     /// "string", "array of {content, type}": what goes in an argument.
     static func typeName(_ spec: [String: Any]) -> String {
+        func isFile(_ spec: [String: Any]?) -> Bool {
+            (spec?["properties"] as? [String: Any])?["s3key"] != nil || (spec?["file_uploadable"] as? Bool) == true
+        }
+        // Composio's file objects {name, mimetype, s3key}: the planner just gives a path on the Mac.
+        if isFile(spec) { return "FILE: give a path on the Mac, Bibbles uploads it" }
+        if spec["type"] as? String == "array", isFile(spec["items"] as? [String: Any]) {
+            return "FILES: a list of paths on the Mac, Bibbles uploads them"
+        }
         let type = spec["type"] as? String ?? "any"
         guard type == "array", let items = spec["items"] as? [String: Any] else { return type }
         let fields = (items["properties"] as? [String: Any])?.keys.sorted().prefix(8).joined(separator: ", ")
