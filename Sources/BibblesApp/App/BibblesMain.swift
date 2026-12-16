@@ -82,6 +82,8 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         onInsert: { [weak self] answer in self?.typeAnswer(answer, into: self?.lastExternalApp) }
     )
     private lazy var composer = TextComposerController()
+    /// The request a follow-up ("do this again") became: it stays in the same chat.
+    private var resolvedFollowUp: String?
     private lazy var visualExplanation = VisualExplanationController(
         onClose: { [weak self] in self?.dismissPanels() },
         onVisibilityChanged: { [weak self] in self?.updateEscapeCapture() }
@@ -965,6 +967,26 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     /// on: then keywords decide first, and Claude Haiku labels only the
     /// requests they can't decide. The user's words are never changed.
     private func dispatch(_ intent: BibblesIntent, transcript: String) {
+        // "can u do this again": the last task's own words, so it goes where that task went.
+        if intent != .dictate, let request = followUpRequest(for: transcript) {
+            dispatchRequest(intentRouter.route(transcript: request, mode: .command), transcript: request)
+            return
+        }
+        dispatchRequest(intent, transcript: transcript)
+    }
+
+    /// "do this again", "same for John": the open chat's last task (or the last chat's,
+    /// used in the past 5 minutes), with the change asked for. nil for anything else.
+    private func followUpRequest(for text: String) -> String? {
+        guard let conversation = chatStore.selectedConversation, !conversation.messages.isEmpty,
+              chatPanel.isVisible || Date().timeIntervalSince(conversation.updatedAt) < 5 * 60,
+              let request = TaskFollowUp.request(for: text, lastTask: ChatConversationStore.lastTask(in: conversation.messages))
+        else { return nil }
+        resolvedFollowUp = request
+        return request
+    }
+
+    private func dispatchRequest(_ intent: BibblesIntent, transcript: String) {
         #if BIBBLES_DEVELOPER
         if intent != .dictate, handleAgentVoiceCommand(transcript) { return }
         // Said into the robot's mic: an agent task, no router.
@@ -1319,8 +1341,10 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         pendingVisualQuestion = nil
         chatRoutingTask?.cancel()
         chatRoutingTask = nil
-        let question = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !question.isEmpty || !documents.isEmpty else { return false }
+        let typed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.isEmpty || !documents.isEmpty else { return false }
+        // In a chat, "can u do this again" is that chat's last task again.
+        let question = (documents.isEmpty && !searchWeb ? followUpRequest(for: typed) : nil) ?? typed
         stopWalkthrough()
         usageMeter.recordAsk()
         if searchWeb {
@@ -2330,10 +2354,12 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     /// one?", "explain more") continues the task before it. Inside the chat
     /// window, messages always continue the open conversation.
     private func beginTaskConversationIfNeeded(for transcript: String) {
+        // A follow-up of the last task ("do this again") stays in its chat.
+        if let resolved = resolvedFollowUp, resolved == transcript { resolvedFollowUp = nil; return }
         guard !chatPanel.isVisible, !chatStore.isSending, chatStore.activityMessage == nil else { return }
         guard let current = chatStore.selectedConversation, !current.messages.isEmpty else { return }
         let recent = Date().timeIntervalSince(current.updatedAt) < 5 * 60
-        if recent && (TaskHistory.isFollowUp(transcript)
+        if recent && (TaskHistory.isFollowUp(transcript) || TaskFollowUp.isPointer(transcript)
             || (EditRequest.isEdit(transcript) && WorkMemory.shared.latest(preferring: lastExternalApp) != nil)) { return }
         chatStore.createConversation()
     }
