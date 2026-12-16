@@ -2694,9 +2694,10 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         session.onFinished = { [weak self] summary in
             guard let self else { return }
             self.chatStore.recordAction(userText: transcript, summary: summary)
+            // The island in the notch shows the result (with Undo); the pill stops saying "Thinking".
+            self.interaction.transition(to: .idle)
             self.interaction.modelLabel = AppsAgentSession.label
             if speak { self.voiceReply.speak(AgentSpeech.short(summary)) }
-            // The island in the notch shows the result (with Undo).
         }
         activeAppsSession = session
         activeFilesSession = nil
@@ -2704,6 +2705,8 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         // Like Screen agent tasks, apps and windows tasks live in the notch.
         agentPanel.hideCard()
         agentIsland.follow(session)
+        // The island shows the planning and progress from here: no "Thinking" in the pill too.
+        interaction.transition(to: .idle)
         session.start()
     }
 
