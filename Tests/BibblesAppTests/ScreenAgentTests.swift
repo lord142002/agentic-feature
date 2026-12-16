@@ -1,4 +1,5 @@
 #if BIBBLES_DEVELOPER
+import AppKit
 import ApplicationServices
 import XCTest
 @testable import BibblesApp
@@ -1693,6 +1694,29 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(Composio.ranked(tools, for: "list unread inbox messages").first?["slug"] as? String, "GMAIL_FETCH_EMAILS")
         XCTAssertEqual(Composio.ranked(tools, for: "write a draft").first?["slug"] as? String, "GMAIL_CREATE_EMAIL_DRAFT")
         XCTAssertEqual(Composio.ranked(tools, for: "zzz").count, 4)
+    }
+
+    func testFilesFromTheMacAreUploadedSafely() {
+        let tool: [String: Any] = ["input_parameters": ["properties": [
+            "image_file": ["type": "object", "properties": ["name": [:], "s3key": [:], "mimetype": [:]]],
+            "child_image_files": ["type": "array", "items": ["type": "object", "properties": ["s3key": [:]]]],
+            "caption": ["type": "string"]]]]
+        XCTAssertEqual(Composio.fileArguments(in: tool), ["image_file": false, "child_image_files": true])
+        let home = URL(fileURLWithPath: "/Users/m")
+        XCTAssertEqual(Composio.fileURL("~/Desktop/insta.png", home: home)?.path, "/Users/m/Desktop/insta.png")
+        XCTAssertNil(Composio.fileURL("/Users/m/Library/Keychains/login", home: home))
+        XCTAssertNil(Composio.fileURL("/Users/m/.ssh/id_rsa", home: home))
+        XCTAssertNil(Composio.fileURL("/etc/passwd", home: home))
+        XCTAssertNil(Composio.fileURL("/Users/m/../other/x", home: home))
+        XCTAssertNil(Composio.localPath(["name": "x.png", "s3key": "k"]))
+        XCTAssertEqual(Composio.uploadTarget(in: ["key": "k2", "type": "existing"])?.key, "k2")
+        XCTAssertNil(Composio.instagramCanvas(width: 1080, height: 1080))
+        XCTAssertEqual(Composio.instagramCanvas(width: 1000, height: 2000)?.width, 1440)
+        XCTAssertEqual(Composio.instagramCanvas(width: 1000, height: 2000)?.height, 1800)
+        let square = NSImage(size: NSSize(width: 20, height: 40), flipped: false) { rect in NSColor.red.setFill(); rect.fill(); return true }
+        let png = NSBitmapImageRep(data: square.tiffRepresentation!)!.representation(using: .png, properties: [:])!
+        let jpeg = ConnectedAppsStore.instagramPhoto(png)
+        XCTAssertEqual(jpeg?.prefix(2), Data([0xFF, 0xD8]))
     }
 
     func testRequestsForAConnectedAppGoThere() {

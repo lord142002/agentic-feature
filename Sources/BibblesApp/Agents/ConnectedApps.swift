@@ -374,6 +374,96 @@ enum Composio {
         return url
     }
 
+    // MARK: Files from the Mac
+
+    /// Arguments that take a file, by name, and whether each takes a list
+    /// (Instagram: "image_file" → false, "child_image_files" → true). Composio's file arguments are
+    /// objects {name, mimetype, s3key}: the file must be uploaded to Composio first.
+    static func fileArguments(in tool: [String: Any]) -> [String: Bool] {
+        let properties = (tool["input_parameters"] as? [String: Any])?["properties"] as? [String: Any] ?? [:]
+        func takesFile(_ spec: [String: Any]?) -> Bool {
+            guard let spec else { return false }
+            return (spec["properties"] as? [String: Any])?["s3key"] != nil || (spec["file_uploadable"] as? Bool) == true
+        }
+        var found: [String: Bool] = [:]
+        for (name, raw) in properties {
+            guard let spec = raw as? [String: Any] else { continue }
+            if takesFile(spec) { found[name] = false }
+            else if spec["type"] as? String == "array", takesFile(spec["items"] as? [String: Any]) { found[name] = true }
+        }
+        return found
+    }
+
+    /// The Mac file the planner gave for a file argument: a path, or {"path": …}. Nil when it is
+    /// already uploaded (has an s3key) or isn't a path.
+    static func localPath(_ value: Any) -> String? {
+        if let text = value as? String { return isPath(text) ? text : nil }
+        guard let object = value as? [String: Any], object["s3key"] == nil else { return nil }
+        for key in ["path", "file", "name", "url"] {
+            if let text = object[key] as? String, isPath(text) { return text }
+        }
+        return nil
+    }
+
+    static func isPath(_ text: String) -> Bool { text.hasPrefix("/") || text.hasPrefix("~/") || text.hasPrefix("file://") }
+
+    /// A path in the user's home folder, never hidden folders or ~/Library (keys, mail, browser data).
+    static func fileURL(_ path: String, home: URL) -> URL? {
+        var text = path
+        if text.hasPrefix("file://") { text = URL(string: text)?.path ?? "" }
+        if text.hasPrefix("~/") { text = home.path + String(text.dropFirst(1)) }
+        guard text.hasPrefix("/") else { return nil }
+        let url = URL(fileURLWithPath: text).standardizedFileURL
+        let homePath = home.standardizedFileURL.path
+        guard url.path.hasPrefix(homePath + "/") else { return nil }
+        let inside = url.path.dropFirst(homePath.count + 1).split(separator: "/")
+        guard inside.first != "Library", !inside.contains(where: { $0.hasPrefix(".") }) else { return nil }
+        return url
+    }
+
+    static func mimeType(forExtension ext: String) -> String {
+        switch ext.lowercased() {
+        case "jpg", "jpeg": return "image/jpeg"
+        case "png": return "image/png"
+        case "gif": return "image/gif"
+        case "heic": return "image/heic"
+        case "webp": return "image/webp"
+        case "mp4": return "video/mp4"
+        case "mov": return "video/quicktime"
+        case "pdf": return "application/pdf"
+        case "txt", "md": return "text/plain"
+        case "csv": return "text/csv"
+        case "doc": return "application/msword"
+        case "docx": return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        case "xlsx": return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        case "pptx": return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        case "zip": return "application/zip"
+        default: return "application/octet-stream"
+        }
+    }
+
+    /// Composio's answer to an upload request: the file's key, and where to send the bytes
+    /// (nil when Composio already has this exact file).
+    static func uploadTarget(in object: [String: Any]) -> (key: String, url: URL?)? {
+        guard let key = object["key"] as? String, !key.isEmpty else { return nil }
+        if (object["type"] as? String)?.lowercased() == "existing" { return (key, nil) }
+        guard let raw = object["new_presigned_url"] as? String ?? object["newPresignedUrl"] as? String,
+              let url = URL(string: raw), url.scheme == "https" else { return nil }
+        return (key, url)
+    }
+
+    /// The canvas a photo needs for Instagram (4:5 to 1.91:1, at most 1440 wide): the photo is
+    /// scaled down and white borders fill the rest. Nil when it already fits.
+    static func instagramCanvas(width: Int, height: Int) -> (width: Int, height: Int, scale: Double)? {
+        guard width > 0, height > 0 else { return nil }
+        let ratio = Double(width) / Double(height)
+        var canvasWidth = Double(width), canvasHeight = Double(height)
+        if ratio < 0.8 { canvasWidth = canvasHeight * 0.8 } else if ratio > 1.91 { canvasHeight = canvasWidth / 1.91 }
+        let scale = min(1, 1440 / canvasWidth)
+        guard canvasWidth != Double(width) || canvasHeight != Double(height) || scale < 1 else { return nil }
+        return (Int((canvasWidth * scale).rounded()), Int((canvasHeight * scale).rounded()), scale)
+    }
+
     /// Arguments the planner wrote as an object or as a JSON string.
     static func arguments(from value: Any?) -> [String: Any]? {
         if let object = value as? [String: Any] { return object }

@@ -1,6 +1,9 @@
 #if BIBBLES_DEVELOPER
 import AppKit
+import CryptoKit
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 /// Which apps are connected (through Composio) and the calls the agent makes to them.
 /// The Composio key stays in the Keychain; only account ids (not secrets) are kept here.
@@ -167,6 +170,12 @@ final class ConnectedAppsStore: ObservableObject {
         guard let app = ConnectedApp.owner(ofTool: tool), let account = accounts[app.slug] else {
             return .failure(.init(message: "“\(tool)” belongs to an app that isn't connected"))
         }
+        // Files from the Mac go to Composio's storage first; the action gets {name, mimetype, s3key}.
+        var arguments = arguments
+        switch await uploadFiles(tool: tool, app: app, arguments: arguments, key: key) {
+        case .success(let uploaded): arguments = uploaded
+        case .failure(let problem): return .failure(problem)
+        }
         let body: [String: Any] = ["user_id": Self.userID, "connected_account_id": account, "arguments": arguments]
         let outcome: Result<String, Composio.Problem>
         var link: URL?
@@ -180,6 +189,118 @@ final class ConnectedAppsStore: ObservableObject {
         guard case .success(let tool) = await Composio.send(Composio.request("tools/\(tool)", key: key)) else { return .failure(problem) }
         let guide = Composio.argumentGuide(in: tool)
         return .failure(.init(message: problem.message + (guide.isEmpty ? "" : "\nIts arguments:\n" + guide)))
+    }
+
+    // MARK: Files from the Mac
+
+    private var toolSchemas: [String: [String: Any]] = [:]
+
+    private func schema(of tool: String, key: String) async -> [String: Any]? {
+        if let known = toolSchemas[tool] { return known }
+        guard case .success(let schema) = await Composio.send(Composio.request("tools/\(tool)", key: key)) else { return nil }
+        toolSchemas[tool] = schema
+        return schema
+    }
+
+    /// The Mac files this call would send to the app (Bibbles asks before it does).
+    func localFiles(tool: String, arguments: [String: Any]) async -> [URL] {
+        guard let key, let schema = await schema(of: tool, key: key) else { return [] }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return Composio.fileArguments(in: schema).keys.sorted().flatMap { name -> [Any] in
+            guard let value = arguments[name] else { return [] }
+            return value as? [Any] ?? [value]
+        }
+        .compactMap { Composio.localPath($0).flatMap { Composio.fileURL($0, home: home) } }
+    }
+
+    private func uploadFiles(tool: String, app: ConnectedApp, arguments: [String: Any], key: String) async
+        -> Result<[String: Any], Composio.Problem> {
+        guard let schema = await schema(of: tool, key: key) else { return .success(arguments) }
+        let fileArguments = Composio.fileArguments(in: schema)
+        guard !fileArguments.isEmpty else { return .success(arguments) }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        var result = arguments
+        for (name, isList) in fileArguments {
+            guard let value = arguments[name] else { continue }
+            var uploaded: [Any] = []
+            for item in (isList ? value as? [Any] ?? [value] : [value]) {
+                guard let path = Composio.localPath(item) else { uploaded.append(item); continue }
+                guard let url = Composio.fileURL(path, home: home) else {
+                    return .failure(.init(message: "Bibbles only sends files from your home folder (not hidden folders or Library): \(path)"))
+                }
+                switch await upload(url, tool: tool, app: app, key: key) {
+                case .success(let file): uploaded.append(file)
+                case .failure(let problem): return .failure(problem)
+                }
+            }
+            result[name] = isList ? uploaded : uploaded.first
+        }
+        return .success(result)
+    }
+
+    /// One file to Composio's storage: {name, mimetype, s3key} for the action.
+    private func upload(_ url: URL, tool: String, app: ConnectedApp, key: String) async -> Result<[String: Any], Composio.Problem> {
+        guard var data = try? Data(contentsOf: url) else { return .failure(.init(message: "no file at \(url.path)")) }
+        guard data.count <= 50_000_000 else { return .failure(.init(message: "\(url.lastPathComponent) is over 50 MB")) }
+        var filename = url.lastPathComponent
+        var mimetype = Composio.mimeType(forExtension: url.pathExtension)
+        // Instagram takes JPEG photos between 4:5 and 1.91:1.
+        if app.slug == "instagram", mimetype.hasPrefix("image/") {
+            guard let photo = Self.instagramPhoto(data) else { return .failure(.init(message: "Bibbles couldn't read \(filename) as a photo")) }
+            data = photo
+            filename = url.deletingPathExtension().lastPathComponent + ".jpg"
+            mimetype = "image/jpeg"
+        }
+        let md5 = Insecure.MD5.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let body: [String: Any] = ["toolkit_slug": app.slug, "tool_slug": tool, "filename": filename, "mimetype": mimetype, "md5": md5]
+        let target: (key: String, url: URL?)
+        switch await Composio.send(Composio.request("files/upload/request", method: "POST", body: body, key: key)) {
+        case .success(let reply):
+            guard let found = Composio.uploadTarget(in: reply) else { return .failure(.init(message: "Composio gave no place to upload \(filename)")) }
+            target = found
+        case .failure(let problem): return .failure(problem)
+        }
+        if let destination = target.url {
+            // The upload link is signed: no Composio key goes with it.
+            var request = URLRequest(url: destination)
+            request.httpMethod = "PUT"
+            request.setValue(mimetype, forHTTPHeaderField: "Content-Type")
+            request.timeoutInterval = 120
+            do {
+                let (_, response) = try await URLSession.shared.upload(for: request, from: data)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                guard (200..<300).contains(status) else { return .failure(.init(message: "uploading \(filename) failed (http \(status))")) }
+            } catch {
+                return .failure(.init(message: "uploading \(filename) failed (\(error.localizedDescription))"))
+            }
+        }
+        return .success(["name": filename, "mimetype": mimetype, "s3key": target.key])
+    }
+
+    /// A photo as Instagram takes it: JPEG, 4:5 to 1.91:1 (white borders added), at most 1440 wide.
+    nonisolated static func instagramPhoto(_ data: Data) -> Data? {
+        // A thumbnail applies the photo's rotation (iPhone photos store it separately).
+        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                        kCGImageSourceCreateThumbnailWithTransform: true,
+                                        kCGImageSourceThumbnailMaxPixelSize: 4_096]
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        // Always drawn on white: transparent parts of a PNG would turn black in a JPEG.
+        let canvas = Composio.instagramCanvas(width: image.width, height: image.height) ?? (image.width, image.height, 1)
+        guard let context = CGContext(data: nil, width: canvas.width, height: canvas.height, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        else { return nil }
+        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: canvas.width, height: canvas.height))
+        context.interpolationQuality = .high
+        let width = Double(image.width) * canvas.scale, height = Double(image.height) * canvas.scale
+        context.draw(image, in: CGRect(x: (Double(canvas.width) - width) / 2, y: (Double(canvas.height) - height) / 2,
+                                       width: width, height: height))
+        guard let output = context.makeImage() else { return nil }
+        let jpeg = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(jpeg, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(destination, output, [kCGImageDestinationLossyCompressionQuality: 0.92] as CFDictionary)
+        return CGImageDestinationFinalize(destination) ? jpeg as Data : nil
     }
 
     /// Actions that worked in the last few minutes (tool + arguments): the same call again would
