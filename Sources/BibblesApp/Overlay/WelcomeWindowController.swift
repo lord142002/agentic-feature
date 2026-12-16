@@ -66,7 +66,7 @@ private struct WelcomeView: View {
         Color(red: 0.58, green: 0.95, blue: 0.74)
     ]
     /// Only these limits are shown; the server still enforces all of them.
-    private static let visibleCounterIDs = ["asks", "deep_tasks", "deep", "agent_tasks", "screen_help"]
+    private static let visibleCounterIDs = ["asks", "deep_tasks", "deep", "screen_help"]
 
     private let gradient = LinearGradient(colors: [BibblesStyle.accent, BibblesStyle.accentSecondary],
                                           startPoint: .leading, endPoint: .trailing)

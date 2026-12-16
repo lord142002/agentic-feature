@@ -1409,7 +1409,7 @@ private struct AccountPage: View {
     }
 
     /// Only these limits are shown here; the server still tracks and enforces all of them.
-    private static let visibleCounterIDs = ["asks", "deep_tasks", "deep", "agent_tasks", "screen_help"]
+    private static let visibleCounterIDs = ["asks", "deep_tasks", "deep", "screen_help"]
 
     private var shownCounters: [WorkerUsageSnapshot.Counter]? {
         account.workerUsage?.counters
