@@ -76,7 +76,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 enum SettingsSection: String, CaseIterable, Identifiable {
     case account, general, voice, microphone, dictation, shortcuts, permissions, about
     #if BIBBLES_DEVELOPER
-    case developer
+    case developer, connectedApps = "connected_apps"
     #endif
     var id: String { rawValue }
 
@@ -92,6 +92,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .about: return "About"
         #if BIBBLES_DEVELOPER
         case .developer: return "Developer"
+        case .connectedApps: return "Connected apps"
         #endif
         }
     }
@@ -108,12 +109,19 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .about: return "info.circle.fill"
         #if BIBBLES_DEVELOPER
         case .developer: return "hammer.fill"
+        case .connectedApps: return "square.grid.2x2.fill"
         #endif
         }
     }
 
     /// Sidebar groups, like the website's sections.
-    static let app: [SettingsSection] = [.account, .general]
+    @MainActor static var app: [SettingsSection] {
+        #if BIBBLES_DEVELOPER
+        [.account, .general, .connectedApps]
+        #else
+        [.account, .general]
+        #endif
+    }
     static let bibbles: [SettingsSection] = [.voice, .microphone, .dictation, .shortcuts]
     /// The Developer page exists only in developer builds (BIBBLES_DEVELOPER).
     @MainActor static var setup: [SettingsSection] {
@@ -173,9 +181,16 @@ final class SettingsModel: ObservableObject {
         modelPreference = preference
     }
 
+    private var sectionObserver: NSObjectProtocol?
+
     init(actions: SettingsActions) {
         self.actions = actions
         refresh()
+        // Another page can open a page (Developer → Connected apps).
+        sectionObserver = NotificationCenter.default.addObserver(forName: .bibblesShowSettingsSection, object: nil, queue: .main) { [weak self] note in
+            guard let raw = note.object as? String, let section = SettingsSection(rawValue: raw) else { return }
+            Task { @MainActor in self?.section = section }
+        }
     }
 
     func refresh() {
@@ -440,6 +455,7 @@ private struct SettingsRootView: View {
         case .about: AboutPage(model: model)
         #if BIBBLES_DEVELOPER
         case .developer: DeveloperPage()
+        case .connectedApps: ConnectedAppsPage()
         #endif
         }
     }
@@ -2013,9 +2029,124 @@ private struct LocalModeBadge: View {
 /// Tool Gate, keyword improvements and the AI router. Shown only in
 /// developer builds.
 @MainActor
-private struct DeveloperPage: View {
+extension Notification.Name {
+    /// Opens a Settings page by its raw value (the Developer page links to Connected apps).
+    static let bibblesShowSettingsSection = Notification.Name("bibblesShowSettingsSection")
+}
+
+/// Apps agents can use through their own API (Composio): connect, disconnect, see what's active.
+private struct ConnectedAppsPage: View {
     @ObservedObject private var controls = DeveloperControls.shared
     @ObservedObject private var connected = ConnectedAppsStore.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            PageHeader(title: "Connected apps",
+                       subtitle: "Bibbles works in these apps through their own API: exact, fast and without clicking. Sending, deleting or sharing always asks you first.")
+            if !controls.hasKey(.composio) {
+                AccountNotice(message: "Add a Composio key in Settings → Developer → API keys first (dashboard.composio.dev → Settings → API Keys).",
+                              isError: false)
+                    .padding(.bottom, 18)
+            }
+            let apps = ConnectedApp.all
+            let active = apps.filter { connected.isConnected($0.slug) }
+            if !active.isEmpty {
+                SectionLabel(text: "Connected")
+                Card {
+                    ForEach(Array(active.enumerated()), id: \.element.id) { index, app in
+                        if index > 0 { RowDivider() }
+                        row(app)
+                    }
+                }
+            }
+            SectionLabel(text: active.isEmpty ? "Apps" : "More apps")
+            Card {
+                let others = apps.filter { !connected.isConnected($0.slug) }
+                ForEach(Array(others.enumerated()), id: \.element.id) { index, app in
+                    if index > 0 { RowDivider() }
+                    row(app)
+                }
+            }
+            if controls.hasKey(.composio) {
+                Card {
+                    SettingRow(title: "Check connections", detail: "Asks Composio which apps are active for this Mac.") {
+                        PillButton(title: "Refresh", symbol: "arrow.clockwise") { connected.refresh() }
+                    }
+                    if let message = connected.message {
+                        Text(message)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(connected.messageIsError ? Color(red: 1, green: 0.65, blue: 0.59) : Color(red: 0.52, green: 0.88, blue: 0.72))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 22).padding(.bottom, 16)
+                    }
+                }
+                .padding(.top, 18)
+            }
+        }
+    }
+
+    /// One app: its logo, what agents can do with it, connected or not, Connect / Disconnect.
+    private func row(_ app: ConnectedApp) -> some View {
+        let isConnected = connected.isConnected(app.slug)
+        let isConnecting = connected.connecting.contains(app.slug)
+        return HStack(alignment: .center, spacing: 16) {
+            AppLogoTile(slug: app.slug, name: app.name)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(app.name)
+                    .font(.system(size: 15.5, weight: .medium))
+                    .foregroundStyle(.white)
+                Text(app.about)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.white.opacity(0.55))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 12)
+            if isConnected {
+                StatusBadge(ready: true, readyText: "Connected ✓", missingText: "")
+                PillButton(title: "Disconnect") { connected.disconnect(app) }
+            } else {
+                if isConnecting { StatusBadge(ready: false, readyText: "", missingText: "Signing in…") }
+                PillButton(title: isConnecting ? "Waiting…" : "Connect", prominent: !isConnecting) { connected.connect(app) }
+                    .disabled(isConnecting || !controls.hasKey(.composio))
+            }
+        }
+        .padding(.horizontal, 22)
+        .padding(.vertical, 14)
+    }
+}
+
+/// An app's logo on a white rounded tile (dark logos like Notion and GitHub stay visible).
+private struct AppLogoTile: View {
+    let slug: String
+    let name: String
+
+    private static var cache: [String: NSImage] = [:]
+
+    private var image: NSImage? {
+        if let cached = Self.cache[slug] { return cached }
+        guard let url = Bundle.main.url(forResource: slug, withExtension: "png", subdirectory: "AppLogos")
+                ?? Bundle.main.url(forResource: slug, withExtension: "png"),
+              let image = NSImage(contentsOf: url) else { return nil }
+        Self.cache[slug] = image
+        return image
+    }
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.white)
+            if let image {
+                Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fit).padding(6)
+            } else {
+                Text(String(name.prefix(1))).font(.system(size: 17, weight: .bold)).foregroundStyle(.black.opacity(0.75))
+            }
+        }
+        .frame(width: 38, height: 38)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct DeveloperPage: View {
+    @ObservedObject private var controls = DeveloperControls.shared
     @State private var detailsDraft = MyDetailsStore.load()
 
     var body: some View {
@@ -2131,29 +2262,11 @@ private struct DeveloperPage: View {
                     keyRow(slot)
                 }
             }
-            SectionLabel(text: "Connected apps (Composio)")
+            SectionLabel(text: "Connected apps")
             Card {
-                if !controls.hasKey(.composio) {
-                    Text("Add a Composio key above (dashboard.composio.dev → Settings → API Keys), then connect apps here. Agents then use them through their own API, off-screen, instead of clicking.")
-                        .font(.system(size: 13)).foregroundStyle(.white.opacity(0.55))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 22).padding(.vertical, 16)
-                } else {
-                    ForEach(Array(ConnectedApp.all.enumerated()), id: \.element.id) { index, app in
-                        if index > 0 { RowDivider() }
-                        connectedAppRow(app)
-                    }
-                    RowDivider()
-                    SettingRow(title: "Check connections",
-                               detail: "Asks Composio which apps are active for this Mac. Sending, deleting or sharing always asks you first.") {
-                        PillButton(title: "Refresh", symbol: "arrow.clockwise") { connected.refresh() }
-                    }
-                    if let message = connected.message {
-                        Text(message)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(connected.messageIsError ? Color(red: 1, green: 0.65, blue: 0.59) : Color(red: 0.52, green: 0.88, blue: 0.72))
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.horizontal, 22).padding(.bottom, 16)
+                SettingRow(title: "Connected apps", detail: "Connect Notion, Gmail and more in Settings → Connected apps.") {
+                    PillButton(title: "Open", symbol: "arrow.right") {
+                        NotificationCenter.default.post(name: .bibblesShowSettingsSection, object: SettingsSection.connectedApps.rawValue)
                     }
                 }
             }
@@ -2234,23 +2347,6 @@ private struct DeveloperPage: View {
             .frame(width: 210)
             .disabled(choices.count < 2)
             .accessibilityLabel("\(feature.title) model")
-        }
-    }
-
-    /// One app: what agents can do with it, connected or not, Connect / Disconnect.
-    private func connectedAppRow(_ app: ConnectedApp) -> some View {
-        let isConnected = connected.isConnected(app.slug)
-        let isConnecting = connected.connecting.contains(app.slug)
-        return SettingRow(title: app.name, detail: app.about) {
-            HStack(spacing: 10) {
-                StatusBadge(ready: isConnected, readyText: "Connected ✓", missingText: isConnecting ? "Signing in…" : "Not connected")
-                if isConnected {
-                    PillButton(title: "Disconnect") { connected.disconnect(app) }
-                } else {
-                    PillButton(title: isConnecting ? "Waiting…" : "Connect", prominent: !isConnecting) { connected.connect(app) }
-                        .disabled(isConnecting)
-                }
-            }
         }
     }
 

@@ -50,6 +50,11 @@ mkdir -p "$CONTENTS/Resources"
 for asset in BrandMark.png BrandLogo.png; do
   [ -f "$PROJECT_DIR/Resources/$asset" ] && cp "$PROJECT_DIR/Resources/$asset" "$CONTENTS/Resources/$asset"
 done
+# Logos of the apps on the Connected apps page.
+if [ -d "$PROJECT_DIR/Resources/AppLogos" ]; then
+  rm -rf "$CONTENTS/Resources/AppLogos"
+  cp -R "$PROJECT_DIR/Resources/AppLogos" "$CONTENTS/Resources/AppLogos"
+fi
 
 export CLANG_MODULE_CACHE_PATH=${CLANG_MODULE_CACHE_PATH:-/private/tmp/bibbles-clang-cache}
 export SWIFTPM_MODULECACHE_OVERRIDE=${SWIFTPM_MODULECACHE_OVERRIDE:-/private/tmp/bibbles-swiftpm-cache}
