@@ -1684,6 +1684,16 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(request.url?.host, "backend.composio.dev")
     }
 
+    func testAScreenshotIsSavedByBibblesNotTheShortcutKeys() {
+        let box = #"{"summary":"Save the astronaut","done":true,"steps":[{"action":"save_screenshot","x":270,"y":340,"to_x":420,"to_y":520,"name":"Astronaut","folder":"Desktop"}]}"#
+        XCTAssertEqual(ScreenPlanParser.parse(box).plan?.steps,
+                       [.saveScreenshot(x: 0.27, y: 0.34, toX: 0.42, toY: 0.52, name: "Astronaut", folder: "Desktop")])
+        let whole = #"{"summary":"x","done":true,"steps":[{"action":"take_screenshot"}]}"#
+        XCTAssertEqual(ScreenPlanParser.parse(whole).plan?.steps,
+                       [.saveScreenshot(x: nil, y: nil, toX: nil, toY: nil, name: nil, folder: nil)])
+        XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("never press cmd+shift+3, 4 or 5"))
+    }
+
     func testAnActionIsFoundWhateverTheWording() {
         let tools: [String: Any] = ["items": [
             ["slug": "GMAIL_ADD_LABEL_TO_EMAIL", "description": "Adds a label to an email message"],

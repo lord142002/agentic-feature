@@ -2,6 +2,8 @@
 import AppKit
 import ApplicationServices
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 // The Screen agent (developer builds only): does things in the app on screen.
 // "Fill in this sign-up form with my details", "Click Export and save it as a
@@ -43,6 +45,8 @@ enum ScreenStep: Equatable {
     case wait(Int)
     /// Presses at one point, moves to another, releases (sliders, moving things, drawing).
     case drag(x: Double, y: Double, toX: Double, toY: Double, label: String, final: Bool)
+    /// A picture of the screen, or of a box on it (corners 0…1 of the screenshot), saved as a PNG file.
+    case saveScreenshot(x: Double?, y: Double?, toX: Double?, toY: Double?, name: String?, folder: String?)
     /// Scrolls the page or list under a point (or the window's middle). `amount` 1…10.
     case scroll(direction: String, amount: Int, x: Double?, y: Double?)
     /// Brings another app to the front (opening it if needed); later rounds work there.
@@ -421,7 +425,7 @@ enum ScreenPlanParser {
     static let actions = ["menu", "press", "fill", "toggle", "choose", "mac", "save", "click", "type", "key", "play", "wait", "drag",
                           "scroll", "switch_app", "remember", "attach", "open_file", "compose_email", "new_note", "copy_to_note", "look_up", "make_table",
                           "list_files", "read_file", "write_file", "make_folder", "move_files", "copy_files", "rename_file",
-                          "convert_images", "calculate", "find_app_action", "app_action"]
+                          "convert_images", "calculate", "find_app_action", "app_action", "save_screenshot"]
     /// Small, unambiguous slips a model makes, mapped to Bibbles' own names.
     static let actionAliases = ["tap": "click", "left_click": "click", "mouse_click": "click", "double_click": "click",
                                 "type_text": "type", "input": "type", "write": "type", "keypress": "key", "press_key": "key",
@@ -446,7 +450,9 @@ enum ScreenPlanParser {
                                 "move_file": "move_files", "move": "move_files", "copy_file": "copy_files",
                                 "rename": "rename_file", "rename_files": "rename_file",
                                 "convert_image": "convert_images", "convert": "convert_images", "resize_images": "convert_images",
-                                "calc": "calculate", "compute": "calculate", "math": "calculate"]
+                                "calc": "calculate", "compute": "calculate", "math": "calculate",
+                                "screenshot": "save_screenshot", "take_screenshot": "save_screenshot", "capture_screen": "save_screenshot",
+                                "capture_screenshot": "save_screenshot", "screen_capture": "save_screenshot", "save_image": "save_screenshot"]
 
     /// Accepts safe variations: "type"/"kind"/"step" for "action", known aliases,
     /// "coordinate": [x, y] or "point": {x, y}, "key" for "keys", "url" for open_url;
@@ -591,7 +597,8 @@ enum ScreenPlanParser {
                                        "open_file": "a file name", "compose_email": "recipients, a subject or a body",
                                        "new_note": "the note's text", "copy_to_note": "nothing",
                                        "look_up": "what to search for", "make_table": "rows",
-                                       "find_app_action": "a connected app and what to do", "app_action": "an app action name from find_app_action"]
+                                       "find_app_action": "a connected app and what to do", "app_action": "an app action name from find_app_action",
+                                       "save_screenshot": "nothing, or the box corners x, y, to_x, to_y from 0 to 1000"]
         if name == "key", let keys = object["keys"] as? String {
             return ScreenKeys.isBlocked(keys) ? "“\(keys.prefix(30))” is never pressed (it quits or forces something)"
                 : "“\(keys.prefix(30))” isn't a key Bibbles knows"
@@ -750,6 +757,12 @@ enum ScreenPlanParser {
         case "calculate":
             guard let expression = text("expression") ?? text("text") ?? text("value") else { return nil }
             return .file(.calculate(expression))
+        case "save_screenshot":
+            // A box needs all four corners; otherwise the whole screen.
+            if let x = unit(object["x"]), let y = unit(object["y"]), let toX = unit(object["to_x"]), let toY = unit(object["to_y"]) {
+                return .saveScreenshot(x: x, y: y, toX: toX, toY: toY, name: text("name"), folder: text("folder"))
+            }
+            return .saveScreenshot(x: nil, y: nil, toX: nil, toY: nil, name: text("name"), folder: text("folder"))
         case "find_app_action":
             guard let app = text("app") ?? text("name"), let query = text("query") ?? text("text") ?? text("target") else { return nil }
             return .findAppAction(app: app, query: query)
@@ -2255,6 +2268,8 @@ enum ScreenAction {
     case makeTable(ScreenTableSpec)
     /// A checked file step, done without the screen.
     case file(ScreenFileTask)
+    /// Saves a picture of the display (`display`, AppKit frame) or of `box` on it (0…1, top-left origin) to `file`.
+    case saveScreenshot(display: CGRect, box: CGRect?, file: URL)
     /// A connected app's matching actions, for the next look.
     case findAppAction(ConnectedApp, query: String)
     /// One connected-app action through its API; `asksFirst` for sending, deleting, sharing…
@@ -2315,6 +2330,7 @@ enum ScreenAction {
         case .makeTable: return "makeTable"
         case .file: return "file"
         case .findAppAction: return "findAppAction"
+        case .saveScreenshot: return "saveScreenshot"
         case .appAction: return "appAction"
         }
     }
@@ -2606,6 +2622,10 @@ enum ScreenPlanValidator {
                 }
                 add(.type(typed), "Type “\(typed.count > 120 ? String(typed.prefix(120)) + "…" : typed)”")
             case .key(let keys, let markedFinal):
+                // ⌘⇧3/4/5 open macOS's screenshot tools, which wait for the user to drag: nothing gets saved.
+                if let parsed = ScreenKeys.parse(keys), parsed.flags.contains([.maskCommand, .maskShift]), [20, 21, 23].contains(parsed.code) {
+                    drop(index, "the screenshot keys wait for a drag: use save_screenshot instead"); continue
+                }
                 let risky = markedFinal || (snapshot.appName == "Messages" && ScreenKeys.parse(keys)?.code == 36)
                 add(.key(keys, final: risky), "Press \(keys)", asksFirst: risky)
             case .play(let notes):
@@ -2632,6 +2652,27 @@ enum ScreenPlanValidator {
                 let asks = markedFinal || isFinal(label)
                 add(.drag(from: from, to: to, label: label, final: asks), label.isEmpty ? "Drag from one spot to another" : "Drag “\(label)”",
                     asksFirst: asks)
+            case .saveScreenshot(let x, let y, let toX, let toY, let name, let folder):
+                guard let display = snapshot.screenFrame else { drop(index, "Bibbles needs Screen Recording to take a screenshot"); continue }
+                var box: CGRect?
+                if let x, let y, let toX, let toY {
+                    let rect = CGRect(x: min(x, toX), y: min(y, toY), width: abs(toX - x), height: abs(toY - y))
+                    guard rect.width >= 0.01, rect.height >= 0.01 else { drop(index, "the screenshot box is too small"); continue }
+                    box = rect
+                }
+                let stamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
+                    .replacingOccurrences(of: ":", with: ".")
+                let wanted = (name?.isEmpty == false ? name! : "Screenshot \(stamp)")
+                guard var clean = ScreenFileTools.fileName(wanted, defaultExtension: "png") else {
+                    drop(index, "“\(wanted)” isn't a file name Bibbles can use"); continue
+                }
+                if (clean as NSString).pathExtension.lowercased() != "png" { clean = (clean as NSString).deletingPathExtension + ".png" }
+                switch ScreenFileTools.existingFolder(folder ?? "Desktop", request: requestFolded, madeFolders: madeFolders, fileManager: .default) {
+                case .failure(let problem): drop(index, problem.reason); continue
+                case .success(let parent):
+                    add(.saveScreenshot(display: display, box: box, file: parent.appendingPathComponent(clean)),
+                        "Save a screenshot\(box == nil ? " of the screen" : " of the part shown") as “\(clean)” in \(ScreenSaveLocation.display(parent))")
+                }
             case .wait(let ms):
                 add(.wait(ms), "Wait \(String(format: "%.1f", Double(ms) / 1_000)) s")
             case .scroll(let direction, let amount, let x, let y):
@@ -2986,6 +3027,7 @@ enum ScreenAgentPrompt {
         - key {"keys":"return"}: one key or shortcut: return, tab, escape, space, delete, arrows, pageup, pagedown, letters, digits, with cmd/shift/option/ctrl (e.g. "cmd+l", "cmd+n" for a new note or document). "keys" is always ONE text like "cmd+shift+n", never a list and never inside "notes" ("notes" is only for play).
         - play {"notes":[{"x":120,"y":820,"ms":350},{"key":"a","ms":350},{"keys":["a","j"],"ms":250},{"points":[{"x":300,"y":700},{"x":340,"y":700}],"ms":400},{"key":"d","ms":500,"hold":900},{"x":400,"y":300,"to":{"x":400,"y":620},"ms":500,"hold":180}]}: music on a piano, drums, guitar or any instrument on screen. "ms" is the time until the next note starts (0 = together with the next); "keys"/"points" are pressed together (chords, kick + hi-hat); "hold" keeps it down longer (ms, may overlap later notes); "to" drags while held (a guitar strum across the strings). Up to 400 notes. Compose an original piece that fits the request (theme, mood, style), 16-64 notes or beats, using only keys or pads you can see. Prefer keyboard keys when the page shows a key for each note (they are exact); clicks "together" land a few ms apart.
         - wait {"ms":1500}: wait for a page or window to load.
+        - save_screenshot {"x":120,"y":200,"to_x":420,"to_y":520,"name":"Astronaut","folder":"Desktop"}: saves a PNG of the box with these corners on the screenshot (top-left and bottom-right, 0 to 1000), or of the whole screen without them. Use it for "screenshot / capture / save this picture": never press cmd+shift+3, 4 or 5 (they wait for the user to drag). Put the box tightly around what was asked (the image, the chart, the window).
         - drag {"x":200,"y":500,"to_x":600,"to_y":500,"label":"Volume slider"}: press, move, release. Only when a click can't do it (sliders, moving an item, drawing).
         - scroll {"direction":"down","amount":3,"x":500,"y":600}: scrolls the page or list under the point (x/y optional: the window's middle). amount 1 (a little) to 10 (a lot). Use it when what you need is below or above what's visible (items without "@ x,y" in the description are off screen), then set "done": false so Bibbles looks again.
         - switch_app {"app":"Mail"}: brings another app to the front (opens it if needed). Use it for tasks across apps ("take the total from this PDF and email it to Sam"). Make it the LAST step and set "done": false: Bibbles looks at that app next.
@@ -3590,6 +3632,15 @@ final class ScreenExecutor {
             case .success(let found): result.foundOnWeb.append("Found on the web for “\(query)”: " + found)
             case .failure(let problem): return problem.message
             }
+        case .saveScreenshot(let display, let box, let file):
+            switch await Self.saveScreenshot(display: display, box: box, to: file) {
+            case .success(let saved):
+                result.fileChanges.append(.created(saved))
+                result.knownFiles.append(saved)
+                result.savedFile = saved
+                result.foundOnWeb.append("Wrote the file “\(saved.lastPathComponent)” in \(ScreenSaveLocation.display(saved.deletingLastPathComponent())) (a screenshot)")
+            case .failure(let problem): return problem.reason
+            }
         case .findAppAction(let connectedApp, let query):
             switch await ConnectedAppsStore.shared.findActions(app: connectedApp, query: query) {
             case .success(let lines):
@@ -3690,6 +3741,30 @@ final class ScreenExecutor {
     struct LookUpProblem: Error { let message: String }
 
     /// Searches the web with the search model (as Bibbles' chat does): facts only, kept short.
+    /// Captures the display at full resolution (Bibbles' own windows left out), crops the box and
+    /// writes a PNG next to nothing it would overwrite.
+    static func saveScreenshot(display: CGRect, box: CGRect?, to file: URL) async -> Result<URL, AgentPlanParser.StepProblem> {
+        guard CGPreflightScreenCaptureAccess() else { return .failure(.init(reason: "Bibbles needs Screen Recording to take a screenshot")) }
+        guard let capture = try? await ScreenCaptureService().captureDisplayOverview(
+            cursor: CGPoint(x: display.midX, y: display.midY), maximumLongEdgePixels: 100_000) else {
+            return .failure(.init(reason: "couldn't capture the screen"))
+        }
+        var image = capture.fullResolution ?? capture.image
+        if let box {
+            let width = CGFloat(image.width), height = CGFloat(image.height)
+            let crop = CGRect(x: box.minX * width, y: box.minY * height, width: box.width * width, height: box.height * height).integral
+            guard let cropped = image.cropping(to: crop) else { return .failure(.init(reason: "the screenshot box is off the screen")) }
+            image = cropped
+        }
+        let target = ScreenFileTools.freeURL(file)
+        guard let destination = CGImageDestinationCreateWithURL(target as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+            return .failure(.init(reason: "couldn't write “\(target.lastPathComponent)”"))
+        }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else { return .failure(.init(reason: "couldn't write “\(target.lastPathComponent)”")) }
+        return .success(target)
+    }
+
     static func lookUp(_ query: String) async -> Result<String, LookUpProblem> {
         let system = "Search the web and answer with the facts found, as a short plain list: exact dates, names, numbers and scores, "
             + "newest first. Today is \(ScreenAgentPrompt.todayText()). Say so if sources disagree or nothing was found. No commentary."
