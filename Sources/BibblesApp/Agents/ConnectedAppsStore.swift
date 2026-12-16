@@ -172,6 +172,17 @@ final class ConnectedAppsStore: ObservableObject {
         return .failure(.init(message: problem.message + (guide.isEmpty ? "" : "\nIts arguments:\n" + guide)))
     }
 
+    /// Actions that worked in the last few minutes (tool + arguments): the same call again would
+    /// make a second page or add the same to-dos twice.
+    private var doneCalls: [String: Date] = [:]
+
+    func alreadyDone(_ tool: String, arguments: String, now: Date = Date()) -> Bool {
+        doneCalls = doneCalls.filter { now.timeIntervalSince($0.value) < 600 }
+        return doneCalls[tool + " " + arguments] != nil
+    }
+
+    func markDone(_ tool: String, arguments: String, now: Date = Date()) { doneCalls[tool + " " + arguments] = now }
+
     /// Failed actions in this task: the first failure is sent back to the planner to fix, the second stops.
     private var failedTools: [String: Date] = [:]
 

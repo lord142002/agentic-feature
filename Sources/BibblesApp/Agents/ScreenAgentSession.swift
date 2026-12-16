@@ -82,7 +82,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     static let checkLine = "CHECK before finishing: you said the task is done. Look at this screen and confirm that every item "
         + "of the task plan and of the request is really visible as done (the item in the list, the star filled, the right "
         + "page or result open, the text on the page). If anything is missing or wrong, give the steps to do it now. "
-        + "If everything is right, answer done:true with NO steps, and the answer if the user asked something."
+        + "If everything is right, answer done:true with NO steps, and the answer if the user asked something. "
+        + "Work done through a connected app (\"Connected app …, … done\" in Already done) is not on this screen: "
+        + "it is done, never do it again."
     /// Waited too long: the chat keeps a "Needs you" card until the task goes on.
     var onPaused: ((AgentTaskCard) -> Void)?
     /// The page needs a code: Bibbles opens the mic so the user can say it.

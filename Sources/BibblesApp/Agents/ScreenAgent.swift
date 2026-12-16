@@ -2942,7 +2942,7 @@ enum ScreenAgentPrompt {
         return """
 
         CONNECTED APPS (through their own API: exact, off-screen, nothing to click): \(names).
-        For work inside these apps (or their websites), prefer them to clicking: first {"action":"find_app_action","app":"notion","query":"create page"} lists matching actions with their arguments; then {"action":"app_action","app_tool":"NOTION_CREATE_NOTION_PAGE","arguments_json":"{\\"title\\":\\"Plan\\"}"} runs one (arguments_json is the arguments as a JSON string; give an argument only if its name is in the list). Each must be the LAST step of its answer with "done": false; what it returns shows in "Already done" next time, so read ids from there for the next action. Use only tool names listed by find_app_action — never invent one, and use only ids from results you were given. To make a new page, its parent must be a result marked "CAN hold new pages" (a page the user named first, else a top-level one); never a database row, a person or a People record. If no result can hold it, search again (an empty query lists recent pages). Use the screen for what no action can do (like Notion favorites), or when an action fails twice. Sending, deleting and sharing actions are confirmed with the user by Bibbles: just plan them.
+        For work inside these apps (or their websites), prefer them to clicking: first {"action":"find_app_action","app":"notion","query":"create page"} lists matching actions with their arguments; then {"action":"app_action","app_tool":"NOTION_CREATE_NOTION_PAGE","arguments_json":"{\\"title\\":\\"Plan\\"}"} runs one (arguments_json is the arguments as a JSON string; give an argument only if its name is in the list). Each must be the LAST step of its answer with "done": false; what it returns shows in "Already done" next time, so read ids from there for the next action. Use only tool names listed by find_app_action — never invent one, and use only ids from results you were given. To make a new page, its parent must be a result marked "CAN hold new pages" (a page the user named first, else a top-level one); never a database row, a person or a People record. If no result can hold it, search again (an empty query lists recent pages). An action shown as done in "Already done" is done — never run it again or add the same content again. Use the screen for what no action can do (like Notion favorites), or when an action fails twice. Sending, deleting and sharing actions are confirmed with the user by Bibbles: just plan them.
         """
     }
 
@@ -3579,6 +3579,10 @@ final class ScreenExecutor {
             }
         case .appAction(let tool, let arguments, let asksFirst):
             let appName = ConnectedApp.owner(ofTool: tool)?.name ?? "the app"
+            if ConnectedAppsStore.shared.alreadyDone(tool, arguments: arguments) {
+                result.foundOnWeb.append("Connected app \(appName), \(tool) was already done with these arguments: not run again.")
+                return nil
+            }
             if asksFirst {
                 guard await confirm("\(appName): \(ScreenPlanValidator.toolTitle(tool, app: ConnectedApp.owner(ofTool: tool)))", app) else {
                     return "you stopped before \(tool)"
@@ -3587,6 +3591,7 @@ final class ScreenExecutor {
             let parsed = Composio.arguments(from: arguments) ?? [:]
             switch await ConnectedAppsStore.shared.run(tool: tool, arguments: parsed) {
             case .success(let reply):
+                ConnectedAppsStore.shared.markDone(tool, arguments: arguments)
                 result.foundOnWeb.append("Connected app \(appName), \(tool) done: " + reply.text)
                 result.connectedApp = ConnectedApp.owner(ofTool: tool)
                 result.connectedLink = reply.link ?? result.connectedLink
