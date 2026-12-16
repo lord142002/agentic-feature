@@ -82,6 +82,8 @@ final class ChatConversationStore: ObservableObject {
     @Published private(set) var activityMessage: String?
     @Published private(set) var weeklyMinutesSaved = 0.0
     @Published var statusMessage: String?
+    /// Deciding what a typed request is (a moment): shown as "Thinking…", never as an error.
+    @Published var isRouting = false
     var onAssistantReply: ((String, [WebSearchSource]) -> Void)?
     var onAssistantUpdate: ((String) -> Void)?
     var onFailure: ((Error) -> Void)?

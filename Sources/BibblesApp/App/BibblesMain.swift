@@ -215,7 +215,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     private var notchActivity: String? {
         if speechTurnIsActive { return activeSpeechMode == .dictation ? "Dictating" : "Listening" }
         if voiceReply.isPlaying { return "Speaking" }
-        if chatStore.isSending || chatStore.activityMessage != nil { return "Thinking" }
+        if chatStore.isSending || chatStore.activityMessage != nil || chatStore.isRouting { return "Thinking" }
         if case .working = interaction.state { return "Thinking" }
         return nil
     }
@@ -1341,6 +1341,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         pendingVisualQuestion = nil
         chatRoutingTask?.cancel()
         chatRoutingTask = nil
+        chatStore.isRouting = false
         let typed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !typed.isEmpty || !documents.isEmpty else { return false }
         // In a chat, "can u do this again" is that chat's last task again.
@@ -1363,7 +1364,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         }
         var flags = RouterFlags()
         flags.frontmostApp = lastExternalApp?.localizedName
-        chatStore.statusMessage = "Thinking…"
+        // A progress row while the router decides (not the error box).
+        chatStore.statusMessage = nil
+        chatStore.isRouting = true
         chatRoutingTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let decision = await HybridRouter.decide(text: question, flags: flags, intentRouter: self.intentRouter,
@@ -1371,7 +1374,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                                                      improvements: HybridRouter.keywordImprovementsEnabled)
             guard !Task.isCancelled else { return }
             self.chatRoutingTask = nil
-            if self.chatStore.statusMessage == "Thinking…" { self.chatStore.statusMessage = nil }
+            self.chatStore.isRouting = false
             #if BIBBLES_DEVELOPER
             if let effort = decision.routerEffort { DeepEffort.current = effort }
             #endif

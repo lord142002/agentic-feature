@@ -436,6 +436,8 @@ private struct ChatWindowView: View {
                         }
                         if let activity = store.activityMessage {
                             progressRow(activity)
+                        } else if store.isRouting {
+                            progressRow("Thinking…")
                         } else if store.isSending, store.selectedConversation?.messages.last?.text.isEmpty == true {
                             progressRow(store.isSearchingWeb ? "Searching the web…" : "Writing a response…")
                         }
