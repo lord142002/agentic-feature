@@ -2696,13 +2696,14 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             self.chatStore.recordAction(userText: transcript, summary: summary)
             self.interaction.modelLabel = AppsAgentSession.label
             if speak { self.voiceReply.speak(AgentSpeech.short(summary)) }
-            self.showAgentResult(summary)
+            // The island in the notch shows the result (with Undo).
         }
         activeAppsSession = session
         activeFilesSession = nil
         activeScreenSession = nil
-        agentPanel.attach(session)
-        agentPanel.present()
+        // Like Screen agent tasks, apps and windows tasks live in the notch.
+        agentPanel.hideCard()
+        agentIsland.follow(session)
         session.start()
     }
 
