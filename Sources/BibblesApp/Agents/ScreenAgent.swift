@@ -2194,6 +2194,62 @@ enum ScreenAX {
         return CGPoint(x: position.x + size.width / 2, y: position.y + size.height / 2)
     }
 
+    /// Whether the app's front window has any text box at all (a short walk).
+    static func hasTextBox(in app: NSRunningApplication) -> Bool {
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        guard let window = element(appElement, kAXFocusedWindowAttribute) ?? element(appElement, kAXMainWindowAttribute) else {
+            return false
+        }
+        var queue: [(AXUIElement, Int)] = [(window, 0)]
+        var seen = 0
+        while !queue.isEmpty, seen < 600 {
+            let (item, depth) = queue.removeFirst()
+            seen += 1
+            if textRoles.contains(string(item, kAXRoleAttribute) ?? "") { return true }
+            if depth < 10 { queue += children(item).map { ($0, depth + 1) } }
+        }
+        return false
+    }
+
+    /// Types text as key presses, one character at a time, into the front app.
+    static func typeKeys(_ text: String) async {
+        let source = CGEventSource(stateID: .combinedSessionState)
+        for character in text {
+            if character == "\n" || character == "\r" {
+                postKey(36)
+            } else {
+                let (code, shift) = usKey[character.lowercased().first ?? character] ?? (0, false)
+                let needsShift = shift || (character.isUppercase && character.isLetter)
+                var units = Array(String(character).utf16)
+                for isDown in [true, false] {
+                    guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: isDown) else { continue }
+                    event.flags = needsShift ? .maskShift : []
+                    event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
+                    event.post(tap: .cghidEventTap)
+                }
+            }
+            try? await Task.sleep(nanoseconds: 60_000_000)
+        }
+    }
+
+    /// Character → (key code, shift) on a US keyboard; the typed character is sent too.
+    nonisolated static let usKey: [Character: (CGKeyCode, Bool)] = {
+        var map: [Character: (CGKeyCode, Bool)] = [:]
+        let plain: [(Character, CGKeyCode)] = [
+            ("a", 0), ("s", 1), ("d", 2), ("f", 3), ("h", 4), ("g", 5), ("z", 6), ("x", 7), ("c", 8), ("v", 9),
+            ("b", 11), ("q", 12), ("w", 13), ("e", 14), ("r", 15), ("y", 16), ("t", 17), ("o", 31), ("u", 32),
+            ("i", 34), ("p", 35), ("l", 37), ("j", 38), ("k", 40), ("n", 45), ("m", 46),
+            ("1", 18), ("2", 19), ("3", 20), ("4", 21), ("5", 23), ("6", 22), ("7", 26), ("8", 28), ("9", 25), ("0", 29),
+            ("-", 27), ("=", 24), ("/", 44), (".", 47), (",", 43), (" ", 49), (";", 41), ("'", 39),
+            ("[", 33), ("]", 30), ("\\", 42), ("`", 50)]
+        let shifted: [(Character, CGKeyCode)] = [
+            ("+", 24), ("*", 28), ("(", 25), (")", 29), ("%", 23), ("^", 22), ("!", 18), ("@", 19), ("#", 20),
+            ("$", 21), ("&", 26), ("_", 27), (":", 41), ("\"", 39), ("?", 44), ("<", 43), (">", 47)]
+        for (character, code) in plain { map[character] = (code, false) }
+        for (character, code) in shifted { map[character] = (code, true) }
+        return map
+    }()
+
     /// The element with the keyboard focus when it takes text (a field, a
     /// text area, or an editable part of a web page such as Gmail's reply box).
     static func focusedEditable(in app: NSRunningApplication) -> AXUIElement? {
@@ -3561,7 +3617,19 @@ final class ScreenExecutor {
                 if target != nil { break }
                 try? await Task.sleep(nanoseconds: 300_000_000)
             }
-            guard let target else { return "the cursor isn't in a text box, so nothing was typed (the box may not have opened)" }
+            guard let target else {
+                // Apps typed into straight from the keyboard (Calculator, games):
+                // a window with no text box anywhere takes the keys themselves.
+                // A window that has one means the right box didn't open: stop.
+                guard !ScreenAX.hasTextBox(in: app), text.count <= 200 else {
+                    return "the cursor isn't in a text box, so nothing was typed (the box may not have opened)"
+                }
+                _ = app.activate(options: [])
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                await ScreenAX.typeKeys(text)
+                try? await Task.sleep(nanoseconds: 450_000_000)
+                break
+            }
             lastTextElement = target
             let isSearchBox = ScreenSuggestion.worthPicking(text) && ScreenAX.string(target, kAXRoleAttribute) != "AXTextArea"
             let before = isSearchBox ? Set(ScreenAX.suggestions(near: target).map(\.key)) : []
