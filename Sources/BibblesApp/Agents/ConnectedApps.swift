@@ -189,6 +189,38 @@ enum Composio {
         return found
     }
 
+    /// Words that mean the same in action names: "list unread emails" should find GMAIL_FETCH_EMAILS.
+    static let sameWords: [String: [String]] = [
+        "list": ["fetch", "get", "list", "search", "find"], "show": ["fetch", "get", "list"], "read": ["fetch", "get"],
+        "check": ["fetch", "get", "list"], "find": ["search", "find", "fetch", "list"], "look": ["search", "fetch"],
+        "email": ["email", "emails", "message", "messages", "mail"], "mail": ["email", "emails", "message", "messages"],
+        "message": ["message", "messages", "email", "emails"], "make": ["create", "add", "new"], "new": ["create", "new"],
+        "write": ["create", "draft", "compose"], "add": ["add", "create", "append", "insert"], "change": ["update", "edit"],
+        "edit": ["update", "edit"], "remove": ["delete", "remove", "trash"], "page": ["page", "pages"],
+    ]
+
+    /// A tool list sorted by how well each tool's name and description fit the words of `query` (best 8).
+    static func ranked(_ object: [String: Any], for query: String, limit: Int = 8) -> [[String: Any]] {
+        func words(_ text: String) -> Set<String> {
+            Set(text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count > 1 })
+        }
+        var wanted: Set<String> = []
+        for word in words(query) {
+            wanted.insert(word)
+            if word.hasSuffix("s"), word.count > 3 { wanted.insert(String(word.dropLast())) }
+            let stem = word.hasSuffix("s") ? String(word.dropLast()) : word
+            wanted.formUnion(sameWords[stem] ?? sameWords[word] ?? [])
+        }
+        let items = object["items"] as? [[String: Any]] ?? []
+        let scored = items.enumerated().map { index, item -> (Int, Int, [String: Any]) in
+            let name = words((item["slug"] as? String ?? "").replacingOccurrences(of: "_", with: " "))
+            let about = words(item["description"] as? String ?? "")
+            let score = name.intersection(wanted).count * 3 + about.intersection(wanted).count
+            return (score, index, item)
+        }
+        return scored.sorted { ($0.0, -$0.1) > ($1.0, -$1.1) }.prefix(limit).map(\.2)
+    }
+
     /// Tools as short lines for the planner: name, what it does, its arguments.
     static func toolLines(in object: [String: Any], limit: Int = 8) -> [String] {
         let items = object["items"] as? [[String: Any]] ?? []

@@ -144,7 +144,17 @@ final class ConnectedAppsStore: ObservableObject {
         switch await Composio.send(Composio.request("tools", query: params, key: key)) {
         case .success(let reply):
             let lines = Composio.toolLines(in: reply)
-            guard !lines.isEmpty else { return .failure(.init(message: "\(app.name) has no action for “\(query)”")) }
+            if !lines.isEmpty { return .success(lines.joined(separator: "\n")) }
+        case .failure(let problem):
+            if problem.message.contains("refused") { return .failure(problem) }
+        }
+        // Composio's search is strict about wording ("list unread inbox messages" finds nothing, though
+        // GMAIL_FETCH_EMAILS exists): take the app's actions and rank them by the words here.
+        switch await Composio.send(Composio.request("tools", query: ["toolkit_slug": app.slug, "limit": "100"], key: key)) {
+        case .success(let reply):
+            let ranked = Composio.ranked(reply, for: query)
+            let lines = Composio.toolLines(in: ["items": ranked])
+            guard !lines.isEmpty else { return .failure(.init(message: "\(app.name) has no actions Bibbles can use")) }
             return .success(lines.joined(separator: "\n"))
         case .failure(let problem):
             return .failure(problem)

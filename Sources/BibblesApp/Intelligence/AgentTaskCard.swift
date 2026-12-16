@@ -162,7 +162,11 @@ struct AgentTaskCard: Codable, Equatable {
 
     /// The app's own icon, when the Mac has it.
     var appIcon: NSImage? {
-        appURL.map { NSWorkspace.shared.icon(forFile: $0.path) }
+        if let url = appURL { return NSWorkspace.shared.icon(forFile: url.path) }
+        // A web app Bibbles used through its API (Gmail): its logo from the Connected apps page.
+        guard let app, !app.isEmpty else { return nil }
+        let slug = app.lowercased().filter { $0.isLetter || $0.isNumber }
+        return Bundle.main.url(forResource: slug, withExtension: "png", subdirectory: "AppLogos").flatMap(NSImage.init(contentsOf:))
     }
 
     /// The app on this Mac: by its ID, or by its name in Applications ("Microsoft Excel").

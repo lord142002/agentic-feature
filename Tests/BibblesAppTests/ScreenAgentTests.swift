@@ -1683,6 +1683,18 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(request.url?.host, "backend.composio.dev")
     }
 
+    func testAnActionIsFoundWhateverTheWording() {
+        let tools: [String: Any] = ["items": [
+            ["slug": "GMAIL_ADD_LABEL_TO_EMAIL", "description": "Adds a label to an email message"],
+            ["slug": "GMAIL_CREATE_EMAIL_DRAFT", "description": "Creates a Gmail email draft"],
+            ["slug": "GMAIL_FETCH_EMAILS", "description": "Fetches a list of email messages, filtering by query (is:unread)"],
+            ["slug": "GMAIL_SEND_EMAIL", "description": "Sends an email"],
+        ]]
+        XCTAssertEqual(Composio.ranked(tools, for: "list unread inbox messages").first?["slug"] as? String, "GMAIL_FETCH_EMAILS")
+        XCTAssertEqual(Composio.ranked(tools, for: "write a draft").first?["slug"] as? String, "GMAIL_CREATE_EMAIL_DRAFT")
+        XCTAssertEqual(Composio.ranked(tools, for: "zzz").count, 4)
+    }
+
     func testRequestsForAConnectedAppGoThere() {
         let apps = ["notion", "gmail"].compactMap { ConnectedApp.named($0) }
         func names(_ text: String) -> [String] { ConnectedAppRouting.apps(for: text, among: apps).map(\.name) }
