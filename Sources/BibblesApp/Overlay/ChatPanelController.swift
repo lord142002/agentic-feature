@@ -259,19 +259,43 @@ private struct ChatWindowView: View {
             store.selectedID = item.id
         } label: {
             HStack(spacing: 13) {
-                Image(systemName: Self.symbol(for: item))
-                    .font(.system(size: 14))
-                    .foregroundStyle(.white.opacity(selected ? 0.9 : 0.62))
-                    .frame(width: 20)
+                let card = item.messages.last(where: { $0.agentCard != nil })?.agentCard
+                if let card {
+                    AgentAppIcon(card: card, size: 20)
+                } else {
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(Self.kind(of: item).tint.opacity(0.16))
+                        .overlay(Image(systemName: Self.symbol(for: item))
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Self.kind(of: item).tint))
+                        .frame(width: 20, height: 20)
+                }
                 VStack(alignment: .leading, spacing: 3) {
                     Text(item.title)
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(.white.opacity(selected ? 1 : 0.86))
                         .lineLimit(1)
                         .truncationMode(.tail)
-                    Text(Self.age(of: item.updatedAt))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(ChatTheme.faint)
+                    if let card {
+                        // "● Excel · Done · 1m ago"
+                        HStack(spacing: 5) {
+                            Circle().fill(AgentCardStyle.tint(card.status)).frame(width: 6, height: 6)
+                            Text([card.app, card.status.label, Self.age(of: item.updatedAt)].compactMap { $0 }.joined(separator: " · "))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(ChatTheme.faint)
+                                .lineLimit(1)
+                        }
+                    } else {
+                        // "● Answer · 21m ago", like agent rows.
+                        let kind = Self.kind(of: item)
+                        HStack(spacing: 5) {
+                            Circle().fill(kind.tint).frame(width: 6, height: 6)
+                            Text(kind.label + " · " + Self.age(of: item.updatedAt))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(ChatTheme.faint)
+                                .lineLimit(1)
+                        }
+                    }
                 }
                 Spacer(minLength: 0)
             }
@@ -298,13 +322,16 @@ private struct ChatWindowView: View {
         }
     }
 
+    /// What the conversation was (an answer, screen help, a web search…).
+    private static func kind(of conversation: ChatConversation) -> TaskHistoryItem.Kind {
+        guard let question = conversation.messages.first(where: { $0.role == .user })?.text else { return .ask }
+        let hasSources = conversation.messages.contains { $0.sources?.isEmpty == false }
+        return TaskHistory.kind(question: question, hasSources: hasSources)
+    }
+
     /// An icon for what the conversation was about.
     private static func symbol(for conversation: ChatConversation) -> String {
-        guard let question = conversation.messages.first(where: { $0.role == .user })?.text else {
-            return "bubble.left"
-        }
-        let hasSources = conversation.messages.contains { $0.sources?.isEmpty == false }
-        switch TaskHistory.kind(question: question, hasSources: hasSources) {
+        switch kind(of: conversation) {
         case .ask: return "bubble.left"
         case .screen: return "display"
         case .search: return "globe"
@@ -409,6 +436,8 @@ private struct ChatWindowView: View {
                         }
                         if let activity = store.activityMessage {
                             progressRow(activity)
+                        } else if store.isRouting {
+                            progressRow("Thinking…")
                         } else if store.isSending, store.selectedConversation?.messages.last?.text.isEmpty == true {
                             progressRow(store.isSearchingWeb ? "Searching the web…" : "Writing a response…")
                         }
@@ -564,12 +593,16 @@ private struct ChatWindowView: View {
                 Text(isAssistant ? "Bibbles" : "You")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(isAssistant ? AnyShapeStyle(ChatTheme.rainbow) : AnyShapeStyle(ChatTheme.faint))
-                Text(message.text.isEmpty ? " " : (isAssistant ? PlainText.clean(message.text, forAppBundleID: nil) : message.text))
-                    .font(.system(size: 14.5))
-                    .foregroundStyle(ChatTheme.text.opacity(0.92))
-                    .lineSpacing(4.5)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let card = message.agentCard {
+                    AgentResultCardView(card: card, messageID: message.id)
+                } else {
+                    Text(message.text.isEmpty ? " " : (isAssistant ? PlainText.clean(message.text, forAppBundleID: nil) : message.text))
+                        .font(.system(size: 14.5))
+                        .foregroundStyle(ChatTheme.text.opacity(0.92))
+                        .lineSpacing(4.5)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 if let sources = message.sources, !sources.isEmpty {
                     HStack(spacing: 8) {
                         ForEach(sources) { source in

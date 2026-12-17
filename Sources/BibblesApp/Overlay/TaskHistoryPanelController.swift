@@ -61,8 +61,12 @@ struct TaskHistoryItem: Identifiable, Equatable {
     let kind: Kind
     let questionPreview: String
     let answerPreview: String
+    /// An agent task's result: the row shows its title, app and status.
+    let card: AgentTaskCard?
 
-    init(id: UUID, conversationID: UUID, question: String, answer: String, date: Date, kind: Kind) {
+    init(id: UUID, conversationID: UUID, question: String, answer: String, date: Date, kind: Kind,
+         card: AgentTaskCard? = nil) {
+        self.card = card
         self.id = id
         self.conversationID = conversationID
         self.question = question
@@ -78,7 +82,8 @@ struct TaskHistoryItem: Identifiable, Equatable {
 enum TaskHistory {
     /// Every question and its answer across saved conversations, newest first.
     static func items(from conversations: [ChatConversation], limit: Int = 60) -> [TaskHistoryItem] {
-        var candidates: [(id: UUID, conversationID: UUID, question: String, answer: String, date: Date, sources: Bool)] = []
+        var candidates: [(id: UUID, conversationID: UUID, question: String, answer: String, date: Date, sources: Bool,
+                          card: AgentTaskCard?)] = []
         for conversation in conversations.prefix(80) {
             guard !Task.isCancelled else { return [] }
             let messages = conversation.messages
@@ -95,7 +100,8 @@ enum TaskHistory {
                     question: question.isEmpty ? "Task" : question,
                     answer: answer,
                     date: reply.createdAt,
-                    sources: reply.sources?.isEmpty == false
+                    sources: reply.sources?.isEmpty == false,
+                    card: reply.agentCard
                 ))
             }
         }
@@ -103,7 +109,8 @@ enum TaskHistory {
         return candidates.sorted { $0.date > $1.date }.prefix(max(0, limit)).map {
             TaskHistoryItem(id: $0.id, conversationID: $0.conversationID, question: $0.question,
                             answer: $0.answer, date: $0.date,
-                            kind: kind(question: $0.question, hasSources: $0.sources))
+                            kind: $0.card != nil ? .action : kind(question: $0.question, hasSources: $0.sources),
+                            card: $0.card)
         }
     }
 
@@ -382,23 +389,69 @@ private struct TaskHistoryView: View {
     let onShowHelp: () -> Void
     let onQuit: () -> Void
     @State private var hovered: UUID?
+    @State private var filter: Filter = .all
 
-    private var items: [TaskHistoryItem] { history.items }
+    enum Filter: String, CaseIterable {
+        case all = "All", agents = "Agent tasks", answers = "Answers", stopped = "Stopped"
+
+        func includes(_ item: TaskHistoryItem) -> Bool {
+            switch self {
+            case .all: return true
+            case .agents: return item.card != nil
+            case .answers: return item.card == nil
+            case .stopped: return item.card.map { $0.status != .done } ?? false
+            }
+        }
+    }
+
+    private var items: [TaskHistoryItem] { history.items.filter(filter.includes) }
+
+    /// "Today", "Yesterday", "Earlier", newest first.
+    struct Section: Identifiable {
+        let title: String
+        var items: [TaskHistoryItem]
+        var id: String { title }
+    }
+
+    static func sections(_ list: [TaskHistoryItem], now: Date = Date(), calendar: Calendar = .current) -> [Section] {
+        var result: [Section] = []
+        for item in list {
+            let title: String
+            if calendar.isDate(item.date, inSameDayAs: now) { title = "Today" }
+            else if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+                    calendar.isDate(item.date, inSameDayAs: yesterday) { title = "Yesterday" }
+            else { title = "Earlier" }
+            if result.last?.title == title { result[result.count - 1].items.append(item) }
+            else { result.append(Section(title: title, items: [item])) }
+        }
+        return result
+    }
 
     var body: some View {
         let list = self.items
+        let showFilters = history.items.contains { $0.card != nil }
         VStack(spacing: 0) {
-            header(count: list.count)
+            header(count: history.items.count)
+            if showFilters { filterBar }
             Rectangle().fill(TaskTheme.line).frame(height: 1).padding(.horizontal, 16)
             if list.isEmpty {
                 emptyState
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(list) { item in
-                            row(item, highlighted: hovered == item.id || (hovered == nil && item.id == list.first?.id))
-                            if item.id != list.last?.id {
-                                Rectangle().fill(TaskTheme.line).frame(height: 1).padding(.horizontal, 16)
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(Self.sections(list)) { section in
+                            Text(section.title.uppercased())
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .tracking(1.2)
+                                .foregroundStyle(.white.opacity(0.38))
+                                .padding(.horizontal, 22)
+                                .padding(.top, 10)
+                                .padding(.bottom, 2)
+                            ForEach(section.items) { item in
+                                row(item, highlighted: hovered == item.id || (hovered == nil && item.id == list.first?.id))
+                                if item.id != section.items.last?.id {
+                                    Rectangle().fill(TaskTheme.line).frame(height: 1).padding(.horizontal, 16)
+                                }
                             }
                         }
                     }
@@ -445,6 +498,27 @@ private struct TaskHistoryView: View {
         .padding(.bottom, 14)
     }
 
+    /// All · Agent tasks · Answers · Stopped.
+    private var filterBar: some View {
+        HStack(spacing: 6) {
+            ForEach(Filter.allCases, id: \.self) { option in
+                Button { filter = option } label: {
+                    Text(option.rawValue)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(filter == option ? Color.white : Color.white.opacity(0.6))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(filter == option ? BibblesStyle.accent.opacity(0.28) : Color.white.opacity(0.05)))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 18)
+        .padding(.bottom, 12)
+    }
+
     private func headerButton(_ symbol: String, _ label: String, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
@@ -480,27 +554,44 @@ private struct TaskHistoryView: View {
     private func row(_ item: TaskHistoryItem, highlighted: Bool) -> some View {
         Button { onOpenItem(item) } label: {
             HStack(alignment: .center, spacing: 16) {
-                Image(systemName: Self.symbol(for: item))
-                    .font(.system(size: 18, weight: .light))
-                    .foregroundStyle(.white.opacity(0.85))
-                    .frame(width: 28)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Text(item.questionPreview)
-                            .font(.system(size: 14.5, weight: .medium))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
+                if let card = item.card {
+                    AgentAppIcon(card: card, size: 30)
+                    cardText(card, date: item.date)
+                } else {
+                    // Answers look like agent rows: an icon tile, the question, a one-line answer, a kind chip.
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(item.kind.tint.opacity(0.16))
+                        .overlay(
+                            Image(systemName: Self.symbol(for: item))
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(item.kind.tint)
+                        )
+                        .frame(width: 30, height: 30)
+                        .accessibilityHidden(true)
+                    HStack(alignment: .center, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(item.questionPreview)
+                                .font(.system(size: 14.5, weight: .medium))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                            Text(item.answerPreview)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(.white.opacity(0.55))
+                                .lineLimit(1)
+                        }
                         Spacer(minLength: 6)
+                        Text(item.kind.label)
+                            .font(.system(size: 11, weight: .bold, design: .rounded))
+                            .foregroundStyle(item.kind.tint)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(item.kind.tint.opacity(0.14)))
+                            .fixedSize()
                         Text(TaskHistory.timeLabel(for: item.date))
                             .font(.system(size: 12))
                             .foregroundStyle(.white.opacity(0.5))
                             .fixedSize()
                     }
-                    Text(item.answerPreview)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(.white.opacity(0.55))
-                        .lineLimit(1)
                 }
             }
             .padding(.horizontal, 18)
@@ -527,6 +618,28 @@ private struct TaskHistoryView: View {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(PlainText.clean(item.answer, forAppBundleID: nil), forType: .string)
             }
+        }
+    }
+
+    /// An agent task: its title, "Excel · 2 steps · 38 s" (or what went wrong), status and time.
+    private func cardText(_ card: AgentTaskCard, date: Date) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(card.title)
+                    .font(.system(size: 14.5, weight: .medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Text(card.status == .done ? card.meta : [card.app, card.headline].compactMap { $0 }.joined(separator: " · "))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.white.opacity(0.55))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 6)
+            AgentStatusChip(status: card.status)
+            Text(TaskHistory.timeLabel(for: date))
+                .font(.system(size: 12))
+                .foregroundStyle(.white.opacity(0.5))
+                .fixedSize()
         }
     }
 

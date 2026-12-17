@@ -1,4 +1,5 @@
 #if BIBBLES_DEVELOPER
+import AppKit
 import ApplicationServices
 import XCTest
 @testable import BibblesApp
@@ -691,6 +692,15 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(AgentSpeech.short("Done."), "Done.")
     }
 
+    func testAnAnswerIsSpokenInFull() {
+        let answer = "Latest comment, from rahul_22: \"Bhai kya photo hai, where was this taken? Looks amazing!\" Posted 2 hours ago on your 15 Dec post."
+        XCTAssertEqual(AgentSpeech.answer(answer), answer)
+        let oneLongSentence = String(repeating: "word ", count: 120)
+        let spoken = AgentSpeech.answer(oneLongSentence)
+        XCTAssertTrue(spoken.hasSuffix("The rest is in the notch."))
+        XCTAssertFalse(AgentSpeech.short(oneLongSentence, limit: 23).hasSuffix("wo"))
+    }
+
     @MainActor
     func testScreenshotPositionsRoundTrip() {
         let frame = CGRect(x: 0, y: 0, width: 1_440, height: 900)
@@ -913,6 +923,874 @@ final class ScreenAgentTests: XCTestCase {
             XCTAssertNotNil(ScreenPlanMemory.recall(app: "com.apple.Safari", request: "task \(ScreenPlanMemory.limit + 4)"))
             XCTAssertNil(ScreenPlanMemory.recall(app: "com.apple.Safari", request: "task 0"), "the oldest are dropped")
         }
+    }
+
+    // MARK: Shortcuts (the Notes "cmd+n" bug)
+
+    func testShortcutsAreReadInAnySpellingAndQuitStaysBlocked() {
+        for spelling in ["cmd+n", "Cmd+N", "⌘N", "command-n", "cmd n", "Command+N"] {
+            XCTAssertEqual(ScreenKeys.parse(spelling)?.code, 45, spelling)
+            XCTAssertEqual(ScreenKeys.parse(spelling)?.flags, .maskCommand, spelling)
+        }
+        XCTAssertEqual(ScreenKeys.parse("ctrl-shift-tab")?.flags, [.maskControl, .maskShift])
+        XCTAssertEqual(ScreenKeys.parse("cmd+-")?.code, 27, "the minus key itself")
+        for blocked in ["command+q", "Command-Q", "⌘Q", "cmd+backspace", "cmd+option+esc"] {
+            XCTAssertNil(ScreenKeys.parse(blocked), blocked)
+        }
+    }
+
+    func testAMisplacedShortcutIsRecovered() {
+        let text = #"{"summary":"note","steps":[{"action":"key","notes":[{"keys":["cmd","n"],"ms":0}],"path":[]},"#
+            + #"{"action":"key","path":["cmd","shift","n"]},{"action":"key","keys":["cmd","l"]},{"action":"key","keys":"cmd+q"}]}"#
+        let parsed = ScreenPlanParser.parse(text)
+        XCTAssertEqual(parsed.plan?.steps, [.key("cmd+n", final: false), .key("cmd+shift+n", final: false), .key("cmd+l", final: false)])
+        XCTAssertEqual(parsed.dropped.map(\.index), [3])
+        XCTAssertEqual(parsed.dropped.first?.reason, "“cmd+q” is never pressed (it quits or forces something)")
+    }
+
+    @MainActor
+    func testNothingIsTypedAfterASkippedStep() {
+        // A skipped step before typing: the text would land in the wrong place (the note already open).
+        let plan = ScreenPlan(summary: "", steps: [.fill(field: "Nickname", value: "Mo"),   // no such field: skipped
+                                                   .type("1. Kerala vs Punjab"), .key("return", final: false)])
+        let preview = ScreenPlanValidator.preview(plan, snapshot: snapshot(), request: "write the matches in a new note", details: me)
+        XCTAssertTrue(preview.lines.isEmpty)
+        XCTAssertEqual(preview.dropped.map(\.index), [0, 1], "stops at the first step after the skipped one")
+        XCTAssertTrue(preview.dropped[1].reason.contains("an earlier step was skipped"))
+        XCTAssertTrue(preview.looksAgain, "and looks again instead of going on")
+        // An unreadable step the parser dropped counts too; a sentence describing the next step doesn't.
+        let unreadable = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: [.type("hello")]), snapshot: snapshot(),
+                                                     request: "type hello", details: me,
+                                                     dropped: [AgentDroppedStep(index: 0, reason: "“key” is missing an allowed key")])
+        XCTAssertTrue(unreadable.lines.isEmpty)
+        let sentence = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: [.type("hello")]), snapshot: snapshot(),
+                                                   request: "type hello", details: me,
+                                                   dropped: [AgentDroppedStep(index: 0, reason: "the planner wrote a sentence, not a step: “Type hello”")])
+        XCTAssertEqual(sentence.lines.count, 1)
+    }
+
+    @MainActor
+    func testStepsAfterOpeningAWebsiteWaitForTheNewWindow() {
+        // "open sofascore on Safari and write the matches in a new note": cmd+n must not run while Safari is in front.
+        let plan = ScreenPlan(summary: "", steps: [.mac(AgentToolCall(name: "open_website", input: ["url": .string("https://www.sofascore.com")])),
+                                                   .key("cmd+n", final: false), .type("Kerala vs Punjab")], done: true)
+        let preview = ScreenPlanValidator.preview(plan, snapshot: snapshot(), request: "open sofascore and write the matches in a new note",
+                                                  details: me)
+        XCTAssertEqual(preview.actions.count, 1, "only the website opens in this part")
+        XCTAssertEqual(preview.lines.count, 1)
+        XCTAssertTrue(preview.looksAgain, "Bibbles looks at the new window before planning the rest")
+        XCTAssertTrue(preview.dropped.isEmpty, "nothing is skipped, only left for the next part")
+    }
+
+    // MARK: Collecting several things (the sofascore "5th match" bug)
+
+    func testCoordinatesWrittenTogetherAreSplit() {
+        let text = #"{"summary":"x","steps":[{"action":"click","x":[500,250],"label":"Upcoming"},"#
+            + #"{"action":"click","x":"(120, 900)","label":"More"},{"action":"click","x":300,"label":"Lost y"}]}"#
+        let parsed = ScreenPlanParser.parse(text)
+        XCTAssertEqual(parsed.plan?.steps, [.click(x: 0.5, y: 0.25, label: "Upcoming", final: false),
+                                            .click(x: 0.12, y: 0.9, label: "More", final: false)])
+        XCTAssertEqual(parsed.dropped.map(\.index), [2], "a single x with no y is still dropped")
+    }
+
+    @MainActor
+    func testPlaceholderTextIsNotTyped() {
+        XCTAssertEqual(ScreenPlanValidator.unreadPlaceholder(in: "4. Lokomotiva — (next match visible below)"), "visible below")
+        XCTAssertEqual(ScreenPlanValidator.unreadPlaceholder(in: "5. (Not visible yet)"), "(not visible")
+        for ordinary in ["1. Atalanta vs Genoa — 23:00 (Serie A, Italy)", "Venue TBD, see below", "Let's meet (next Monday)"] {
+            XCTAssertNil(ScreenPlanValidator.unreadPlaceholder(in: ordinary), ordinary)
+        }
+        let plan = ScreenPlan(summary: "", steps: [.type("1. Atalanta vs Genoa\n2. (next match visible below)")])
+        let preview = ScreenPlanValidator.preview(plan, snapshot: snapshot(), request: "write the next 5 matches", details: me)
+        XCTAssertTrue(preview.lines.isEmpty)
+        XCTAssertTrue(preview.dropped.first?.reason.contains("scroll to read it") == true)
+    }
+
+    // MARK: New note (Notes without switching apps)
+
+    func testNewNoteStepsAreRead() {
+        let text = #"{"summary":"x","steps":[{"action":"new_note","text":"Next 5 matches\n1. Atalanta vs Genoa"},"#
+            + #"{"action":"create_note","body":"Shopping"},{"action":"new_note"}]}"#
+        let parsed = ScreenPlanParser.parse(text)
+        XCTAssertEqual(parsed.plan?.steps, [.newNote("Next 5 matches\n1. Atalanta vs Genoa"), .newNote("Shopping")])
+        XCTAssertEqual(parsed.dropped.first?.reason, "“new_note” is missing the note's text")
+    }
+
+    @MainActor
+    func testNewNoteIsCheckedLikeTyping() {
+        let good = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: [.newNote("Next 5 matches\n1. Atalanta vs Genoa")]),
+                                               snapshot: snapshot(), request: "write them in a new note", details: me)
+        XCTAssertEqual(good.lines.map(\.text), ["New note in Notes: “Next 5 matches · 1. Atalanta vs Genoa”"])
+        let unread = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: [.newNote("5. (next match visible below)")]),
+                                                 snapshot: snapshot(), request: "write them in a new note", details: me)
+        XCTAssertTrue(unread.lines.isEmpty, "a placeholder is never written into a note")
+    }
+
+    func testBrowserPageItemsBecomeExactlyPlacedControls() throws {
+        let json = #"{"w":1000,"h":700,"items":[{"k":"day","t":"Mon Dec 28 2026","x":100,"y":50,"w":40,"h":20,"c":false},"#
+            + #"{"k":"weird","t":"IndiGo 6E 5123 ₹ 3,450","x":0,"y":200,"w":1000,"h":60,"c":null},{"k":"link","t":"  ","x":0,"y":0,"w":5,"h":5}],"#
+            + #""text":"From\nMumbai"}"#
+        let page = try XCTUnwrap(BrowserPage.parse(json))
+        XCTAssertEqual(page.items.map(\.kind), ["day", "item"], "unknown kinds become items; nameless ones are left out")
+        XCTAssertEqual(page.text, "From\nMumbai")
+        // A page zoomed to 125%: 1000 CSS px shown in 1250 points, the page starting 100 points down.
+        let controls = page.controls(in: CGRect(x: 0, y: 100, width: 1250, height: 875))
+        XCTAssertEqual(controls.first?.center, CGPoint(x: 150, y: 175))
+        XCTAssertEqual(controls.first?.role, "web:day")
+        XCTAssertEqual(controls.first?.isOn, false)
+        XCTAssertEqual(ScreenAX.kind("web:day"), "page day")
+        XCTAssertNil(BrowserPage.parse("not json"))
+    }
+
+    func testThePageReplacesWhatAccessibilitySawInsideIt() throws {
+        let page = try XCTUnwrap(BrowserPage.parse(#"{"w":1000,"h":700,"items":[{"k":"button","t":"Search","x":10,"y":10,"w":80,"h":20}],"text":"Search"}"#))
+        var shot = snapshot(controls: [ScreenControl(role: "AXButton", title: "Back", isOn: nil, options: [], center: CGPoint(x: 20, y: 40)),
+                                       ScreenControl(role: "AXLink", title: "Search", isOn: nil, options: [], center: CGPoint(x: 50, y: 120)),
+                                       ScreenControl(role: "AXLink", title: "Far below", isOn: nil, options: [], center: nil)])
+        shot.usePage(page, webArea: CGRect(x: 0, y: 100, width: 1000, height: 700))
+        XCTAssertEqual(shot.controls.map(\.title), ["Search", "Back", "Far below"])
+        XCTAssertEqual(shot.controls.first?.role, "web:button")
+        XCTAssertTrue(shot.describe(details: me).contains("Visible page text (read by the browser, exact):\nSearch"))
+    }
+
+    @MainActor
+    func testPageItemsAreClickedAtTheirSpot() throws {
+        var shot = snapshot()
+        shot.controls = [ScreenControl(role: "web:day", title: "Mon Dec 28 2026", isOn: nil, options: [], center: CGPoint(x: 150, y: 175))]
+        let preview = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: [.clickItem(1, label: "Mon Dec 28 2026", final: false)]),
+                                                  snapshot: shot, request: "flights on 28 dec", details: me)
+        guard case .click(let point, let label, _)? = preview.actions.first else { return XCTFail("click") }
+        XCTAssertEqual(point, CGPoint(x: 150, y: 175))
+        XCTAssertEqual(label, "", "a page item is clicked at its spot, never searched for by name")
+    }
+
+    func testTheRequestCarriesTodaysDate() {
+        let date = DateComponents(calendar: Calendar(identifier: .gregorian), timeZone: .current, year: 2026, month: 12, day: 15, hour: 12).date!
+        XCTAssertTrue(ScreenAgentPrompt.user(request: "flights on 28 dec", snapshot: "S", today: date).contains("Today: Tuesday 15 December 2026"))
+    }
+
+    func testFileStepsAreRead() {
+        let text = #"{"summary":"x","done":false,"steps":[{"action":"list_files","folder":"Downloads","kind":"pdf"},"#
+            + #"{"action":"read_file","name":"Invoice.pdf","folder":"Downloads"},{"action":"mkdir","name":"Invoices","folder":"Desktop"},"#
+            + #"{"action":"copy_files","files":["a.pdf","b.pdf"],"to":"Desktop/Invoices"},{"action":"move","files":"c.pdf","to":"Desktop"},"#
+            + #"{"action":"rename","name":"IMG_1.jpg","new_name":"Goa.jpg"},{"action":"convert_images","files":["a.heic"],"to":"jpg","max_size":1600},"#
+            + #"{"action":"write_file","name":"Plan.md","text":"Plan: day 1"},{"action":"calc","expression":"2+2"}]}"#
+        XCTAssertEqual(ScreenPlanParser.parse(text).plan?.steps, [
+            .file(.listFiles(folder: "Downloads", kind: "pdf")),
+            .file(.readFile(name: "Invoice.pdf", folder: "Downloads")),
+            .file(.makeFolder(name: "Invoices", folder: "Desktop")),
+            .file(.moveFiles(names: ["a.pdf", "b.pdf"], folder: nil, to: "Desktop/Invoices", copy: true)),
+            .file(.moveFiles(names: ["c.pdf"], folder: nil, to: "Desktop", copy: false)),
+            .file(.renameFile(name: "IMG_1.jpg", folder: nil, newName: "Goa.jpg")),
+            .file(.convertImages(names: ["a.heic"], folder: nil, format: "jpg", maxSize: 1600)),
+            .file(.writeFile(name: "Plan.md", folder: nil, text: "Plan: day 1")),
+            .file(.calculate("2+2"))
+        ])
+        let steps = (ScreenPlanParser.strictSchema["properties"] as? [String: Any])?["steps"] as? [String: Any]
+        let stepFields = (steps?["items"] as? [String: Any])?["properties"] as? [String: Any]
+        XCTAssertNotNil(stepFields?["new_name"])
+        XCTAssertNotNil(stepFields?["files"])
+    }
+
+    @MainActor
+    func testStepsThatGiveDataEndTheAnswer() {
+        // A sum and a web search may go together; the table that needs them waits for the next look.
+        let plan = ScreenPlan(summary: "", steps: [.file(.calculate("4250 * 3")), .lookUp("GST rate India"),
+                                                   .makeTable(ScreenTableSpec(title: "T", rows: [["a"]]))], done: true)
+        let preview = ScreenPlanValidator.preview(plan, snapshot: snapshot(), request: "total with gst in a table", details: me)
+        XCTAssertEqual(preview.lines.map(\.text), ["Calculate 4250 * 3", "Look up on the web: “GST rate India”"])
+        XCTAssertTrue(preview.looksAgain)
+        XCTAssertFalse(preview.needsApproval)
+        XCTAssertTrue(preview.actions.allSatisfy(\.isOffScreen))
+        // A sum Bibbles can't work out is skipped, with why.
+        let bad = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: [.file(.calculate("18% of the total"))]),
+                                              snapshot: snapshot(), request: "x", details: me)
+        XCTAssertTrue(bad.isEmpty)
+        XCTAssertEqual(bad.dropped.first?.reason, "Bibbles couldn't work out “18% of the total”")
+    }
+
+    func testExactSums() {
+        XCTAssertEqual(ScreenCalculator.evaluate("(4250 * 3) * 1.18").map(ScreenCalculator.format), "15045")
+        XCTAssertEqual(ScreenCalculator.evaluate("₹4,250 + 750"), 5_000)
+        XCTAssertEqual(ScreenCalculator.evaluate("200 * 18%"), 36)
+        XCTAssertEqual(ScreenCalculator.evaluate("7 × 6 ÷ 2 − 1"), 20)
+        XCTAssertNil(ScreenCalculator.evaluate("1/0"))
+        XCTAssertNil(ScreenCalculator.evaluate("2 +"))
+        XCTAssertNil(ScreenCalculator.evaluate("18% of the total"))
+        XCTAssertEqual(ScreenCalculator.format(1.0 / 3), "0.333333")
+    }
+
+    func testFileResultsAreKeptForTheNextLook() {
+        let text = "Text of “Invoice.pdf”: " + String(repeating: "a", count: 5_000)
+        let history = (0..<20).map { "Press “Next” \($0)" }
+        let compact = ScreenAgentPrompt.compactHistory([text, "Calculated: 2+2 = 4"] + history)
+        XCTAssertTrue(compact.contains(text))
+        XCTAssertTrue(compact.contains("Calculated: 2+2 = 4"))
+    }
+
+    func testTheTaskPlanIsRead() {
+        let text = #"{"summary":"x","checklist":["Open MakeMyTrip in Safari"," Search Mumbai to Pune ",""],"working_on":1,"done":false,"steps":[]}"#
+        let plan = ScreenPlanParser.parse(text).plan
+        XCTAssertEqual(plan?.checklist, ["Open MakeMyTrip in Safari", "Search Mumbai to Pune"])
+        XCTAssertEqual(plan?.workingOn, 1)
+        // Items as objects, a numbered string, the number as text; strict mode's nulls read as nothing.
+        XCTAssertEqual(ScreenPlanParser.checklist(from: [["step": "Open"], ["title": "Search"]]), ["Open", "Search"])
+        XCTAssertEqual(ScreenPlanParser.checklist(from: "1. Open\n2) Search\n- Read"), ["Open", "Search", "Read"])
+        XCTAssertEqual(ScreenPlanParser.parse(#"{"summary":"x","working_on":"2","steps":[]}"#).plan?.workingOn, 2)
+        let none = ScreenPlanParser.parse(#"{"summary":"x","checklist":null,"working_on":null,"steps":[]}"#).plan
+        XCTAssertEqual(none?.checklist, [])
+        XCTAssertNil(none?.workingOn)
+        XCTAssertNotNil((ScreenPlanParser.strictSchema["properties"] as? [String: Any])?["checklist"])
+        XCTAssertEqual((ScreenPlanParser.strictSchema["required"] as? [String])?.contains("working_on"), true)
+    }
+
+    func testTheTaskPlanIsTickedOff() {
+        var list = ScreenChecklist()
+        var first = ScreenPlan(summary: "", steps: [], done: false)
+        first.checklist = ["Open MakeMyTrip", "Search flights", "Read 5 flights", "Make the table"]
+        first.workingOn = 1
+        list.update(with: first)
+        XCTAssertEqual((0..<4).map(list.state(of:)), [.now, .waiting, .waiting, .waiting])
+        // Later answers only move the mark; the list stays.
+        var later = ScreenPlan(summary: "", steps: [], done: false)
+        later.workingOn = 3
+        list.update(with: later)
+        XCTAssertEqual((0..<4).map(list.state(of:)), [.done, .done, .now, .waiting])
+        XCTAssertEqual(list.doneCount, 2)
+        XCTAssertEqual(list.forPlanner, "1. [done] Open MakeMyTrip; 2. [done] Search flights; 3. [now] Read 5 flights; 4. [to do] Make the table")
+        // A number past the end stays on the last item; a one-item list isn't a plan.
+        later.workingOn = 9
+        list.update(with: later)
+        XCTAssertEqual(list.state(of: 3), .now)
+        later.checklist = ["Only one"]
+        list.update(with: later)
+        XCTAssertEqual(list.items.count, 4)
+        // Stopped: the current item went wrong.
+        var stopped = list
+        stopped.stop()
+        XCTAssertEqual(stopped.state(of: 3), .failed)
+        XCTAssertTrue(stopped.forPlanner.contains("4. [went wrong] Make the table"))
+        // Finished: all ticked.
+        list.complete()
+        XCTAssertEqual((0..<4).map(list.state(of:)), [.done, .done, .done, .done])
+        XCTAssertEqual(list.doneCount, 4)
+        // A new list (the plan changed) starts again from its first item.
+        var changed = ScreenPlan(summary: "", steps: [], done: false)
+        changed.checklist = ["Open Google Flights", "Search", "Make the table"]
+        var redo = ScreenChecklist()
+        redo.update(with: first)
+        redo.update(with: changed)
+        XCTAssertEqual(redo.items.first, "Open Google Flights")
+        XCTAssertEqual(redo.state(of: 0), .now)
+    }
+
+    func testThePlannerSeesTheTaskPlan() {
+        XCTAssertTrue(ScreenAgentPrompt.user(request: "r", snapshot: "S").contains("Task plan: none yet"))
+        var list = ScreenChecklist()
+        var plan = ScreenPlan(summary: "", steps: [], done: false)
+        plan.checklist = ["Open", "Search"]
+        plan.workingOn = 2
+        list.update(with: plan)
+        XCTAssertTrue(ScreenAgentPrompt.user(request: "r", snapshot: "S", checklist: list)
+            .contains("Task plan: 1. [done] Open; 2. [now] Search"))
+        XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("\"checklist\""))
+    }
+
+    func testLookUpAndMakeTableStepsAreRead() {
+        let text = #"{"summary":"x","done":false,"steps":[{"action":"web_search","query":"Real Madrid last 5 matches"},"#
+            + #"{"action":"make_table","title":"Real Madrid","app":"Excel","rows":[["Date","Score",""],["13 Dec 2026","5–0"]],"#
+            + #""subtitle":"All competitions","sources":["ESPN","LaLiga.com"]}]}"#
+        XCTAssertEqual(ScreenPlanParser.parse(text).plan?.steps, [.lookUp("Real Madrid last 5 matches"),
+                                                                 .makeTable(ScreenTableSpec(title: "Real Madrid", rows: [["Date", "Score"], ["13 Dec 2026", "5–0"]],
+                                                                                            app: "Excel", subtitle: "All competitions",
+                                                                                            sources: ["ESPN", "LaLiga.com"]))])
+    }
+
+    @MainActor
+    func testNothingIsPlannedAfterALookUp() {
+        let plan = ScreenPlan(summary: "", steps: [.lookUp("Real Madrid last 5 matches"),
+                                                   .makeTable(ScreenTableSpec(title: "T", rows: [["a"]]))], done: true)
+        let preview = ScreenPlanValidator.preview(plan, snapshot: snapshot(), request: "table of real madrid matches", details: me)
+        XCTAssertEqual(preview.lines.map(\.text), ["Look up on the web: “Real Madrid last 5 matches”"])
+        XCTAssertTrue(preview.looksAgain, "the table is made on the next look, with what was found")
+    }
+
+    func testTablesFromEveryShapeThePlannerWrites() {
+        XCTAssertEqual(ScreenTable.rows(from: [["Date", "Score"], ["9 Dec", 4]] as [Any]), [["Date", "Score"], ["9 Dec", "4"]])
+        XCTAssertEqual(ScreenTable.rows(from: [["Date": "13 Dec", "Score": "5–0"], ["Date": "9 Dec", "Opp": "Arsenal"]] as [Any]),
+                       [["Date", "Score", "Opp"], ["13 Dec", "5–0", ""], ["9 Dec", "", "Arsenal"]])
+        XCTAssertEqual(ScreenTable.rows(from: "Date, Score\n13 Dec, 5-0\n\n"), [["Date", "Score"], ["13 Dec", "5-0"]])
+        XCTAssertEqual(ScreenTable.rows(from: [["a"]] as [Any], header: ["H1", "H2"] as [Any]), [["H1", "H2"], ["a", ""]])
+        XCTAssertEqual([1, 6, 26, 27].map(ScreenTable.columnLetters), ["A", "F", "Z", "AA"])
+        XCTAssertTrue(ScreenTable.excelScript(ScreenTableSpec(title: "T", rows: [["Date", "Score"], ["13 Dec", "5–0"]]))
+            .contains(#"set value of range "A5:B6" of theSheet to {{"DATE", "SCORE"}, {"13 Dec", "5–0"}}"#))
+        XCTAssertEqual(ScreenTable.target(preferred: nil, hasExcel: true, hasNumbers: true), .excel)
+        XCTAssertEqual(ScreenTable.target(preferred: "Numbers", hasExcel: true, hasNumbers: true), .numbers)
+        XCTAssertEqual(ScreenTable.target(preferred: "Excel", hasExcel: false, hasNumbers: false), .csv)
+        XCTAssertEqual(ScreenTable.csv([["a,b", "c"]]), "\"a,b\",c\n")
+    }
+
+    func testEachColumnIsStyledByWhatItHolds() {
+        XCTAssertEqual(ScreenTable.kind(header: "Result", values: ["W", "L", "D"]), .status)
+        XCTAssertEqual(ScreenTable.kind(header: "Status", values: ["Paid", "Unpaid", ""]), .status)
+        XCTAssertEqual(ScreenTable.kind(header: "Date", values: ["13 Dec 2026", "9 Dec 2026"]), .date)
+        XCTAssertEqual(ScreenTable.kind(header: "Price", values: ["₹ 3,450", "₹12,999", "4.5%"]), .number)
+        XCTAssertEqual(ScreenTable.kind(header: "Score", values: ["5–0", "4–2"]), .short)
+        XCTAssertEqual(ScreenTable.kind(header: "Opponent", values: ["Osasuna", "Athletic Club"]), .text)
+        XCTAssertEqual(ScreenTable.sheetName("Real Madrid: last 5 [all]"), "Real Madrid  last 5  all")
+    }
+
+    func testTheSheetIsLaidOutWithTitleTableAndFooter() {
+        let spec = ScreenTableSpec(title: "Real Madrid – Last 5", rows: [["Date", "Result"], ["13 Dec 2026", "W"], ["9 Dec 2026", "L"]],
+                                   subtitle: "All competitions", note: "Score shows Real Madrid's goals first.", sources: ["ESPN"])
+        let layout = ScreenTable.Layout(spec: spec)
+        XCTAssertEqual(layout.lastData, 7)
+        XCTAssertEqual(layout.noteRow, 9)
+        XCTAssertEqual(layout.sourcesRow, 10)
+        let date = DateComponents(calendar: Calendar(identifier: .gregorian), timeZone: .current, year: 2026, month: 12, day: 15, hour: 12).date!
+        let script = ScreenTable.excelScript(spec, today: date)
+        XCTAssertTrue(script.contains(#"set value of range "A2" of theSheet to "All competitions  ·  Made by Bibbles  ·  15 Dec 2026""#))
+        XCTAssertTrue(script.contains(#"set value of range "A10" of theSheet to "Sources: ESPN""#))
+        XCTAssertTrue(script.contains(#"set color of interior object of range "B6" of theSheet to {225, 246, 235}"#), "a win is green")
+        XCTAssertTrue(script.contains(#"set color of interior object of range "B7" of theSheet to {253, 231, 236}"#), "a loss is red")
+        // Every bit of styling is optional: if Excel refuses one, the table is still made.
+        XCTAssertEqual(script.components(separatedBy: "try\n").count, script.components(separatedBy: "end try").count)
+    }
+
+    func testWhatTheWebFoundIsKeptInFull() {
+        let found = "Found on the web for “Real Madrid”: " + String(repeating: "13 Dec RMA 5-0 OSA; ", count: 40)
+        let history = [found] + (1...14).map { "Click “Step \($0)”" }
+        XCTAssertTrue(ScreenAgentPrompt.compactHistory(history).contains(String(found.prefix(600))))
+    }
+
+    func testCopyToNoteStepsAreRead() {
+        let text = #"{"summary":"x","steps":[{"action":"copy_to_note","title":"df data"},"#
+            + #"{"action":"export_to_note","select_all":false},{"action":"copy_to_note","title":"  "}]}"#
+        XCTAssertEqual(ScreenPlanParser.parse(text).plan?.steps, [.copyToNote(title: "df data", selectAll: true),
+                                                                 .copyToNote(title: nil, selectAll: false),
+                                                                 .copyToNote(title: nil, selectAll: true)])
+    }
+
+    @MainActor
+    func testCopyToNoteIsPreviewed() {
+        let preview = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: [.copyToNote(title: "df data", selectAll: true)]),
+                                                  snapshot: snapshot(), request: "export the df sheet to notes", details: me)
+        XCTAssertEqual(preview.lines.map(\.text), ["Copy everything into a new note: “df data”"])
+    }
+
+    func testCopiedSpreadsheetBecomesNoteText() {
+        XCTAssertEqual(ScreenCopiedText.note(title: nil, copied: "Name\tAge\t\r\nAsha\t31\t\r\n\r\n", appName: "Microsoft Excel"),
+                       "Copied from Microsoft Excel\nName | Age\nAsha | 31")
+        XCTAssertEqual(ScreenCopiedText.note(title: "df", copied: "Hello\n  world  ", appName: nil), "df\nHello\nworld")
+        XCTAssertNil(ScreenCopiedText.note(title: nil, copied: " \n\t\n", appName: "Excel"))
+        let long = ScreenCopiedText.note(title: "df", copied: String(repeating: "a", count: ScreenCopiedText.maxCharacters + 10), appName: nil)
+        XCTAssertTrue(long?.hasSuffix("(cut at \(ScreenCopiedText.maxCharacters) characters)") ?? false)
+    }
+
+    func testNoteHTMLAndAppleScriptEscaping() {
+        XCTAssertEqual(ScreenExecutor.noteHTML("Matches\n1. A <vs> B & C\n\nEnd"),
+                       "<div><b>Matches</b></div><div>1. A &lt;vs&gt; B &amp; C</div><div><br></div><div>End</div>")
+        XCTAssertEqual(ScreenExecutor.appleScriptString(#"say "hi" \ bye"#), #"say \"hi\" \\ bye"#)
+    }
+
+    func testSearchBoxesMayAddAWordOrADate() {
+        let request = ToolGateText.fold("open makemytrip on safari and search for flight from delhi to pune on 16dec and write the first 5 flights on notes")
+        for value in ["New Delhi", "Pune, India", "16 Dec 2026", "Tue, 16 Dec", "DEL - New Delhi"] {
+            XCTAssertTrue(ScreenPlanValidator.isCloseToRequest(value, request: request), value)
+        }
+        for value in ["John Smith", "Mumbai", "9876543210", "4111 1111 1111 1111", "hunter2"] {
+            XCTAssertFalse(ScreenPlanValidator.isCloseToRequest(value, request: request), value)
+        }
+        XCTAssertEqual(ScreenPlanValidator.searchWords("16dec, 2026"), ["16", "dec", "2026"])
+        if case .failure = ScreenPlanValidator.resolve("New Delhi", details: MyDetails(), request: request,
+                                                        closeWordsAllowed: true) {
+            XCTFail("a search box may add a word")
+        }
+        if case .success = ScreenPlanValidator.resolve("New Delhi", details: MyDetails(), request: request) {
+            XCTFail("other fields stay strict")
+        }
+    }
+
+    func testSearchSuggestionsMatchThePlaceOnly() {
+        XCTAssertEqual(ScreenSuggestion.score("New Delhi, India", typed: "NEW DELHI"), 2)
+        XCTAssertEqual(ScreenSuggestion.score("New Delhi, India", typed: "Delhi"), 1)
+        XCTAssertEqual(ScreenSuggestion.score("Pune (PNQ)", typed: "pune"), 2)
+        XCTAssertEqual(ScreenSuggestion.score("Delhi - Indira Gandhi International", typed: "delhi"), 2)
+        // A longer search would change what the user asked for.
+        XCTAssertNil(ScreenSuggestion.score("new delhi weather", typed: "new delhi"))
+        XCTAssertNil(ScreenSuggestion.score("Pune to Bangalore Flights, Fares", typed: "pune"))
+        XCTAssertNil(ScreenSuggestion.score("Punekar Hotels", typed: "pune"))
+        XCTAssertNil(ScreenSuggestion.score("Jaipur, India", typed: "new delhi"))
+
+        let box = CGRect(x: 175, y: 95, width: 220, height: 30)
+        XCTAssertTrue(ScreenSuggestion.isNear(CGRect(x: 180, y: 150, width: 200, height: 24), box: box))
+        XCTAssertFalse(ScreenSuggestion.isNear(CGRect(x: 180, y: 40, width: 200, height: 24), box: box))
+        XCTAssertFalse(ScreenSuggestion.isNear(CGRect(x: 900, y: 150, width: 200, height: 24), box: box))
+        XCTAssertFalse(ScreenSuggestion.isNear(CGRect(x: 180, y: 700, width: 200, height: 24), box: box))
+
+        XCTAssertTrue(ScreenSuggestion.worthPicking("New Delhi"))
+        XCTAssertFalse(ScreenSuggestion.worthPicking("bob@example.com"))
+        XCTAssertFalse(ScreenSuggestion.worthPicking("Hi Bob,\nsee you soon"))
+    }
+
+    func testBrowsersSendOnlyUsefulMenus() {
+        let menus: [(path: [String], enabled: Bool)] = [
+            (["Safari", "About Safari"], true), (["File", "New Tab"], true), (["File", "Open Location…"], true),
+            (["Edit", "Find", "Find…"], true), (["Window", "Merge All Windows"], true), (["View", "Reload Page"], true),
+        ]
+        XCTAssertEqual(ScreenSnapshot.browserMenus(menus).map { $0.path.last ?? "" },
+                       ["New Tab", "Open Location…", "Find…", "Reload Page"])
+        var snapshot = ScreenSnapshot(appName: "Safari", menus: menus, controls: [], fields: [])
+        XCTAssertTrue(snapshot.describe(details: MyDetails()).contains("About Safari"))
+        snapshot.isBrowser = true
+        XCTAssertFalse(snapshot.describe(details: MyDetails()).contains("About Safari"))
+    }
+
+    func testClaudeKeepsTheInstructionsCached() throws {
+        let gpt = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.gpt5Mini, system: "S", user: "U"))
+        XCTAssertEqual((gpt["messages"] as? [[String: Any]])?.first?["content"] as? String, "S")
+        let claude = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.haiku55, system: "S", user: "U"))
+        let system = claude["system"] as? [[String: Any]]
+        XCTAssertEqual(system?.first?["text"] as? String, "S")
+        XCTAssertNotNil(system?.first?["cache_control"])
+    }
+
+    func testRoutineLooksThinkLess() throws {
+        func effort(_ model: ModelChoice, careful: Bool) throws -> String? {
+            let body = StubURLProtocol.json(of: try AgentPlanner.request(model: model, system: "S", user: "U", careful: careful))
+            return ((body["output_config"] ?? body["reasoning"]) as? [String: Any])?["effort"] as? String
+        }
+        XCTAssertEqual(try effort(ModelCatalog.sonnet55, careful: true), "medium")
+        XCTAssertEqual(try effort(ModelCatalog.sonnet55, careful: false), "low")
+        XCTAssertEqual(try effort(ModelCatalog.gpt5Mini, careful: true), "low")
+        XCTAssertEqual(try effort(ModelCatalog.gpt5Mini, careful: false), "minimal")
+        XCTAssertEqual(try effort(ModelCatalog.gemini38Flash, careful: false), "low", "only OpenAI models have a minimal level")
+    }
+
+    func testPlansWithSmallSlipsAreStillRead() {
+        // Prose after the object.
+        let prose = ScreenPlanParser.parse(#"{"summary":"Open","done":true,"steps":[{"action":"wait","ms":500}]} This waits {briefly}."#)
+        XCTAssertTrue(prose.isValid)
+        XCTAssertEqual(prose.plan?.steps.count, 1)
+        // "actions" for "steps".
+        XCTAssertEqual(ScreenPlanParser.parse(#"{"summary":"s","actions":[{"action":"wait","ms":500}]}"#).plan?.steps.count, 1)
+        // Nothing to do yet: wait, then look again.
+        let loading = ScreenPlanParser.parse(#"{"summary":"Page still loading","done":false}"#)
+        XCTAssertTrue(loading.isValid)
+        if case .wait = loading.plan?.steps.first {} else { XCTFail("expected a wait") }
+        XCTAssertEqual(loading.plan?.done, false)
+        // Finished with no steps given stays an error, as before.
+        XCTAssertFalse(ScreenPlanParser.parse(#"{"summary":"s","done":true}"#).isValid)
+    }
+
+    func testNoteTextWithRawLineBreaksIsRead() {
+        let raw = "{\"summary\":\"Note\",\"done\":true,\"steps\":[{\"action\":\"new_note\",\"text\":\"Flights\n1. IndiGo 6E 2134\t06:00\"}]}"
+        let parsed = ScreenPlanParser.parse(raw)
+        XCTAssertTrue(parsed.isValid)
+        if case .newNote(let text) = parsed.plan?.steps.first {
+            XCTAssertEqual(text, "Flights\n1. IndiGo 6E 2134\t06:00")
+        } else {
+            XCTFail("expected a new note")
+        }
+    }
+
+    func testBrowsersListOnlyAFewOffScreenLinks() {
+        var controls: [ScreenControl] = []
+        for index in 0..<40 {
+            var control = ScreenControl(role: "AXLink", title: "Link \(index)", isOn: nil, options: [])
+            // The first 5 are on screen, the rest further down the page.
+            control.center = index < 5 ? CGPoint(x: 100, y: 100 + CGFloat(index) * 20) : nil
+            controls.append(control)
+        }
+        var snapshot = ScreenSnapshot(appName: "Safari", menus: [], controls: controls, fields: [],
+                                      screenFrame: CGRect(x: 0, y: 0, width: 1000, height: 800), primaryHeight: 800)
+        XCTAssertEqual(snapshot.shownControls.count, 40)
+        snapshot.isBrowser = true
+        XCTAssertEqual(snapshot.shownControls.count, 5 + ScreenSnapshot.describedOffScreenInBrowser)
+        // Numbers in the description and in plans point at the same items.
+        if case .control(let control) = snapshot.item(6) { XCTAssertEqual(control.title, "Link 5") } else { XCTFail() }
+        XCTAssertNil(snapshot.item(5 + ScreenSnapshot.describedOffScreenInBrowser + 1))
+    }
+
+    func testKimiK3IsAScreenAgentChoiceWithItsRealCost() {
+        XCTAssertTrue(ModelCatalog.choices(for: .screenAgent).contains(ModelCatalog.kimiK3))
+        XCTAssertEqual(ModelCatalog.kimiK3.id, "moonshotai/kimi-k3")
+        XCTAssertEqual(ModelCatalog.kimiK3.provider, .openrouter)
+        // Its price depends on the host: OpenRouter's own cost wins over the listed price.
+        let data = Data(#"{"choices":[],"usage":{"prompt_tokens":3000,"completion_tokens":200,"cost":0.0021}}"#.utf8)
+        XCTAssertEqual(AgentPlannerReply.reportedCost(in: data), 0.0021)
+        let reply = AgentPlannerReply(text: "{}", model: ModelCatalog.kimiK3, milliseconds: 1, inputTokens: 3000,
+                                      outputTokens: 200, usedBackup: false, reportedCost: 0.0021)
+        XCTAssertEqual(reply.estimatedCost, 0.0021)
+        let listed = AgentPlannerReply(text: "{}", model: ModelCatalog.kimiK3, milliseconds: 1, inputTokens: 1_000_000,
+                                       outputTokens: 0, usedBackup: false)
+        XCTAssertEqual(listed.estimatedCost ?? 0, 1.50, accuracy: 0.0001)
+    }
+
+    @MainActor
+    func testCalendarDaysAreClickedAtTheirSpot() {
+        let day = CGPoint(x: 640, y: 420)
+        let screen = snapshot(fields: [],
+                              controls: [ScreenControl(role: "AXCell", title: "Wed Dec 16 2026", isOn: nil, options: [], center: day),
+                                         ScreenControl(role: "AXButton", title: "Search", isOn: nil, options: [], center: .zero)])
+        XCTAssertTrue(screen.describe(details: me).contains("cell: Wed Dec 16 2026"))
+        let preview = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: [.clickItem(1, label: "", final: false)]),
+                                                  snapshot: screen, request: "flights on 16 dec", details: me)
+        XCTAssertEqual(preview.lines.map(\.text), ["Click “Wed Dec 16 2026”"])
+        guard case .click(let point, let label, _)? = preview.actions.first else { return XCTFail("click") }
+        XCTAssertEqual(point, day)
+        XCTAssertEqual(label, "", "clicked at its spot, never searched by name")
+    }
+
+    func testOnlyPlacesWithDetailsArePickedFromAListThatWasAlreadyOpen() {
+        XCTAssertTrue(ScreenSuggestion.isPlaceWithDetails("Pune, India", typed: "pune"))
+        XCTAssertTrue(ScreenSuggestion.isPlaceWithDetails("New Delhi, India", typed: "New Delhi"))
+        XCTAssertFalse(ScreenSuggestion.isPlaceWithDetails("Pune", typed: "pune"), "a bare word on the page")
+        XCTAssertFalse(ScreenSuggestion.isPlaceWithDetails("Mumbai, India", typed: "pune"))
+        XCTAssertEqual(ScreenAX.kind("AXCell"), "cell")
+    }
+
+    @MainActor
+    func testNothingRunsAfterASkippedStep() {
+        // "Mumbai" couldn't be typed: clicking Search would search with the old city.
+        var screen = snapshot()
+        screen.screenFrame = CGRect(x: 0, y: 0, width: 1_000, height: 800)
+        let plan = ScreenPlan(summary: "", steps: [.click(x: 0.2, y: 0.2, label: "From", final: false)])
+        let typed = ScreenPlanValidator.preview(plan, snapshot: screen, request: "mumbai to pune", details: me,
+                                                dropped: [AgentDroppedStep(index: 1, reason: "“type” is missing text")])
+        XCTAssertEqual(typed.lines.count, 1, "the step before the skipped one runs")
+        let after = ScreenPlan(summary: "", steps: [.click(x: 0.2, y: 0.2, label: "From", final: false),
+                                                    .click(x: 0.8, y: 0.2, label: "SEARCH", final: false)])
+        let preview = ScreenPlanValidator.preview(after, snapshot: screen, request: "mumbai to pune", details: me,
+                                                  dropped: [AgentDroppedStep(index: 1, reason: "“type” is missing text")])
+        XCTAssertEqual(preview.lines.map(\.text).count, 1, "Search is not pressed after the skipped typing")
+        XCTAssertTrue(preview.looksAgain)
+    }
+
+    func testTextWrittenUnderNotesIsRecovered() {
+        let typed = ScreenPlanParser.parse(#"{"summary":"","steps":[{"action":"type","label":"From","notes":"Mumbai"}]}"#)
+        XCTAssertEqual(typed.plan?.steps, [.type("Mumbai")])
+        let note = ScreenPlanParser.parse(#"{"summary":"","steps":[{"action":"type","label":"Notes","notes":["1. Air India 06:15","2. IndiGo 07:40"]}]}"#)
+        XCTAssertEqual(note.plan?.steps, [.newNote("1. Air India 06:15\n2. IndiGo 07:40")])
+        // Music notes stay music notes.
+        XCTAssertNil(ScreenPlanParser.writtenText([["key": "a", "ms": 300]]))
+    }
+
+    // MARK: Result card
+
+    func testThePlannerNamesTheTask() {
+        let plan = ScreenPlanParser.parse(#"{"summary":"Look up","title":"Chelsea – last 5 matches table","steps":[{"action":"look_up","query":"Chelsea last 5"}]}"#).plan
+        XCTAssertEqual(plan?.title, "Chelsea – last 5 matches table")
+        XCTAssertNil(ScreenPlanParser.parse(#"{"summary":"x","title":null,"steps":[]}"#).plan?.title)
+    }
+
+    func testEachPlanStepKeepsItsTime() {
+        var list = ScreenChecklist()
+        var plan = ScreenPlan(summary: "", steps: [], done: false)
+        plan.checklist = ["Look up the matches", "Make the table"]
+        plan.workingOn = 1
+        let start = Date(timeIntervalSince1970: 0)
+        list.update(with: plan, at: Date(timeIntervalSince1970: 2))
+        plan.checklist = []
+        plan.workingOn = 2
+        list.update(with: plan, at: Date(timeIntervalSince1970: 9))
+        list.complete(at: Date(timeIntervalSince1970: 38))
+        XCTAssertEqual(list.seconds(of: 0, since: start), 9)
+        XCTAssertEqual(list.seconds(of: 1, since: start), 29)
+    }
+
+    func testTheResultCountsStatusWords() {
+        let table = AgentTaskCard.Table(title: "Chelsea", rows: [["Date", "Opponent", "Result"], ["12 Dec", "City", "D"],
+                                                                 ["5 Dec", "Liverpool", "W"], ["2 Dec", "Palace", "W"],
+                                                                 ["27 Nov", "Forest", "L"], ["21 Nov", "Leeds", "L"]])
+        XCTAssertEqual(AgentTaskCard.tally(table), "2 W · 1 D · 2 L")
+        XCTAssertNil(AgentTaskCard.tally(AgentTaskCard.Table(title: "x", rows: [["Name", "Company"], ["a", "Apple"], ["b", "Google"]])))
+        XCTAssertEqual(AgentTaskCard.duration(80), "1 min 20 s")
+    }
+
+    func testOldRepliesStillLoad() throws {
+        let card = AgentTaskCard(title: "Chelsea table", headline: "Made it", status: .done, app: "Excel", seconds: 38, stepCount: 2)
+        let message = ChatMessage(role: .assistant, text: "Made it", agentCard: card)
+        let decoded = try JSONDecoder().decode(ChatMessage.self, from: JSONEncoder().encode(message))
+        XCTAssertEqual(decoded.agentCard, card)
+        XCTAssertEqual(card.meta, "Excel · 2 steps · 38 s")
+        let legacy = #"{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","role":"assistant","text":"Hi","createdAt":0}"#
+        XCTAssertNil(try JSONDecoder().decode(ChatMessage.self, from: Data(legacy.utf8)).agentCard)
+    }
+
+    func testOldAgentRepliesGetCards() {
+        var chat = ChatConversation(title: "open excel and create a table of last 5 matches chelsea".prefix(42).description)
+        chat.messages = [ChatMessage(role: .user, text: "open excel and create a table of last 5 matches chelsea"),
+                         ChatMessage(role: .assistant, text: "Did 2 steps in 2 parts: Look up on the web: “Chelsea” → Make a table “Chelsea – Last 5 Matches” (6 rows × 5 columns)."),
+                         ChatMessage(role: .user, text: "what is this"),
+                         ChatMessage(role: .assistant, text: "Your screen shows Excel.")]
+        var list = [chat]
+        XCTAssertTrue(ChatConversationStore.addMissingCards(to: &list))
+        let card = list[0].messages[1].agentCard
+        XCTAssertEqual(card?.headline, "Made “Chelsea – Last 5 Matches” in Excel")
+        XCTAssertEqual(card?.status, .done)
+        XCTAssertEqual(card?.stepCount, 2)
+        XCTAssertEqual(list[0].title, "Chelsea – Last 5 Matches")
+        XCTAssertNil(list[0].messages[3].agentCard, "plain answers stay answers")
+        XCTAssertFalse(ChatConversationStore.addMissingCards(to: &list), "done once")
+        XCTAssertEqual(AgentTaskCard.fromSummary(question: "x", summary: "Cancelled. Nothing was changed.").status, .cancelled)
+    }
+
+    func testShowTableCanMakeTheSheetAgain() {
+        let rows = [["Date", "Opponent", "Result"], ["12 Dec", "City", "D"], ["5 Dec", "Liverpool", "W"]]
+        let recipe = AgentTaskCard.TableRecipe(title: "Chelsea – Last 5 Matches", rows: rows, app: "Excel", subtitle: "All competitions")
+        let card = AgentTaskCard(title: "t", headline: "h", status: .done, table: .init(title: "Chelsea – Last 5 Matches", rows: rows),
+                                 recipe: recipe)
+        XCTAssertEqual(card.tableToRebuild, recipe)
+        // Older cards: the preview is enough when it holds every row, not when rows were cut.
+        let old = AgentTaskCard(title: "t", headline: "h", status: .done, table: .init(title: "x", rows: rows))
+        XCTAssertEqual(old.tableToRebuild?.rows, rows)
+        let cut = AgentTaskCard(title: "t", headline: "h", status: .done,
+                                table: .init(title: "x", rows: [["h"]] + (1...10).map { ["\($0)"] }))
+        XCTAssertNil(cut.tableToRebuild)
+        XCTAssertTrue(ScreenTableReopen.excelFindScript(title: recipe.title).contains("Chelsea – Last 5 Matches"))
+        XCTAssertNil(ScreenTableReopen.pick(["/tmp/nothing-here.xlsx", "/Users/me/.Trash/Book8.xlsx"]))
+    }
+
+    // MARK: The user's turn (codes, CAPTCHAs…)
+
+    func testThePlannerHandsTheCodeToTheUser() {
+        let raw = #"{"summary":"Waiting for the code","done":false,"needs_user":{"kind":"code","ask":"Enter the 6-digit code sent to your email","then":"Click Verify"},"steps":[]}"#
+        let plan = ScreenPlanParser.parse(raw).plan
+        XCTAssertEqual(plan?.needsUser?.kind, .code)
+        XCTAssertEqual(plan?.needsUser?.then, "Click Verify")
+        XCTAssertEqual(plan?.needsUser?.userStep, "Enter the code (you)")
+        XCTAssertTrue(plan?.needsUser?.acceptsSpokenCode == true)
+        XCTAssertNil(ScreenPlanParser.parse(#"{"summary":"x","needs_user":null,"steps":[]}"#).plan?.needsUser)
+        XCTAssertEqual(ScreenHandoff.from("Solve the captcha")?.kind, .captcha)
+        XCTAssertFalse(ScreenHandoff.from("Solve the captcha")!.acceptsSpokenCode)
+    }
+
+    func testTheScreenShowsWhenTheUserIsNeeded() {
+        let code = ScreenHandoff.detect(screenText: "Verify your email\nWe sent a 6-digit code to sam@example.com", codeBoxes: 6)
+        XCTAssertEqual(code?.kind, .code)
+        XCTAssertEqual(code?.ask, "Enter the 6-digit code sent to sam@example.com")
+        XCTAssertEqual(ScreenHandoff.detect(screenText: "protected by reCAPTCHA · I'm not a robot")?.kind, .captcha)
+        XCTAssertEqual(ScreenHandoff.detect(screenText: "Check your inbox, we sent you a link")?.kind, .emailLink)
+        XCTAssertNil(ScreenHandoff.detect(screenText: "Flights from Mumbai to Pune · Book now"))
+    }
+
+    func testASpokenCodeIsTyped() {
+        XCTAssertEqual(ScreenHandoff.spokenCode("4 8 2 9 1 5"), "482915")
+        XCTAssertEqual(ScreenHandoff.spokenCode("the code is four eight two nine one five"), "482915")
+        XCTAssertEqual(ScreenHandoff.spokenCode("it's double five three one two zero"), "553120")
+        XCTAssertEqual(ScreenHandoff.spokenCode("char aath do nau ek paanch"), "482915")
+        XCTAssertNil(ScreenHandoff.spokenCode("continue"))
+        XCTAssertNil(ScreenHandoff.spokenCode("open excel and make 5 tables"))
+        XCTAssertNil(ScreenHandoff.spokenCode("12"))
+        XCTAssertEqual(ScreenHandoff(kind: .code, ask: "Enter the 6-digit code sent to a@b.com").expectedLength, 6)
+        XCTAssertNil(ScreenHandoff(kind: .code, ask: "Enter the code they sent you").expectedLength)
+    }
+
+    func testTheUsersStepIsMarkedInThePlan() {
+        var list = ScreenChecklist()
+        var plan = ScreenPlan(summary: "", steps: [], done: false)
+        plan.checklist = ["Open the site", "Fill the form", "Press Sign up"]
+        plan.workingOn = 3
+        let start = Date(timeIntervalSince1970: 0)
+        list.update(with: plan, at: start)
+        list.addUserStep("Enter the code (you)", at: Date(timeIntervalSince1970: 10))
+        XCTAssertEqual(list.userStepIndex, 3)
+        XCTAssertEqual(list.state(of: 2), .done)
+        XCTAssertEqual(list.state(of: 3), .now)
+        list.finishUserStep(at: Date(timeIntervalSince1970: 40))
+        XCTAssertEqual(list.state(of: 3), .done)
+        XCTAssertEqual(list.seconds(of: 3, since: start), 30)
+        XCTAssertEqual(list.items.last, "Verify and finish")
+    }
+
+    func testAQuestionGetsAnAnswerReadFromTheScreen() {
+        let raw = #"{"summary":"Checked the favorites","done":true,"answer":"Your favorites: hello and Meeting Notes.","steps":[]}"#
+        XCTAssertEqual(ScreenPlanParser.parse(raw).plan?.answer, "Your favorites: hello and Meeting Notes.")
+        XCTAssertNil(ScreenPlanParser.parse(#"{"summary":"x","answer":null,"steps":[]}"#).plan?.answer)
+        XCTAssertEqual((ScreenPlanParser.strictSchema["required"] as? [String])?.contains("answer"), true)
+        let system = ScreenAgentPrompt.system(replyLanguage: "")
+        XCTAssertTrue(system.contains("\"answer\""))
+        XCTAssertTrue(system.contains("press escape before return"))
+        XCTAssertTrue(ScreenAgentSession.checkLine.hasPrefix("CHECK before finishing"))
+    }
+
+    func testConnectedAppStepsAreRead() {
+        let raw = #"{"summary":"Find Notion actions","done":false,"steps":[{"action":"find_app_action","app":"Notion","query":"create page"}]}"#
+        XCTAssertEqual(ScreenPlanParser.parse(raw).plan?.steps, [.findAppAction(app: "Notion", query: "create page")])
+        let run = #"{"summary":"Make the page","done":false,"steps":[{"action":"app_action","app_tool":"notion_create_notion_page","arguments_json":"{\"title\":\"Plan\"}"}]}"#
+        XCTAssertEqual(ScreenPlanParser.parse(run).plan?.steps, [.appAction(tool: "NOTION_CREATE_NOTION_PAGE", arguments: #"{"title":"Plan"}"#)])
+        let object = #"{"summary":"x","done":false,"steps":[{"action":"app_action","app_tool":"GMAIL_SEND_EMAIL","arguments":{"to":"a@b.com"}}]}"#
+        XCTAssertEqual(ScreenPlanParser.parse(object).plan?.steps, [.appAction(tool: "GMAIL_SEND_EMAIL", arguments: #"{"to":"a@b.com"}"#)])
+        let bad = #"{"summary":"x","done":false,"steps":[{"action":"app_action","app_tool":"rm -rf"}]}"#
+        XCTAssertEqual(ScreenPlanParser.parse(bad).plan?.steps ?? [], [])
+        let strict = ScreenPlanParser.strictSchema
+        XCTAssertTrue(String(describing: strict).contains("arguments_json"))
+        XCTAssertEqual(ScreenAgentPrompt.connectedApps([]), "")
+        XCTAssertTrue(ScreenAgentPrompt.connectedApps([ConnectedApp.named("notion")!]).contains("find_app_action"))
+    }
+
+    func testConnectedAppsKnowTheirTools() {
+        XCTAssertEqual(ConnectedApp.owner(ofTool: "GOOGLECALENDAR_CREATE_EVENT")?.slug, "googlecalendar")
+        XCTAssertEqual(ConnectedApp.owner(ofTool: "GOOGLEDOCS_CREATE_DOCUMENT")?.slug, "googledocs")
+        XCTAssertNil(ConnectedApp.owner(ofTool: "DROPBOX_UPLOAD"))
+        XCTAssertTrue(ConnectedApp.asksFirst("GMAIL_SEND_EMAIL"))
+        XCTAssertTrue(ConnectedApp.asksFirst("NOTION_ARCHIVE_NOTION_PAGE"))
+        XCTAssertFalse(ConnectedApp.asksFirst("NOTION_CREATE_NOTION_PAGE"))
+        XCTAssertEqual(ScreenPlanValidator.toolTitle("NOTION_CREATE_NOTION_PAGE", app: ConnectedApp.named("notion")), "create notion page")
+    }
+
+    func testComposioRepliesAreRead() {
+        let link: [String: Any] = ["redirect_url": "https://connect.composio.dev/link/x", "connected_account_id": "ca_1"]
+        XCTAssertEqual(Composio.link(in: link)?.account, "ca_1")
+        XCTAssertNil(Composio.link(in: ["redirect_url": "http://evil.test", "connected_account_id": "ca_1"]))
+        let accounts: [String: Any] = ["items": [
+            ["id": "ca_1", "status": "ACTIVE", "toolkit": ["slug": "notion"]],
+            ["id": "ca_2", "status": "INITIATED", "toolkit": ["slug": "gmail"]],
+        ]]
+        XCTAssertEqual(Composio.activeAccounts(in: accounts), ["notion": "ca_1"])
+        let tools: [String: Any] = ["items": [[
+            "slug": "NOTION_CREATE_NOTION_PAGE", "description": "Creates a page",
+            "input_parameters": ["required": ["parent_id"], "properties": ["title": ["type": "string"], "parent_id": ["type": "string"]]],
+        ]]]
+        XCTAssertEqual(Composio.toolLines(in: tools),
+                       ["NOTION_CREATE_NOTION_PAGE: Creates a page · arguments: parent_id (string, required), title (string)"])
+        if case .failure(let problem) = Composio.result(in: ["successful": false, "error": "no access"]) {
+            XCTAssertEqual(problem.message, "no access")
+        } else { XCTFail("a failed tool must fail") }
+        if case .success(let text) = Composio.result(in: ["successful": true, "data": ["id": "p1"]]) {
+            XCTAssertEqual(text, #"{"id":"p1"}"#)
+        } else { XCTFail("a good tool must succeed") }
+        let invalid: [String: Any] = ["error": ["message": "Invalid request data provided",
+                                                "errors": [["path": ["arguments", "parent_id"], "message": "Required"]]]]
+        XCTAssertEqual(Composio.problem(status: 400, object: invalid).message, "Invalid request data provided · arguments.parent_id: Required")
+        let guide = Composio.argumentGuide(in: ["input_parameters": ["required": ["parent_id"], "properties": [
+            "parent_id": ["type": "string", "description": "The parent page"],
+            "children": ["type": "array", "items": ["type": "object", "properties": ["content": [:], "type": [:]]]]]]])
+        XCTAssertEqual(guide, "- parent_id (string, required): The parent page\n- children (array of {content, type}): ")
+        let search: [String: Any] = ["successful": true, "data": ["response_data": ["results": [
+            ["object": "page", "id": "p1", "parent": ["type": "database_id", "database_id": "db1"],
+             "properties": ["Name": ["type": "title", "title": [["plain_text": "Mohit"]]]]],
+            ["object": "page", "id": "p2", "parent": ["type": "workspace", "workspace": true], "title": [["plain_text": "Home"]]],
+        ]]]]
+        if case .success(let text) = Composio.result(in: search) {
+            XCTAssertEqual(text, "2 results:\npage · “Mohit” · id p1 · a row in a database (db1): can't hold new pages\n"
+                + "page · “Home” · id p2 · top level · CAN hold new pages")
+        } else { XCTFail("a search must list its results") }
+        XCTAssertEqual(Composio.resultLink(in: ["data": ["url": "https://www.notion.so/Plan-1"]])?.host, "www.notion.so")
+        XCTAssertNil(Composio.resultLink(in: ["data": ["url": "javascript:alert(1)"]]))
+        XCTAssertEqual(ConnectedApp.named("notion")?.macApp, "notion.id")
+        let mail: [String: Any] = ["successful": true, "data": ["messages": [[
+            "messageId": "m1", "threadId": "t1", "sender": "Asha <asha@x.com>", "messageTimestamp": "2026-12-15T09:00:00Z",
+            "subject": "Invoice", "labelIds": ["UNREAD"], "preview": ["body": "Please pay\n by Friday"]]]]]
+        if case .success(let text) = Composio.result(in: mail) {
+            XCTAssertEqual(text, "1 result:\nemail · from Asha <asha@x.com> · 2026-12-15T09:00:00Z · “Invoice” · Please pay by Friday · unread · id m1 · thread t1")
+        } else { XCTFail("emails must be listed") }
+        XCTAssertNil(Composio.arguments(from: "not json"))
+        XCTAssertEqual(Composio.arguments(from: nil)?.isEmpty, true)
+        let request = DeveloperKeyTester.request(for: .composio, key: "test")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "x-api-key"), "test")
+        XCTAssertEqual(request.url?.host, "backend.composio.dev")
+    }
+
+    func testAScreenshotIsSavedByBibblesNotTheShortcutKeys() {
+        let box = #"{"summary":"Save the astronaut","done":true,"steps":[{"action":"save_screenshot","x":270,"y":340,"to_x":420,"to_y":520,"name":"Astronaut","folder":"Desktop"}]}"#
+        XCTAssertEqual(ScreenPlanParser.parse(box).plan?.steps,
+                       [.saveScreenshot(x: 0.27, y: 0.34, toX: 0.42, toY: 0.52, name: "Astronaut", folder: "Desktop")])
+        let whole = #"{"summary":"x","done":true,"steps":[{"action":"take_screenshot"}]}"#
+        XCTAssertEqual(ScreenPlanParser.parse(whole).plan?.steps,
+                       [.saveScreenshot(x: nil, y: nil, toX: nil, toY: nil, name: nil, folder: nil)])
+        XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("never press cmd+shift+3, 4 or 5"))
+    }
+
+    func testAnActionIsFoundWhateverTheWording() {
+        let tools: [String: Any] = ["items": [
+            ["slug": "GMAIL_ADD_LABEL_TO_EMAIL", "description": "Adds a label to an email message"],
+            ["slug": "GMAIL_CREATE_EMAIL_DRAFT", "description": "Creates a Gmail email draft"],
+            ["slug": "GMAIL_FETCH_EMAILS", "description": "Fetches a list of email messages, filtering by query (is:unread)"],
+            ["slug": "GMAIL_SEND_EMAIL", "description": "Sends an email"],
+        ]]
+        XCTAssertEqual(Composio.ranked(tools, for: "list unread inbox messages").first?["slug"] as? String, "GMAIL_FETCH_EMAILS")
+        XCTAssertEqual(Composio.ranked(tools, for: "write a draft").first?["slug"] as? String, "GMAIL_CREATE_EMAIL_DRAFT")
+        XCTAssertEqual(Composio.ranked(tools, for: "zzz").count, 4)
+    }
+
+    func testFilesFromTheMacAreUploadedSafely() {
+        let tool: [String: Any] = ["input_parameters": ["properties": [
+            "image_file": ["type": "object", "properties": ["name": [:], "s3key": [:], "mimetype": [:]]],
+            "child_image_files": ["type": "array", "items": ["type": "object", "properties": ["s3key": [:]]]],
+            "caption": ["type": "string"]]]]
+        XCTAssertEqual(Composio.fileArguments(in: tool), ["image_file": false, "child_image_files": true])
+        let lines = Composio.toolLines(in: ["items": [["slug": "INSTAGRAM_CREATE_MEDIA_CONTAINER"].merging(tool) { a, _ in a }]])
+        XCTAssertTrue(lines.first?.contains("image_file (FILE: give a path on the Mac") == true)
+        XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("Never use it for work Bibbles can do itself"))
+        let home = URL(fileURLWithPath: "/Users/m")
+        XCTAssertEqual(Composio.fileURL("~/Desktop/insta.png", home: home)?.path, "/Users/m/Desktop/insta.png")
+        XCTAssertNil(Composio.fileURL("/Users/m/Library/Keychains/login", home: home))
+        XCTAssertNil(Composio.fileURL("/Users/m/.ssh/id_rsa", home: home))
+        XCTAssertNil(Composio.fileURL("/etc/passwd", home: home))
+        XCTAssertNil(Composio.fileURL("/Users/m/../other/x", home: home))
+        XCTAssertNil(Composio.localPath(["name": "x.png", "s3key": "k"]))
+        XCTAssertEqual(Composio.uploadTarget(in: ["key": "k2", "type": "existing"])?.key, "k2")
+        XCTAssertNil(Composio.instagramCanvas(width: 1080, height: 1080))
+        XCTAssertEqual(Composio.instagramCanvas(width: 1000, height: 2000)?.width, 1440)
+        XCTAssertEqual(Composio.instagramCanvas(width: 1000, height: 2000)?.height, 1800)
+        let square = NSImage(size: NSSize(width: 20, height: 40), flipped: false) { rect in NSColor.red.setFill(); rect.fill(); return true }
+        let png = NSBitmapImageRep(data: square.tiffRepresentation!)!.representation(using: .png, properties: [:])!
+        let jpeg = ConnectedAppsStore.instagramPhoto(png)
+        XCTAssertEqual(jpeg?.prefix(2), Data([0xFF, 0xD8]))
+    }
+
+    func testRequestsForAConnectedAppGoThere() {
+        let apps = ["notion", "gmail"].compactMap { ConnectedApp.named($0) }
+        func names(_ text: String) -> [String] { ConnectedAppRouting.apps(for: text, among: apps).map(\.name) }
+        XCTAssertEqual(names("draft a mail to Asha saying I'm late"), ["Gmail"])
+        XCTAssertEqual(names("send a mail to myself"), ["Gmail"])
+        XCTAssertEqual(names("mujhe ek mail likho boss ko"), ["Gmail"])
+        XCTAssertEqual(names("put my last 3 email subjects in my Notion page"), ["Notion", "Gmail"])
+        XCTAssertEqual(names("write an email in Apple Mail to Sam"), [])
+        XCTAssertEqual(names("how does email work"), [])
+        XCTAssertEqual(names("open Safari"), [])
+        XCTAssertEqual(ConnectedAppRouting.apps(for: "send a mail to myself", among: []).count, 0)
+        let withInstagram = apps + [ConnectedApp.named("instagram")!]
+        XCTAssertEqual(ConnectedAppRouting.apps(for: "post this photo on insta", among: withInstagram).map(\.name), ["Instagram"])
+        XCTAssertEqual(ConnectedAppRouting.apps(for: "reply to the comments on my last Instagram post", among: withInstagram).map(\.name), ["Instagram"])
+        XCTAssertTrue(ConnectedApp.asksFirst("INSTAGRAM_CREATE_MEDIA_CONTAINER") == false)
+        XCTAssertTrue(ConnectedApp.asksFirst("INSTAGRAM_PUBLISH_MEDIA"))
+        XCTAssertTrue(ScreenAgentPrompt.connectedApps(apps, request: "draft a mail to Sam").contains("THIS REQUEST IS FOR GMAIL"))
+        XCTAssertFalse(ScreenAgentPrompt.connectedApps(apps, request: "open Safari").contains("THIS REQUEST"))
+    }
+
+    func testAWaitingCardSaysItNeedsYou() throws {
+        var card = AgentTaskCard.fromSummary(question: "sign me up", summary: "Filled 4 fields.", app: "Safari", bundleID: nil)
+        card.status = .waiting
+        let data = try JSONEncoder().encode(card)
+        XCTAssertEqual(try JSONDecoder().decode(AgentTaskCard.self, from: data).status, .waiting)
+        XCTAssertEqual(AgentTaskCard.Status.waiting.label, "Needs you")
+        XCTAssertEqual(AgentTaskCard.Status.handedOver.label, "Your turn")
+    }
+
+    func testConnectedAppTasksSkipTheScreen() {
+        let apps = ConnectedApp.all
+        XCTAssertTrue(ConnectedAppRouting.isAPIOnly("find the latest comment on my insta latest post", among: apps))
+        XCTAssertTrue(ConnectedAppRouting.isAPIOnly("make a notion page called Launch Checklist with 5 to-dos", among: apps))
+        XCTAssertTrue(ConnectedAppRouting.isAPIOnly("send a mail to myself saying hello", among: apps))
+        XCTAssertFalse(ConnectedAppRouting.isAPIOnly("summarize this email", among: apps))
+        XCTAssertFalse(ConnectedAppRouting.isAPIOnly("open instagram website and like the latest post", among: apps))
+        XCTAssertFalse(ConnectedAppRouting.isAPIOnly("reply to the latest email from rahul in apple mail", among: apps))
+        XCTAssertFalse(ConnectedAppRouting.isAPIOnly("send a mail to myself", among: []))
+        XCTAssertTrue(ScreenStep.appAction(tool: "GMAIL_SEND_EMAIL", arguments: "{}").worksWithoutScreen)
+        XCTAssertFalse(ScreenStep.type("hello").worksWithoutScreen)
+    }
+
+    @MainActor
+    func testOnlySignInOrSubmitStepsWaitForACodePage() {
+        let point = CGPoint(x: 10, y: 10)
+        XCTAssertTrue(ScreenAgentSession.mayLeadToUserStep([.click(point, label: "Sign in", final: false)]))
+        XCTAssertTrue(ScreenAgentSession.mayLeadToUserStep([.click(point, label: "Buy now", final: true)]))
+        XCTAssertTrue(ScreenAgentSession.mayLeadToUserStep([.type("rahul"), .key("return", final: false)]))
+        XCTAssertFalse(ScreenAgentSession.mayLeadToUserStep([.click(point, label: "Search box", final: false), .type("lofi music")]))
+        XCTAssertFalse(ScreenAgentSession.mayLeadToUserStep([.press("Bold")]))
     }
 }
 #endif

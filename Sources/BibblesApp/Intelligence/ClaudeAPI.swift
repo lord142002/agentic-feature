@@ -185,11 +185,74 @@ enum ClaudeAPI {
             text = text.replacingOccurrences(of: #"^```(?:json)?\s*"#, with: "", options: .regularExpression)
             text = text.replacingOccurrences(of: #"\s*```$"#, with: "", options: .regularExpression)
         }
+        // The first complete object: prose or a second copy after it ("{…} This clicks…") is left out.
+        if let start = text.firstIndex(of: "{"), let end = balancedEnd(of: text, from: start) {
+            return String(text[start...end])
+        }
         if !text.hasPrefix("{"),
            let start = text.firstIndex(of: "{"),
            let end = text.lastIndex(of: "}"), start < end {
             text = String(text[start...end])
         }
         return text
+    }
+
+    /// The reply's JSON object, also when a model wrote line breaks or tabs straight
+    /// into a string (a note with one flight per line), which strict JSON rejects.
+    static func lenientJSONObject(_ value: String) -> [String: Any]? {
+        let text = jsonObjectText(value)
+        for candidate in [text, escapingControlCharactersInStrings(text)] {
+            if let data = candidate.data(using: .utf8),
+               let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] { return object }
+        }
+        return nil
+    }
+
+    static func escapingControlCharactersInStrings(_ text: String) -> String {
+        var result = ""
+        var inString = false
+        var escaped = false
+        for character in text {
+            if inString {
+                if escaped { escaped = false; result.append(character); continue }
+                switch character {
+                case "\\": escaped = true; result.append(character)
+                case "\"": inString = false; result.append(character)
+                case "\n", "\r\n": result += "\\n"
+                case "\r": result += "\\n"
+                case "\t": result += "\\t"
+                default: result.append(character)
+                }
+            } else {
+                if character == "\"" { inString = true }
+                result.append(character)
+            }
+        }
+        return result
+    }
+
+    /// Where the object starting at `start` closes, skipping braces inside strings; nil when it never does.
+    static func balancedEnd(of text: String, from start: String.Index) -> String.Index? {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var index = start
+        while index < text.endIndex {
+            let character = text[index]
+            if inString {
+                if escaped { escaped = false }
+                else if character == "\\" { escaped = true }
+                else if character == "\"" { inString = false }
+            } else if character == "\"" {
+                inString = true
+            } else if character == "{" {
+                depth += 1
+            } else if character == "}" {
+                depth -= 1
+                if depth == 0 { return index }
+            }
+            index = text.index(after: index)
+        }
+        return nil
     }
 }

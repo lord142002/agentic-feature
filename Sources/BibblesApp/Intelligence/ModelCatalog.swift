@@ -74,10 +74,19 @@ enum ModelCatalog {
     static let jevRouter = ModelChoice(id: "typesafe/jev-router", provider: .openrouter,
                                        name: "Jev Router (TypeSafe)", inputPerMillion: -1, outputPerMillion: -1,
                                        acceptsTemperature: false)
+    /// Medium-size agent tasks (OpenRouter): between Haiku 5.5 and Sonnet 5.5 in price; takes screenshots and strict JSON.
+    static let gpt61Terra = ModelChoice(id: "openai/gpt-6.1-terra", provider: .openrouter,
+                                        name: "GPT-6.1 Terra", inputPerMillion: 1.00, outputPerMillion: 5.00,
+                                        acceptsTemperature: false)
     /// Deep task option (OpenRouter): same price as Sonnet 5.5; thinks by default, no temperature.
     static let gpt61Sol = ModelChoice(id: "openai/gpt-6.1-sol", provider: .openrouter,
                                       name: "GPT-6.1 Sol", inputPerMillion: 2.00, outputPerMillion: 10.00,
                                       acceptsTemperature: false)
+    /// Moonshot's Kimi K3 (OpenRouter): a strong open-weight computer-use model (sees screenshots).
+    /// Many hosts at different prices ($0.15-4.50 / M input); this is OpenRouter's listed price,
+    /// and the cost log uses OpenRouter's own cost for each call instead.
+    static let kimiK3 = ModelChoice(id: "moonshotai/kimi-k3", provider: .openrouter,
+                                    name: "Kimi K3", inputPerMillion: 1.50, outputPerMillion: 7.50)
     static let gemini38Flash = ModelChoice(id: "google/gemini-3.8-flash", provider: .openrouter,
                                            name: "Gemini 3.8 Flash", inputPerMillion: 0.825, outputPerMillion: 4.125)
 
@@ -90,7 +99,7 @@ enum ModelCatalog {
     static let textToSpeechOutputPerMillion = 6.00
     static let deepgramModel = "nova-3"
 
-    static let all: [ModelChoice] = [deepSeekFlash, haiku45, haiku55, sonnet55, gpt5Mini, gemini38Flash, jev, gpt61Sol]
+    static let all: [ModelChoice] = [deepSeekFlash, haiku45, haiku55, sonnet55, gpt5Mini, gemini38Flash, jev, gpt61Sol, gpt61Terra, kimiK3]
 
     // MARK: Choices
 
@@ -102,7 +111,7 @@ enum ModelCatalog {
         case .agentPlanner: return [gpt5Mini, haiku55, gemini38Flash, haiku45, sonnet55]
         case .agentBackup: return [haiku45, haiku55]
         // GPT-5 mini: cheapest reliable screen planner in testing (2026-10-29).
-        case .screenAgent: return [gpt5Mini, gemini38Flash, haiku55, sonnet55]
+        case .screenAgent: return [gpt5Mini, gemini38Flash, haiku55, sonnet55, kimiK3]
         }
     }
 

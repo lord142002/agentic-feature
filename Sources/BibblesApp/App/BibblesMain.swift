@@ -82,11 +82,15 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         onInsert: { [weak self] answer in self?.typeAnswer(answer, into: self?.lastExternalApp) }
     )
     private lazy var composer = TextComposerController()
+    /// The request a follow-up ("do this again") became: it stays in the same chat.
+    private var resolvedFollowUp: String?
     private lazy var visualExplanation = VisualExplanationController(
         onClose: { [weak self] in self?.dismissPanels() },
         onVisibilityChanged: { [weak self] in self?.updateEscapeCapture() }
     )
     private lazy var chatStore = ChatConversationStore()
+    /// A chat-window request waiting for the router.
+    private var chatRoutingTask: Task<Void, Never>?
     private lazy var chatPanel = ChatPanelController(
         store: chatStore,
         onDismiss: { [weak self] in self?.closeChatPanel() },
@@ -109,8 +113,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             #if BIBBLES_DEVELOPER
             // A Files agent run that can still be undone: show its Done · Undo card.
             if let session = AgentUndoRegistry.shared.session(forAnswer: item.answer) {
-                AgentRobotController.shared.follow(session)
-                self.agentPanel.show(session)
+                self.agentIsland.follow(session)
                 return
             }
             #endif
@@ -131,11 +134,17 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     )
     #if BIBBLES_DEVELOPER
     private lazy var agentPanel = AgentPanelController()
+    /// The notch island: where Screen agent (robot) tasks show their steps, questions and results.
+    private lazy var agentIsland = AgentIslandController()
     /// The agent task on screen, for "stop" / "continue" said by voice.
     private weak var activeScreenSession: ScreenAgentSession?
     private weak var activeFilesSession: FilesAgentSession?
+    private weak var activeAppsSession: AppsAgentSession?
     /// The robot's mic is listening: the next thing said is an agent task (no router).
     private var robotVoiceStarted: Date?
+    /// The mic is open only for a code the page asks for (nothing else is acted on).
+    private var codeListening = false
+    private var codeListenTask: Task<Void, Never>?
     #endif
     /// The "Welcome to Bibbles" guide (first launch, the notch's info button, Help).
     private lazy var welcomeWindow: WelcomeWindowController = WelcomeWindowController(
@@ -206,7 +215,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     private var notchActivity: String? {
         if speechTurnIsActive { return activeSpeechMode == .dictation ? "Dictating" : "Listening" }
         if voiceReply.isPlaying { return "Speaking" }
-        if chatStore.isSending || chatStore.activityMessage != nil { return "Thinking" }
+        if chatStore.isSending || chatStore.activityMessage != nil || chatStore.isRouting { return "Thinking" }
         if case .working = interaction.state { return "Thinking" }
         return nil
     }
@@ -264,6 +273,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     /// so Bibbles can mark exactly what it is explaining.
     private var pendingSelectionMark: Task<CGRect?, Never>?
     private var appActivationObserver: NSObjectProtocol?
+    private var resumeObserver: NSObjectProtocol?
     private let formScanner = FormFieldScanner()
     /// How long after a screenshot its on-screen marks may still be drawn.
     private static let markMaximumAge: TimeInterval = 30
@@ -379,12 +389,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         // A spoken answer's card waits for its voice (see showInSyncWithVoice).
         voiceReply.onSpeechStarted = { [weak self] in self?.releaseHeldAnswer() }
         #if BIBBLES_DEVELOPER
-        // The agent robot is the agent's home: click it to give a task.
-        AgentRobotController.shared.onClick = { [weak self] in self?.agentPanel.toggle() }
-        AgentRobotController.shared.onHide = { [weak self] in self?.agentPanel.hideCard() }
+        // The menu's New Agent Task… opens the task box (the robot is gone: tasks show in the notch).
         agentPanel.entry.onTask = { [weak self] task in self?.startAgentFromRobot(task) }
         agentPanel.entry.onToggleVoice = { [weak self] in self?.toggleRobotVoice() }
-        if AgentSettings.screenEnabled || AgentSettings.filesEnabled { AgentRobotController.shared.showIdle() }
         #endif
         chatStore.onAssistantReply = { [weak self] response, sources in
             guard let self else { return }
@@ -482,6 +489,12 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             self.latency.end("ptt_release_to_final")
             self.latency.appendCompletedSample()
             self.latestPartialTranscript = transcript
+            #if BIBBLES_DEVELOPER
+            if self.codeListening {
+                self.finishCodeListening(transcript)
+                return
+            }
+            #endif
             if self.activeSpeechMode == .command, self.submitFocusedQuestion(transcript) { return }
             self.interaction.transition(to: .transcript(transcript, isFinal: true))
             self.overlay.showNearCursor()
@@ -561,6 +574,11 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             #if BIBBLES_DEVELOPER
             self.robotVoiceStarted = nil
             self.agentPanel.entry.listening = false
+            if self.codeListening {
+                self.codeListening = false
+                self.codeListenTask?.cancel()
+                self.activeScreenSession?.listeningForCode = false
+            }
             #endif
             if self.activeSpeechMode == .command, self.submitFocusedQuestion(self.latestPartialTranscript) {
                 self.voiceMeter.end()
@@ -667,8 +685,8 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         addItem(to: menu, "Show Last Answer", #selector(showLastAnswer)).isEnabled = interaction.lastAnswer != nil
         addItem(to: menu, "Copy Last Answer", #selector(copyLastAnswer)).isEnabled = interaction.lastAnswer != nil
         #if BIBBLES_DEVELOPER
-        if AgentSettings.screenEnabled || AgentSettings.filesEnabled {
-            addItem(to: menu, "Show Agent Robot", #selector(showAgentRobot))
+        if AgentSettings.anyEnabled {
+            addItem(to: menu, "New Agent Task…", #selector(showAgentRobot))
         }
         if AgentUndoRegistry.shared.latest != nil {
             addItem(to: menu, "Undo Last Agent Task", #selector(undoLastAgentTask))
@@ -949,6 +967,26 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     /// on: then keywords decide first, and Claude Haiku labels only the
     /// requests they can't decide. The user's words are never changed.
     private func dispatch(_ intent: BibblesIntent, transcript: String) {
+        // "can u do this again": the last task's own words, so it goes where that task went.
+        if intent != .dictate, let request = followUpRequest(for: transcript) {
+            dispatchRequest(intentRouter.route(transcript: request, mode: .command), transcript: request)
+            return
+        }
+        dispatchRequest(intent, transcript: transcript)
+    }
+
+    /// "do this again", "same for John": the open chat's last task (or the last chat's,
+    /// used in the past 5 minutes), with the change asked for. nil for anything else.
+    private func followUpRequest(for text: String) -> String? {
+        guard let conversation = chatStore.selectedConversation, !conversation.messages.isEmpty,
+              chatPanel.isVisible || Date().timeIntervalSince(conversation.updatedAt) < 5 * 60,
+              let request = TaskFollowUp.request(for: text, lastTask: ChatConversationStore.lastTask(in: conversation.messages))
+        else { return nil }
+        resolvedFollowUp = request
+        return request
+    }
+
+    private func dispatchRequest(_ intent: BibblesIntent, transcript: String) {
         #if BIBBLES_DEVELOPER
         if intent != .dictate, handleAgentVoiceCommand(transcript) { return }
         // Said into the robot's mic: an agent task, no router.
@@ -1103,6 +1141,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         case .agentScreen:
             startScreenAgent(transcript, layer: "router")
             return ("agent_screen", "agent")
+        case .agentApps:
+            startAppsAgent(transcript, layer: "router")
+            return ("agent_apps", "agent")
         #endif
         case .unclear:
             return fallBack()
@@ -1295,11 +1336,16 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
 
     private func submitFromChat(_ text: String, documents: [ChatDocument], searchWeb: Bool = false) -> Bool {
         #if BIBBLES_DEVELOPER
-        DeepEffort.current = .medium   // chat messages don't go through the router
+        DeepEffort.current = .medium   // until the router says otherwise
         #endif
         pendingVisualQuestion = nil
-        let question = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !question.isEmpty || !documents.isEmpty else { return false }
+        chatRoutingTask?.cancel()
+        chatRoutingTask = nil
+        chatStore.isRouting = false
+        let typed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.isEmpty || !documents.isEmpty else { return false }
+        // In a chat, "can u do this again" is that chat's last task again.
+        let question = (documents.isEmpty && !searchWeb ? followUpRequest(for: typed) : nil) ?? typed
         stopWalkthrough()
         usageMeter.recordAsk()
         if searchWeb {
@@ -1310,6 +1356,79 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             chatStore.send(question)
             return true
         }
+        // Typed requests are routed like spoken ones: the router (Jev in Local
+        // mode) decides agent task, screen, web search, light or deep answer.
+        // Attached documents are always a chat question about them.
+        guard documents.isEmpty, HybridRouter.pathActive else {
+            return submitFromChatByKeywords(question, documents: documents)
+        }
+        var flags = RouterFlags()
+        flags.frontmostApp = lastExternalApp?.localizedName
+        // A progress row while the router decides (not the error box).
+        chatStore.statusMessage = nil
+        chatStore.isRouting = true
+        chatRoutingTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let decision = await HybridRouter.decide(text: question, flags: flags, intentRouter: self.intentRouter,
+                                                     useRouter: HybridRouter.isEnabled,
+                                                     improvements: HybridRouter.keywordImprovementsEnabled)
+            guard !Task.isCancelled else { return }
+            self.chatRoutingTask = nil
+            self.chatStore.isRouting = false
+            #if BIBBLES_DEVELOPER
+            if let effort = decision.routerEffort { DeepEffort.current = effort }
+            #endif
+            let ran = self.runRoutedFromChat(decision, question: question)
+            ToolGateLog.shared.recordRouting(decision, text: question, finalRoute: ran.route, tier: ran.tier)
+        }
+        return true
+    }
+
+    /// Runs a chat-window request the router decided. Text answers stay in the
+    /// chat; agent tasks, Mac actions and screen questions start as they would by voice.
+    private func runRoutedFromChat(_ decision: RoutingDecision, question: String) -> (route: String, tier: String) {
+        let deepAllowed = ToolGate.mode(for: .deep, preference: ClaudeAPI.preference,
+                                        deepTasksLeft: ToolGate.deepTasksLeft) == .deep
+        switch decision.override {
+        #if BIBBLES_DEVELOPER
+        case .agentScreen?:
+            // The agent works in other apps: get the chat out of its way.
+            chatPanel.hide()
+            startScreenAgent(question, layer: "chat")
+            return ("agent_screen (chat)", "agent")
+        case .agentFiles?:
+            startFilesAgent(question, layer: "chat")
+            return ("agent_files (chat)", "agent")
+        case .agentApps?:
+            chatPanel.hide()
+            startAppsAgent(question, layer: "chat")
+            return ("agent_apps (chat)", "agent")
+        #endif
+        case .command?, .fileAction?:
+            performFileAction(question)
+            return ((decision.override?.rawValue ?? "command") + " (chat)", "agent")
+        case .search?:
+            chatStore.send(question, useWebSearch: true)
+            return ("search (chat)", "search")
+        case .screen?:
+            understandScreen(question: question, inChat: true)
+            return ("screen (chat)", "vision")
+        case .deep?:
+            chatStore.send(question, routeOverride: .deep)
+            return ("deep (chat)", deepAllowed ? "deep" : "light")
+        case .simple?:
+            chatStore.send(question, routeOverride: .simple)
+            return ("simple (chat)", "light")
+        default:
+            // write, edit, fixes, translate, form fill, unclear or no answer:
+            // today's chat behaviour.
+            _ = submitFromChatByKeywords(question, documents: [])
+            return ("today:chat", "today")
+        }
+    }
+
+    /// The chat window's keyword routing (attachments, or the router off).
+    private func submitFromChatByKeywords(_ question: String, documents: [ChatDocument]) -> Bool {
         switch intentRouter.route(transcript: question, mode: .command) {
         case .screen:
             guard documents.isEmpty else {
@@ -2238,10 +2357,12 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     /// one?", "explain more") continues the task before it. Inside the chat
     /// window, messages always continue the open conversation.
     private func beginTaskConversationIfNeeded(for transcript: String) {
+        // A follow-up of the last task ("do this again") stays in its chat.
+        if let resolved = resolvedFollowUp, resolved == transcript { resolvedFollowUp = nil; return }
         guard !chatPanel.isVisible, !chatStore.isSending, chatStore.activityMessage == nil else { return }
         guard let current = chatStore.selectedConversation, !current.messages.isEmpty else { return }
         let recent = Date().timeIntervalSince(current.updatedAt) < 5 * 60
-        if recent && (TaskHistory.isFollowUp(transcript)
+        if recent && (TaskHistory.isFollowUp(transcript) || TaskFollowUp.isPointer(transcript)
             || (EditRequest.isEdit(transcript) && WorkMemory.shared.latest(preferring: lastExternalApp) != nil)) { return }
         chatStore.createConversation()
     }
@@ -2267,6 +2388,10 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     private func showTaskHistoryFromNotch() {
         guard notchHistoryEnabled, !chatPanel.isVisible, !taskHistory.isVisible,
               notchPill.isOnActiveSpace else { return }   // hidden in full-screen apps
+        #if BIBBLES_DEVELOPER
+        // A robot task is showing in the notch island: the history would cover it.
+        if agentIsland.isVisible { return }
+        #endif
         taskHistory.showBelowNotch(anchor: notchPill.frame)
     }
 
@@ -2471,6 +2596,12 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != ownPID {
             lastExternalApp = front
         }
+        #if BIBBLES_DEVELOPER
+        resumeObserver = NotificationCenter.default.addObserver(forName: .bibblesResumeAgentTask, object: nil, queue: .main) { [weak self] note in
+            let messageID = note.userInfo?["message"] as? UUID
+            Task { @MainActor in self?.resumeAgentTask(messageID: messageID) }
+        }
+        #endif
         appActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
@@ -2500,19 +2631,22 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         overlay.hide()
         let session = FilesAgentSession(text: transcript, layer: layer)
         let label = session.strings.label
-        session.onFinished = { [weak self] summary in
+        session.onFinished = { [weak self, weak session] summary in
             guard let self else { return }
-            self.chatStore.recordExchange(userText: transcript, assistantText: summary)
+            self.chatStore.recordAction(userText: transcript, summary: summary, app: "Finder", bundleID: "com.apple.finder",
+                                        model: session?.modelNote)
+            // The island in the notch shows the result (with Undo); the pill stops saying "Thinking".
+            self.interaction.transition(to: .idle)
             self.interaction.modelLabel = label
             if speak { self.voiceReply.speak(AgentSpeech.short(summary)) }
-            self.showAgentResult(summary)
         }
         activeFilesSession = session
         activeScreenSession = nil
-        AgentRobotController.shared.follow(session)
-        AgentRobotController.shared.onClick = { [weak self] in self?.agentPanel.toggle() }
-        AgentRobotController.shared.onHide = { [weak self] in self?.agentPanel.hideCard() }
-        agentPanel.attach(session)
+        activeAppsSession = nil
+        // Every agent task lives in the notch, never in the side panel.
+        agentPanel.hideCard()
+        agentIsland.follow(session)
+        interaction.transition(to: .idle)
         session.start()
     }
 
@@ -2527,17 +2661,48 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         overlay.hide()
         let session = ScreenAgentSession(text: transcript, app: lastExternalApp, inserter: textInserter, layer: layer)
         let label = session.strings.label
-        session.onFinished = { [weak self] summary in
+        // Paused at a code for 5 minutes: the chat shows "Needs you" with Resume; the end replaces it.
+        var pausedReply: UUID?
+        session.onListenForCode = { [weak self, weak session] in
+            guard let self, let session else { return }
+            self.startCodeListening(for: session)
+        }
+        session.onPaused = { [weak self] card in
             guard let self else { return }
-            self.chatStore.recordExchange(userText: transcript, assistantText: summary)
+            let text = [card.headline, card.detail].filter { !$0.isEmpty }.joined(separator: " · ")
+            if let pausedReply, self.chatStore.replaceReply(pausedReply, text: text, card: card) { return }
+            pausedReply = self.chatStore.recordExchange(userText: transcript, assistantText: text, card: card)
+        }
+        session.onFinished = { [weak self, weak session] summary in
+            guard let self else { return }
+            // The reply keeps a clean result card; its text is the headline (copy, search, speech).
+            let card = session?.card
+            let text = card.map { [$0.headline, $0.detail].filter { !$0.isEmpty }.joined(separator: " · ") } ?? summary
+            if let reply = pausedReply, self.chatStore.replaceReply(reply, text: text, card: card) {
+                pausedReply = nil
+            } else {
+                self.chatStore.recordExchange(userText: transcript, assistantText: text, card: card)
+            }
             self.interaction.modelLabel = label
-            if speak { self.voiceReply.speak(AgentSpeech.short(summary)) }
-            self.showAgentResult(summary)
+            // An answer to a question ("how many followers do I have?") is said out loud even when it was
+            // typed: the chat hides while the agent works, so the notch and the voice are where it shows.
+            let answered = card?.status == .done && session?.answer?.isEmpty == false
+            if answered, self.voiceRepliesEnabled || speak, let answer = session?.answer {
+                // A question's answer is said in full (the comment itself, not only the post).
+                self.voiceReply.speak(AgentSpeech.answer(answer))
+            } else if speak {
+                self.voiceReply.speak(AgentSpeech.short(card?.headline ?? summary))
+            }
+            // The island in the notch shows the result (with Undo): no second card.
         }
         // Asked by voice: say when it waits, so "continue" can be said back.
         session.onWaiting = { [weak self, weak session] in
             guard speak, let self, let session else { return }
-            if let ask = session.pendingConfirmation {
+            if session.phase == .needsYou, let handoff = session.handoff {
+                self.voiceReply.speak(handoff.acceptsSpokenCode
+                    ? "Almost done. Bibbles needs the code. Type it, or say it and Bibbles will type it."
+                    : "Almost done. \(handoff.ask). Say continue when it's done.")
+            } else if let ask = session.pendingConfirmation {
                 self.voiceReply.speak("Bibbles needs your OK: \(ask). Say continue or stop.")
             } else {
                 self.voiceReply.speak(session.round == 1 ? "Ready. Say continue to start, or stop." : "Ready for the next part. Say continue.")
@@ -2545,20 +2710,128 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         }
         activeScreenSession = session
         activeFilesSession = nil
-        AgentRobotController.shared.follow(session)
-        AgentRobotController.shared.onClick = { [weak self] in self?.agentPanel.toggle() }
-        AgentRobotController.shared.onHide = { [weak self] in self?.agentPanel.hideCard() }
-        agentPanel.attach(session)
+        activeAppsSession = nil
+        // Robot tasks live in the notch: the island shows the step, asks, and shows the result.
+        agentPanel.hideCard()
+        agentIsland.follow(session)
         session.start()
+    }
+
+    /// The Apps & windows agent: open, quit, hide and arrange apps after a preview.
+    private func startAppsAgent(_ transcript: String, layer: String) {
+        pendingVisualQuestion = nil
+        beginTaskConversationIfNeeded(for: transcript)
+        let speak = shouldSpeakNextAnswer && voiceRepliesEnabled
+        shouldSpeakNextAnswer = false
+        voiceReply.stop()
+        dismissTask?.cancel()
+        overlay.hide()
+        let session = AppsAgentSession(text: transcript, layer: layer)
+        session.onFinished = { [weak self, weak session] summary in
+            guard let self else { return }
+            self.chatStore.recordAction(userText: transcript, summary: summary, model: session?.modelNote)
+            // The island in the notch shows the result (with Undo); the pill stops saying "Thinking".
+            self.interaction.transition(to: .idle)
+            self.interaction.modelLabel = AppsAgentSession.label
+            if speak { self.voiceReply.speak(AgentSpeech.short(summary)) }
+        }
+        activeAppsSession = session
+        activeFilesSession = nil
+        activeScreenSession = nil
+        // Like Screen agent tasks, apps and windows tasks live in the notch.
+        agentPanel.hideCard()
+        agentIsland.follow(session)
+        // The island shows the planning and progress from here: no "Thinking" in the pill too.
+        interaction.transition(to: .idle)
+        session.start()
+    }
+
+    /// The page asks for a code: the mic opens by itself (after Bibbles has finished
+    /// speaking, so it doesn't hear itself) for up to 40 s. It closes as soon as a whole
+    /// code is heard, when the user types the code, or when the task moves on.
+    private func startCodeListening(for session: ScreenAgentSession) {
+        guard !codeListening, !speechTurnIsActive, session.phase == .needsYou else { return }
+        codeListenTask?.cancel()
+        codeListenTask = Task { @MainActor [weak self, weak session] in
+            // Let "Bibbles needs the code…" finish first.
+            var waited = 0
+            while self?.voiceReply.isActive == true, waited < 40 {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                waited += 1
+            }
+            guard let self, let session, !Task.isCancelled, session.phase == .needsYou,
+                  !self.speechTurnIsActive, session.handoffCountdown == nil else { return }
+            self.codeListening = true
+            session.listeningForCode = true
+            self.handle(.pushToTalkBegan)
+            let expected = session.handoff?.expectedLength
+            let started = Date()
+            var lastCode: String?
+            var sameSince = Date()
+            while !Task.isCancelled, self.codeListening {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                let code = ScreenHandoff.spokenCode(self.latestPartialTranscript)
+                if code != lastCode { lastCode = code; sameSince = Date() }
+                let whole = code.map { expected == nil || $0.count >= expected! } ?? false
+                let settled = code != nil && Date().timeIntervalSince(sameSince) > 1.5
+                let said = AgentVoiceCommand.parse(self.latestPartialTranscript) != nil
+                let moved = session.phase != .needsYou || session.handoffCountdown != nil
+                if whole || settled || said || moved || Date().timeIntervalSince(started) > 40 {
+                    self.handle(.pushToTalkEnded)
+                    return
+                }
+            }
+        }
+    }
+
+    /// What was heard while listening for the code: the code (typed), "continue" / "stop", else nothing.
+    private func finishCodeListening(_ transcript: String) {
+        codeListening = false
+        codeListenTask?.cancel()
+        voiceMeter.end()
+        overlay.hide()
+        interaction.transition(to: .idle)
+        guard let session = activeScreenSession else { return }
+        session.listeningForCode = false
+        guard session.phase == .needsYou else { return }
+        if let code = ScreenHandoff.spokenCode(transcript), session.typeSpokenCode(code) { return }
+        if let command = AgentVoiceCommand.parse(transcript) { _ = session.handle(command) }
+    }
+
+    /// Resume on a "Needs you" chat card: the waiting task looks again and finishes (Verify…).
+    /// If it has ended (Bibbles was restarted), the card says so.
+    private func resumeAgentTask(messageID: UUID?) {
+        if let session = activeScreenSession, session.phase == .needsYou {
+            chatPanel.hide()
+            agentIsland.reshow()
+            session.continueAfterHandoff()
+            return
+        }
+        guard let messageID, var card = chatStore.agentCard(of: messageID), card.status == .waiting else { return }
+        card.status = .stopped
+        card.detail = "This task has ended. Ask again to start it over."
+        chatStore.replaceReply(messageID, text: card.headline + " · " + card.detail, card: card)
     }
 
     /// "stop" / "continue" said while an agent task is open. Anything else is a new request.
     private func handleAgentVoiceCommand(_ transcript: String) -> Bool {
+        // Waiting for a code: "4 8 2 9 1 5" is typed into the code boxes, then Verify.
+        if let session = activeScreenSession, session.phase == .needsYou, session.handoff?.acceptsSpokenCode == true,
+           let code = ScreenHandoff.spokenCode(transcript), session.typeSpokenCode(code) {
+            shouldSpeakNextAnswer = false
+            voiceReply.stop()
+            dismissTask?.cancel()
+            overlay.hide()
+            agentIsland.reshow()
+            return true
+        }
         guard let command = AgentVoiceCommand.parse(transcript) else { return false }
         var handled = false
         if let session = activeScreenSession, session.isActive {
             handled = session.handle(command)
         } else if let session = activeFilesSession {
+            handled = session.handle(command)
+        } else if let session = activeAppsSession {
             handled = session.handle(command)
         }
         guard handled else { return false }
@@ -2569,7 +2842,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         return true
     }
 
-    /// The robot disappears when an agent is done: with the card closed, the
+    /// When a Files or Apps agent is done and its card is closed, the
     /// result shows in Bibbles' answer card (Undo stays in task history and the menu).
     private func showAgentResult(_ summary: String) {
         guard !agentPanel.isVisible else { return }
@@ -2583,7 +2856,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     private func startAgentFromRobot(_ task: String) {
         let text = task.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        if AgentSettings.filesEnabled, FilesAgentDetector.isRequest(text) || !AgentSettings.screenEnabled {
+        if AgentSettings.appsEnabled, AppsAgentDetector.isRequest(text) || !(AgentSettings.filesEnabled || AgentSettings.screenEnabled) {
+            startAppsAgent(text, layer: "robot")
+        } else if AgentSettings.filesEnabled, FilesAgentDetector.isRequest(text) || !AgentSettings.screenEnabled {
             startFilesAgent(text, layer: "robot")
         } else if AgentSettings.screenEnabled {
             startScreenAgent(text, layer: "robot")
@@ -2605,17 +2880,15 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         }
     }
 
+    /// The task box: type or say a task for the agents.
     @objc private func showAgentRobot() {
-        AgentRobotController.shared.showIdle()
-        agentPanel.present()
+        agentPanel.hideCard()
+        agentIsland.askForTask(agentPanel.entry)
     }
 
     @objc private func undoLastAgentTask() {
         guard let session = AgentUndoRegistry.shared.latest else { return }
-        AgentRobotController.shared.follow(session)
-        AgentRobotController.shared.onClick = { [weak self] in self?.agentPanel.toggle() }
-        AgentRobotController.shared.onHide = { [weak self] in self?.agentPanel.hideCard() }
-        agentPanel.show(session)
+        agentIsland.follow(session)
         session.undo()
     }
     #endif
@@ -2646,7 +2919,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                 let toConfirm = plan.calls.filter { CommandAgent.needsConfirmation($0, command: transcript) }
                 if !toConfirm.isEmpty, !self.confirmActions(toConfirm.map(CommandAgent.describe)) {
                     let reply = "Cancelled. Nothing was changed."
-                    self.chatStore.recordExchange(userText: transcript, assistantText: reply)
+                    self.chatStore.recordAction(userText: transcript, summary: reply)
                     self.interaction.transition(to: .transcript(reply, isFinal: true))
                     self.overlay.showNearCursor()
                     self.scheduleDismissal(afterNanoseconds: 2_500_000_000)
@@ -2681,7 +2954,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                     }
                 }
                 let message = ([lead].compactMap { $0 } + messages).joined(separator: "\n")
-                self.chatStore.recordExchange(userText: transcript, assistantText: message)
+                self.chatStore.recordAction(userText: transcript, summary: message)
                 if showsDetails || messages.count > 1 || lead != nil {
                     self.interaction.transition(to: .answer(message))
                     self.interaction.setActions()

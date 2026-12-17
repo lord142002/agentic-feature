@@ -5,7 +5,7 @@ import Security
 
 /// The developer's own provider keys for local testing. Developer builds only.
 enum DeveloperKeySlot: String, CaseIterable, Identifiable {
-    case openrouter, anthropic, deepgram, openai, google
+    case openrouter, anthropic, deepgram, openai, google, composio
 
     var id: String { rawValue }
 
@@ -16,6 +16,7 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
         case .deepgram: return "Deepgram"
         case .openai: return "OpenAI (optional)"
         case .google: return "Google (optional)"
+        case .composio: return "Composio (connected apps)"
         }
     }
 
@@ -27,6 +28,7 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
         case .deepgram: return "Backup speech to text."
         case .openai: return "Optional, only to call OpenAI models directly."
         case .google: return "Optional, only to call Google models directly."
+        case .composio: return "Lets agents use apps you connect below (Notion, Gmail, Calendar…) through their own API, off-screen."
         }
     }
 
@@ -37,6 +39,7 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
         case .deepgram: return "Deepgram key"
         case .openai: return "sk-…"
         case .google: return "AIza…"
+        case .composio: return "Composio project key"
         }
     }
 }
@@ -221,6 +224,9 @@ enum DeveloperKeyTester {
         case .google:
             request = URLRequest(url: URL(string: "https://generativelanguage.googleapis.com/v1beta/models")!)
             request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+        case .composio:
+            request = URLRequest(url: URL(string: "https://backend.composio.dev/api/v3.1/auth_configs?limit=1")!)
+            request.setValue(key, forHTTPHeaderField: "x-api-key")
         }
         request.timeoutInterval = 15
         return request

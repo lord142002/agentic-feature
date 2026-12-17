@@ -26,6 +26,10 @@ final class DeveloperControls: ObservableObject {
     @Published private(set) var filesAgent = AgentSettings.filesEnabled
     /// "AI Agents (Screen)", default OFF.
     @Published private(set) var screenAgent = AgentSettings.screenEnabled
+    /// "AI Agents (Apps & windows)", default OFF.
+    @Published private(set) var appsAgent = AgentSettings.appsEnabled
+    /// "Ask before starting agent tasks", default OFF.
+    @Published private(set) var askBeforeStart = AgentSettings.askBeforeStart
     @Published private(set) var contactsLoading = false
     @Published private(set) var agentTestRunning = false
     @Published private(set) var agentTestProgress: (done: Int, total: Int)?
@@ -53,6 +57,8 @@ final class DeveloperControls: ObservableObject {
         localMode = LocalMode.isOn
         filesAgent = AgentSettings.filesEnabled
         screenAgent = AgentSettings.screenEnabled
+        appsAgent = AgentSettings.appsEnabled
+        askBeforeStart = AgentSettings.askBeforeStart
         models = Dictionary(uniqueKeysWithValues: ModelFeature.allCases.map { ($0, ModelCatalog.selected($0).id) })
         costCount = LocalCostLog.shared.entries.count
         costTotal = LocalCostLog.shared.totalCost
@@ -109,6 +115,18 @@ final class DeveloperControls: ObservableObject {
         AgentSettings.screenEnabled = on
         refresh()
         show(on ? "Screen agent on: \"click Export…\" or \"fill this with my details\" shows a preview first" : "Screen agent off: today's behaviour")
+    }
+
+    func setAskBeforeStart(_ on: Bool) {
+        AgentSettings.askBeforeStart = on
+        refresh()
+        show(on ? "Agents show their plan and wait for Start" : "Agents start straight away (sending, paying and deleting still ask)")
+    }
+
+    func setAppsAgent(_ on: Bool) {
+        AgentSettings.appsEnabled = on
+        refresh()
+        show(on ? "Apps agent on: \"Slack and Chrome side by side\" shows a preview first" : "Apps agent off: today's behaviour")
     }
 
     // MARK: My details (Keychain only, never sent to an AI)

@@ -25,10 +25,36 @@ enum AgentSettings {
         get { screenTestOverride ?? UserDefaults.standard.bool(forKey: screenKey) }
         set { UserDefaults.standard.set(newValue, forKey: screenKey) }
     }
+
+    static let appsKey = "bibbles.dev.agents.apps"
+    /// Tests only.
+    static var appsTestOverride: Bool?
+
+    /// "AI Agents (Apps & windows)", default OFF.
+    static var appsEnabled: Bool {
+        get { appsTestOverride ?? UserDefaults.standard.bool(forKey: appsKey) }
+        set { UserDefaults.standard.set(newValue, forKey: appsKey) }
+    }
+
+    static let askBeforeStartKey = "bibbles.dev.agents.askBeforeStart"
+    /// Tests only.
+    static var askBeforeStartTestOverride: Bool?
+
+    /// "Ask before starting agent tasks", default OFF: Screen and Apps tasks run
+    /// straight away. Final actions (send, pay, buy, delete…) and quitting apps
+    /// always ask; the Files agent always shows its preview.
+    static var askBeforeStart: Bool {
+        get { askBeforeStartTestOverride ?? UserDefaults.standard.bool(forKey: askBeforeStartKey) }
+        set { UserDefaults.standard.set(newValue, forKey: askBeforeStartKey) }
+    }
+
+    /// Any agent is on: the AI router then decides every request.
+    static var anyEnabled: Bool { filesEnabled || screenEnabled || appsEnabled }
 }
 
 /// The spoken version of an agent's result: the first sentence or two, short.
 enum AgentSpeech {
+    /// What a finished task says: whole sentences up to `limit`, never cut inside a word.
     static func short(_ summary: String, limit: Int = 160) -> String {
         let text = summary.trimmingCharacters(in: .whitespacesAndNewlines)
         guard text.count > limit else { return text }
@@ -38,8 +64,20 @@ enum AgentSpeech {
             if !spoken.isEmpty, spoken.count + sentence.count > limit { stop = true; return }
             spoken += sentence
         }
-        if spoken.isEmpty || spoken.count > limit { spoken = String(text.prefix(limit)) }
+        if spoken.isEmpty || spoken.count > limit {
+            // One long sentence: up to the last whole word.
+            let cut = String(text.prefix(limit))
+            spoken = cut.range(of: " ", options: .backwards).map { String(cut[..<$0.lowerBound]) } ?? cut
+        }
         return spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The answer to a question ("what's the latest comment?") is the point: said in
+    /// full up to 400 characters; longer, its first part and where the rest is.
+    static func answer(_ answer: String, limit: Int = 400) -> String {
+        let text = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.count > limit else { return text }
+        return short(text, limit: limit) + " … The rest is in the notch."
     }
 }
 
@@ -490,9 +528,17 @@ struct AgentPlannerReply {
     let inputTokens: Int?
     let outputTokens: Int?
     let usedBackup: Bool
+    /// OpenRouter's own cost for the call: exact when a model's price depends on who hosts it.
+    var reportedCost: Double? = nil
 
     var estimatedCost: Double? {
-        ModelCatalog.estimatedCost(model: model.id, inputTokens: inputTokens, outputTokens: outputTokens)
+        reportedCost ?? ModelCatalog.estimatedCost(model: model.id, inputTokens: inputTokens, outputTokens: outputTokens)
+    }
+
+    /// `usage.cost` in an OpenRouter reply (in dollars).
+    static func reportedCost(in data: Data) -> Double? {
+        let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        return ((object?["usage"] as? [String: Any])?["cost"] as? NSNumber)?.doubleValue
     }
 }
 
@@ -508,9 +554,12 @@ enum AgentPlanner {
         let parsed: AgentParseResult
     }
 
-    static func plan(system: String, user: String, session: URLSession = .shared) async throws -> Attempt {
+    static func plan(system: String, user: String, size: AgentSize? = nil,
+                     session: URLSession = .shared) async throws -> Attempt {
         let (reply, parsed) = try await planned(system: system, user: user,
-                                                models: [ModelCatalog.selected(.agentPlanner), ModelCatalog.selected(.agentBackup)],
+                                                models: size?.models
+                                                    ?? [ModelCatalog.selected(.agentPlanner), ModelCatalog.selected(.agentBackup)],
+                                                effort: size?.thinking,
                                                 session: session) { text -> AgentParseResult? in
             let parsed = AgentPlanParser.parse(text)
             return parsed.isValid ? parsed : nil
@@ -524,9 +573,11 @@ enum AgentPlanner {
                                 schema: [String: Any] = AgentPlanParser.schema, schemaName: String = "agent_plan",
                                 strictSchema: [String: Any]? = nil,
                                 maxTokens: Int = maxOutputTokens, timeLimit: TimeInterval = timeout, image: Data? = nil,
-                                session: URLSession,
+                                careful: Bool = true, effort: String? = nil, session: URLSession,
                                 parse: (String) -> Parsed?) async throws -> (AgentPlannerReply, Parsed) {
         guard LocalMode.isOn else { throw AgentError.needsLocalMode }
+        // A set thinking level (agent sizes think at "medium"): room and time to think.
+        let timeLimit = effort == nil ? timeLimit : max(timeLimit, 30)
         // Each model's own problem, so the card says what really went wrong.
         var problems: [String] = []
         for (index, model) in models.enumerated() {
@@ -536,10 +587,13 @@ enum AgentPlanner {
                 let reply = try await withTimeout(timeLimit) {
                     try await ask(model: model, system: system, user: user, backup: index > 0, session: session,
                                   schema: schema, schemaName: schemaName, strictSchema: strictSchema,
-                                  maxTokens: maxTokens, image: image)
+                                  maxTokens: maxTokens, image: image, careful: careful, effort: effort)
                 }
                 if let parsed = parse(reply.text) { return (reply, parsed) }
-                problem = "its plan wasn't in the expected format"
+                // Which kind of slip, for the developer log (never the reply itself: it may hold screen text).
+                let object = ClaudeAPI.lenientJSONObject(reply.text)
+                problem = object == nil ? "its plan wasn't JSON" : "its plan was JSON without usable steps ("
+                    + (object?.keys.sorted().prefix(4).joined(separator: ",") ?? "") + ")"
             } catch is CancellationError {
                 throw CancellationError()
             } catch AgentError.needsLocalMode {
@@ -564,10 +618,12 @@ enum AgentPlanner {
     static func ask(model: ModelChoice, system: String, user: String, backup: Bool,
                     session: URLSession, schema: [String: Any] = AgentPlanParser.schema,
                     schemaName: String = "agent_plan", strictSchema: [String: Any]? = nil,
-                    maxTokens: Int = maxOutputTokens, image: Data? = nil) async throws -> AgentPlannerReply {
+                    maxTokens: Int = maxOutputTokens, image: Data? = nil, careful: Bool = true,
+                    effort: String? = nil) async throws -> AgentPlannerReply {
         let started = Date()
         let request = try request(model: model, system: system, user: user, schema: schema, schemaName: schemaName,
-                                  strictSchema: strictSchema, maxTokens: maxTokens, image: image)
+                                  strictSchema: strictSchema, maxTokens: maxTokens, image: image, careful: careful,
+                                  effort: effort)
         let provider = model.provider == .anthropic ? "Anthropic" : "OpenRouter"
         let data = try await LocalBackend.send(request, provider: provider, slot: model.provider.keySlot, session: session)
         guard var text = ClaudeAPI.responseText(from: data), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -576,8 +632,10 @@ enum AgentPlanner {
         if prefills(model), !text.trimmingCharacters(in: .whitespaces).hasPrefix("{") { text = "{" + text }
         let usage = LocalCostLog.usage(in: data)
         let reply = AgentPlannerReply(text: text, model: model, milliseconds: Int(Date().timeIntervalSince(started) * 1000),
-                                      inputTokens: usage.input, outputTokens: usage.output, usedBackup: backup)
-        LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: schemaName.replacingOccurrences(of: "_", with: " ") + (backup ? " (backup)" : ""),
+                                      inputTokens: usage.input, outputTokens: usage.output, usedBackup: backup,
+                                      reportedCost: model.provider == .openrouter ? AgentPlannerReply.reportedCost(in: data) : nil)
+        LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: schemaName.replacingOccurrences(of: "_", with: " ") + (careful ? "" : " (quick)")
+                                                          + (backup ? " (backup)" : ""),
                                                       model: model.id, inputTokens: usage.input, outputTokens: usage.output,
                                                       cost: reply.estimatedCost, milliseconds: reply.milliseconds))
         return reply
@@ -608,24 +666,29 @@ enum AgentPlanner {
     static func request(model: ModelChoice, system: String, user: String,
                         schema: [String: Any] = AgentPlanParser.schema, schemaName: String = "agent_plan",
                         strictSchema: [String: Any]? = nil,
-                        maxTokens: Int = maxOutputTokens, image: Data? = nil) throws -> URLRequest {
+                        maxTokens: Int = maxOutputTokens, image: Data? = nil, careful: Bool = true,
+                        effort: String? = nil) throws -> URLRequest {
+        // Thinking counts toward the limit: a set level gets room for it.
+        let maxTokens = effort == nil ? maxTokens : maxTokens + 3_000
         switch model.provider {
         case .openrouter:
             // A screenshot, when there is one, goes with the text as a data URL.
             let userContent: Any
             if let image {
                 userContent = [["type": "text", "text": user],
-                               ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + image.base64EncodedString()]]]
+                               ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + image.base64EncodedString(),
+                                                     // Full detail: small text and exact positions (GPT models default lower).
+                                                     "detail": "high"]]]
                     as [[String: Any]]
             } else {
                 userContent = user
             }
             var body: [String: Any] = [
                 "model": model.id,
-                "messages": [["role": "system", "content": system], ["role": "user", "content": userContent]],
+                "messages": [["role": "system", "content": cachedSystem(system, for: model)], ["role": "user", "content": userContent]],
                 "max_tokens": maxTokens,
                 "provider": LocalBackend.privacy,
-                "reasoning": ["effort": "low"],
+                "reasoning": ["effort": effort ?? reasoningEffort(for: model, careful: careful)],
                 "usage": ["include": true]
             ]
             if model.id.hasPrefix("openai/"), let strictSchema {
@@ -653,12 +716,32 @@ enum AgentPlanner {
                 "model": model.id,
                 // Haiku 5.5 / Sonnet 5.5 may think first: thinking counts toward the limit, so give twice the room.
                 "max_tokens": model.acceptsTemperature ? maxTokens : maxTokens * 2,
-                "system": system,
+                // The instructions are the same on every look: cached, they cost a tenth after the first.
+                "system": [["type": "text", "text": system, "cache_control": ["type": "ephemeral"]]] as [[String: Any]],
                 "messages": messages
             ]
-            if model.acceptsTemperature { body["temperature"] = 0 }
+            if model.acceptsTemperature {
+                body["temperature"] = 0
+            } else {
+                // Sonnet 5.5 thinks at "high" by default, billed as output: a plan needs less,
+                // and a routine look (same screen, last part went fine) less still: faster.
+                body["output_config"] = ["effort": effort ?? (careful ? "medium" : "low")]
+            }
             return try LocalBackend.anthropicRequest(body: body, key: LocalBackend.key(.anthropic))
         }
+    }
+
+    /// OpenRouter thinking level: "low", and for a routine look on OpenAI models (which
+    /// have a lower level) "minimal": the plan comes back sooner.
+    static func reasoningEffort(for model: ModelChoice, careful: Bool) -> String {
+        !careful && model.id.hasPrefix("openai/") ? "minimal" : "low"
+    }
+
+    /// Claude models through OpenRouter keep the instructions cached between looks
+    /// (a tenth of the price after the first); other models cache them by themselves.
+    static func cachedSystem(_ system: String, for model: ModelChoice) -> Any {
+        guard model.id.hasPrefix("anthropic/") else { return system }
+        return [["type": "text", "text": system, "cache_control": ["type": "ephemeral"]]] as [[String: Any]]
     }
 
     enum PlannerTimeout: Error { case timedOut }

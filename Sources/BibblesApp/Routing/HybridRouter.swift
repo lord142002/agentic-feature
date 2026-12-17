@@ -19,6 +19,8 @@ enum HybridRoute: String, CaseIterable, Codable {
     case agentFiles = "agent_files"
     /// The Screen agent (developer builds, only with "AI Agents (Screen)" on).
     case agentScreen = "agent_screen"
+    /// The Apps & windows agent (developer builds, only with "AI Agents (Apps & windows)" on).
+    case agentApps = "agent_apps"
     #endif
     case unclear
 }
@@ -269,7 +271,7 @@ enum HybridRouter {
         // With an agent on, the AI router decides every request (however it is
         // phrased). Keywords keep only the trivial ones: the time and date,
         // and greetings.
-        if AgentSettings.filesEnabled || AgentSettings.screenEnabled {
+        if AgentSettings.anyEnabled {
             let gate = ToolGate.classify(text)
             if gate.route == .localAnswer { return .keep(decision.strength) }
             if gate.route == .simple, gate.reason == "greeting" { return .keep(.none) }
@@ -413,9 +415,22 @@ enum HybridRouter {
         var timeout = timeout
         #if BIBBLES_DEVELOPER
         // Every request depends on the router while an agent is on: give it time.
-        if AgentSettings.filesEnabled || AgentSettings.screenEnabled { timeout = max(timeout, agentsTimeout) }
+        if AgentSettings.anyEnabled { timeout = max(timeout, agentsTimeout) }
         #endif
         let strength = intentRouter.decide(transcript: text, mode: .command).strength
+        #if BIBBLES_DEVELOPER
+        // A request for a connected app (Gmail, Notion…) goes to the screen agent, which uses the app's
+        // actions, before keywords can send it to Apple Mail or a text file.
+        if AgentSettings.screenEnabled {
+            let apps = await MainActor.run { ConnectedAppsStore.shared.connectedApps }
+            if let app = ConnectedAppRouting.app(for: text, among: apps) {
+                var decision = RoutingDecision(source: .keyword, override: .agentScreen, keywordStrength: strength,
+                                               reason: "connected app: \(app.name)")
+                decision.decisionMilliseconds = Int(Date().timeIntervalSince(started) * 1000)
+                return decision
+            }
+        }
+        #endif
         var decision: RoutingDecision
         switch keywordVerdict(for: text, flags: flags, intentRouter: intentRouter, improvements: improvements) {
         case .keep(let kept):
@@ -466,6 +481,7 @@ enum HybridRouter {
         // The Files agent route exists only while its developer toggle is on.
         if result.route == .agentFiles, !AgentSettings.filesEnabled { return nil }
         if result.route == .agentScreen, !AgentSettings.screenEnabled { return nil }
+        if result.route == .agentApps, !AgentSettings.appsEnabled { return nil }
         #endif
         return result.route
     }

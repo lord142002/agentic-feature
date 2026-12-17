@@ -90,3 +90,20 @@ Needs **Screen Recording** permission for Bibbles Dev, so the planner can see th
 | Q2 | Anywhere | "Open Terminal" | Nothing opens: Bibbles never works in Terminal. |
 | V1 | During A1 or W2, by voice | "Stop" | The task stops after the current step. No new request starts. |
 | V2 | A preview waiting for Start, by voice | "Continue" (or "go ahead") | Same as pressing Start / Continue. With voice replies on, Bibbles says "Ready. Say continue to start" when it waits, and a short result at the end. |
+
+# Apps & windows agent: manual test sheet
+
+Developer builds only. **Before you start:** turn on **Settings → Developer → Local mode** and **AI Agents (Apps & windows)**, and give Bibbles **Accessibility** access (System Settings → Privacy & Security → Accessibility). Every run must show a preview and wait for **Start**. Nothing may open, quit, hide or move before you press it.
+
+| # | Request | Before | Expected preview | After Start | After Undo |
+|---|---|---|---|---|---|
+| P1 | "Put Safari on the left and Notes on the right" | Safari open, Notes closed | "Put Safari on the left half", "Open Notes and put it on the right half" | Safari fills the left half and Notes the right half of the screen under the pointer. | Notes quits. Safari goes back to its old size and place. |
+| P2 | "Safari, Mail and Notes side by side" | All three open | Three steps: left, middle and right third | Three equal columns. | All three windows go back to where they were. |
+| P3 | "Quit everything except Xcode" | Xcode, Music, Notes and Finder open | Quit Music, Quit Notes. **No** Finder and **no** Bibbles line. | Music and Notes quit. An app with unsaved work asks to save first, and the summary says it is waiting. | Music and Notes open again (in the background). |
+| P4 | "Hide the rest, I want to focus on Xcode" | Several apps open | Show Xcode, then one Hide line per other app (never Finder or Bibbles). | Only Xcode is visible. | The hidden apps come back. |
+| P5 | "Minimize Safari" with two Safari windows | — | "Minimize Safari's windows" | Both windows go to the Dock. | Both come back. |
+| P6 | "Open Slack and Chrome side by side" with Accessibility **off** | — | An orange line says moving windows needs Accessibility access. | Nothing opens or moves; the summary says each window step needs Accessibility access. | — |
+| P7 | "Arrange Photoshop on the left" when it isn't installed | — | "Step 1 not used: "Photoshop" isn't installed". No Start button. | — | — |
+| P8 | Start P2, then say **"stop"** | — | — | The current step finishes, then it halts: "Stopped after N of 3 steps." | Undo puts back what moved. |
+| P9 | "Open Spotify" (one app) | — | **No Apps agent:** the ordinary command opens Spotify right away. | — | — |
+| P10 | Turn **AI Agents (Apps & windows)** off, then "Put Safari on the left half" | — | **No Apps agent card.** Today's behaviour. | — | — |

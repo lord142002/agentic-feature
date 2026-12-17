@@ -15,12 +15,19 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         case running(done: Int, total: Int)
         case stopping, done, undoing, undone
         case failed(String)
+        /// Almost done: the page needs something only the user has (a code, a CAPTCHA…).
+        case needsYou
     }
 
-    static let maxRounds = 8
+    /// After this long waiting for the user, the island tucks away and the chat shows "Needs you" with Resume.
+    static let handoffPause: TimeInterval = 5 * 60
+    /// Watching the code boxes stops after this (Continue, Resume and "continue" still work).
+    static let handoffWatchLimit: TimeInterval = 30 * 60
+
+    static let maxRounds = 15
     static let maxDuration: TimeInterval = 10 * 60
     /// Total steps across all rounds before the agent stops (borrowed from Hermes' iteration budget).
-    static let maxTotalSteps = 30
+    static let maxTotalSteps = 40
 
     let id = UUID()
     let request: AgentRequest
@@ -43,14 +50,83 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     @Published private(set) var round = 1
     /// What was done so far, one line per step.
     @Published private(set) var history: [String] = []
+    /// Files this task listed or made: later steps may name them exactly.
+    private var knownFiles: [URL] = []
+    /// The task's big steps, ticked off as Bibbles goes (written by the planner on its first look).
+    @Published private(set) var checklist = ScreenChecklist()
+    /// The finished task's result for the island, the chat and the task history.
+    @Published private(set) var card: AgentTaskCard?
+    /// How big Jev said the task is (asked once, before the first plan).
+    private(set) var sizing: AgentSizing?
+    /// "Haiku 5.5 · small task": the model that planned it, shown when it's done (testing).
+    @Published private(set) var modelNote: String?
+    /// The planner's short name for the task (first answer).
+    private var taskTitle: String?
+    /// What the user must do now (phase .needsYou).
+    @Published private(set) var handoff: ScreenHandoff?
+    /// "Verifying in 3 s…" once the code boxes are filled (nil: not counting).
+    @Published private(set) var handoffCountdown: Int?
+    /// Waited too long: the island tucked away; the chat shows Resume.
+    @Published private(set) var handoffPaused = false
+    /// A short line under the ask ("Typing the code…").
+    @Published private(set) var handoffNote: String?
+    private var handoffStarted: Date?
+    private var handoffWatch: Task<Void, Never>?
+    /// The user chose "Stop here": they finish it themselves.
+    private var handedOver = false
+    /// How many times the user has had a turn (the page is looked at again at most twice).
+    private var handoffsDone = 0
+    /// Looks taken only to check the work before saying Done (at most 2 a task).
+    private var checks = 0
+    /// The next look is such a check.
+    private var checking = false
+    /// The answer to a question in the request, read from the screen ("Your favorites: …").
+    @Published private(set) var answer: String?
+    /// Told to the planner before Done: the screen must show every part of the task.
+    static let checkLine = "CHECK before finishing: you said the task is done. Look at this screen and confirm that every item "
+        + "of the task plan and of the request is really visible as done (the item in the list, the star filled, the right "
+        + "page or result open, the text on the page). If anything is missing or wrong, give the steps to do it now. "
+        + "If everything is right, answer done:true with NO steps, and the answer if the user asked something. "
+        + "Work done through a connected app (\"Connected app …, … done\" in Already done) is not on this screen: "
+        + "it is done, never do it again."
+    /// Waited too long: the chat keeps a "Needs you" card until the task goes on.
+    var onPaused: ((AgentTaskCard) -> Void)?
+    /// The page needs a code: Bibbles opens the mic so the user can say it.
+    var onListenForCode: (() -> Void)?
+    /// The mic is open for the code (set by whoever listens).
+    @Published var listeningForCode = false
 
     private var executor: ScreenExecutor?
     private var result = ScreenRunResult()
     private var planDone = true
     /// Why steps were skipped, over all parts (shown at the end).
     private var skipped: [String] = []
+    /// Times the AI was asked again because a step of its plan was skipped.
+    private var skipRetries = 0
+    /// The last plan's steps and the screen they were planned on, to spot a repeat with no progress.
+    private var lastLook: (steps: [String], screen: String)?
+    /// Repeats already told to the planner since the last progress.
+    private var repeatWarnings = 0
+    /// Why Bibbles stopped by itself (shown while testing): a limit hit, or a repeat.
+    private var stopReason: String?
+    /// Told to the planner when it plans the same steps again on an unchanged screen.
+    static let repeatLine = "REPEATING: you planned exactly the same steps as last time, and the screen hasn't changed since, "
+        + "so they didn't work. Don't plan them again. Do it a different way (keys instead of clicks, a direct web address, "
+        + "a menu, another action), or answer done:true if it is already done, or set needs_user if only the user can do it."
+    /// The next look needs full thought: a new app or page, or the last part went wrong.
+    /// Otherwise (same screen, all went fine) it is a routine look, planned with less thinking: faster.
+    private var lookCarefully = true
+    /// Told once per task how to let the browser read pages for Bibbles.
+    /// The browser said no to reading pages by script: Accessibility only from now on.
+    private static var browserScriptRefused = false
+    static let maxSkipRetries = 2
     private var startedAt = Date()
     private var finishedAt: Date?
+
+    /// How long the finished task took, in whole seconds (nil while it runs).
+    var elapsedSeconds: Int? {
+        finishedAt.map { max(1, Int($0.timeIntervalSince(startedAt).rounded())) }
+    }
     private var work: Task<Void, Never>?
     private var log = AgentLogEntry(route: "agent_screen")
     /// Total steps done across all rounds (for the step budget cap).
@@ -59,12 +135,18 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private var firstPlan: ScreenPlan?
     /// The first plan came from task memory, not the AI.
     private var usedMemory = false
+    /// A connected-app task done through the apps' APIs only: no screen reading, no screenshot,
+    /// no extra checking look. Turns off for good once a plan needs the screen.
+    private(set) var apiOnly = false
     /// The app the task started in (task memory is per app).
     private var startBundleID: String?
 
     /// A final action (Send, Buy…) waiting for the user's OK, in the user's words
     /// ("Press “Send” in Mail"). The robot shows a red 1; the card asks.
     @Published private(set) var pendingConfirmation: String?
+    /// Files the waiting action sends from the Mac (thumbnails in the question).
+    @Published private(set) var pendingFiles: [URL] = []
+    private var nextConfirm: (files: [URL], connectedApp: String?) = ([], nil)
     private var confirmation: CheckedContinuation<Bool, Never>?
 
     var onFinished: ((String) -> Void)?
@@ -74,13 +156,17 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// Still working or waiting: "stop" and "continue" said by voice apply to it.
     var isActive: Bool {
         switch phase {
-        case .looking, .planning, .preview, .running: return true
+        case .looking, .planning, .preview, .running, .needsYou: return true
         default: return false
         }
     }
 
     /// "stop" / "continue" said while the task is open. Returns true when handled.
     func handle(_ command: AgentVoiceCommand) -> Bool {
+        if phase == .needsYou {
+            if command == .proceed { continueAfterHandoff() } else { stopAtHandoff() }
+            return true
+        }
         if pendingConfirmation != nil {
             answerConfirmation(command == .proceed)
             if command == .stop { stop() }
@@ -120,11 +206,25 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         work?.cancel()
         round = 1
         history = []
+        checklist = ScreenChecklist()
+        knownFiles = []
         skipped = []
         result = ScreenRunResult()
         totalStepsDone = 0
+        handoff = nil
+        handoffPaused = false
+        handedOver = false
+        handoffsDone = 0
+        checks = 0
+        checking = false
+        answer = nil
         firstPlan = nil
         usedMemory = false
+        lastLook = nil
+        repeatWarnings = 0
+        stopReason = nil
+        apiOnly = ConnectedAppRouting.isAPIOnly(request.text, among: ConnectedAppsStore.shared.connectedApps)
+            && !ScreenAgentDetector.isDetailsFill(request.text)
         startBundleID = app?.bundleIdentifier
         startedAt = Date()
         log = AgentLogEntry(route: "agent_screen", layer: layer)
@@ -151,6 +251,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     let snapshot = ScreenSnapshot(appName: app.localizedName ?? "this app", menus: [], controls: [], fields: [])
                     self.madeOnMac = true
                     self.log.plannerModel = "on this Mac (no AI)"
+                    self.modelNote = "Made on this Mac (no AI)"
                     self.planSummary = quick.summary
                     self.preview = ScreenPlanValidator.preview(quick, snapshot: snapshot, request: text, details: MyDetails())
                     self.planDone = true
@@ -161,14 +262,51 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     if !self.preview.isEmpty { self.confirm() }
                     return
                 }
-                var snapshot = await ScreenAX.snapshot(of: app)
+                // Jev sizes the task while the screen is read (not after it): one wait instead of two.
+                let pendingSizing: Task<AgentSizing, Never>? = AgentSize.isOn && self.sizing == nil
+                    && !ScreenAgentDetector.isDetailsFill(text) ? Task { await AgentSizer.size(for: text) } : nil
+                // A connected-app task: Bibbles looks up the app's matching actions itself, so the
+                // planner can run one straight away instead of spending a round asking for them.
+                let pendingActions: Task<[String], Never>? = isFirst && self.apiOnly ? Task { await Self.findActions(for: text) } : nil
+                // The screenshot is taken while Accessibility is read (both take time), not after it.
+                let apiOnly = self.apiOnly
+                let wantsScreenshot = !apiOnly
+                    && !(isFirst && (ScreenQuickPlan.isOpenRequest(text) || ScreenAgentDetector.isDetailsFill(text)))
+                let shotCenter = Self.windowCenter(of: app) ?? NSEvent.mouseLocation
+                let pendingShot = wantsScreenshot ? Task.detached(priority: .userInitiated) { await Self.capture(center: shotCenter) } : nil
+                var snapshot = apiOnly ? ScreenSnapshot(appName: app.localizedName ?? "this app", menus: [], controls: [], fields: [])
+                    : await ScreenAX.snapshot(of: app)
+                snapshot.isBrowser = ScreenSnapshot.browserIDs.contains(app.bundleIdentifier ?? "")
+                // The page, read through Accessibility (no setting for the user to turn on). Only when
+                // that finds little, the browser's own reading, if the user happens to allow it.
+                if snapshot.isBrowser, wantsScreenshot {
+                    let axPage = BrowserPageAX.read(app)
+                    if let axPage, BrowserPageAX.isUseful(axPage.page) {
+                        snapshot.usePage(axPage.page, webArea: axPage.webArea)
+                    } else {
+                        var readByBrowser = false
+                        if !Self.browserScriptRefused {
+                            switch BrowserPageReader.read(app) {
+                            case .page(let page, let webArea):
+                                ScreenWebElements.clear()   // the script's items are clicked at their spot
+                                snapshot.usePage(page, webArea: webArea)
+                                readByBrowser = true
+                            case .notAllowed:
+                                Self.browserScriptRefused = true   // don't ask again this run
+                            case .unavailable:
+                                break
+                            }
+                        }
+                        if !readByBrowser, let axPage { snapshot.usePage(axPage.page, webArea: axPage.webArea) }
+                    }
+                }
                 let details = MyDetailsStore.load()
                 self.log.filesScanned += snapshot.fields.count + snapshot.controls.count
                 let plan: ScreenPlan
                 var dropped: [AgentDroppedStep] = []
                 // The same request worked here before: reuse those steps if they all still fit this screen.
                 var remembered: ScreenPlan?
-                if isFirst, !ScreenAgentDetector.isDetailsFill(text),
+                if isFirst, !apiOnly, !ScreenAgentDetector.isDetailsFill(text),
                    let saved = ScreenPlanMemory.recall(app: app.bundleIdentifier, request: text) {
                     let check = ScreenPlanValidator.preview(saved, snapshot: snapshot, request: text, details: details)
                     if !check.isEmpty, check.dropped.isEmpty, !check.looksAgain { remembered = saved }
@@ -178,6 +316,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     self.usedMemory = true
                     self.madeOnMac = true
                     self.log.plannerModel = "remembered plan (no AI)"
+                    self.modelNote = "Made on this Mac (no AI)"
                 } else if isFirst, ScreenAgentDetector.isDetailsFill(text) {
                     // Personal details: matched on the Mac, never sent to an AI.
                     guard !details.isEmpty else {
@@ -189,23 +328,51 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     plan = ScreenPlanValidator.detailsPlan(fields: snapshot.fields, details: details)
                     self.madeOnMac = true
                     self.log.plannerModel = "on this Mac (no AI)"
+                    self.modelNote = "Made on this Mac (no AI)"
                 } else {
                     // A screenshot lets the planner click what Accessibility can't describe.
                     // "open the holi7 file in Downloads" needs none: faster and cheaper.
                     let capture: (jpeg: Data, frame: CGRect)?
-                    if isFirst && ScreenQuickPlan.isOpenRequest(text) { capture = nil } else { capture = await Self.screenshot(of: app) }
+                    if apiOnly || (isFirst && ScreenQuickPlan.isOpenRequest(text)) {
+                        capture = nil
+                    } else if let pendingShot, !(snapshot.isBrowser && snapshot.controls.count < 6) {
+                        capture = await pendingShot.value
+                    } else {
+                        // The page was still loading when the early screenshot was taken: take it again.
+                        capture = await Self.screenshot(of: app)
+                    }
+                    let careful = isFirst || self.lookCarefully
                     snapshot.screenFrame = capture?.frame
                     self.phase = .planning
                     let started = Date()
-                    let models = [ModelCatalog.selected(.screenAgent), ModelCatalog.selected(.agentBackup)]
-                    let userMessage = ScreenAgentPrompt.user(request: text, snapshot: snapshot.describe(details: details),
-                                                             history: self.history)
+                    // Jev sizes the task once; the size picks the planner.
+                    if AgentSize.isOn, self.sizing == nil {
+                        if let pendingSizing { self.sizing = await pendingSizing.value } else { self.sizing = await AgentSizer.size(for: text) }
+                        try Task.checkCancellation()
+                    }
+                    if let pendingActions {
+                        let found = await pendingActions.value
+                        self.history += found
+                        if !found.isEmpty, let app = ConnectedAppRouting.app(for: text, among: ConnectedAppsStore.shared.connectedApps) {
+                            self.result.connectedApp = app
+                        }
+                        try Task.checkCancellation()
+                    }
+                    let sizing = self.sizing
+                    let models = sizing?.size.models ?? [ModelCatalog.selected(.screenAgent), ModelCatalog.selected(.agentBackup)]
+                    let userMessage = ScreenAgentPrompt.user(request: text,
+                                                             snapshot: snapshot.describe(details: details)
+                                                                + (apiOnly ? ScreenAgentPrompt.apiOnlyNote : ""),
+                                                             history: self.history, checklist: self.checklist)
                     func ask(_ message: String) async throws -> (AgentPlannerReply, ScreenParseResult) {
                         try await AgentPlanner.planned(
-                            system: ScreenAgentPrompt.system(replyLanguage: ToolGate.replyLanguageRule),
+                            system: ScreenAgentPrompt.system(replyLanguage: ToolGate.replyLanguageRule)
+                                + ScreenAgentPrompt.connectedApps(ConnectedAppsStore.shared.connectedApps, request: text),
                             user: message, models: models, schema: ScreenPlanParser.schema, schemaName: "screen_plan",
                             strictSchema: ScreenPlanParser.strictSchema,
                             maxTokens: 4_000, timeLimit: 45, image: capture?.jpeg,
+                            careful: careful || message != userMessage,
+                            effort: sizing.map { careful || message != userMessage ? $0.size.thinking : "low" },
                             session: .shared) { raw -> ScreenParseResult? in
                             let candidate = ScreenPlanParser.parse(raw)
                             return candidate.isValid ? candidate : nil
@@ -221,35 +388,99 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     }
                     try Task.checkCancellation()
                     guard let parsedPlan = parsed.plan else { throw AgentError.planFailed("invalid plan") }
+                    self.log.estimatedCost = (self.log.estimatedCost ?? 0) + (reply.estimatedCost ?? 0)
+                    if apiOnly, parsedPlan.steps.contains(where: { !$0.worksWithoutScreen }) {
+                        // This part needs the screen after all: look at it, then plan this part again.
+                        self.apiOnly = false
+                        self.lookCarefully = true
+                        self.planRound()
+                        return
+                    }
                     plan = parsedPlan
                     if isFirst { self.firstPlan = parsedPlan }
                     dropped = parsed.dropped
                     self.log.planMilliseconds = (self.log.planMilliseconds ?? 0) + Int(Date().timeIntervalSince(started) * 1000)
                     self.log.plannerModel = reply.model.id + (reply.usedBackup ? " (backup)" : "")
-                    self.log.estimatedCost = (self.log.estimatedCost ?? 0) + (reply.estimatedCost ?? 0)
+                    self.modelNote = sizing.map { AgentSizing.note(model: reply.model, size: $0.size, backup: reply.usedBackup) }
+                        ?? reply.model.name
                 }
-                var preview = ScreenPlanValidator.preview(plan, snapshot: snapshot, request: text, details: details, dropped: dropped)
+                // The same steps again on a screen that didn't change: the last ones did nothing.
+                // Once, the planner is told and tries another way; a second time, Bibbles stops (each look costs).
+                let screenNow = snapshot.describe(details: details)
+                let stepsNow = plan.steps.map(\.repeatKey)
+                if !stepsNow.isEmpty, let last = self.lastLook, last.steps == stepsNow, last.screen == screenNow {
+                    if self.repeatWarnings >= 1 {
+                        let count = stepsNow.count
+                        let first = plan.steps.first.map(Self.stepName) ?? ""
+                        self.result.stopped = true
+                        self.stopReason = "repeated the same \(count) step\(count == 1 ? "" : "s") twice and the screen didn't "
+                            + "change (round \(self.round)); first step: \(first)"
+                        self.log.stepsPlanned += plan.steps.count
+                        self.finish()
+                        return
+                    }
+                    self.repeatWarnings += 1
+                    self.history.append(Self.repeatLine)
+                    self.lookCarefully = true
+                    self.round += 1
+                    if self.round > Self.maxRounds {
+                        self.result.stopped = true
+                        self.stopReason = "reached the \(Self.maxRounds)-round limit while repeating (round \(Self.maxRounds))"
+                        self.finish()
+                        return
+                    }
+                    self.planRound()
+                    return
+                }
+                if let last = self.lastLook, last.steps != stepsNow || last.screen != screenNow { self.repeatWarnings = 0 }
+                self.lastLook = (stepsNow, screenNow)
+                var preview = ScreenPlanValidator.preview(plan, snapshot: snapshot, request: text, details: details, dropped: dropped,
+                                                          knownFiles: self.knownFiles)
                 if isFirst, self.usedMemory { preview.notes.insert("Using the steps that worked last time (no AI needed)", at: 0) }
                 self.log.stepsPlanned += plan.steps.count + dropped.count
                 self.log.stepsDropped += preview.dropped.count
                 self.log.stepsValid += preview.actions.count
                 // After switching apps or opening a file, always look at the new window.
                 self.skipped += preview.dropped.map(\.reason)
+                // The next part's planner sees what was skipped and why, so it can do it another way.
+                self.history += preview.dropped.prefix(3).map { "Not done (skipped): " + $0.reason }
                 // (A filled new email is finished as it is: looking again could write it twice.)
                 let lookAtNewApp = preview.actions.last.map { action -> Bool in
                     if case .mailto = action { return false }
                     return action.changesApp
                 } ?? false
-                self.planDone = plan.done && !lookAtNewApp && !preview.looksAgain
+                // A step was skipped: the task isn't done, ask again (it reads why in "Already done").
+                let retryAfterSkip = !preview.dropped.isEmpty && self.skipRetries < Self.maxSkipRetries
+                    && self.round < Self.maxRounds
+                if retryAfterSkip, plan.done || preview.isEmpty { self.skipRetries += 1 }
+                self.planDone = plan.done && !lookAtNewApp && !preview.looksAgain && !retryAfterSkip
+                self.lookCarefully = lookAtNewApp || !preview.dropped.isEmpty || preview.looksAgain
                 if !plan.summary.isEmpty { self.planSummary = plan.summary }
+                let wasCheck = self.checking
+                self.checking = false
+                if let answer = plan.answer { self.answer = answer }
+                self.checklist.update(with: plan)
+                if self.taskTitle == nil, let title = plan.title { self.taskTitle = title }
                 self.preview = preview
-                if preview.isEmpty, !isFirst {
-                    self.finish()
-                } else if isFirst || preview.needsApproval {
+                if let handoff = plan.needsUser, preview.isEmpty {
+                    // A code, a CAPTCHA…: the user's turn. Bibbles waits and carries on after.
+                    self.enterHandoff(handoff)
+                } else if preview.isEmpty, retryAfterSkip {
+                    self.round += 1
+                    self.planRound()
+                } else if preview.isEmpty, !isFirst {
+                    // "Done" with nothing left to do: unless the page now waits for a code, a CAPTCHA…
+                    if plan.done, self.result.firstError == nil, !self.result.stopped {
+                        self.finishOrHandOff(after: [], seenText: snapshot.pageText, checked: wasCheck)
+                    } else {
+                        self.finish()
+                    }
+                } else if preview.isEmpty || (AgentSettings.askBeforeStart && (isFirst || preview.needsApproval)) {
                     self.phase = .preview
                     if !preview.isEmpty { self.onWaiting?() }
                 } else {
-                    // Clicks, keys and waits in later rounds run straight on (Stop works).
+                    // Runs straight on (Stop works). Final actions (send, pay, delete…)
+                    // still ask, one by one, while it runs.
                     self.phase = .preview
                     self.confirm()
                 }
@@ -269,10 +500,16 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
 
     /// The screen under the app's window, as JPEG, plus where that display is.
     private static func screenshot(of app: NSRunningApplication) async -> (jpeg: Data, frame: CGRect)? {
-        guard CGPreflightScreenCaptureAccess() else { return nil }
         let center = windowCenter(of: app) ?? NSEvent.mouseLocation
+        return await Task.detached(priority: .userInitiated) { await capture(center: center) }.value
+    }
+
+    /// Capture, grid and JPEG off the main thread, so reading Accessibility can go on meanwhile.
+    nonisolated private static func capture(center: CGPoint) async -> (jpeg: Data, frame: CGRect)? {
+        guard CGPreflightScreenCaptureAccess() else { return nil }
         guard let capture = try? await ScreenCaptureService().captureDisplayOverview(cursor: center, maximumLongEdgePixels: 1_600),
-              let jpeg = NSBitmapImageRep(cgImage: capture.image).representation(using: .jpeg, properties: [.compressionFactor: 0.8])
+              let jpeg = NSBitmapImageRep(cgImage: ScreenGrid.overlay(capture.image) ?? capture.image)
+                .representation(using: .jpeg, properties: [.compressionFactor: 1.0])
         else { return nil }
         return (jpeg, capture.descriptor.displayFrameInQuartzPoints)
     }
@@ -295,7 +532,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// Waits for the user's answer in the card (or by voice); Stop or Cancel answers no.
     private func askUser(_ action: String, in app: NSRunningApplication) async -> Bool {
         answerConfirmation(false)   // never two questions at once
-        pendingConfirmation = action + " in " + (app.localizedName ?? "this app")
+        // A connected-app action runs through the app's API, not in the app on screen ("… in Finder").
+        pendingConfirmation = nextConfirm.connectedApp != nil ? action : action + " in " + (app.localizedName ?? "this app")
+        pendingFiles = nextConfirm.files
+        nextConfirm = ([], nil)
         onWaiting?()
         let yes = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             confirmation = continuation
@@ -310,6 +550,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         guard let waiting = confirmation else { pendingConfirmation = nil; return }
         confirmation = nil
         pendingConfirmation = nil
+        pendingFiles = []
         waiting.resume(returning: yes)
     }
 
@@ -324,6 +565,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             guard let self else { return false }
             return await self.askUser(action, in: app)
         }
+        executor.aboutNextConfirm = { [weak self] files, connectedApp in self?.nextConfirm = (files, connectedApp) }
         self.executor = executor
         let actions = preview.actions
         let lines = preview.lines.map(\.text)
@@ -336,18 +578,39 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             guard let self else { return }
             self.merge(roundResult)
             if let switched = roundResult.switchedApp { self.app = switched }
-            self.history += lines.prefix(roundResult.done)
-            self.totalStepsDone += roundResult.done
+            // Pauses are not steps: left out of the count and of what the next look reads.
+            self.history += lines.prefix(roundResult.done).filter { !$0.hasPrefix("Wait ") }
+            // What a web search found: the next look plans with it (kept in full).
+            self.history += roundResult.foundOnWeb
+            self.knownFiles += roundResult.knownFiles
+            self.totalStepsDone += roundResult.done - roundResult.waits
             self.log.executeMilliseconds = (self.log.executeMilliseconds ?? 0) + Int(Date().timeIntervalSince(roundStarted) * 1000)
             let outOfTime = Date().timeIntervalSince(self.startedAt) > Self.maxDuration
+            // A list opened that Bibbles couldn't pick from: look again before going on.
+            if roundResult.looksAgain || roundResult.failed > 0 || roundResult.switchedApp != nil { self.lookCarefully = true }
+            if roundResult.looksAgain {
+                self.planDone = false
+                self.history.append("Typing opened a list of suggestions that Bibbles couldn't pick from: click the right one first")
+            }
             let outOfBudget = self.totalStepsDone >= Self.maxTotalSteps
             if roundResult.stopped || roundResult.firstError != nil || self.planDone || self.round >= Self.maxRounds || outOfTime || outOfBudget {
-                if !self.planDone, self.round >= Self.maxRounds || outOfTime { self.result.stopped = true }
+                if !self.planDone, self.round >= Self.maxRounds || outOfTime {
+                    self.result.stopped = true
+                    self.stopReason = outOfTime ? "reached the \(Int(Self.maxDuration / 60))-minute limit (round \(self.round))"
+                        : "reached the \(Self.maxRounds)-round limit (round \(self.round))"
+                }
                 if outOfBudget, !self.planDone {
                     self.result.stopped = true
-                    if self.result.firstError == nil { self.result.firstError = "reached the \(Self.maxTotalSteps)-step limit" }
+                    if self.result.firstError == nil {
+                        self.result.firstError = "reached the \(Self.maxTotalSteps)-step limit (round \(self.round))"
+                    }
                 }
-                self.finish()
+                if self.planDone, !self.result.stopped, self.result.firstError == nil {
+                    // "Done" — unless the page now waits for a code or a check only the user can do.
+                    self.finishOrHandOff(after: actions)
+                } else {
+                    self.finish()
+                }
             } else {
                 self.round += 1
                 self.planRound()
@@ -357,6 +620,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
 
     private func merge(_ part: ScreenRunResult) {
         result.done += part.done
+        result.waits += part.waits
         result.total += part.total
         result.failed += part.failed
         result.filled += part.filled
@@ -365,8 +629,13 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         result.stopped = result.stopped || part.stopped
         result.firstError = result.firstError ?? part.firstError
         result.previousValues += part.previousValues
+        result.fileChanges += part.fileChanges
         result.darkModeBefore = result.darkModeBefore ?? part.darkModeBefore
         result.savedFile = part.savedFile ?? result.savedFile
+        result.connectedApp = part.connectedApp ?? result.connectedApp
+        result.connectedLink = part.connectedLink ?? result.connectedLink
+        result.madeTables += part.madeTables
+        result.foundOnWeb += part.foundOnWeb
     }
 
     func stop() {
@@ -379,12 +648,231 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             work?.cancel()
             result.stopped = true
             finish()
+        case .needsYou:
+            stopAtHandoff()
         default:
             break
         }
     }
 
+    // MARK: The user's turn (codes, CAPTCHAs, passwords…)
+
+    /// After a "done" part that pressed something in a browser (or a page with code boxes):
+    /// one look, no AI, for "Verify your email", a code, a CAPTCHA… Else the task is done.
+    /// `seenText`: the page text the planner just saw (when it said done with nothing left).
+    private func finishOrHandOff(after actions: [ScreenAction], seenText: String = "", checked: Bool = false) {
+        // A longer task: look once more and check the screen shows it all before saying Done.
+        if !checked, shouldCheck {
+            checks += 1
+            checking = true
+            history.append(Self.checkLine)
+            planDone = false
+            lookCarefully = true
+            round += 1
+            planRound()
+            return
+        }
+        // Connected apps answer through their APIs: nothing on screen to check.
+        guard let app, !app.isTerminated, handoffsDone < 2, !apiOnly else { finish(); return }
+        // Only a sign-in, a submit, a "Continue"… can lead to a code or CAPTCHA page: after anything
+        // else, done is done (no waiting). Nothing pressed (the planner said done on what it saw): one look now.
+        guard actions.isEmpty || Self.mayLeadToUserStep(actions) else { finish(); return }
+        let isBrowser = ScreenSnapshot.browserIDs.contains(app.bundleIdentifier ?? "")
+        let looks = actions.isEmpty ? 1 : 2
+        phase = .looking
+        work = Task { [weak self] in
+            // The next page may still be loading: look twice before calling it done.
+            for attempt in 0..<looks {
+                let pause: UInt64 = actions.isEmpty ? 0 : attempt == 0 ? 1_200_000_000 : 1_500_000_000
+                if pause > 0 { try? await Task.sleep(nanoseconds: pause) }
+                guard let self, !Task.isCancelled else { return }
+                let scan = ScreenCodeBoxes.scan(in: app)
+                guard !Task.isCancelled else { return }
+                let text = attempt == 0 ? seenText + "\n" + scan.text : scan.text
+                if isBrowser || scan.boxes != nil, scan.boxes?.isFilled != true,
+                   let handoff = ScreenHandoff.detect(screenText: text, codeBoxes: scan.boxes?.elements.count ?? 0) {
+                    self.enterHandoff(handoff)
+                    return
+                }
+                if !isBrowser { break }
+            }
+            self?.finish()
+        }
+    }
+
+    /// Words on a button that can open a code, CAPTCHA or sign-in step.
+    static let userStepWords = ["sign in", "log in", "login", "verify", "continue", "next", "submit", "confirm", "send code",
+                                "get code", "sign up", "register", "create account", "checkout", "pay", "place order"]
+
+    /// Pressing these can bring up a page only the user can get past.
+    static func mayLeadToUserStep(_ actions: [ScreenAction]) -> Bool {
+        func matches(_ label: String) -> Bool {
+            let folded = " " + label.lowercased() + " "
+            return userStepWords.contains { folded.contains(" " + $0) }
+        }
+        return actions.contains { action in
+            switch action {
+            case let .click(_, label, final): return final || matches(label)
+            case let .key(keys, final): return final || ["return", "enter"].contains(keys.lowercased())
+            case let .press(target): return matches(target)
+            default: return false
+            }
+        }
+    }
+
+    /// The connected apps' actions that match the request (as "Already done" lines), looked up before the first plan.
+    static func findActions(for text: String) async -> [String] {
+        let apps = ConnectedAppRouting.apps(for: text, among: ConnectedAppsStore.shared.connectedApps).prefix(2)
+        var lines: [String] = []
+        for app in apps {
+            let query = String(text.prefix(200))
+            if case .success(let found) = await ConnectedAppsStore.shared.findActions(app: app, query: query) {
+                lines.append("Connected app \(app.name), actions for “\(query)” (use these names exactly):\n" + found)
+            }
+        }
+        return lines
+    }
+
+    /// Tasks of several parts or plan items, planned by the AI, with time and looks left.
+    private var shouldCheck: Bool {
+        checks < 2 && !madeOnMac && !apiOnly && (sizing.map { $0.size == .hard } ?? true) && (checklist.items.count >= 2 || round > 1) && round < Self.maxRounds
+            && Date().timeIntervalSince(startedAt) < Self.maxDuration - 30
+    }
+
+    private func enterHandoff(_ handoff: ScreenHandoff) {
+        self.handoff = handoff
+        handoffPaused = false
+        handoffCountdown = nil
+        handoffNote = nil
+        handoffStarted = Date()
+        checklist.addUserStep(handoff.userStep)
+        phase = .needsYou
+        NSSound(named: "Glass")?.play()
+        onWaiting?()
+        watchHandoff()
+        if handoff.acceptsSpokenCode { onListenForCode?() }
+    }
+
+    /// Watches the code boxes: once all are filled, counts down and carries on by itself.
+    private func watchHandoff() {
+        handoffWatch?.cancel()
+        handoffWatch = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self, !Task.isCancelled, self.phase == .needsYou, let handoff = self.handoff else { return }
+                let waited = Date().timeIntervalSince(self.handoffStarted ?? Date())
+                if waited > Self.handoffPause, !self.handoffPaused { self.pauseHandoff() }
+                if waited > Self.handoffWatchLimit { return }
+                guard handoff.kind == .code, self.handoffCountdown == nil, let app = self.app else { continue }
+                let boxes = ScreenCodeBoxes.read(in: app)
+                if boxes?.isFilled == true {
+                    await self.countDownAndContinue()
+                    return
+                }
+            }
+        }
+    }
+
+    /// "Got it, verifying in 3 s…" (Cancel stops it), then Bibbles presses Verify.
+    private func countDownAndContinue() async {
+        for second in stride(from: 3, through: 1, by: -1) {
+            handoffCountdown = second
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard handoffCountdown != nil, phase == .needsYou else { return }
+        }
+        handoffCountdown = nil
+        continueAfterHandoff()
+    }
+
+    /// "Say the code" in the island: open the mic again.
+    func listenForCode() {
+        guard phase == .needsYou, handoff?.acceptsSpokenCode == true, !listeningForCode else { return }
+        onListenForCode?()
+    }
+
+    /// Cancel on the countdown: Bibbles waits for Continue instead.
+    func cancelCountdown() {
+        handoffCountdown = nil
+        handoffWatch?.cancel()
+        handoffNote = "Press “I've entered it” or say “continue” when you're ready."
+    }
+
+    /// Continue (button, "continue", Resume, or the code boxes filled): Bibbles looks
+    /// again and finishes (Verify, Continue…). Waiting time doesn't count as work time.
+    func continueAfterHandoff() {
+        guard phase == .needsYou, let handoff else { return }
+        handoffWatch?.cancel()
+        handoffCountdown = nil
+        handoffNote = nil
+        if let handoffStarted { startedAt = startedAt.addingTimeInterval(Date().timeIntervalSince(handoffStarted)) }
+        history.append(handoff.doneByUser)
+        handoffsDone += 1
+        checklist.finishUserStep()
+        self.handoff = nil
+        handoffPaused = false
+        planDone = false
+        lookCarefully = true
+        round += 1
+        app?.activate(options: [.activateIgnoringOtherApps])
+        planRound()
+    }
+
+    /// "4 8 2 9 1 5" said while Bibbles waits for a code: typed into the code boxes, then Verify.
+    /// The code itself is never kept (not in the history, the log or the chat).
+    func typeSpokenCode(_ code: String) -> Bool {
+        guard phase == .needsYou, handoff?.acceptsSpokenCode == true, let app else { return false }
+        handoffWatch?.cancel()
+        handoffCountdown = nil
+        handoffNote = "Typing the \(code.count)-character code…"
+        let inserter = self.inserter
+        work = Task { [weak self] in
+            let boxes = ScreenCodeBoxes.read(in: app)
+            guard let self, !Task.isCancelled, self.phase == .needsYou else { return }
+            guard let boxes, await boxes.type(code, in: app, inserter: inserter) else {
+                self.handoffNote = "Bibbles couldn't find the code box: click into it, then say the code again."
+                self.watchHandoff()
+                return
+            }
+            self.handoffNote = nil
+            self.continueAfterHandoff()
+        }
+        return true
+    }
+
+    /// "Stop here": the user finishes it themselves. Shown as "Your turn", not as a failure.
+    func stopAtHandoff() {
+        guard phase == .needsYou else { return }
+        handoffWatch?.cancel()
+        handoffCountdown = nil
+        handedOver = true
+        finish()
+    }
+
+    /// Waited 5 minutes: the island tucks away and the chat shows "Needs you" with Resume.
+    private func pauseHandoff() {
+        handoffPaused = true
+        let card = makeCard(wentWell: false, steps: max(0, result.done - result.waits - result.failed), forced: .waiting)
+        onPaused?(card)
+    }
+
     /// Task memory: keep a plan that worked in one part; drop a remembered one that failed.
+    /// A step in a few readable words, for the stop reason: "click “Send”", "type “hello”".
+    static func stepName(_ step: ScreenStep) -> String {
+        func cut(_ text: String) -> String { text.count > 40 ? String(text.prefix(40)) + "…" : text }
+        switch step {
+        case let .click(_, _, label, _): return "click “\(cut(label))”"
+        case let .clickItem(number, label, _): return "click [\(number)] “\(cut(label))”"
+        case let .type(text): return "type “\(cut(text))”"
+        case let .key(keys, _): return "press \(keys)"
+        case let .press(target): return "press “\(cut(target))”"
+        case let .fill(field, _): return "fill “\(cut(field))”"
+        case let .scroll(direction, _, _, _): return "scroll \(direction)"
+        case let .appAction(tool, _): return tool
+        case let .findAppAction(app, query): return "find \(app) action “\(cut(query))”"
+        default: return cut(String(describing: step))
+        }
+    }
+
     private func updateTaskMemory() {
         let failed = result.failed > 0 || result.firstError != nil
         if usedMemory {
@@ -396,6 +884,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     }
 
     private func finish() {
+        handoffWatch?.cancel()
+        handoffCountdown = nil
         finishedAt = Date()
         updateTaskMemory()
         var sentences: [String] = []
@@ -404,20 +894,122 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             sentences.append("Saved \(file.lastPathComponent) in \(ScreenSaveLocation.display(file.deletingLastPathComponent())).")
         }
         if result.filled > 0 { sentences.append("Filled \(result.filled) field\(result.filled == 1 ? "" : "s").") }
-        let other = result.done - result.filled - result.failed
-        if other > 0 { sentences.append("Did \(other) step\(other == 1 ? "" : "s")" + (round > 1 ? " in \(round) parts." : ".")) }
+        let other = result.done - result.waits - result.filled - result.failed
+        if other > 0 {
+            // Say which steps ran, so a task that ended early shows where it stopped.
+            let ran = history.filter { !$0.hasPrefix("Not done (skipped): ") && !$0.hasPrefix("Remember: ") && !$0.hasPrefix("The user did this themselves") && !$0.hasPrefix("CHECK before finishing") && !ScreenAgentPrompt.isData($0) }
+            let listed = ran.prefix(5).map { $0.count > 60 ? String($0.prefix(60)) + "…" : $0 }.joined(separator: " → ")
+            sentences.append("Did \(other) step\(other == 1 ? "" : "s")" + (round > 1 ? " in \(round) parts" : "")
+                             + (listed.isEmpty ? "." : ": " + listed + (ran.count > 5 ? " → …" : "") + "."))
+        }
         if !skipped.isEmpty {
             sentences.append("Skipped \(skipped.count) step\(skipped.count == 1 ? "" : "s"): \(skipped[0]).")
         }
         if result.unverified > 0 { sentences.append("\(result.unverified) action\(result.unverified == 1 ? "" : "s") couldn't be verified.") }
         if let problem = result.firstError { sentences.append("Stopped: \(problem).") }
+        else if let stopReason { sentences.append("Stopped: \(stopReason).") }
         else if result.stopped { sentences.append(strings.stopped(result.done, result.total)) }
+        // The task plan: all ticked when it finished well, else where it stopped.
+        let wentWell = result.firstError == nil && !result.stopped && planDone && !handedOver
+        if wentWell { checklist.complete() } else if !handedOver { checklist.stop() }
+        if handedOver, let handoff { sentences.append("Almost done: your turn. \(handoff.ask).") }
+        if !checklist.isEmpty, !wentWell, checklist.doneCount < checklist.items.count {
+            sentences.append("Plan: \(checklist.doneCount) of \(checklist.items.count) done, stopped at “\(checklist.items[checklist.doneCount])”.")
+        }
+        if let answer, wentWell { sentences.insert(answer, at: 0) }
         resultSummary = sentences.isEmpty ? strings.nothing : sentences.joined(separator: " ")
-        canUndo = !result.previousValues.isEmpty || result.darkModeBefore != nil
+        canUndo = !result.previousValues.isEmpty || result.darkModeBefore != nil || !result.fileChanges.isEmpty
+        card = makeCard(wentWell: wentWell, steps: max(0, other) + result.filled)
         phase = .done
         log.stopped = result.stopped
         AgentLog.shared.record(log)
         onFinished?(resultSummary)
+    }
+
+    /// The clean result: what came out, in which app, the big steps with their times, a table preview.
+    private func makeCard(wentWell: Bool, steps: Int, forced: AgentTaskCard.Status? = nil) -> AgentTaskCard {
+        let table = result.madeTables.last
+        let status: AgentTaskCard.Status
+        if let forced { status = forced }
+        else if handedOver { status = .handedOver }
+        else if wentWell { status = .done }
+        else if result.firstError != nil, result.done > 0 || !result.stopped { status = .failed }
+        else if result.stopped, result.done == 0 { status = .cancelled }
+        else { status = .stopped }
+
+        var appName = app?.localizedName
+        var bundleID = app?.bundleIdentifier
+        if let table {
+            appName = ScreenTable.appName(preferred: table.app)
+            if appName == "Excel" { bundleID = ScreenTable.excelID }
+            else if appName == "Numbers" { bundleID = ScreenTable.numbersID }
+            else { appName = nil; bundleID = nil }
+        }
+        if table == nil, let connected = result.connectedApp {
+            // Done through the app's API: the card is about that app, not whatever was in front.
+            appName = connected.name
+            bundleID = connected.macApp
+        }
+        let preview = table.map { AgentTaskCard.Table(title: $0.title, rows: $0.rows) }
+        let title = taskTitle ?? table?.title ?? AgentTaskCard.shortTitle(request.text)
+        let fromWeb = result.foundOnWeb.contains { $0.hasPrefix("Found on the web") }
+
+        var headline: String
+        var detail: [String] = []
+        if let table {
+            headline = "Made “\(table.title)” in \(appName ?? "a CSV file")"
+            if let tally = AgentTaskCard.tally(preview) { detail.append(tally) }
+            else if let preview { detail.append("\(preview.totalRows) rows · \(preview.header.count) columns") }
+        } else if let file = result.savedFile {
+            headline = "Saved \(file.lastPathComponent)"
+            detail.append("in " + ScreenSaveLocation.display(file.deletingLastPathComponent()))
+        } else if result.filled > 0 {
+            headline = "Filled \(result.filled) field\(result.filled == 1 ? "" : "s")" + (appName.map { " in \($0)" } ?? "")
+        } else {
+            let summary = planSummary.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+            headline = summary.isEmpty ? title : summary
+        }
+        if fromWeb { detail.append("from the web") }
+        if let answer, wentWell || status == .done {
+            // Asked "which…" / "tell me…": the answer leads, what was done follows.
+            detail.insert(headline, at: 0)
+            headline = answer
+        }
+        switch status {
+        case .done: break
+        case .waiting, .handedOver:
+            let ask = handoff?.ask ?? ""
+            headline = ask.isEmpty ? "Almost done: your turn" : "Almost done: " + ask.prefix(1).lowercased() + ask.dropFirst()
+            detail = [status == .waiting ? "Paused, waiting for you · say “continue” or press Resume"
+                                          : "Bibbles stopped here so you can finish it"]
+        case .cancelled:
+            headline = "Cancelled before it started"
+            detail = ["Nothing was changed"]
+        case .stopped, .failed:
+            let at = checklist.doneCount < checklist.items.count ? checklist.items[checklist.doneCount] : nil
+            if let at { headline = "Stopped at “\(at)”" }
+            else if status == .stopped { headline = "Stopped after \(steps) step\(steps == 1 ? "" : "s")" }
+            if let problem = result.firstError ?? stopReason { detail = [problem.prefix(1).uppercased() + problem.dropFirst()] }
+        }
+
+        var lines: [AgentTaskCard.Step] = []
+        if !checklist.isEmpty {
+            for (index, item) in checklist.items.enumerated() {
+                lines.append(AgentTaskCard.Step(text: item, done: checklist.state(of: index) == .done,
+                                                seconds: checklist.seconds(of: index, since: startedAt)))
+            }
+        } else {
+            let ran = history.filter { !$0.hasPrefix("Not done (skipped): ") && !$0.hasPrefix("Remember: ") && !$0.hasPrefix("The user did this themselves") && !$0.hasPrefix("CHECK before finishing") && !ScreenAgentPrompt.isData($0) }
+            lines = ran.suffix(4).map { AgentTaskCard.Step(text: String($0.prefix(80)), done: true, seconds: nil) }
+        }
+        var card = AgentTaskCard(title: title, headline: headline, detail: detail.joined(separator: " · "), status: status,
+                             app: appName, bundleID: bundleID, seconds: elapsedSeconds, stepCount: steps, steps: lines,
+                             table: preview, sources: table?.sources ?? [], savedFile: result.savedFile?.path,
+                             link: result.connectedLink?.absoluteString,
+                             recipe: table.map { AgentTaskCard.TableRecipe(title: $0.title, rows: $0.rows, app: $0.app,
+                                                                           subtitle: $0.subtitle, note: $0.note, sources: $0.sources) })
+        card.model = modelNote
+        return card
     }
 
     var undoAvailable: Bool {
@@ -425,8 +1017,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         return Date().timeIntervalSince(finishedAt) < UndoLog.lifetime
     }
 
-    /// Puts typed fields back as they were, and dark mode. Clicks, typed
-    /// text and sent messages can't be undone.
+    /// Puts typed fields back as they were, dark mode, and files (new ones to the Trash,
+    /// moved or renamed ones back). Clicks, typed text and sent messages can't be undone.
     func undo() {
         guard undoAvailable, let executor, let app else { canUndo = false; return }
         let result = self.result
@@ -443,6 +1035,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
 
     func cancel() {
         answerConfirmation(false)
+        handoffWatch?.cancel()
         work?.cancel()
         executor?.stop()
     }
