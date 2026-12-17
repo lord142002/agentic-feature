@@ -1782,5 +1782,15 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertTrue(ScreenStep.appAction(tool: "GMAIL_SEND_EMAIL", arguments: "{}").worksWithoutScreen)
         XCTAssertFalse(ScreenStep.type("hello").worksWithoutScreen)
     }
+
+    @MainActor
+    func testOnlySignInOrSubmitStepsWaitForACodePage() {
+        let point = CGPoint(x: 10, y: 10)
+        XCTAssertTrue(ScreenAgentSession.mayLeadToUserStep([.click(point, label: "Sign in", final: false)]))
+        XCTAssertTrue(ScreenAgentSession.mayLeadToUserStep([.click(point, label: "Buy now", final: true)]))
+        XCTAssertTrue(ScreenAgentSession.mayLeadToUserStep([.type("rahul"), .key("return", final: false)]))
+        XCTAssertFalse(ScreenAgentSession.mayLeadToUserStep([.click(point, label: "Search box", final: false), .type("lofi music")]))
+        XCTAssertFalse(ScreenAgentSession.mayLeadToUserStep([.press("Bold")]))
+    }
 }
 #endif
