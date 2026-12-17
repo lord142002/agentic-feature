@@ -85,6 +85,18 @@ enum ConnectedAppRouting {
         let byWords = apps.filter { app in !named.contains(app) && app.words.contains(where: has) }
         return (named + byWords).filter { app in !app.localNames.contains(where: has) }
     }
+
+    /// Words that put the task on the screen itself ("on this page", "what's on my screen").
+    static let screenWords = ["screen", "this page", "this tab", "this window", "this post", "this email", "this mail",
+                              "this message", "open page", "in safari", "in chrome", "in the browser", "website", "site"]
+
+    /// A request done through connected apps alone: no screen reading and no screenshot,
+    /// so a few quick calls instead of a look at the screen every round.
+    static func isAPIOnly(_ text: String, among apps: [ConnectedApp]) -> Bool {
+        guard !self.apps(for: text, among: apps).isEmpty else { return false }
+        let folded = " " + text.lowercased().replacingOccurrences(of: #"[^\p{L}\p{N}]+"#, with: " ", options: .regularExpression) + " "
+        return !screenWords.contains { folded.contains(" " + $0 + " ") }
+    }
 }
 
 /// Composio's REST API (v3.1). The key is the developer's, from the Keychain.

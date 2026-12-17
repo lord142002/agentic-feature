@@ -80,6 +80,17 @@ enum ScreenStep: Equatable {
 }
 
 /// A point on the screenshot (0…1 from the top left).
+extension ScreenStep {
+    /// Steps that need no look at the screen: connected-app actions, facts, web search,
+    /// the off-screen file tools, and notes and tables Bibbles makes itself.
+    var worksWithoutScreen: Bool {
+        switch self {
+        case .findAppAction, .appAction, .remember, .lookUp, .file, .newNote, .makeTable, .wait: return true
+        default: return false
+        }
+    }
+}
+
 struct ScreenPoint: Equatable {
     var x: Double
     var y: Double
@@ -3324,6 +3335,15 @@ enum ScreenAgentPrompt {
     }
 
     static let recentHistory = 12
+
+    /// Added to the screen description when a connected-app task runs without the screen.
+    static let apiOnlyNote = """
+
+    NO SCREEN THIS TIME: this request is for a connected app, so Bibbles didn't read the screen or take a screenshot. \
+    Do it with the app's actions (find_app_action, then app_action), remember, look_up and the off-screen tools, and give \
+    the answer as soon as the results show it. If a part truly needs the screen, plan that screen step: Bibbles will then \
+    look at the screen and ask you again.
+    """
 
     /// What a step gave to read (the web, a folder, a file, a sum): kept in full, never folded into counts.
     /// Added to the request in live mode.

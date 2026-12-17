@@ -238,6 +238,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private var firstPlan: ScreenPlan?
     /// The first plan came from task memory, not the AI.
     private var usedMemory = false
+    /// A connected-app task done through the apps' APIs only: no screen reading, no screenshot,
+    /// no extra checking look. Turns off for good once a plan needs the screen.
+    private(set) var apiOnly = false
     /// The app the task started in (task memory is per app).
     private var startBundleID: String?
 
@@ -349,6 +352,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         finalStateConfirmed = false
         windowRefreshes = 0
         startApproved = false
+        // Live watches the window as it works: connected-app API-only mode is for regular tasks.
+        apiOnly = !live && ConnectedAppRouting.isAPIOnly(request.text, among: ConnectedAppsStore.shared.connectedApps)
+            && !ScreenAgentDetector.isDetailsFill(request.text)
         startBundleID = app?.bundleIdentifier
         startedAt = Date()
         log = AgentLogEntry(route: "agent_screen", layer: layer)
@@ -437,11 +443,13 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     else { self.onWaiting?() }
                     return
                 }
+                // A connected-app task done through the API: no window feed, screenshot or screen reading.
+                let apiOnly = self.apiOnly
                 if self.live, self.mode.canExecute, self.targetWindow == nil,
                    !ScreenAgentDetector.isDetailsFill(text) {
                     try await self.bindHandoffWindow(for: app)
                 }
-                if let window = self.targetWindow,
+                if !apiOnly, let window = self.targetWindow,
                    !ScreenAgentDetector.isDetailsFill(text), !(isFirst && ScreenQuickPlan.isOpenRequest(text)) {
                     self.feed.begin(window)
                 }
@@ -451,17 +459,18 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     throw ScreenTaskGuideError.changedWindow
                 }
                 if let scope { self.lastObservedScope = scope }
-                let prepareImage = (self.fromLive || CommandLine.arguments.contains("--latency-pilot"))
+                let prepareImage = !apiOnly && (self.fromLive || CommandLine.arguments.contains("--latency-pilot"))
                     && self.targetWindow != nil && !ScreenAgentDetector.isDetailsFill(text)
                     && !(isFirst && ScreenQuickPlan.isOpenRequest(text))
                 let preparedImage = prepareImage ? Task { try await self.screenshot(of: app, required: !isFirst) } : nil
                 defer { preparedImage?.cancel() }
-                var snapshot = await ScreenAX.snapshot(of: app)
+                var snapshot = apiOnly ? ScreenSnapshot(appName: app.localizedName ?? "this app", menus: [], controls: [], fields: [])
+                    : await ScreenAX.snapshot(of: app)
                 try Task.checkCancellation()
                 ScreenWebElements.clear()
                 snapshot.isBrowser = ScreenSnapshot.browserIDs.contains(app.bundleIdentifier ?? "")
                 var pageReadingHint: String?
-                if self.mode.canExecute, self.benchmarkModel == nil, snapshot.isBrowser, !ScreenAgentDetector.isDetailsFill(text),
+                if !apiOnly, self.mode.canExecute, self.benchmarkModel == nil, snapshot.isBrowser, !ScreenAgentDetector.isDetailsFill(text),
                    let window = self.targetWindow, ScreenTaskWindow.capture() == window {
                     let axPage = BrowserPageAX.read(app)
                     if !self.fromLive, let axPage, BrowserPageAX.isUseful(axPage.page), ScreenTaskWindow.capture() == window {
@@ -488,7 +497,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 var dropped: [AgentDroppedStep] = []
                 // The same request worked here before: reuse those steps if they all still fit this screen.
                 var remembered: ScreenPlan?
-                if self.mode.canExecute, isFirst, !self.live, !ScreenAgentDetector.isDetailsFill(text),
+                if self.mode.canExecute, isFirst, !self.live, !apiOnly, !ScreenAgentDetector.isDetailsFill(text),
                    let saved = ScreenPlanMemory.recall(app: app.bundleIdentifier, request: text, accountID: self.ownerID) {
                     let check = ScreenPlanValidator.preview(saved, snapshot: snapshot, request: text, details: details)
                     if !check.isEmpty, check.dropped.isEmpty, !check.looksAgain { remembered = saved }
@@ -523,7 +532,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     // A screenshot lets the planner click what Accessibility can't describe.
                     // "open the holi7 file in Downloads" needs none: faster and cheaper.
                     let capture: (jpeg: Data, frame: CGRect)?
-                    if isFirst && ScreenQuickPlan.isOpenRequest(text) {
+                    if apiOnly || (isFirst && ScreenQuickPlan.isOpenRequest(text)) {
                         capture = nil
                     } else {
                         let requiresCapture = !isFirst && ScreenAX.browserBundles.contains(app.bundleIdentifier ?? "")
@@ -557,7 +566,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                               accessibleButtons.contains(title) else { return nil }
                         return candidate
                     }
-                    let userMessage = ScreenAgentPrompt.user(request: text, snapshot: snapshot.describe(details: details),
+                    let userMessage = ScreenAgentPrompt.user(request: text, snapshot: snapshot.describe(details: details)
+                                                                + (apiOnly ? ScreenAgentPrompt.apiOnlyNote : ""),
                                                              history: self.history, checklist: self.checklist) + (self.live ? ScreenAgentPrompt.liveNote : "")
                         + (self.checkingFinalState ? """
 
@@ -598,6 +608,14 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     }
                     self.proposalScope = scope
                     guard let parsedPlan = parsed.plan else { throw AgentError.planFailed("invalid plan") }
+                    self.log.estimatedCost = (self.log.estimatedCost ?? 0) + (reply.estimatedCost ?? 0)
+                    if apiOnly, parsedPlan.steps.contains(where: { !$0.worksWithoutScreen }) {
+                        // This part needs the screen after all: look at it, then plan this part again.
+                        self.apiOnly = false
+                        self.lookCarefully = true
+                        self.planRound()
+                        return
+                    }
                     // A usable fallback can carry the remainder of this task
                     // without repeating the original model's timeout each round.
 
@@ -606,7 +624,6 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     dropped = parsed.dropped
                     self.log.planMilliseconds = (self.log.planMilliseconds ?? 0) + Int(Date().timeIntervalSince(started) * 1000)
                     self.log.plannerModel = reply.model.id + (reply.usedBackup ? " (backup)" : "")
-                    self.log.estimatedCost = (self.log.estimatedCost ?? 0) + (reply.estimatedCost ?? 0)
                     self.modelNote = sizing.map { AgentSizing.note(model: reply.model, size: $0.size, backup: reply.usedBackup) }
                         ?? reply.model.name
                 }
@@ -1522,7 +1539,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             planRound()
             return
         }
-        guard let app, !app.isTerminated, handoffsDone < 2 else { finish(); return }
+        // Connected apps answer through their APIs: nothing on screen to check.
+        guard let app, !app.isTerminated, handoffsDone < 2, !apiOnly else { finish(); return }
         let isBrowser = ScreenSnapshot.browserIDs.contains(app.bundleIdentifier ?? "")
         phase = .looking
         work = Task { [weak self] in
@@ -1546,7 +1564,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
 
     /// Tasks of several parts or plan items, planned by the AI, with time and looks left.
     private var shouldCheck: Bool {
-        checks < 2 && !madeOnMac && (checklist.items.count >= 2 || round > 1) && round < Self.maxRounds
+        checks < 2 && !madeOnMac && !apiOnly && (checklist.items.count >= 2 || round > 1) && round < Self.maxRounds
             && Date().timeIntervalSince(startedAt) < Self.maxDuration - 30
     }
 

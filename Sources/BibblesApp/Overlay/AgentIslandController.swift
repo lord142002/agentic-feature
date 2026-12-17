@@ -478,7 +478,8 @@ private struct AgentIslandView: View {
         } else {
             switch session.phase {
             case .looking:
-                working(session.round > 1 ? "Looking again…" : "Looking at the app…")
+                working(session.apiOnly ? "Working in your connected apps…"
+                        : session.round > 1 ? "Looking again…" : "Looking at the app…")
             case .planning:
                 working(session.mode.canExecute ? session.strings.planning : session.planSummary.isEmpty ? "Preparing preview…" : session.planSummary)
             case .preview:
