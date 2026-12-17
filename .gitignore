@@ -37,3 +37,4 @@ Claude outputs/
 billing-worker/node_modules/
 billing-worker/.wrangler/
 billing-worker/.dev.vars
+__pycache__/
