@@ -2687,7 +2687,10 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             // An answer to a question ("how many followers do I have?") is said out loud even when it was
             // typed: the chat hides while the agent works, so the notch and the voice are where it shows.
             let answered = card?.status == .done && session?.answer?.isEmpty == false
-            if speak || (answered && self.voiceRepliesEnabled) {
+            if answered, self.voiceRepliesEnabled || speak, let answer = session?.answer {
+                // A question's answer is said in full (the comment itself, not only the post).
+                self.voiceReply.speak(AgentSpeech.answer(answer))
+            } else if speak {
                 self.voiceReply.speak(AgentSpeech.short(card?.headline ?? summary))
             }
             // The island in the notch shows the result (with Undo): no second card.

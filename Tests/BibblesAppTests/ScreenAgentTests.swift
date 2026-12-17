@@ -692,6 +692,15 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(AgentSpeech.short("Done."), "Done.")
     }
 
+    func testAnAnswerIsSpokenInFull() {
+        let answer = "Latest comment, from rahul_22: \"Bhai kya photo hai, where was this taken? Looks amazing!\" Posted 2 hours ago on your 15 Dec post."
+        XCTAssertEqual(AgentSpeech.answer(answer), answer)
+        let oneLongSentence = String(repeating: "word ", count: 120)
+        let spoken = AgentSpeech.answer(oneLongSentence)
+        XCTAssertTrue(spoken.hasSuffix("The rest is in the notch."))
+        XCTAssertFalse(AgentSpeech.short(oneLongSentence, limit: 23).hasSuffix("wo"))
+    }
+
     @MainActor
     func testScreenshotPositionsRoundTrip() {
         let frame = CGRect(x: 0, y: 0, width: 1_440, height: 900)

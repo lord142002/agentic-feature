@@ -54,6 +54,7 @@ enum AgentSettings {
 
 /// The spoken version of an agent's result: the first sentence or two, short.
 enum AgentSpeech {
+    /// What a finished task says: whole sentences up to `limit`, never cut inside a word.
     static func short(_ summary: String, limit: Int = 160) -> String {
         let text = summary.trimmingCharacters(in: .whitespacesAndNewlines)
         guard text.count > limit else { return text }
@@ -63,8 +64,20 @@ enum AgentSpeech {
             if !spoken.isEmpty, spoken.count + sentence.count > limit { stop = true; return }
             spoken += sentence
         }
-        if spoken.isEmpty || spoken.count > limit { spoken = String(text.prefix(limit)) }
+        if spoken.isEmpty || spoken.count > limit {
+            // One long sentence: up to the last whole word.
+            let cut = String(text.prefix(limit))
+            spoken = cut.range(of: " ", options: .backwards).map { String(cut[..<$0.lowerBound]) } ?? cut
+        }
         return spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The answer to a question ("what's the latest comment?") is the point: said in
+    /// full up to 400 characters; longer, its first part and where the rest is.
+    static func answer(_ answer: String, limit: Int = 400) -> String {
+        let text = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.count > limit else { return text }
+        return short(text, limit: limit) + " … The rest is in the notch."
     }
 }
 

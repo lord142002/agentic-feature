@@ -18,6 +18,8 @@ final class AgentIslandController {
     /// How long a finished task stays before the island shrinks back.
     static let doneLifetime: UInt64 = 12
     static let failedLifetime: UInt64 = 30
+    /// An answer to a question ("the latest comment") is there to be read: it stays longer.
+    static let answerLifetime: UInt64 = 30
 
     private let panel: IslandPanel
     private(set) var session: ScreenAgentSession?
@@ -230,7 +232,10 @@ final class AgentIslandController {
     private func phaseChanged(_ phase: ScreenAgentSession.Phase) {
         hideWork?.cancel()
         switch phase {
-        case .done, .undone: scheduleHide(after: Self.doneLifetime)
+        case .done:
+            let answered = session?.answer?.isEmpty == false && session?.card?.status == .done
+            scheduleHide(after: answered ? Self.answerLifetime : Self.doneLifetime)
+        case .undone: scheduleHide(after: Self.doneLifetime)
         case .failed: scheduleHide(after: Self.failedLifetime)
         default: show()
         }
@@ -593,7 +598,9 @@ private struct AgentIslandView: View {
     /// The result: what came out (headline + app icon), table size, the plan with times,
     /// then Undo, Close and Show table / Show in <app>.
     @ViewBuilder private var finished: some View {
-        if let card = session.card {
+        if let card = session.card, card.status == .done, card.table == nil, let answer = session.answer, !answer.isEmpty {
+            answered(answer, card: card)
+        } else if let card = session.card {
             VStack(alignment: .leading, spacing: 11) {
                 HStack(alignment: .center, spacing: 11) {
                     AgentAppIcon(card: card, size: 38)
@@ -752,6 +759,57 @@ private struct AgentIslandView: View {
         case .approve: return "iphone"
         case .emailLink: return "envelope.fill"
         case .other: return "hand.raised.fill"
+        }
+    }
+
+    /// The answer to what was asked, made the thing to read: a highlighted quote
+    /// with Copy, then what was done, smaller.
+    private func answered(_ answer: String, card: AgentTaskCard) -> some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 9) {
+                AgentAppIcon(card: card, size: 26)
+                Text(card.title.isEmpty ? "Answer" : card.title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.7))
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                pill("Copy", primary: false) {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(answer, forType: .string)
+                }
+            }
+            HStack(alignment: .top, spacing: 10) {
+                Capsule().fill(gradient).frame(width: 3)
+                Text(answer)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(BibblesStyle.accent.opacity(0.16)))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(BibblesStyle.accent.opacity(0.35)))
+            .accessibilityLabel("Answer: " + answer)
+            if !card.detail.isEmpty {
+                Text(card.detail)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.white.opacity(0.5))
+                    .lineLimit(2)
+            }
+            if let model = card.model { IslandModelLine(text: model) }
+            HStack(spacing: 8) {
+                if session.undoAvailable {
+                    pill("↶ " + session.strings.undo, primary: false) { session.undo() }
+                }
+                Spacer()
+                if let reveal = card.revealTitle {
+                    pill(session.strings.close, primary: false, action: onClose)
+                    pill(reveal, primary: true) { card.reveal(); onClose() }
+                } else {
+                    pill(session.strings.close, primary: true, action: onClose)
+                }
+            }
         }
     }
 
