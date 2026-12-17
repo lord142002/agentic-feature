@@ -57,8 +57,16 @@ enum AgentSize: String, CaseIterable, Codable {
 /// The size Jev gave a request, and how it was decided (shown when the task is done).
 struct AgentSizing: Equatable {
     let size: AgentSize
-    /// "Jev", "Jev, unsure: one size up" or "default (…)".
+    /// "Jev" or "default (…)".
     let source: String
+    /// How sure Jev was of the size (nil when Jev didn't answer).
+    var probability: Double? = nil
+
+    /// "small (Jev 64%)" or "medium (default (no answer))": the cost log's line for it.
+    var logLabel: String {
+        guard let probability else { return size.rawValue + " (" + source + ")" }
+        return "\(size.rawValue) (Jev \(Int((probability * 100).rounded()))%)"
+    }
 
     /// "Haiku 5.5 · small task", what the card and the notch show.
     static func note(model: ModelChoice, size: AgentSize, backup: Bool) -> String {
@@ -68,8 +76,6 @@ struct AgentSizing: Equatable {
 
 /// Asks Jev (OpenRouter's Decisions API, Local mode) how big an agent task is.
 enum AgentSizer {
-    /// A size is used as given only at or above this probability; below it, one size up.
-    static let sureEnough = 0.6
     static let timeout: TimeInterval = 4
     /// No answer from Jev: medium (a small task on a stronger model still works).
     static let fallback = AgentSize.medium
@@ -92,10 +98,14 @@ enum AgentSizer {
         do {
             let (data, response) = try await session.data(for: request)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let sizing = (200..<300).contains(status)
+                ? parse(data) ?? AgentSizing(size: fallback, source: "default (unreadable answer)")
+                : AgentSizing(size: fallback, source: "default (http \(status))")
+            // Its own line in the cost log: "agent size: small (Jev 64%)".
             LocalCostLog.shared.recordRouter(model: ModelCatalog.jev.id, reply: data,
-                                             milliseconds: Int(Date().timeIntervalSince(started) * 1000))
-            guard (200..<300).contains(status) else { return AgentSizing(size: fallback, source: "default (http \(status))") }
-            return parse(data) ?? AgentSizing(size: fallback, source: "default (unreadable answer)")
+                                             milliseconds: Int(Date().timeIntervalSince(started) * 1000),
+                                             feature: "agent size: " + sizing.logLabel)
+            return sizing
         } catch {
             return AgentSizing(size: fallback, source: "default (no answer)")
         }
@@ -118,7 +128,8 @@ enum AgentSizer {
         ]
     }
 
-    /// Jev's size; not sure enough of it: one size up.
+    /// Jev's size, used as given: Jev is already told to pick the bigger size when torn,
+    /// so an unsure answer isn't moved up again (borderline requests kept flipping).
     static func parse(_ data: Data) -> AgentSizing? {
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let answer = (object["answers"] as? [String: Any])?["size"] as? [String: Any],
@@ -126,10 +137,7 @@ enum AgentSizer {
               let size = AgentSize(rawValue: name.trimmingCharacters(in: .whitespaces).lowercased()) else { return nil }
         let probability = ((answer["probabilities"] as? [String: Any])?[name] as? NSNumber)?.doubleValue
             ?? (answer["confidence"] as? NSNumber)?.doubleValue ?? 0
-        guard probability.isFinite, probability >= sureEnough else {
-            return AgentSizing(size: size.larger, source: "Jev, unsure: one size up")
-        }
-        return AgentSizing(size: size, source: "Jev")
+        return AgentSizing(size: size, source: "Jev", probability: probability.isFinite ? probability : nil)
     }
 }
 #endif
