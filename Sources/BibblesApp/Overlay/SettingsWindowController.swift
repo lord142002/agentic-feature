@@ -21,6 +21,7 @@ struct SettingsActions {
     var showGettingStarted: () -> Void
     /// Saves the voice previews on this Mac so voice cards play instantly.
     var prefetchVoicePreviews: () -> Void = {}
+    var runScreenAgent: (String) -> Void = { _ in }
 }
 
 /// Bibbles settings in the website's dark violet style.
@@ -75,8 +76,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
 enum SettingsSection: String, CaseIterable, Identifiable {
     case account, general, voice, microphone, dictation, shortcuts, permissions, about
-    #if BIBBLES_DEVELOPER
-    case developer, connectedApps = "connected_apps"
+    #if !BIBBLES_DISTRIBUTION
+    case developer
+    case connectedApps = "connected_apps"
     #endif
     var id: String { rawValue }
 
@@ -90,7 +92,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .shortcuts: return "Shortcuts"
         case .permissions: return "Permissions"
         case .about: return "About"
-        #if BIBBLES_DEVELOPER
+        #if !BIBBLES_DISTRIBUTION
         case .developer: return "Developer"
         case .connectedApps: return "Connected apps"
         #endif
@@ -107,8 +109,8 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .shortcuts: return "command"
         case .permissions: return "lock.shield.fill"
         case .about: return "info.circle.fill"
-        #if BIBBLES_DEVELOPER
-        case .developer: return "hammer.fill"
+        #if !BIBBLES_DISTRIBUTION
+        case .developer: return "hammer"
         case .connectedApps: return "square.grid.2x2.fill"
         #endif
         }
@@ -123,13 +125,11 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         #endif
     }
     static let bibbles: [SettingsSection] = [.voice, .microphone, .dictation, .shortcuts]
-    /// The Developer page exists only in developer builds (BIBBLES_DEVELOPER).
     @MainActor static var setup: [SettingsSection] {
-        #if BIBBLES_DEVELOPER
-        [.permissions, .about, .developer]
-        #else
-        [.permissions, .about]
+        #if !BIBBLES_DISTRIBUTION
+        if DeveloperControls.isAvailable { return [.permissions, .developer, .about] }
         #endif
+        return [.permissions, .about]
     }
 }
 
@@ -174,12 +174,6 @@ final class SettingsModel: ObservableObject {
             }
         }
     }
-    @Published var modelPreference = ClaudeAPI.preference
-
-    func setModelPreference(_ preference: ClaudeAPI.ModelPreference) {
-        ClaudeAPI.preference = preference
-        modelPreference = preference
-    }
 
     private var sectionObserver: NSObjectProtocol?
 
@@ -204,7 +198,6 @@ final class SettingsModel: ObservableObject {
         dictationMode = DictationPreferences().mode
         vocabularyCount = SpeechVocabularyStore().terms.count
         permissions = PermissionService.snapshot()
-        modelPreference = ClaudeAPI.preference
     }
 
     func setLaunchAtLogin(_ on: Bool) {
@@ -212,7 +205,7 @@ final class SettingsModel: ObservableObject {
             try LaunchAtLogin.setEnabled(on)
             launchError = nil
         } catch {
-            launchError = "Couldn't change this: \(error.localizedDescription)"
+            launchError = UserFacingIssue.message(for: error)
         }
         launchAtLogin = LaunchAtLogin.isEnabled
     }
@@ -257,7 +250,7 @@ final class MicrophoneLevelMeter: ObservableObject {
             try engine.start()
         } catch {
             input.removeTap(onBus: 0)
-            message = "Couldn't start the microphone: \(error.localizedDescription)"
+            message = UserFacingIssue.message(for: error, operation: .speech)
             return
         }
         self.engine = engine
@@ -376,11 +369,6 @@ private struct SettingsRootView: View {
             groupLabel("SETUP")
             ForEach(SettingsSection.setup) { sidebarRow($0) }
             Spacer()
-            #if BIBBLES_DEVELOPER
-            LocalModeBadge()
-                .padding(.horizontal, 10)
-                .padding(.bottom, 6)
-            #endif
             Text("Bibbles \(SettingsRootView.version)")
                 .font(.system(size: 12))
                 .foregroundStyle(.white.opacity(0.55))
@@ -453,13 +441,291 @@ private struct SettingsRootView: View {
         case .shortcuts: ShortcutsPage()
         case .permissions: PermissionsPage(model: model)
         case .about: AboutPage(model: model)
-        #if BIBBLES_DEVELOPER
-        case .developer: DeveloperPage()
-        case .connectedApps: ConnectedAppsPage()
+        #if !BIBBLES_DISTRIBUTION
+        case .developer: DeveloperSettingsPage(runScreenAgent: model.actions.runScreenAgent)
+        case .connectedApps:
+            #if BIBBLES_DEVELOPER
+            ConnectedAppsPage()
+            #else
+            EmptyView()
+            #endif
         #endif
         }
     }
 }
+
+#if !BIBBLES_DISTRIBUTION
+private struct DeveloperSettingsPage: View {
+    @ObservedObject private var controls = DeveloperControls.shared
+    @AppStorage(DeveloperControls.screenPlannerModeKey) private var planner = DeveloperControls.defaultScreenPlanner
+    @State private var openRouterKey = ""
+    @State private var keyNotice: String?
+    let runScreenAgent: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            PageHeader(title: "Developer", subtitle: "Test the live screen agent and inspect Bibbles’ routing.")
+            #if BIBBLES_DEVELOPER
+            AgenticLocalSettings()
+            #endif
+            QuietPanel {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Screen Agent").font(.headline)
+                    Picker("Practice planner", selection: $planner) {
+                        ForEach(ScreenPlannerMode.allCases, id: \.self) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    if planner == .direct {
+                        Text("Local mode sends practice control labels and verified progress directly to OpenRouter. Your key stays in macOS Keychain.")
+                            .font(.system(size: 12)).foregroundStyle(.secondary)
+                        HStack {
+                            SecureField("OpenRouter API key", text: $openRouterKey)
+                            Button("Save Key") {
+                                keyNotice = LocalScreenPlannerKeychain.save(openRouterKey) ? "OpenRouter key saved." : "Couldn’t save the OpenRouter key."
+                                openRouterKey = ""
+                            }.disabled(openRouterKey.isEmpty)
+                            Button("Remove Key") {
+                                keyNotice = LocalScreenPlannerKeychain.remove() ? "OpenRouter key removed." : "Couldn’t remove the OpenRouter key."
+                            }
+                        }
+                        if let keyNotice { Text(keyNotice).font(.system(size: 12)) }
+                    }
+                    Text("Live planning chooses one step from each fresh observation. Every run uses the same approval and readback checks.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    HStack {
+                        Button("Bibbles Demo…") { runScreenAgent("") }
+                        Button("Chrome Practice…") { runScreenAgent("chrome") }
+                        Button("TextEdit Practice…") { runScreenAgent("textedit") }
+                    }
+                    Text("For a window you choose, open a blank unsaved TextEdit document first, then use /do textedit here in Chat. Use Window and /find #2 for numbered guidance.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            QuietPanel {
+                VStack(alignment: .leading, spacing: 12) {
+                    Toggle("Record routing diagnostics", isOn: Binding(get: { controls.recordingLog }, set: controls.setRecordingLog))
+                    HStack {
+                        Button("Copy Log (\(controls.logCount))") { _ = controls.copyLog() }
+                            .disabled(controls.logCount == 0)
+                        Button("Run Router Test Set") { controls.runTestSet { _ in } }
+                            .disabled(controls.testRunning)
+                    }
+                    if let progress = controls.testProgress {
+                        ProgressView(value: Double(progress.done), total: Double(progress.total)) {
+                            Text("\(progress.done) of \(progress.total) routing cases")
+                        }
+                    }
+                    if let message = controls.message {
+                        Text(message).font(.system(size: 12)).textSelection(.enabled)
+                    }
+                }
+            }
+        }
+        .onAppear(perform: controls.refresh)
+    }
+}
+#if BIBBLES_DEVELOPER
+private struct AgenticLocalSettings: View {
+    @AppStorage(LocalMode.defaultsKey) private var localMode = false
+    @AppStorage(AgentSize.enabledKey) private var agentSizing = true
+    @AppStorage(AgentSize.mediumModelKey) private var agentMediumModel = AgentSize.mediumTerra
+    @AppStorage(AgentSettings.filesKey) private var filesEnabled = false
+    @AppStorage(AgentSettings.appsKey) private var appsEnabled = false
+    @AppStorage(AgentSettings.askBeforeStartKey) private var askBeforeStart = true
+    @AppStorage(AgentSettings.browserReadingKey) private var browserReading = false
+    @AppStorage(AgentSettings.screenKey) private var screenEnabled = false
+    @AppStorage(AgentSettings.screenLiveKey) private var liveEnabled = false
+    @AppStorage(AgentRobotController.enabledKey) private var floatingAgentIndicator = true
+    @State private var notice = ""
+    @State private var details = MyDetails()
+    @State private var showDetails = false
+    @State private var loadingContacts = false
+    @State private var plannerTest: Task<Void, Never>?
+    @State private var plannerTestProgress = ""
+    @State private var selectedModels: [ModelFeature: String] = [:]
+
+    var body: some View {
+        QuietPanel {
+            VStack(alignment: .leading, spacing: 12) {
+                Toggle("Size tasks with Jev", isOn: $agentSizing)
+                if agentSizing {
+                    Picker("Medium task planner", selection: $agentMediumModel) {
+                        Text("GPT-6.1 Terra").tag(AgentSize.mediumTerra)
+                        Text("Sonnet 5.5 · Low reasoning").tag(AgentSize.mediumSonnetLow)
+                    }
+                }
+                Toggle("Local mode · Use your API keys", isOn: $localMode)
+                    .onChange(of: localMode) { _ in
+                        AgentRobotController.shared.refresh()
+                        Task { await AccountSession.shared.refreshWorkerUsage() }
+                    }
+                Text("AI requests go directly to the selected provider when Local mode is on.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Toggle("Files Agent", isOn: $filesEnabled)
+                    .onChange(of: filesEnabled) { _ in AgentRobotController.shared.refresh() }
+                Toggle("Screen Agent", isOn: $screenEnabled)
+                    .onChange(of: screenEnabled) { _ in AgentRobotController.shared.refresh() }
+                Toggle("Apps & Windows Agent", isOn: $appsEnabled)
+                    .onChange(of: appsEnabled) { _ in AgentRobotController.shared.refresh() }
+                Toggle("Ask before starting agent tasks", isOn: $askBeforeStart)
+                    .help("Files previews and confirmations for quitting apps or sensitive actions are always shown.")
+                Toggle("Read browser pages with Apple Events", isOn: $browserReading)
+                    .help("Adds visible text and controls from the selected browser window to Screen Agent planning.")
+                Toggle("Screen Agent · Live", isOn: $liveEnabled)
+                    .disabled(!screenEnabled)
+                if liveEnabled && screenEnabled {
+                    Text("Live samples the selected window locally at up to 15 fps on macOS 14.2+. The planner receives one image per visual observation. Press Escape or choose Stop in Notch Island to cancel.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Toggle("Show agent robot", isOn: $floatingAgentIndicator)
+                    .onChange(of: floatingAgentIndicator) { _ in AgentRobotController.shared.refresh() }
+                Text("Type /agent followed by a task in Chat, or type /agent to open the agent card.")
+                    .font(.caption).foregroundStyle(.secondary)
+                DisclosureGroup("Provider keys") {
+                    ForEach(DeveloperKeySlot.allCases) { slot in AgenticProviderKeyRow(slot: slot) }
+                }
+                DisclosureGroup("Models") {
+                    ForEach(ModelFeature.allCases) { feature in
+                        Picker(feature.title, selection: Binding(
+                            get: { selectedModels[feature] ?? ModelCatalog.selected(feature).id },
+                            set: { id in
+                                if let model = ModelCatalog.choices(for: feature).first(where: { $0.id == id }) {
+                                    ModelCatalog.select(model, for: feature)
+                                    selectedModels[feature] = id
+                                }
+                            }
+                        )) {
+                            ForEach(ModelCatalog.choices(for: feature), id: \.id) { model in
+                                Text(model.name).tag(model.id)
+                            }
+                        }
+                    }
+                }
+                DisclosureGroup("My details", isExpanded: $showDetails) {
+                    ForEach(MyDetails.Key.allCases.filter { $0 != .fullName }) { field in
+                        TextField(field.title, text: Binding(get: { details.value(field) },
+                                                           set: { details.set(field, $0) }))
+                    }
+                    HStack {
+                        Button("Use My Contacts Card") {
+                            loadingContacts = true
+                            Task {
+                                defer { loadingContacts = false }
+                                do { details = try await ContactsMeCard.load() }
+                                catch { notice = error.localizedDescription }
+                            }
+                        }.disabled(loadingContacts)
+                        Button("Save Details") {
+                            notice = MyDetailsStore.save(details) ? "Details saved in Keychain." : "Couldn’t save details."
+                        }
+                        Button("Clear Details") {
+                            MyDetailsStore.clear()
+                            details = MyDetails()
+                            notice = "Details cleared."
+                        }
+                    }
+                }
+                HStack {
+                    Button("Copy Cost Log") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(LocalCostLog.shared.table(), forType: .string)
+                        notice = "Local cost log copied."
+                    }
+                    Button("Clear Cost Log") {
+                        LocalCostLog.shared.clear()
+                        notice = "Local cost log cleared."
+                    }
+                }
+                HStack {
+                    Button("Copy Agent Log") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(AgentLog.shared.table(), forType: .string)
+                        notice = "Agent log copied."
+                    }
+                    Button("Clear Agent Log") {
+                        AgentLog.shared.clear()
+                        notice = "Agent log cleared."
+                    }
+                }
+                DisclosureGroup("Files planner tests") {
+                    let models = AgentPlanTestRunner.availableModels
+                    let requestCount = models.count * AgentPlanTestSet.cases.count
+                    Text("Uses synthetic folder data. Running the suite sends up to \(requestCount) requests to the configured providers.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Button("Run Tests and Copy Report") { runPlannerTests(models) }
+                            .disabled(!localMode || models.isEmpty || plannerTest != nil)
+                        if plannerTest != nil {
+                            Button("Stop Tests") { plannerTest?.cancel() }
+                        }
+                    }
+                    if !plannerTestProgress.isEmpty { Text(plannerTestProgress).font(.caption) }
+                }
+                if !notice.isEmpty { Text(notice).font(.caption).textSelection(.enabled) }
+            }
+        }
+        .onChange(of: showDetails) { expanded in
+            if expanded { details = MyDetailsStore.load() }
+        }
+    }
+
+    private func runPlannerTests(_ models: [ModelChoice]) {
+        plannerTestProgress = "Preparing tests…"
+        plannerTest = Task { @MainActor in
+            defer { plannerTest = nil }
+            let rows = await AgentPlanTestRunner.run(models: models) { done, total in
+                await MainActor.run { plannerTestProgress = "\(done) of \(total) tests" }
+            }
+            guard !Task.isCancelled else {
+                plannerTestProgress = "Tests stopped."
+                return
+            }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(AgentPlanTestRunner.report(rows), forType: .string)
+            plannerTestProgress = "Copied report for \(rows.count) tests."
+        }
+    }
+
+}
+
+private struct AgenticProviderKeyRow: View {
+    let slot: DeveloperKeySlot
+    @State private var value = ""
+    @State private var status = ""
+    @State private var testing = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(slot.title).font(.caption)
+            HStack {
+                SecureField("API key", text: $value)
+                Button("Save") {
+                    status = DeveloperKeychain.save(value, for: slot) ? "Key saved." : "Couldn’t save key."
+                    value = ""
+                }.disabled(value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button("Test") {
+                    testing = true
+                    Task {
+                        status = (await DeveloperKeyTester.test(slot)).text
+                        testing = false
+                    }
+                }.disabled(testing)
+                Button("Remove") {
+                    DeveloperKeychain.remove(slot)
+                    value = ""
+                    status = "Key removed."
+                }.disabled(testing)
+            }
+            Text(status.isEmpty ? DeveloperKeychain.status(slot) : status)
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+#endif
+#endif
 
 // MARK: Building blocks
 
@@ -910,40 +1176,46 @@ private struct AccountPage: View {
                         AuthPrimaryButton(title: creatingAccount ? "Create Account" : "Sign In",
                                           enabled: canSubmitEmail) { submitEmail() }
 
-                        HStack(spacing: 12) {
-                            Rectangle().fill(Color.white.opacity(0.1)).frame(height: 1)
-                            Text("or continue with")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.4))
-                                .fixedSize()
-                            Rectangle().fill(Color.white.opacity(0.1)).frame(height: 1)
-                        }
+                        if account.appleEnabled || account.googleEnabled {
+                            HStack(spacing: 12) {
+                                Rectangle().fill(Color.white.opacity(0.1)).frame(height: 1)
+                                Text("or continue with")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.4))
+                                    .fixedSize()
+                                Rectangle().fill(Color.white.opacity(0.1)).frame(height: 1)
+                            }
 
-                        HStack(spacing: 10) {
-                            if account.appleEnabled && AccountSession.nativeAppleSignInEnabled {
-                                SignInWithAppleButton(creatingAccount ? .signUp : .signIn, onRequest: { request in
-                                    appleNonce = account.prepareAppleRequest(request)
-                                }, onCompletion: { result in
-                                    Task { await account.completeAppleSignIn(result, nonce: appleNonce) }
-                                })
-                                .signInWithAppleButtonStyle(.white)
-                                .frame(height: 40)
-                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .disabled(account.isBusy)
-                            } else {
-                                AuthProviderButton(title: "Apple") {
-                                    Image(systemName: "apple.logo").font(.system(size: 15, weight: .medium))
-                                } action: {
-                                    Task { await account.signInWithAppleWeb() }
+                            HStack(spacing: 10) {
+                                if account.appleEnabled {
+                                    if AccountSession.nativeAppleSignInEnabled {
+                                        SignInWithAppleButton(creatingAccount ? .signUp : .signIn, onRequest: { request in
+                                            appleNonce = account.prepareAppleRequest(request)
+                                        }, onCompletion: { result in
+                                            Task { await account.completeAppleSignIn(result, nonce: appleNonce) }
+                                        })
+                                        .signInWithAppleButtonStyle(.white)
+                                        .frame(height: 40)
+                                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                        .disabled(account.isBusy)
+                                    } else {
+                                        AuthProviderButton(title: "Apple") {
+                                            Image(systemName: "apple.logo").font(.system(size: 15, weight: .medium))
+                                        } action: {
+                                            Task { await account.signInWithAppleWeb() }
+                                        }
+                                        .disabled(account.isBusy)
+                                    }
                                 }
-                                .disabled(account.isBusy)
+                                if account.googleEnabled {
+                                    AuthProviderButton(title: "Google") {
+                                        Text("G").font(.system(size: 15, weight: .bold, design: .rounded))
+                                    } action: {
+                                        Task { await account.signInWithGoogle() }
+                                    }
+                                    .disabled(account.isBusy)
+                                }
                             }
-                            AuthProviderButton(title: "Google") {
-                                Text("G").font(.system(size: 15, weight: .bold, design: .rounded))
-                            } action: {
-                                Task { await account.signInWithGoogle() }
-                            }
-                            .disabled(account.isBusy)
                         }
                     }
                 }
@@ -971,7 +1243,7 @@ private struct AccountPage: View {
                     .padding(.top, 12)
             }
             if let error = account.errorMessage {
-                AccountNotice(message: error, isError: true)
+                RecoveryNotice(issue: UserFacingIssue(kind: .input, title: "Let’s get this sorted", message: error))
                     .padding(.top, 12)
             }
             if account.email == nil {
@@ -994,7 +1266,7 @@ private struct AccountPage: View {
                             do {
                                 try account.configure(urlString: projectURL, publishableKey: publishableKey)
                                 publishableKey = ""
-                            } catch { accountSetupError = error.localizedDescription }
+                            } catch { accountSetupError = UserFacingIssue.message(for: error, operation: .account) }
                         }
                         if let accountSetupError {
                             Text(accountSetupError).font(.system(size: 12)).foregroundStyle(.orange)
@@ -1010,7 +1282,7 @@ private struct AccountPage: View {
             Button("Cancel", role: .cancel) {}
             Button("Delete Account", role: .destructive) { Task { await account.deleteAccount() } }
         } message: {
-            Text("This permanently deletes your account and server-side data. This action cannot be undone. Local chat history remains on this Mac unless you clear it separately.")
+            Text("This stops your subscription, ends any remaining paid access, and permanently deletes your account and its chat history on this Mac. It cannot be undone. Payment records may be retained as required.")
         }
     }
 
@@ -1384,12 +1656,6 @@ private struct AccountPage: View {
                     .accessibilityLabel("Refresh monthly usage")
                 }
             }
-            #if BIBBLES_DEVELOPER
-            if LocalMode.isOn, let cached = LocalUsageCache.load() {
-                Text(cached.label)
-                    .font(.system(size: 11.5, weight: .medium)).foregroundStyle(Color.orange.opacity(0.9))
-            }
-            #endif
             if let counters = shownCounters, !counters.isEmpty {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 22), count: min(3, counters.count)),
                           alignment: .leading, spacing: 4) {
@@ -1509,7 +1775,7 @@ private struct GeneralPage: View {
                 }
                 RowDivider()
                 SettingRow(title: "Task history at the notch",
-                           detail: "Hover the Bibbles bar around the notch to see what Bibbles has done. Hidden in full-screen apps.") {
+                           detail: "Hover the Bibbles bar at the top of your display to see what Bibbles has done, including in full-screen apps.") {
                     Toggle("", isOn: Binding(get: { model.notchHistory }, set: { on in
                         model.notchHistory = on
                         model.actions.setNotchHistory(on)
@@ -1559,42 +1825,6 @@ private struct GeneralPage: View {
     }
 }
 
-extension GeneralPage {
-    func qualityRow(_ preference: ClaudeAPI.ModelPreference, _ title: String, _ detail: String) -> some View {
-        // Fixed on Auto: every option is shown, none can be changed.
-        let selected = preference == .auto
-        return Button { model.setModelPreference(preference) } label: {
-            HStack(spacing: 14) {
-                ZStack {
-                    Circle()
-                        .strokeBorder(selected ? BibblesStyle.accent : Color.white.opacity(0.3), lineWidth: 1.5)
-                        .frame(width: 22, height: 22)
-                    if selected {
-                        Circle().fill(BibblesStyle.accent).frame(width: 22, height: 22)
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(.white)
-                    }
-                }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white)
-                    Text(detail)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(.white.opacity(0.5))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer()
-            }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .allowsHitTesting(false)
-    }
-}
 
 private struct VoicePage: View {
     @ObservedObject var model: SettingsModel
@@ -2003,47 +2233,24 @@ private struct AboutPage: View {
         }
     }
 }
+#if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
+#endif
 
-#if BIBBLES_DEVELOPER
-// MARK: - Developer (developer builds only)
-
-/// Shown on Settings while Local mode is on.
-private struct LocalModeBadge: View {
-    @ObservedObject private var controls = DeveloperControls.shared
-
-    var body: some View {
-        if controls.localMode {
-            Text("LOCAL MODE")
-                .font(.system(size: 10.5, weight: .heavy, design: .rounded))
-                .tracking(1.2)
-                .foregroundStyle(Color.black)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(Capsule().fill(Color.orange))
-                .accessibilityLabel("Local mode is on")
-        }
-    }
-}
-
-/// The same controls as the Option-click Developer menu, for testing the
-/// Tool Gate, keyword improvements and the AI router. Shown only in
-/// developer builds.
-@MainActor
 extension Notification.Name {
     /// Opens a Settings page by its raw value (the Developer page links to Connected apps).
     static let bibblesShowSettingsSection = Notification.Name("bibblesShowSettingsSection")
 }
 
+#if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
 /// Apps agents can use through their own API (Composio): connect, disconnect, see what's active.
 private struct ConnectedAppsPage: View {
-    @ObservedObject private var controls = DeveloperControls.shared
     @ObservedObject private var connected = ConnectedAppsStore.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             PageHeader(title: "Connected apps",
                        subtitle: "Bibbles works in these apps through their own API: exact, fast and without clicking. Sending, deleting or sharing always asks you first.")
-            if !controls.hasKey(.composio) {
+            if !connected.hasKey {
                 AccountNotice(message: "Add a Composio key in Settings → Developer → API keys first (dashboard.composio.dev → Settings → API Keys).",
                               isError: false)
                     .padding(.bottom, 18)
@@ -2067,7 +2274,7 @@ private struct ConnectedAppsPage: View {
                     row(app)
                 }
             }
-            if controls.hasKey(.composio) {
+            if connected.hasKey {
                 Card {
                     SettingRow(title: "Check connections", detail: "Asks Composio which apps are active for this Mac.") {
                         PillButton(title: "Refresh", symbol: "arrow.clockwise") { connected.refresh() }
@@ -2107,7 +2314,7 @@ private struct ConnectedAppsPage: View {
             } else {
                 if isConnecting { StatusBadge(ready: false, readyText: "", missingText: "Signing in…") }
                 PillButton(title: isConnecting ? "Waiting…" : "Connect", prominent: !isConnecting) { connected.connect(app) }
-                    .disabled(isConnecting || !controls.hasKey(.composio))
+                    .disabled(isConnecting || !connected.hasKey)
             }
         }
         .padding(.horizontal, 22)
@@ -2145,277 +2352,4 @@ private struct AppLogoTile: View {
     }
 }
 
-private struct DeveloperPage: View {
-    @ObservedObject private var controls = DeveloperControls.shared
-    @State private var detailsDraft = MyDetailsStore.load()
-    /// Jev sizes each agent task and the size picks the planner.
-    @AppStorage(AgentSize.enabledKey) private var agentSizing = true
-    @AppStorage(AgentSize.mediumModelKey) private var agentMediumModel = AgentSize.mediumTerra
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            PageHeader(title: "Developer", subtitle: "Testing controls for routing, your own API keys, Local mode and agents. Developer builds only.")
-            if let warning = controls.warning {
-                AccountNotice(message: warning, isError: true).padding(.bottom, 18)
-            }
-            SectionLabel(text: "Local mode")
-            Card {
-                SettingRow(title: "Local mode (use my keys, skip the server)",
-                           detail: "Off: everything goes through the Bibbles server, exactly as for customers. On: every feature calls the providers directly with your keys below, and Bibbles makes no request to its server at all (not even usage). Plan limits are shown from the last sync but not counted. Your sign-in stays as it is.") {
-                    HStack(spacing: 10) {
-                        LocalModeBadge()
-                        Toggle("", isOn: Binding(get: { controls.localMode }, set: { controls.setLocalMode($0) }))
-                            .toggleStyle(.switch).labelsHidden()
-                            .accessibilityLabel("Local mode")
-                    }
-                }
-                if let warning = controls.localModeWarning {
-                    AccountNotice(message: warning, isError: true)
-                        .padding(.horizontal, 22)
-                        .padding(.bottom, 16)
-                }
-            }
-            SectionLabel(text: "Agents")
-            Card {
-                toggleRow("AI Agents (Files)",
-                          "Requests like \"Clean up my Downloads folder\" or \"Organize my screenshots by month\" (any language) plan rules with one AI call, show a preview, change nothing before Start, and can be undone for 30 minutes. Local mode only for now. Off: today's behaviour.",
-                          isOn: controls.filesAgent, set: { controls.setFilesAgent($0) })
-                if controls.filesAgent && !controls.localMode {
-                    AccountNotice(message: "Turn on Local mode above: agents use your keys for now.", isError: true)
-                        .padding(.horizontal, 22)
-                        .padding(.bottom, 16)
-                }
-                RowDivider()
-                toggleRow("AI Agents (Screen)",
-                          "Requests like \"Click Export and save it as a PDF\" or \"Fill in this sign-up form with my details\" act in the app you're using, after a preview and Start. It never presses Submit, Sign up, Send, Pay, Buy or Delete, and never fills passwords, cards or IDs. \"With my details\" is matched on this Mac with no AI. Other requests need Local mode.",
-                          isOn: controls.screenAgent, set: { controls.setScreenAgent($0) })
-                RowDivider()
-                toggleRow("AI Agents (Apps & windows)",
-                          "Requests like \"Put Slack on the left and Chrome on the right\", \"Quit everything except Xcode\" or \"Set up my coding workspace\" open, quit, hide and arrange apps after a preview and Start. It never force-quits (apps can still ask to save), never quits Finder or Bibbles, and Undo puts apps and windows back for 30 minutes. Moving windows needs Accessibility access. Local mode only for now.",
-                          isOn: controls.appsAgent, set: { controls.setAppsAgent($0) })
-                RowDivider()
-                toggleRow("Ask before starting agent tasks",
-                          "Off: Screen and Apps agent tasks start straight away (Stop still works). Sending, submitting, paying, buying and deleting always ask first, quitting apps waits for Start, and the Files agent always shows its preview. On: every task shows its plan and waits for Start.",
-                          isOn: controls.askBeforeStart, set: { controls.setAskBeforeStart($0) })
-                RowDivider()
-                SettingRow(title: "Run Agent Plan Test Set",
-                           detail: "Plans \(AgentPlanTestSet.cases.count) Files requests (EN, ES, DE, FR, PT, JA, Hindi/Hinglish) against a fake folder summary on every planner with a saved key. Planning only, no files touched. Copies valid JSON %, allowed actions %, correct plan %, average and slowest ms and cost per plan.") {
-                    PillButton(title: controls.agentTestRunning ? "Running…" : "Run", prominent: !controls.agentTestRunning,
-                               symbol: controls.agentTestRunning ? nil : "play.fill") { controls.runAgentPlanTestSet() }
-                        .disabled(controls.agentTestRunning)
-                }
-                if let progress = controls.agentTestProgress {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ProgressView(value: Double(progress.done), total: Double(max(1, progress.total)))
-                        Text("\(progress.done) of \(progress.total) plans")
-                            .font(.system(size: 12)).foregroundStyle(.white.opacity(0.55))
-                    }
-                    .padding(.horizontal, 22)
-                    .padding(.bottom, 16)
-                }
-            }
-            SectionLabel(text: "My details (for forms)")
-            Card {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Used only by the Screen agent's \"fill … with my details\". Saved in this Mac's Keychain, matched to form fields on this Mac, and never sent to an AI.")
-                        .font(.system(size: 12.5)).foregroundStyle(.white.opacity(0.55))
-                        .fixedSize(horizontal: false, vertical: true)
-                    ForEach(MyDetails.Key.allCases.filter { $0 != .fullName }) { key in
-                        HStack {
-                            Text(key.title).font(.system(size: 13)).foregroundStyle(.white.opacity(0.8)).frame(width: 120, alignment: .leading)
-                            TextField(key.title, text: Binding(get: { detailsDraft.value(key) },
-                                                               set: { detailsDraft.set(key, $0) }))
-                                .textFieldStyle(.roundedBorder)
-                        }
-                    }
-                    HStack(spacing: 10) {
-                        PillButton(title: controls.contactsLoading ? "Reading…" : "Use my Contacts card", symbol: "person.crop.rectangle") {
-                            controls.detailsFromContacts(into: detailsDraft) { detailsDraft = $0 }
-                        }
-                        .disabled(controls.contactsLoading)
-                        Spacer()
-                        PillButton(title: "Clear") {
-                            controls.clearDetails()
-                            detailsDraft = MyDetails()
-                        }
-                        PillButton(title: "Save", prominent: true) { controls.saveDetails(detailsDraft) }
-                    }
-                }
-                .padding(.horizontal, 22)
-                .padding(.vertical, 16)
-            }
-            SectionLabel(text: "Routing")
-            Card {
-                toggleRow("Tool Gate",
-                          "Decides each request's route, prompt and AI tier on this Mac before any AI call (no network). Off = the older routing.",
-                          isOn: controls.toolGate, set: { controls.setToolGate($0) })
-                RowDivider()
-                toggleRow("Keyword improvements",
-                          "Finds the request anywhere in long speech: splits it into clauses, ignores filler words (uh, um, äh, えっと…) and negations like \"I can't write today\". Routing only; your words are sent unchanged.",
-                          isOn: controls.keywordImprovements, set: { controls.setKeywordImprovements($0) })
-                RowDivider()
-                toggleRow("AI Router (Haiku)",
-                          "On for everyone. When keywords can't decide, Claude Haiku labels the request (write, fix, screen, search…) through the Bibbles server. Sends only the words and on/off flags, never screenshots, files or selected text. Used at ≥ 0.75 confidence; otherwise, or after 1.5 s, keywords decide.",
-                          isOn: controls.aiRouter, set: { controls.setAIRouter($0) })
-            }
-            SectionLabel(text: "API keys (local testing)")
-            Card {
-                ForEach(Array(DeveloperKeySlot.allCases.enumerated()), id: \.element) { index, slot in
-                    if index > 0 { RowDivider() }
-                    keyRow(slot)
-                }
-            }
-            SectionLabel(text: "Connected apps")
-            Card {
-                SettingRow(title: "Connected apps", detail: "Connect Notion, Gmail and more in Settings → Connected apps.") {
-                    PillButton(title: "Open", symbol: "arrow.right") {
-                        NotificationCenter.default.post(name: .bibblesShowSettingsSection, object: SettingsSection.connectedApps.rawValue)
-                    }
-                }
-            }
-            SectionLabel(text: "Router test set")
-            Card {
-                SettingRow(title: "Run Router Test Set",
-                           detail: "Sends \(RouterTestSet.cases.count) test phrases to the router only: no answers, no Worker requests. Compares old keywords, new keywords and new keywords + router, and copies the report to the clipboard.") {
-                    PillButton(title: controls.testRunning ? "Running…" : "Run", prominent: !controls.testRunning,
-                               symbol: controls.testRunning ? nil : "play.fill") { controls.runTestSet() }
-                        .disabled(controls.testRunning || !controls.hasRouterKey)
-                }
-                if let progress = controls.testProgress {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ProgressView(value: Double(progress.done), total: Double(max(1, progress.total)))
-                        Text("\(progress.done) of \(progress.total) phrases")
-                            .font(.system(size: 12)).foregroundStyle(.white.opacity(0.55))
-                    }
-                    .padding(.horizontal, 22)
-                    .padding(.bottom, 16)
-                }
-            }
-            SectionLabel(text: "Models (local testing)")
-            Card {
-                SettingRow(title: "Jev picks the agent model",
-                           detail: "Jev sizes each agent task: small → Haiku 5.5, medium → the model below, hard → Sonnet 5.5, "
-                               + "thinking at medium. A plan the model can't make goes one size up. Off: the agent planner "
-                               + "and screen agent models below.") {
-                    Toggle("", isOn: $agentSizing).toggleStyle(.switch).labelsHidden()
-                        .accessibilityLabel("Jev picks the agent model")
-                }
-                RowDivider()
-                SettingRow(title: "Medium tasks",
-                           detail: "The model for tasks Jev calls medium. Sonnet 5.5 thinks at low; GPT-6.1 Terra at medium.") {
-                    Picker("", selection: $agentMediumModel) {
-                        Text("GPT-6.1 Terra · medium thinking").tag(AgentSize.mediumTerra)
-                        Text("Sonnet 5.5 · low thinking").tag(AgentSize.mediumSonnetLow)
-                    }
-                    .labelsHidden()
-                    .frame(width: 240)
-                    .disabled(!agentSizing)
-                    .accessibilityLabel("Model for medium tasks")
-                }
-                RowDivider()
-                ForEach(Array(ModelFeature.allCases.enumerated()), id: \.element) { index, feature in
-                    if index > 0 { RowDivider() }
-                    modelRow(feature)
-                }
-                Text("Pinned IDs, verified \(ModelCatalog.verifiedOn) (docs/MODELS.md). Used only in Local mode; model choices are saved on this Mac, keys never are.")
-                    .font(.system(size: 12)).foregroundStyle(.white.opacity(0.45))
-                    .padding(.horizontal, 22)
-                    .padding(.bottom, 16)
-            }
-            SectionLabel(text: "Local mode cost log")
-            Card {
-                SettingRow(title: "Estimated cost",
-                           detail: "\(controls.costCount) Local mode requests, about \(ModelCatalog.formatted(controls.costTotal)) in total (tokens × the price table in docs/MODELS.md). Feature, model, tokens and time only, never your words.") {
-                    HStack(spacing: 10) {
-                        PillButton(title: "Copy") { controls.copyCostLog() }
-                        PillButton(title: "Clear") { controls.clearCostLog() }
-                    }
-                }
-            }
-            SectionLabel(text: "Tool Gate log")
-            Card {
-                toggleRow("Record Tool Gate Log",
-                          "Keeps the last 50 requests in memory: language, route, route source, router route and confidence, tier, tokens and timing. Never your words.",
-                          isOn: controls.recordingLog, set: { controls.setRecordingLog($0) })
-                RowDivider()
-                SettingRow(title: "Log entries", detail: "\(controls.logCount) recorded. Copy pastes a Markdown table you can share.") {
-                    HStack(spacing: 10) {
-                        PillButton(title: "Copy") { controls.copyLog() }
-                        PillButton(title: "Clear") { controls.clearLog() }
-                    }
-                }
-            }
-            if let message = controls.message {
-                AccountNotice(message: message, isError: controls.messageIsError)
-            }
-        }
-        .onAppear { controls.refresh() }
-    }
-
-    /// One feature's model picker, with its price per million tokens.
-    private func modelRow(_ feature: ModelFeature) -> some View {
-        let choices = ModelCatalog.choices(for: feature)
-        let selected = controls.models[feature] ?? ModelCatalog.defaultChoice(for: feature).id
-        let current = choices.first { $0.id == selected } ?? choices[0]
-        let price = current.inputPerMillion < 0
-            ? "price of the model it picks (in the cost log)"
-            : "$\(String(format: "%g", current.inputPerMillion)) in / $\(String(format: "%g", current.outputPerMillion)) out per million tokens"
-        return SettingRow(title: feature.title, detail: "\(current.id) · \(price)") {
-            Picker("", selection: Binding(get: { selected }, set: { controls.selectModel($0, for: feature) })) {
-                ForEach(choices) { choice in
-                    Text(choice.name + (choice == ModelCatalog.defaultChoice(for: feature) ? " (default)" : "")).tag(choice.id)
-                }
-            }
-            .labelsHidden()
-            .frame(width: 210)
-            .disabled(choices.count < 2)
-            .accessibilityLabel("\(feature.title) model")
-        }
-    }
-
-    /// One provider key: name, use, status (last 4 characters only) and
-    /// Paste & Save / Test / Remove. Keys are never typed or shown here.
-    private func keyRow(_ slot: DeveloperKeySlot) -> some View {
-        let isSet = controls.hasKey(slot)
-        let result = controls.keyTest[slot]
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 18) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(slot.title)
-                        .font(.system(size: 15.5, weight: .medium))
-                        .foregroundStyle(.white)
-                    Text(slot.usage)
-                        .font(.system(size: 13))
-                        .foregroundStyle(.white.opacity(0.55))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 12)
-                StatusBadge(ready: isSet, readyText: controls.keyStatus[slot] ?? "Set ✓", missingText: "Not set")
-            }
-            HStack(spacing: 10) {
-                PillButton(title: "Paste & Save", prominent: !isSet, symbol: "doc.on.clipboard") { controls.pasteAndSave(slot) }
-                PillButton(title: controls.keyTesting.contains(slot) ? "Testing…" : "Test") { controls.testKey(slot) }
-                    .disabled(!isSet || controls.keyTesting.contains(slot))
-                if isSet {
-                    PillButton(title: "Remove") { controls.removeKey(slot) }
-                }
-                if let result {
-                    Text(result.text)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(result.isOK ? Color(red: 0.52, green: 0.88, blue: 0.72) : Color(red: 1, green: 0.65, blue: 0.59))
-                }
-            }
-        }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 16)
-    }
-
-    private func toggleRow(_ title: String, _ detail: String, isOn: Bool, set: @escaping @MainActor @Sendable (Bool) -> Void) -> some View {
-        SettingRow(title: title, detail: detail) {
-            Toggle("", isOn: Binding(get: { isOn }, set: set))
-                .toggleStyle(.switch).labelsHidden()
-                .accessibilityLabel(title)
-        }
-    }
-}
 #endif

@@ -1,7 +1,7 @@
 # Swift and local build output
 .build/
-.build-dev/
 DerivedData/
+dist/
 
 # macOS metadata and editor files
 .DS_Store
@@ -37,3 +37,7 @@ Claude outputs/
 billing-worker/node_modules/
 billing-worker/.wrangler/
 billing-worker/.dev.vars
+api-worker/node_modules/
+api-worker/.wrangler/
+api-worker/.dev.vars
+supabase/.temp/

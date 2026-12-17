@@ -55,6 +55,6 @@ enum ScreenWriter {
 enum ScreenWriterError: LocalizedError {
     case failed(String)
     var errorDescription: String? {
-        switch self { case .failed(let message): return "Bibbles couldn't write that: \(message)" }
+        switch self { case .failed: return "Bibbles couldn’t prepare that text. Please try a more specific request." }
     }
 }

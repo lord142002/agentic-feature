@@ -183,6 +183,7 @@ struct AppsTarget: Equatable {
     let url: URL?
     let isRunning: Bool
     let isHidden: Bool
+    var processID: pid_t? = nil
 }
 
 /// What is running and installed right now (names only go to the planner).
@@ -196,7 +197,7 @@ struct AppsSnapshot: Equatable {
 
     /// Regular apps with a Dock icon, never Bibbles itself.
     @MainActor
-    static func current() -> AppsSnapshot {
+    static func current(liveNames: Set<String>? = nil) -> AppsSnapshot {
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let ownBundle = Bundle.main.bundleIdentifier
         let running = NSWorkspace.shared.runningApplications
@@ -205,14 +206,30 @@ struct AppsSnapshot: Equatable {
             .compactMap { app -> AppsTarget? in
                 guard let name = app.localizedName, !name.isEmpty else { return nil }
                 return AppsTarget(name: name, bundleID: app.bundleIdentifier, url: app.bundleURL,
-                                  isRunning: true, isHidden: app.isHidden)
+                                  isRunning: true, isHidden: app.isHidden, processID: app.processIdentifier)
             }
         var seen = Set(running.map { AppLauncher.normalized($0.name) })
         var installed: [AppsTarget] = []
-        for url in AppLauncher.installedApps() {
+        var urls = AppLauncher.installedApps()
+        // Launch Services also sees system apps omitted by directory enumeration.
+        if let liveNames {
+            for (name, id) in ["safari": "com.apple.Safari", "notes": "com.apple.Notes",
+                               "finder": "com.apple.finder", "googlechrome": "com.google.Chrome",
+                               "visualstudiocode": "com.microsoft.VSCode"] where liveNames.contains(name) {
+                if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) { urls.append(url) }
+            }
+        }
+        for url in urls {
             let name = url.deletingPathExtension().lastPathComponent
             let key = AppLauncher.normalized(name)
-            guard !key.isEmpty, !seen.contains(key), !key.hasPrefix("bibbles") else { continue }
+            guard !key.isEmpty, !key.hasPrefix("bibbles") else { continue }
+            if let liveNames {
+                guard liveNames.contains(key) else { continue }
+                // Safari can be running from the system Cryptex behind /Applications/Safari.app.
+                let canonical = url.resolvingSymlinksInPath().path
+                guard !running.contains(where: { $0.url?.resolvingSymlinksInPath().path == canonical }),
+                      !installed.contains(where: { $0.url?.resolvingSymlinksInPath().path == canonical }) else { continue }
+            } else if seen.contains(key) { continue }
             seen.insert(key)
             installed.append(AppsTarget(name: name, bundleID: Bundle(url: url)?.bundleIdentifier, url: url,
                                         isRunning: false, isHidden: false))
@@ -439,7 +456,7 @@ enum AppWindows {
 
 /// How to put one thing back. Kept in memory only, for 30 minutes.
 enum AppsUndoStep {
-    case quit(bundleID: String)
+    case quitLaunchedApp(NSRunningApplication)
     case relaunch(URL)
     case unhide(bundleID: String)
     case hide(bundleID: String)
@@ -482,13 +499,16 @@ final class AppsExecutor {
                     arranged.append(app)
                 }
                 result.done += 1
+            } catch is CancellationError {
+                result.stopped = true
+                break
             } catch {
                 result.problems.append("\(operation.target.name): \(error.localizedDescription)")
             }
             progress(result.done, operations.count)
         }
         // Arranged windows end up in front, in the order they were placed.
-        for app in arranged where !app.isTerminated { _ = app.activate(options: []) }
+        for app in arranged where !stopRequested && !Task.isCancelled && !app.isTerminated { _ = app.activate(options: []) }
         result.finished = Date()
         result.milliseconds = Int(result.finished.timeIntervalSince(started) * 1000)
         return result
@@ -499,11 +519,13 @@ final class AppsExecutor {
         switch operation.action {
         case .open:
             let app = try await launchOrFind(target, into: &result)
+            try checkStop()
             if app.isHidden { _ = app.unhide() }
             _ = app.activate(options: [])
             return app
         case .show:
             let app = try await launchOrFind(target, into: &result)
+            try checkStop()
             if app.isHidden {
                 _ = app.unhide()
                 if let id = app.bundleIdentifier { result.undoSteps.append(.hide(bundleID: id)) }
@@ -535,9 +557,11 @@ final class AppsExecutor {
         case .arrange:
             guard AXIsProcessTrusted() else { throw AppsAgentError.accessibility }
             let app = try await launchOrFind(target, into: &result)
+            try checkStop()
             if app.isHidden { _ = app.unhide() }
             _ = app.activate(options: [])
             var window = await waitForWindow(of: app)
+            try checkStop()
             if window == nil, let url = app.bundleURL ?? target.url {
                 // Running with no window open (Safari, Brave after closing the
                 // last window): opening the app again asks it for a new window.
@@ -546,18 +570,21 @@ final class AppsExecutor {
                 _ = try? await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
                 window = await waitForWindow(of: app)
             }
+            try checkStop()
             guard let window else { throw AppsAgentError("has no window to place") }
             if AppWindows.isMinimized(window) {
                 AppWindows.setMinimized(window, false)
                 result.undoSteps.append(.minimize(window))
                 try? await Task.sleep(nanoseconds: 400_000_000)
             }
+            try checkStop()
             if AppWindows.isFullScreen(window) {
                 // A full-screen window lives in its own Space and ignores moves.
                 AppWindows.setFullScreen(window, false)
                 _ = await waitUntil({ !AppWindows.isFullScreen(window) })
                 try? await Task.sleep(nanoseconds: 900_000_000)  // the exit animation
             }
+            try checkStop()
             guard let screen = AppWindows.targetScreen else { throw AppsAgentError("no display found") }
             if let old = AppWindows.frame(of: window) { result.undoSteps.append(.restoreFrame(window: window, frame: old)) }
             let frame = WindowLayout.frame(for: operation.position ?? .full, in: screen.visibleFrame)
@@ -566,6 +593,7 @@ final class AppsExecutor {
             // so place it, look, and place it again until it stays.
             var placed = false
             for _ in 0..<4 {
+                try checkStop()
                 AppWindows.setFrame(window, wanted)
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 if let now = AppWindows.frame(of: window), AppWindows.isClose(now, to: wanted) { placed = true; break }
@@ -589,6 +617,11 @@ final class AppsExecutor {
     }
 
     private func running(_ target: AppsTarget) -> NSRunningApplication? {
+        if let pid = target.processID {
+            guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated,
+                  app.bundleIdentifier == target.bundleID, app.bundleURL == target.url else { return nil }
+            return app
+        }
         if let id = target.bundleID {
             return NSRunningApplication.runningApplications(withBundleIdentifier: id).first { !$0.isTerminated }
         }
@@ -598,6 +631,7 @@ final class AppsExecutor {
     /// The running app, or launches it (and remembers to quit it on Undo).
     private func launchOrFind(_ target: AppsTarget, into result: inout AppsResult) async throws -> NSRunningApplication {
         if let app = running(target) { return app }
+        guard target.processID == nil else { throw AppsAgentError("the selected app instance has closed") }
         guard let url = target.url else { throw AppsAgentError("isn't installed") }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
@@ -607,14 +641,19 @@ final class AppsExecutor {
         } catch {
             throw AppsAgentError("didn't open (\(error.localizedDescription))")
         }
-        if let id = app.bundleIdentifier ?? target.bundleID { result.undoSteps.append(.quit(bundleID: id)) }
+        result.undoSteps.append(.quitLaunchedApp(app))
         _ = await waitUntil({ app.isFinishedLaunching })
         return app
+    }
+
+    private func checkStop() throws {
+        if stopRequested || Task.isCancelled { throw CancellationError() }
     }
 
     private func waitUntil(_ condition: () -> Bool) async -> Bool {
         let deadline = Date().addingTimeInterval(Self.waitLimit)
         while Date() < deadline {
+            if stopRequested || Task.isCancelled { return false }
             if condition() { return true }
             try? await Task.sleep(nanoseconds: 150_000_000)
         }
@@ -625,8 +664,8 @@ final class AppsExecutor {
     static func undo(_ steps: [AppsUndoStep]) async {
         for step in steps.reversed() {
             switch step {
-            case .quit(let id):
-                NSRunningApplication.runningApplications(withBundleIdentifier: id).forEach { _ = $0.terminate() }
+            case .quitLaunchedApp(let app):
+                if !app.isTerminated { _ = app.terminate() }
             case .relaunch(let url):
                 let configuration = NSWorkspace.OpenConfiguration()
                 configuration.activates = false
@@ -693,6 +732,7 @@ final class AppsAgentSession: ObservableObject, Identifiable {
     let id = UUID()
     let request: AgentRequest
     let layer: String
+    private let fromLive: Bool
 
     @Published private(set) var phase: Phase = .planning
     @Published private(set) var preview = AppsPreview()
@@ -710,7 +750,8 @@ final class AppsAgentSession: ObservableObject, Identifiable {
     var onFinished: ((String) -> Void)?
     var onUndone: ((String) -> Void)?
 
-    init(text: String, layer: String = "keyword") {
+    init(text: String, layer: String = "keyword", fromLive: Bool = false) {
+        self.fromLive = fromLive
         request = AgentRequest(text: text)
         self.layer = layer
     }
@@ -726,10 +767,21 @@ final class AppsAgentSession: ObservableObject, Identifiable {
         return "Moving and minimizing windows needs Accessibility access: System Settings → Privacy & Security → Accessibility → Bibbles."
     }
 
-    func start() {
+    func start(localPlan: LiveAppPlan? = nil) {
         work?.cancel()
         phase = .planning
         log = AgentLogEntry(route: "agent_apps", layer: layer)
+        if fromLive, let localPlan {
+            planSummary = localPlan.summary
+            preview = localPlan.preview
+            log.stepsPlanned = preview.operations.count
+            log.stepsValid = preview.operations.count
+            log.plannerModel = "local-apps"
+            modelNote = "On this Mac"
+            phase = .preview
+            confirm()
+            return
+        }
         let text = request.text
         work = Task { [weak self] in
             guard let self else { return }
@@ -771,7 +823,7 @@ final class AppsAgentSession: ObservableObject, Identifiable {
                 }
                 self.phase = .preview
                 // Opening, hiding and arranging run straight away; quitting apps always waits for Start.
-                if !AgentSettings.askBeforeStart, !preview.isEmpty, !preview.operations.contains(where: { $0.action == .quit }) {
+                if (self.fromLive || !AgentSettings.askBeforeStart), !preview.isEmpty, !preview.operations.contains(where: { $0.action == .quit }) {
                     self.confirm()
                 }
             } catch is CancellationError {

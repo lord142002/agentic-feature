@@ -1,4 +1,4 @@
-#if BIBBLES_DEVELOPER
+#if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
 import AppKit
 import XCTest
 @testable import BibblesApp
@@ -20,7 +20,7 @@ final class DeveloperKeychainTests: XCTestCase {
     override func tearDown() {
         clean()
         DeveloperKeychain.service = DeveloperKeychain.defaultService
-        DeveloperKeychain.legacyService = "com.bibbles.dev.router"
+        DeveloperKeychain.legacyService = RouterKeychain.service
         DeveloperKeychain.resetCache()
         super.tearDown()
     }
@@ -64,8 +64,8 @@ final class DeveloperKeychainTests: XCTestCase {
         DeveloperKeychain.migrateLegacyRouterKey()
         DeveloperKeychain.resetCache()
         XCTAssertEqual(DeveloperKeychain.read(.anthropic), "sk-ant-old-router-9876")
-        XCTAssertNil(DeveloperKeychain.readItem(service: testLegacyService, account: DeveloperKeychain.legacyAccount),
-                     "the old item is deleted")
+        XCTAssertEqual(DeveloperKeychain.readItem(service: testLegacyService, account: DeveloperKeychain.legacyAccount),
+                       "sk-ant-old-router-9876", "the original router still has its key")
     }
 
     func testMigrationKeepsANewerAnthropicKey() {

@@ -1,0 +1,239 @@
+path	branch_delta	disposition
+.env.example	–	identical to branch
+.gitignore	–	local implementation retained
+Install-Bibbles.command	–	identical to branch
+Package.resolved	–	identical to branch
+Package.swift	–	local implementation retained
+Push-to-GitHub.command	–	identical to branch
+README.md	–	local implementation retained
+Resources/AppLogos/github.png	A	identical to branch
+Resources/AppLogos/gmail.png	A	identical to branch
+Resources/AppLogos/googlecalendar.png	A	identical to branch
+Resources/AppLogos/googledocs.png	A	identical to branch
+Resources/AppLogos/googledrive.png	A	identical to branch
+Resources/AppLogos/googlesheets.png	A	identical to branch
+Resources/AppLogos/instagram.png	A	identical to branch
+Resources/AppLogos/linear.png	A	identical to branch
+Resources/AppLogos/notion.png	A	identical to branch
+Resources/AppLogos/slack.png	A	identical to branch
+Resources/AppleSignIn.entitlements	–	identical to branch
+Resources/Bibbles.icns	–	identical to branch
+Resources/BrandLogo.png	–	identical to branch
+Resources/BrandMark.png	–	identical to branch
+Resources/CredentialImporter-Info.plist	–	identical to branch
+Resources/Info.plist	–	local implementation retained
+Sources/BibblesApp/Agents/AgentFramework.swift	M	integrated with local implementation
+Sources/BibblesApp/Agents/AgentPlanTestSet.swift	–	local implementation retained
+Sources/BibblesApp/Agents/AgentSelfTest.swift	–	local implementation retained
+Sources/BibblesApp/Agents/AgentSizing.swift	A	identical to branch
+Sources/BibblesApp/Agents/AppsAgent.swift	M	integrated with local implementation
+Sources/BibblesApp/Agents/BrowserPage.swift	M	integrated with local implementation
+Sources/BibblesApp/Agents/ConnectedApps.swift	A	integrated with local implementation
+Sources/BibblesApp/Agents/ConnectedAppsStore.swift	A	integrated with local implementation
+Sources/BibblesApp/Agents/FilesAgent.swift	–	local implementation retained
+Sources/BibblesApp/Agents/FilesAgentSession.swift	M	integrated with local implementation
+Sources/BibblesApp/Agents/MyDetails.swift	–	local implementation retained
+Sources/BibblesApp/Agents/ScreenAgent.swift	M	integrated with local implementation
+Sources/BibblesApp/Agents/ScreenAgentSession.swift	M	integrated with local implementation
+Sources/BibblesApp/Agents/ScreenFileTools.swift	–	local implementation retained
+Sources/BibblesApp/Agents/ScreenHandoff.swift	A	integrated with local implementation
+Sources/BibblesApp/Agents/ScreenPlanMemory.swift	M	integrated with local implementation
+Sources/BibblesApp/Agents/ScreenTable.swift	–	local implementation retained
+Sources/BibblesApp/Agents/ScreenTableReopen.swift	A	identical to branch
+Sources/BibblesApp/App/BibblesMain.swift	M	integrated with local implementation
+Sources/BibblesApp/App/TextComposerController.swift	–	identical to branch
+Sources/BibblesApp/Audio/MicrophoneCapture.swift	–	local implementation retained
+Sources/BibblesApp/Audio/PCMFrame.swift	–	identical to branch
+Sources/BibblesApp/Audio/VoiceActivityMeter.swift	–	identical to branch
+Sources/BibblesApp/Benchmarking/STTEvaluation.swift	–	local implementation retained
+Sources/BibblesApp/Configuration/AccountSession.swift	–	local implementation retained
+Sources/BibblesApp/Configuration/BibblesConfiguration.swift	–	identical to branch
+Sources/BibblesApp/Configuration/DeveloperKeychain.swift	M	integrated with local implementation
+Sources/BibblesApp/Configuration/DeviceIdentity.swift	–	existing account and device identity implementation
+Sources/BibblesApp/Configuration/OAuthWebFlow.swift	–	existing Supabase authentication and callback flow
+Sources/BibblesApp/Intelligence/AgentTaskCard.swift	A	identical to branch
+Sources/BibblesApp/Intelligence/Backend.swift	–	local implementation retained
+Sources/BibblesApp/Intelligence/BillingAPI.swift	–	local implementation retained
+Sources/BibblesApp/Intelligence/ChatConversationStore.swift	M	integrated with local implementation
+Sources/BibblesApp/Intelligence/ClaudeAPI.swift	–	local implementation retained
+Sources/BibblesApp/Intelligence/CommandAgent.swift	–	local implementation retained
+Sources/BibblesApp/Intelligence/LiveWeather.swift	–	identical to branch
+Sources/BibblesApp/Intelligence/LocalBackend.swift	M	integrated with local implementation
+Sources/BibblesApp/Intelligence/LocalQuickAnswer.swift	–	local implementation retained
+Sources/BibblesApp/Intelligence/MessagesVisionProvider.swift	–	local implementation retained
+Sources/BibblesApp/Intelligence/MessagesVisualExplanationProvider.swift	–	local implementation retained
+Sources/BibblesApp/Intelligence/ModelCatalog.swift	M	integrated with local implementation
+Sources/BibblesApp/Intelligence/ScreenComplexity.swift	–	identical to branch
+Sources/BibblesApp/Intelligence/ScreenQuestionKind.swift	–	local implementation retained
+Sources/BibblesApp/Intelligence/ScreenWriter.swift	–	local implementation retained
+Sources/BibblesApp/Intelligence/VisionGroundingProvider.swift	–	local implementation retained
+Sources/BibblesApp/Intelligence/VisualExplanation.swift	–	identical to branch
+Sources/BibblesApp/Intelligence/WorkerAPI.swift	–	local implementation retained
+Sources/BibblesApp/Interaction/AppleMusicCatalog.swift	–	identical to branch
+Sources/BibblesApp/Interaction/FileActions.swift	–	local implementation retained
+Sources/BibblesApp/Interaction/FocusedContextReader.swift	–	identical to branch
+Sources/BibblesApp/Interaction/FocusedTextInserter.swift	–	identical to branch
+Sources/BibblesApp/Interaction/FormFieldFiller.swift	–	local implementation retained
+Sources/BibblesApp/Interaction/GlobalHotkeyMonitor.swift	–	local implementation retained
+Sources/BibblesApp/Interaction/HotkeyInterpreter.swift	–	identical to branch
+Sources/BibblesApp/Interaction/InteractionState.swift	–	local implementation retained
+Sources/BibblesApp/Interaction/LockScreenAction.swift	–	local implementation retained
+Sources/BibblesApp/Interaction/MacActions.swift	–	local implementation retained
+Sources/BibblesApp/Interaction/MusicActions.swift	–	identical to branch
+Sources/BibblesApp/Interaction/TextFixer.swift	–	local implementation retained
+Sources/BibblesApp/Interaction/WorkMemory.swift	–	identical to branch
+Sources/BibblesApp/Overlay/AgentCardViews.swift	A	identical to branch
+Sources/BibblesApp/Overlay/AgentIslandController.swift	M	integrated with local implementation
+Sources/BibblesApp/Overlay/AgentPanelController.swift	M	integrated with local implementation
+Sources/BibblesApp/Overlay/AgentPointerController.swift	–	existing AgentCursor and LiveCompanion targeting and motion
+Sources/BibblesApp/Overlay/AnnotationGeometry.swift	–	local implementation retained
+Sources/BibblesApp/Overlay/BibblesBrand.swift	–	identical to branch
+Sources/BibblesApp/Overlay/BibblesStyle.swift	–	identical to branch
+Sources/BibblesApp/Overlay/ChatPanelController.swift	M	integrated with local implementation
+Sources/BibblesApp/Overlay/CircleFocusController.swift	–	identical to branch
+Sources/BibblesApp/Overlay/DoodleArtwork.swift	–	local implementation retained
+Sources/BibblesApp/Overlay/DoodleShape.swift	–	identical to branch
+Sources/BibblesApp/Overlay/FirstRunTutorial.swift	–	local implementation retained
+Sources/BibblesApp/Overlay/FloatingPanelController.swift	–	local implementation retained
+Sources/BibblesApp/Overlay/FloatingPillView.swift	–	local implementation retained
+Sources/BibblesApp/Overlay/NotchPillController.swift	–	local implementation retained
+Sources/BibblesApp/Overlay/PlansWindowController.swift	–	local implementation retained
+Sources/BibblesApp/Overlay/SettingsWindowController.swift	M	integrated with local implementation
+Sources/BibblesApp/Overlay/StreamingAnswerView.swift	–	identical to branch
+Sources/BibblesApp/Overlay/TargetHighlightController.swift	–	local implementation retained
+Sources/BibblesApp/Overlay/TaskHistoryPanelController.swift	M	integrated with local implementation
+Sources/BibblesApp/Overlay/VisualExplanationController.swift	–	local implementation retained
+Sources/BibblesApp/Overlay/VoiceActivityView.swift	–	identical to branch
+Sources/BibblesApp/Overlay/WelcomeWindowController.swift	–	identical to branch
+Sources/BibblesApp/Permissions/PermissionService.swift	–	identical to branch
+Sources/BibblesApp/Routing/DeveloperControls.swift	–	local implementation retained
+Sources/BibblesApp/Routing/HybridRouter.swift	M	integrated with local implementation
+Sources/BibblesApp/Routing/IntentRouter.swift	–	local implementation retained
+Sources/BibblesApp/Routing/RouterPrompt.swift	M	integrated with local implementation
+Sources/BibblesApp/Routing/RouterSelfTest.swift	–	local implementation retained
+Sources/BibblesApp/Routing/RouterTestRunner.swift	–	local implementation retained
+Sources/BibblesApp/Routing/RouterTestSet.swift	M	integrated with local implementation
+Sources/BibblesApp/Routing/RoutingText.swift	–	identical to branch
+Sources/BibblesApp/Routing/TaskFollowUp.swift	A	identical to branch
+Sources/BibblesApp/Routing/ToolGate.swift	M	integrated with local implementation
+Sources/BibblesApp/Routing/ToolGateLexicon.swift	–	identical to branch
+Sources/BibblesApp/Spatial/CaptureCropPlanner.swift	–	identical to branch
+Sources/BibblesApp/Spatial/CircleFocusGeometry.swift	–	identical to branch
+Sources/BibblesApp/Spatial/CoordinateMapper.swift	–	local implementation retained
+Sources/BibblesApp/Spatial/PriceAxis.swift	–	identical to branch
+Sources/BibblesApp/Spatial/ScreenCaptureService.swift	–	local implementation retained
+Sources/BibblesApp/Spatial/VisionOCRService.swift	–	identical to branch
+Sources/BibblesApp/Speech/CorrectionObservationStore.swift	–	identical to branch
+Sources/BibblesApp/Speech/DictationProcessing.swift	–	identical to branch
+Sources/BibblesApp/Speech/LocalUsageMetrics.swift	–	identical to branch
+Sources/BibblesApp/Speech/OpenRouterSpeech.swift	–	identical to branch
+Sources/BibblesApp/Speech/SpeechLanguage.swift	–	identical to branch
+Sources/BibblesApp/Speech/SpeechPipeline.swift	–	identical to branch
+Sources/BibblesApp/Speech/SpeechVocabularyStore.swift	–	identical to branch
+Sources/BibblesApp/Speech/TranscriptionStreaming.swift	–	local implementation retained
+Sources/BibblesApp/Speech/VoiceReplyController.swift	–	local implementation retained
+Sources/BibblesApp/Speech/VoiceReplyText.swift	–	local implementation retained
+Sources/BibblesApp/Speech/WorkerTranscriptionStream.swift	–	local implementation retained
+Sources/BibblesApp/Support/BibblesIdentity.swift	–	identical to branch
+Sources/BibblesApp/Support/Diagnostics.swift	–	identical to branch
+Sources/BibblesApp/Support/LatencyTrace.swift	–	identical to branch
+Sources/BibblesApp/Support/LaunchAtLogin.swift	–	identical to branch
+Sources/BibblesApp/Support/NetworkRecovery.swift	–	identical to branch
+Sources/BibblesApp/Support/PlainText.swift	–	identical to branch
+Sources/BibblesApp/Support/ProductAnalytics.swift	–	identical to branch
+Sources/BibblesApp/Support/UsageMeter.swift	–	identical to branch
+Tests/BibblesAppTests/AccountIsolationTests.swift	–	identical to branch
+Tests/BibblesAppTests/AccountSessionTests.swift	–	identical to branch
+Tests/BibblesAppTests/AgentSizingTests.swift	A	integrated with local implementation
+Tests/BibblesAppTests/AnnotationLifecycleTests.swift	–	local implementation retained
+Tests/BibblesAppTests/AnswerScrollPolicyTests.swift	–	identical to branch
+Tests/BibblesAppTests/AppsAgentTests.swift	–	local implementation retained
+Tests/BibblesAppTests/BibblesConfigurationTests.swift	–	identical to branch
+Tests/BibblesAppTests/BillingAPITests.swift	–	identical to branch
+Tests/BibblesAppTests/CaptureCropPlannerTests.swift	–	identical to branch
+Tests/BibblesAppTests/ChartAndModelTests.swift	–	identical to branch
+Tests/BibblesAppTests/ChatStreamCollectorTests.swift	–	local implementation retained
+Tests/BibblesAppTests/ChatStreamParserTests.swift	–	identical to branch
+Tests/BibblesAppTests/CircleFocusTests.swift	–	identical to branch
+Tests/BibblesAppTests/ClaudeAPITests.swift	–	identical to branch
+Tests/BibblesAppTests/CommandAgentTests.swift	–	local implementation retained
+Tests/BibblesAppTests/CoordinateMapperTests.swift	–	local implementation retained
+Tests/BibblesAppTests/CorrectionObservationStoreTests.swift	–	identical to branch
+Tests/BibblesAppTests/CustomerBuildTests.swift	–	local implementation retained
+Tests/BibblesAppTests/DeveloperKeychainTests.swift	–	local implementation retained
+Tests/BibblesAppTests/DictationProcessingTests.swift	–	identical to branch
+Tests/BibblesAppTests/DoodleArtworkTests.swift	–	local implementation retained
+Tests/BibblesAppTests/FileActionTests.swift	–	local implementation retained
+Tests/BibblesAppTests/FilesAgentTests.swift	–	local implementation retained
+Tests/BibblesAppTests/FirstRunTutorialTests.swift	–	local implementation retained
+Tests/BibblesAppTests/FriendlyErrorTests.swift	–	local implementation retained
+Tests/BibblesAppTests/GroundingCoordinatorTests.swift	–	identical to branch
+Tests/BibblesAppTests/GuideTests.swift	–	local implementation retained
+Tests/BibblesAppTests/HotkeyInterpreterTests.swift	–	identical to branch
+Tests/BibblesAppTests/HybridRouterTests.swift	–	local implementation retained
+Tests/BibblesAppTests/IntentRouterTests.swift	–	local implementation retained
+Tests/BibblesAppTests/InteractionModelTests.swift	–	identical to branch
+Tests/BibblesAppTests/LiveInfoTests.swift	–	identical to branch
+Tests/BibblesAppTests/LocalBackendTests.swift	–	local implementation retained
+Tests/BibblesAppTests/LocalQuickAnswerTests.swift	–	identical to branch
+Tests/BibblesAppTests/LocalUsageMetricsTests.swift	–	identical to branch
+Tests/BibblesAppTests/LockScreenActionTests.swift	–	identical to branch
+Tests/BibblesAppTests/MessagesVisionProviderTests.swift	–	local implementation retained
+Tests/BibblesAppTests/ModelCatalogTests.swift	–	local implementation retained
+Tests/BibblesAppTests/MusicActionTests.swift	–	identical to branch
+Tests/BibblesAppTests/NetworkRecoveryTests.swift	–	identical to branch
+Tests/BibblesAppTests/NotchEntryGateTests.swift	–	identical to branch
+Tests/BibblesAppTests/NotchHistorySnapshotTests.swift	–	identical to branch
+Tests/BibblesAppTests/NotchVisibilityTests.swift	–	identical to branch
+Tests/BibblesAppTests/OCRSnappingTests.swift	–	local implementation retained
+Tests/BibblesAppTests/PCMFrameChunkerTests.swift	–	identical to branch
+Tests/BibblesAppTests/PlainTextTests.swift	–	identical to branch
+Tests/BibblesAppTests/ProductAnalyticsTests.swift	–	identical to branch
+Tests/BibblesAppTests/STTEvaluationTests.swift	–	local implementation retained
+Tests/BibblesAppTests/ScreenAgentTests.swift	M	integrated with local implementation
+Tests/BibblesAppTests/ScreenHandOverTests.swift	–	identical to branch
+Tests/BibblesAppTests/SpeechBufferingTests.swift	–	identical to branch
+Tests/BibblesAppTests/SpeechVocabularyStoreTests.swift	–	identical to branch
+Tests/BibblesAppTests/TaskFollowUpTests.swift	A	integrated with local implementation
+Tests/BibblesAppTests/TaskHistoryTests.swift	–	local implementation retained
+Tests/BibblesAppTests/ToolGateTests.swift	–	local implementation retained
+Tests/BibblesAppTests/VisualExplanationTests.swift	–	identical to branch
+Tests/BibblesAppTests/VoiceActivityMeterTests.swift	–	identical to branch
+Tests/BibblesAppTests/VoicePreviewCancellationTests.swift	–	identical to branch
+Tests/BibblesAppTests/VoiceReplyLifecycleTests.swift	–	local implementation retained
+Tests/BibblesAppTests/VoiceReplyTextTests.swift	–	local implementation retained
+Tests/BibblesAppTests/WorkMemoryTests.swift	–	identical to branch
+Tests/BibblesAppTests/WorkerAPITests.swift	–	local implementation retained
+Tests/BibblesAppTests/WriteIntentTests.swift	–	local implementation retained
+Tools/CredentialImporterMain.swift	–	identical to branch
+billing-worker/README.md	–	local implementation retained
+billing-worker/package.json	–	identical to branch
+billing-worker/schema.sql	–	local implementation retained
+billing-worker/src/index.js	–	local implementation retained
+billing-worker/test/billing.test.mjs	–	local implementation retained
+billing-worker/wrangler.toml	–	local implementation retained
+docs/AGENT_TEST_SHEET.md	–	identical to branch
+docs/ANALYTICS.md	–	identical to branch
+docs/ANALYTICS_VERIFICATION_2026-10-16.md	–	identical to branch
+docs/AUTH_SETUP.md	–	identical to branch
+docs/BUILD_PLAN.md	–	identical to branch
+docs/COMPETITIVE_PRODUCT_STRATEGY_2026-09-29.md	–	identical to branch
+docs/DOODLE_GUIDANCE.md	–	identical to branch
+docs/LATENCY_TEST_2026-09-21.md	–	identical to branch
+docs/MODELS.md	–	identical to branch
+docs/QUALITY_REVIEW_2026-10-17.md	–	identical to branch
+docs/ROUTER_TEST_SET.md	–	identical to branch
+docs/STT_BENCHMARK_PROTOCOL.md	–	identical to branch
+docs/TOOL_GATE_TEST_SHEET.md	–	identical to branch
+docs/WINDOWS_AGENT_SPEC.md	A	identical to branch
+docs/WORKER_MIGRATION.md	–	identical to branch
+docs/pricing/bibbles-plans-with-agents.html	–	identical to branch
+docs/pricing/bibbles-plans-with-agents.png	–	identical to branch
+scripts/DoodlePreview.swift	–	identical to branch
+scripts/GenerateBrandIcon.swift	–	identical to branch
+scripts/build-credential-importer.sh	–	identical to branch
+scripts/build-dev-app.sh	M	integrated with local implementation
+scripts/check-builds.sh	–	local implementation retained
+scripts/check-phase1.sh	–	local implementation retained
+website/privacy.html	–	identical to branch
+website/terms.html	–	identical to branch

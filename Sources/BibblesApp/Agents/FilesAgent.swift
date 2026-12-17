@@ -1,4 +1,4 @@
-#if BIBBLES_DEVELOPER
+#if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
 import Foundation
 import UniformTypeIdentifiers
 
@@ -170,6 +170,7 @@ struct ScannedItem: Equatable {
     let modified: Date?
     let isDirectory: Bool
     let isPackage: Bool
+    var identity: RenameCheckpoint.Identity? = nil
 }
 
 struct FolderScan: Equatable {
@@ -205,11 +206,16 @@ enum FolderScanner {
         guard urls.count <= maxItems else {
             throw AgentError.tooBig("This folder has more than \(maxItems) items. Name a smaller folder or one kind of file (for example only PDFs).")
         }
+        urls.sort {
+            let comparison = $0.path.localizedStandardCompare($1.path)
+            return comparison == .orderedSame ? $0.path < $1.path : comparison == .orderedAscending
+        }
         var items: [ScannedItem] = []
         var skipped = 0
         for url in urls {
             guard let values = try? url.resourceValues(forKeys: Set(keys)) else { skipped += 1; continue }
             if values.isHidden == true || url.lastPathComponent.hasPrefix(".") { skipped += 1; continue }
+            guard let identity = RenameCheckpoint.Identity.read(url) else { skipped += 1; continue }
             if values.isSymbolicLink == true {
                 // A link that points outside the folder is never touched.
                 let target = url.resolvingSymlinksInPath().standardizedFileURL
@@ -227,7 +233,7 @@ enum FolderScanner {
                 created: values.creationDate,
                 modified: values.contentModificationDate,
                 isDirectory: isDirectory,
-                isPackage: isPackage))
+                isPackage: isPackage, identity: identity))
         }
         return FolderScan(root: root.standardizedFileURL, items: items, skipped: skipped)
     }
@@ -269,7 +275,7 @@ enum FolderSummarizer {
         var sizes: [String: Int] = [:]
         var ages: [String: Int] = [:]
         for item in items {
-            byExt[item.ext.isEmpty ? "(none)" : item.ext, default: 0] += 1
+            byExt[item.ext.isEmpty ? "(none)" : clean(item.ext), default: 0] += 1
             byKind[item.kind, default: 0] += 1
             if let prefix = namePrefix(item.name) { prefixes[prefix, default: 0] += 1 }
             sizes[sizeBucket(item.size), default: 0] += 1
@@ -471,9 +477,7 @@ enum FilesPathSafety {
             return .failure(.init(reason: "outside the allowed folders"))
         }
         // A folder link inside the plan must not lead out of the folder.
-        let resolved = url.resolvingSymlinksInPath().standardizedFileURL
-        guard allowed.contains(where: { isInside(resolved, root: $0.resolvingSymlinksInPath()) })
-                || isInside(resolved, root: root.resolvingSymlinksInPath()) else {
+        guard FilesOperationScope(roots: allowed + [root]).contains(url) else {
             return .failure(.init(reason: "a link leads outside the folder"))
         }
         // The chosen folder itself is checked once, before the scan.
@@ -501,6 +505,14 @@ struct FilesAgentPreview: Equatable {
     }
 
     var operations: [AgentOperation] = []
+    var scope = FilesOperationScope()
+    var sourceIdentities: [URL: RenameCheckpoint.Identity] = [:]
+    var destinationPaths: [URL: String] = [:]
+
+    func destinationMatches(_ url: URL) -> Bool {
+        guard let planned = destinationPaths[url] else { return false }
+        return scope.resolvedPath(for: url) == planned
+    }
     var dropped: [AgentDroppedStep] = []
     var lines: [Line] = []
 
@@ -510,7 +522,7 @@ struct FilesAgentPreview: Equatable {
     var trash: Int { operations.filter(\.isTrash).count }
     /// Files touched (folders created aren't files).
     var fileCount: Int { moves + renames + trash }
-    var isEmpty: Bool { fileCount == 0 }
+    var isEmpty: Bool { operations.isEmpty }
 }
 
 enum FilesPlanApplier {
@@ -523,11 +535,13 @@ enum FilesPlanApplier {
                       fileManager: FileManager = .default) -> FilesAgentPreview {
         let root = scan.root
         let allowedRoots = (allowed ?? FilesPathSafety.allowedRoots) + [root]
-        var preview = FilesAgentPreview(dropped: initial)
+        var preview = FilesAgentPreview(scope: FilesOperationScope(roots: allowedRoots), dropped: initial)
         var claimed: Set<URL> = []
+        var claimedDirectories: [URL] = []
         var reserved: Set<String> = []
         var folders: [URL] = []
         var fileOperations: [AgentOperation] = []
+        var renameNumber = 1
 
         func needFolder(_ url: URL) {
             // Every missing folder on the way, outermost first.
@@ -563,6 +577,17 @@ enum FilesPlanApplier {
                 var stepProblem: String?
                 for item in scan.items where !claimed.contains(item.url) && !item.isPackage {
                     guard FilesRuleMatcher.matches(item, step.match, now: now) else { continue }
+                    guard !claimedDirectories.contains(where: { FilesPathSafety.isInside(item.url, root: $0) }),
+                          !item.isDirectory || !claimed.contains(where: { FilesPathSafety.isInside($0, root: item.url) }) else {
+                        stepProblem = "this item overlaps a folder or file already in the preview"
+                        continue
+                    }
+                    guard let identity = item.identity ?? RenameCheckpoint.Identity.read(item.url),
+                          RenameCheckpoint.Identity.read(item.url) == identity,
+                          preview.scope.contains(item.url) else {
+                        stepProblem = "a file changed while the preview was prepared"
+                        continue
+                    }
                     guard fileOperations.count < maxFiles else { stepProblem = "more than \(maxFiles) files"; break }
                     switch step.action {
                     case .trash:
@@ -583,7 +608,7 @@ enum FilesPlanApplier {
                             fileOperations.append(.move(from: item.url, to: destination))
                         }
                     case .rename:
-                        let number = fileOperations.filter { if case .rename = $0 { return true } else { return false } }.count + 1
+                        let number = renameNumber
                         guard let name = FilesPathSafety.cleanFileName(FilesRuleMatcher.resolve(step.to ?? "", for: item, number: number,
                                                                                                 calendar: calendar),
                                                                        keepingExtensionOf: item) else {
@@ -595,20 +620,32 @@ enum FilesPlanApplier {
                                                                 reserved: reserved, fileManager: fileManager)
                         reserved.insert(destination.standardizedFileURL.path.lowercased())
                         fileOperations.append(.rename(from: item.url, to: destination))
+                        renameNumber += 1
                     case .createFolder:
                         break
                     }
+                    preview.sourceIdentities[item.url] = identity
                     claimed.insert(item.url)
+                    if item.isDirectory { claimedDirectories.append(item.url) }
                 }
                 if let stepProblem { drop(index, stepProblem) }
             }
         }
         preview.operations = folders.map { AgentOperation.createFolder($0) } + fileOperations
+        for operation in preview.operations {
+            switch operation {
+            case .createFolder(let url), .move(_, let url), .rename(_, let url):
+                preview.destinationPaths[url] = preview.scope.resolvedPath(for: url)
+            case .trash:
+                break
+            }
+        }
         preview.lines = preview.operations.enumerated().compactMap { (index, operation) -> FilesAgentPreview.Line? in
             switch operation {
-            case .createFolder: return nil
+            case .createFolder(let url):
+                return .init(id: index, name: relative(url, root: root), detail: "Create folder", isTrash: false)
             case .move(let from, let to):
-                return .init(id: index, name: from.lastPathComponent, detail: "→ " + relative(to.deletingLastPathComponent(), root: root),
+                return .init(id: index, name: from.lastPathComponent, detail: "→ " + relative(to, root: root),
                              isTrash: false)
             case .rename(let from, let to):
                 return .init(id: index, name: from.lastPathComponent, detail: "→ " + to.lastPathComponent, isTrash: false)
@@ -636,6 +673,7 @@ enum FilesPlanApplier {
 struct FilesAgentStrings {
     let language: String
     let createFolders: (Int) -> String
+    let createdFolders: (Int) -> String
     let moveFiles: (Int) -> String
     let renameFiles: (Int) -> String
     let trashFiles: (Int) -> String
@@ -674,6 +712,7 @@ struct FilesAgentStrings {
     static let english = FilesAgentStrings(
         language: "en",
         createFolders: { "Create " + plural($0, "folder", "folders") },
+        createdFolders: { "Created " + plural($0, "folder", "folders") + "." },
         moveFiles: { "Move " + plural($0, "file", "files") },
         renameFiles: { "Rename " + plural($0, "file", "files") },
         trashFiles: { "Move " + plural($0, "file", "files") + " to Trash" },
@@ -692,6 +731,7 @@ struct FilesAgentStrings {
     static let spanish = FilesAgentStrings(
         language: "es",
         createFolders: { "Crear " + plural($0, "carpeta", "carpetas") },
+        createdFolders: { "Se crearon " + plural($0, "carpeta", "carpetas") + "." },
         moveFiles: { "Mover " + plural($0, "archivo", "archivos") },
         renameFiles: { "Renombrar " + plural($0, "archivo", "archivos") },
         trashFiles: { "Mover " + plural($0, "archivo", "archivos") + " a la Papelera" },
@@ -710,6 +750,7 @@ struct FilesAgentStrings {
     static let german = FilesAgentStrings(
         language: "de",
         createFolders: { plural($0, "Ordner", "Ordner") + " erstellen" },
+        createdFolders: { "\($0) Ordner erstellt." },
         moveFiles: { plural($0, "Datei", "Dateien") + " verschieben" },
         renameFiles: { plural($0, "Datei", "Dateien") + " umbenennen" },
         trashFiles: { plural($0, "Datei", "Dateien") + " in den Papierkorb legen" },
@@ -728,6 +769,7 @@ struct FilesAgentStrings {
     static let french = FilesAgentStrings(
         language: "fr",
         createFolders: { "Créer " + plural($0, "dossier", "dossiers") },
+        createdFolders: { plural($0, "dossier créé", "dossiers créés") + "." },
         moveFiles: { "Déplacer " + plural($0, "fichier", "fichiers") },
         renameFiles: { "Renommer " + plural($0, "fichier", "fichiers") },
         trashFiles: { "Mettre " + plural($0, "fichier", "fichiers") + " à la corbeille" },
@@ -746,6 +788,7 @@ struct FilesAgentStrings {
     static let portuguese = FilesAgentStrings(
         language: "pt",
         createFolders: { "Criar " + plural($0, "pasta", "pastas") },
+        createdFolders: { "Foram criadas " + plural($0, "pasta", "pastas") + "." },
         moveFiles: { "Mover " + plural($0, "arquivo", "arquivos") },
         renameFiles: { "Renomear " + plural($0, "arquivo", "arquivos") },
         trashFiles: { "Mover " + plural($0, "arquivo", "arquivos") + " para o Lixo" },
@@ -764,6 +807,7 @@ struct FilesAgentStrings {
     static let japanese = FilesAgentStrings(
         language: "ja",
         createFolders: { "フォルダを\($0)個作成" },
+        createdFolders: { "フォルダーを\($0)個作成しました。" },
         moveFiles: { "ファイルを\($0)個移動" },
         renameFiles: { "ファイル名を\($0)個変更" },
         trashFiles: { "ファイルを\($0)個ゴミ箱へ" },
@@ -782,6 +826,7 @@ struct FilesAgentStrings {
     static let hindi = FilesAgentStrings(
         language: "hi",
         createFolders: { "\($0) फ़ोल्डर बनाएँ" },
+        createdFolders: { "\($0) फ़ोल्डर बनाए।" },
         moveFiles: { "\($0) फ़ाइलें ले जाएँ" },
         renameFiles: { "\($0) फ़ाइलों का नाम बदलें" },
         trashFiles: { "\($0) फ़ाइलें ट्रैश में डालें" },
@@ -816,6 +861,7 @@ struct FilesAgentStrings {
         }
         if result.renamed > 0 { sentences.append(renamed(result.renamed)) }
         if result.trashed > 0 { sentences.append(trashed(result.trashed)) }
+        if sentences.isEmpty, result.foldersCreated > 0 { sentences.append(createdFolders(result.foldersCreated)) }
         if result.failed > 0 { sentences.append(failed(result.failed)) }
         if result.stopped || result.timedOut { sentences.append(stopped(result.completed, result.total)) }
         return sentences.isEmpty ? nothing : sentences.joined(separator: " ")

@@ -7,7 +7,24 @@ enum ScreenQuestionKind: Equatable {
     case findControl
     case general
 
+    /// Explicit requests to mark price levels are read-only, even in Agent mode.
+    static func requestsLevels(_ question: String) -> Bool {
+        let text = question.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        func has(_ pattern: String) -> Bool { text.range(of: pattern, options: .regularExpression) != nil }
+        guard has(#"\b(draw|mark|plot|show|highlight|identify|find|locate|sketch|annotate|outline|point out)\b"#) else { return false }
+        let support = has(#"\bsupport\b"#)
+        let resistance = has(#"\bresistance\b"#)
+        let context = has(#"\b(chart|price|immediate|nearest|levels?|zones?|tradingview|candles?|stock|trading)\b"#)
+        return has(#"\bs\s*&\s*r\b"#) || (support && resistance) || ((support || resistance) && context)
+            || has(#"^(?:/draw|draw|mark|plot|highlight) (?:the )?(?:support|resistance)[.!?]?$"#)
+    }
+
+    static func isDrawing(_ text: String) -> Bool {
+        requestsLevels(text) || SimpleDrawingCommand.parse(text) != nil || ScreenSketch.isRequested(text)
+    }
+
     static func classify(_ question: String) -> ScreenQuestionKind {
+        if requestsLevels(question) { return .chartAnalysis }
         let text = question.lowercased()
         // Every way of asking where something is gets the same treatment,
         // including "how do I find the X folder?" (a find, not a guide).

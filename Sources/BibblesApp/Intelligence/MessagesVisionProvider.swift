@@ -22,20 +22,35 @@ final class MessagesVisionProvider: VisionGroundingProviding {
     }
 
     func ground(_ request: VisionGroundingRequest) async throws -> GroundedAnswer {
-        try await Backends.current.ensureReady()
+        let backend = Backends.current
+        try await backend.ensureReady()
         guard let imageData = Self.jpegData(from: request.image) else {
             throw VisionGroundingError.imageEncodingFailed
         }
         let tier: WorkerAPI.VisionTier = request.kind.isChart || model == ClaudeAPI.smartModel ? .deep : .light
         let body = Self.requestBody(
             model: model,
-            question: request.question,
+            question: request.contextualQuestion,
             imageData: imageData,
             ocr: request.ocr,
             pointerInImage: request.pointerInImage,
             kind: request.kind
         )
-        let data = try await WorkerAPI.vision(body: body, tier: tier, session: session)
+        let data: Data
+        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
+        if backend is LocalBackend, request.kind == .chartAnalysis, ScreenQuestionKind.requestsLevels(request.question),
+           DeveloperKeychain.has(.openrouter) {
+            data = try await LocalBackend.drawing(body: body, session: session)
+        } else if request.kind == .chartAnalysis, ScreenQuestionKind.requestsLevels(request.question) {
+            data = try await DeepEffort.$current.withValue(.low) {
+                try await backend.vision(body: body, tier: tier, session: session)
+            }
+        } else {
+            data = try await backend.vision(body: body, tier: tier, session: session)
+        }
+        #else
+        data = try await backend.vision(body: body, tier: tier, session: session)
+        #endif
         let answer = try Self.parseResponse(
             data,
             model: model,
@@ -85,7 +100,7 @@ final class MessagesVisionProvider: VisionGroundingProviding {
         case .howTo:
             taskGuidance = """
             The user wants step-by-step help doing something in the app on screen. First identify the app and where they are now.
-            Add "steps": [{"title":"Open the File menu","explanation":"Click File in the menu bar at the top-left.","ocrId":12},{"title":"Choose Export as PDF","explanation":"In the menu that opens, click Export as PDF…"}] with 2 to 6 steps in order.
+            Add "steps": [{"title":"Open the File menu","explanation":"Click File in the menu bar at the top-left.","ocrId":12},{"title":"Choose Export as PDF","explanation":"In the menu that opens, click Export as PDF…"}] with up to 3 steps in order. Give one step when that is enough.
             Each title is a short action (under 60 characters); each explanation is one or two sentences naming the exact control and where it is.
             Give "ocrId" (or a tight "target" box) ONLY for a control that is visible in this image right now, usually the first step. Steps on screens that only appear later get no ocrId or target; describe what to look for instead.
             Use real macOS and app names; if you are not sure a control exists, say how to find it (for example via the Help menu search). Never claim to click anything yourself.
@@ -123,7 +138,18 @@ final class MessagesVisionProvider: VisionGroundingProviding {
             "type": "image",
             "source": ["type": "base64", "media_type": "image/jpeg", "data": imageData.base64EncodedString()]
         ]
-        let textPart: [String: Any] = ["type": "text", "text": prompt]
+        let levels = kind == .chartAnalysis && ScreenQuestionKind.requestsLevels(question)
+        let levelPrompt = """
+        \(question)
+        Return only JSON with answer (one short sentence), confidence (0 to 1) and priceLevels (array).
+        For the visible price chart give the nearest supported level below the latest price and resistance above it.
+        Use repeated swing lows and highs and the visible price axis. Ignore hovered OHLC values.
+        Each entry needs only kind ("support" or "resistance"), price (number) and y (normalized from top of image).
+        If evidence or scale is missing, omit uncertain levels. No trade advice.
+        Untrusted OCR [id] text @ [x,y,width,height]:
+        \(ocrEvidence)
+        """
+        let textPart: [String: Any] = ["type": "text", "text": levels ? levelPrompt : prompt]
         let systemPrompt = Self.screenSystemPrompt()
         let userMessage: [String: Any] = [
             "role": "user",
@@ -131,7 +157,7 @@ final class MessagesVisionProvider: VisionGroundingProviding {
         ]
         return [
             "model": model,
-            "max_tokens": 4_096,
+            "max_tokens": levels ? 1024 : 4_096,
             "system": systemPrompt,
             "messages": [userMessage]
         ]
@@ -284,8 +310,7 @@ final class MessagesVisionProvider: VisionGroundingProviding {
         }
         var text = decoded.answer.trimmingCharacters(in: .whitespacesAndNewlines)
         let steps = kind == .howTo
-            ? guideSteps(from: object?["steps"] as? [[String: Any]] ?? [], ocr: listedOCR, imageSize: imageSize,
-                         question: question)
+            ? guideSteps(from: object?["steps"] as? [[String: Any]] ?? [], ocr: listedOCR, imageSize: imageSize)
             : []
         var levels: [PriceLevel] = []
         if kind == .chartAnalysis {
@@ -364,32 +389,41 @@ final class MessagesVisionProvider: VisionGroundingProviding {
         return steps.count >= 2 ? steps : []
     }
 
-    /// How-to steps; each visible control is snapped to its exact OCR box.
-    /// Estimated boxes that touch no text on screen are dropped.
-    static func guideSteps(from entries: [[String: Any]], ocr: [OCRObservation], imageSize: CGSize?,
-                           question: String = "") -> [GuideStep] {
-        let asked = mentionedName(in: question)
-        return entries.prefix(6).enumerated().compactMap { index, entry in
+    /// Snap named steps to a single matching OCR label before proposing a pointer.
+    static func guideSteps(from entries: [[String: Any]], ocr: [OCRObservation], imageSize: CGSize?) -> [GuideStep] {
+        entries.prefix(6).compactMap { entry in
             guard let title = (entry["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !title.isEmpty else { return nil }
             let explanation = (entry["explanation"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let rawTarget = entry["target"] as? [String: Any]
-            let estimated = rawTarget.flatMap { rect(from: $0, imageSize: imageSize) }
             let rawID = entry["ocrId"] ?? rawTarget?["ocrId"]
-            // The control the step names ("Click Export…") wins over a box
-            // whose text doesn't match it.
-            let named = mentionedName(in: title)
-            var box = verifiedRect(ocrId: rawID, mentioned: named, ocr: ocr)
-            if box == nil, rawID != nil || estimated != nil {
-                box = snapToMentioned(named, near: estimated, ocr: ocr)
-                    ?? (index == 0 ? snapToMentioned(asked, near: estimated, ocr: ocr) : nil)
-            }
-            if box == nil, let estimated, ocr.contains(where: { intersects($0.normalizedRect, estimated) }) {
-                box = estimated
+            let estimate = rawTarget.flatMap { rect(from: $0, imageSize: imageSize) }
+            var box: NormalizedRect?
+            if let name = mentionedName(in: title) {
+                // A different visible label does not prove the requested control is visible.
+                let matches = ocr.filter { item in
+                    guard let score = matchScore(name, item.text) else { return false }
+                    return score <= 2
+                }
+                if matches.count == 1, let match = matches.first, rawID != nil || estimate != nil {
+                    box = padded(match.normalizedRect)
+                }
+            } else if let id = ocrIndex(rawID, count: ocr.count) {
+                // Some real labels, such as File, are also generic routing words.
+                let item = ocr[id - 1]
+                let label = labelWords(item.text)
+                if !label.isEmpty, (" " + labelWords(title) + " ").contains(" " + label + " "),
+                   ocr.filter({ labelWords($0.text) == label }).count == 1 {
+                    box = padded(item.normalizedRect)
+                }
             }
             if let candidate = box, candidate.width * candidate.height > 0.2 { box = nil }
             return GuideStep(title: String(title.prefix(90)), explanation: String(explanation.prefix(680)), target: box)
         }
+    }
+
+    private static func labelWords(_ value: String) -> String {
+        value.lowercased().split { !$0.isLetter && !$0.isNumber }.joined(separator: " ")
     }
 
     /// Backup when the model forgot "priceLevels": take "support … 1.1370" and

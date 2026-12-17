@@ -47,6 +47,7 @@ enum FileActionError: LocalizedError, Equatable {
     case ambiguous(String, String)
     case permission(String)
     case failed(String)
+    case uncertain
 
     var errorDescription: String? {
         switch self {
@@ -62,8 +63,10 @@ enum FileActionError: LocalizedError, Equatable {
             return "More than one item in \(place) matches “\(name)”. Say the full name, including the extension (for example .pdf)."
         case .permission(let place):
             return "Bibbles needs access to \(place). Allow it in System Settings → Privacy & Security → Files and Folders, then try again."
-        case .failed(let message):
-            return "Bibbles couldn't complete that: \(message)"
+        case .failed:
+            return "Bibbles couldn’t complete the file action. Check access and try again."
+        case .uncertain:
+            return "The rename outcome is uncertain. Check the original and destination before retrying."
         }
     }
 }
@@ -134,7 +137,9 @@ enum FileActionExecutor {
         return source.deletingLastPathComponent().appendingPathComponent(name, isDirectory: isDirectory.boolValue)
     }
 
-    static func rename(_ source: URL, to destination: URL, in location: FileLocation) throws {
+    static func rename(_ source: URL, to destination: URL, in location: FileLocation,
+                       expectedID: (any NSCopying & NSSecureCoding & NSObjectProtocol)? = nil,
+                       move: (URL, URL) throws -> Void = { try FileManager.default.moveItem(at: $0, to: $1) }) throws {
         guard source.deletingLastPathComponent().standardizedFileURL
                 == destination.deletingLastPathComponent().standardizedFileURL else {
             throw FileActionError.invalidName
@@ -143,11 +148,33 @@ enum FileActionExecutor {
         if !caseOnlyChange, FileManager.default.fileExists(atPath: destination.path) {
             throw FileActionError.alreadyExists(destination.lastPathComponent, location.displayName)
         }
+        let identity = try expectedID ?? source.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier
+        guard let identity else { throw FileActionError.failed("the item’s identity could not be verified") }
         do {
-            try FileManager.default.moveItem(at: source, to: destination)
+            try move(source, destination)
         } catch {
-            throw mapped(error, location: location)
+            if renameWasCommitted(source: source, destination: destination, identity: identity) { return }
+            if let currentID = try? URL(fileURLWithPath: source.path).resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier,
+               identity.isEqual(currentID) {
+                throw mapped(error, location: location)
+            }
+            throw FileActionError.uncertain
         }
+        guard renameWasCommitted(source: source, destination: destination, identity: identity) else {
+            throw FileActionError.uncertain
+        }
+    }
+
+    private static func renameWasCommitted(source: URL, destination: URL, identity: any NSCopying & NSSecureCoding & NSObjectProtocol) -> Bool {
+        guard let destinationID = try? URL(fileURLWithPath: destination.path).resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier,
+              identity.isEqual(destinationID) else { return false }
+        // On case-insensitive volumes the old spelling may still resolve to
+        // the same item. Read the directory entry to verify the requested name.
+        let parent = destination.deletingLastPathComponent()
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: parent.path),
+              names.contains(destination.lastPathComponent) else { return false }
+        return source.lastPathComponent.lowercased() == destination.lastPathComponent.lowercased()
+            || !FileManager.default.fileExists(atPath: source.path)
     }
 
     private static func mapped(_ error: Error, location: FileLocation) -> FileActionError {

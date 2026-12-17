@@ -108,6 +108,18 @@ final class AccountSession: ObservableObject {
         return url
     }
 
+    // Keep Auth's network entry point in the app. The development build
+    // crashed in the SDK's generated default fetch thunk during refresh.
+    nonisolated static func fetchAuth(_ request: URLRequest, using session: URLSession) async throws -> (Data, URLResponse) {
+        try await session.data(for: request, delegate: nil)
+    }
+
+    private static func sessionStorage() -> any AuthLocalStorage {
+        let scope = CredentialScope.current
+        if scope.disallowsInteraction { return BetaAuthStorage(service: scope.authService) }
+        return KeychainLocalStorage(service: scope.authService)
+    }
+
     func configure(urlString: String, publishableKey: String, save: Bool = true) throws {
         guard let url = Self.validProjectURL(urlString) else { throw AccountError.invalidURL }
         let key = publishableKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -128,7 +140,8 @@ final class AccountSession: ObservableObject {
             flowType: .pkce,
             redirectToURL: Self.callbackURL,
             storageKey: storageKey,
-            localStorage: KeychainLocalStorage(service: "com.bibbles.desktop.auth")
+            localStorage: Self.sessionStorage(),
+            fetch: { request in try await Self.fetchAuth(request, using: .shared) }
         )
         client = auth
         projectURL = url
@@ -182,8 +195,21 @@ final class AccountSession: ObservableObject {
 
     /// The SDK refreshes an expired session before returning it. Never persist
     /// or log this token outside the SDK's Keychain-backed session storage.
-    func workerAccessToken() async throws -> String {
+    func workerAccessToken(expectedUserID: String? = nil) async throws -> String {
         guard let client, client.currentSession != nil else { throw WorkerError.signInRequired }
+        if let expectedUserID {
+            // A background job owns its original account across token refresh.
+            // It cannot update sign-in state or borrow another account's token.
+            guard userID == expectedUserID else { throw CancellationError() }
+            let session = try await client.session
+            try Task.checkCancellation()
+            guard userID == expectedUserID,
+                  session.user.id.uuidString.lowercased() == expectedUserID,
+                  client.currentSession?.user.id.uuidString.lowercased() == expectedUserID else {
+                throw CancellationError()
+            }
+            return session.accessToken
+        }
         do {
             let session = try await client.session
             email = session.user.email
@@ -195,12 +221,9 @@ final class AccountSession: ObservableObject {
     }
 
     func signInWithGoogle() async {
-        guard googleEnabled else { errorMessage = "Enable Google in Supabase Authentication → Providers first."; return }
+        guard googleEnabled else { errorMessage = "Google sign-in isn’t available right now. Please use email instead."; return }
         await perform {
-            // Our own sign-in sheet: supabase-swift's built-in one crashes when the sheet is closed.
-            let session = try await requireClient().signInWithOAuth(
-                provider: .google, redirectTo: Self.callbackURL,
-                launchFlow: { url in try await OAuthWebFlow.run(url: url, callbackScheme: "bibbles-auth") })
+            let session = try await requireClient().signInWithOAuth(provider: .google, redirectTo: Self.callbackURL)
             email = session.user.email
             ProductAnalytics.shared.authenticationSucceeded(userID: session.user.id.uuidString.lowercased(),
                 signedUp: false, method: .google)
@@ -209,12 +232,9 @@ final class AccountSession: ObservableObject {
     }
 
     func signInWithAppleWeb() async {
-        guard appleEnabled else { errorMessage = "Enable Apple in Supabase Authentication → Providers first."; return }
+        guard appleEnabled else { errorMessage = "Apple sign-in isn’t available right now. Please use email instead."; return }
         await perform {
-            // Our own sign-in sheet: supabase-swift's built-in one crashes when the sheet is closed.
-            let session = try await requireClient().signInWithOAuth(
-                provider: .apple, redirectTo: Self.callbackURL,
-                launchFlow: { url in try await OAuthWebFlow.run(url: url, callbackScheme: "bibbles-auth") })
+            let session = try await requireClient().signInWithOAuth(provider: .apple, redirectTo: Self.callbackURL)
             email = session.user.email
             ProductAnalytics.shared.authenticationSucceeded(userID: session.user.id.uuidString.lowercased(),
                 signedUp: false, method: .apple)
@@ -232,7 +252,7 @@ final class AccountSession: ObservableObject {
     }
 
     func completeAppleSignIn(_ result: Result<ASAuthorization, Error>, nonce: String) async {
-        guard appleEnabled else { errorMessage = "Enable Apple in Supabase Authentication → Providers first."; return }
+        guard appleEnabled else { errorMessage = "Apple sign-in isn’t available right now. Please use email instead."; return }
         await perform {
             let authorization = try result.get()
             guard let credential = authorization.credential as? ASAuthorizationAppleIDCredential,
@@ -266,7 +286,8 @@ final class AccountSession: ObservableObject {
                                                             password: password, redirectTo: Self.callbackURL)
             } catch {
                 // With email confirmation off, Supabase says so directly.
-                if error.localizedDescription.lowercased().contains("already") {
+                if let auth = error as? AuthError,
+                   ["user_already_exists", "email_exists"].contains(auth.errorCode.rawValue) {
                     switchToSignIn = true
                     throw AccountError.alreadyRegistered
                 }
@@ -399,21 +420,24 @@ final class AccountSession: ObservableObject {
     }
 
     func refreshWorkerUsage() async {
+        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
+        if LocalMode.isOn {
+            usageRefreshID = UUID()
+            usageIsRefreshing = false
+            let cached = userID.flatMap { LocalUsageCache.load(ownerID: $0) }
+            workerUsage = cached.flatMap { WorkerUsageSnapshot($0.payload) }
+            planEntitlement = workerUsage?.entitlement
+            billingStatus = nil
+            usageError = cached?.label ?? "Local mode has no saved account usage."
+            return
+        }
+        #endif
         guard let requestedEmail = email else {
             workerUsage = nil
             planEntitlement = nil
             billingStatus = nil
             return
         }
-        #if BIBBLES_DEVELOPER
-        // Local mode: show the last usage synced in server mode; never contact the server.
-        if LocalMode.isOn {
-            let cached = LocalUsageCache.load()
-            workerUsage = cached?.snapshot
-            usageError = cached == nil ? "Local mode — usage hasn't been synced in server mode yet." : nil
-            return
-        }
-        #endif
         let requestID = UUID()
         usageRefreshID = requestID
         usageIsRefreshing = true
@@ -422,9 +446,6 @@ final class AccountSession: ObservableObject {
             let payload = try await WorkerAPI.me()
             guard email == requestedEmail, usageRefreshID == requestID else { return }
             guard let snapshot = WorkerUsageSnapshot(payload) else { throw WorkerError.invalidResponse }
-            #if BIBBLES_DEVELOPER
-            LocalUsageCache.save(payload)
-            #endif
             workerUsage = snapshot
             usageError = nil
             if let fromWorker = snapshot.entitlement {
@@ -438,7 +459,7 @@ final class AccountSession: ObservableObject {
             guard email == requestedEmail, usageRefreshID == requestID else { return }
             workerUsage = nil
             planEntitlement = nil
-            usageError = error.localizedDescription
+            usageError = UserFacingIssue.message(for: error, operation: .account)
         }
         // A paid Dodo subscription is confirmed by the billing Worker. A failed
         // lookup keeps the last known status rather than flashing "free".
@@ -476,7 +497,7 @@ final class AccountSession: ObservableObject {
             message = BillingError.alreadySubscribed.errorDescription
             return false
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = UserFacingIssue.message(for: error, operation: .account)
             return false
         }
     }
@@ -491,7 +512,7 @@ final class AccountSession: ObservableObject {
         do {
             NSWorkspace.shared.open(try await BillingAPI.portalURL())
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = UserFacingIssue.message(for: error, operation: .account)
         }
     }
 
@@ -633,7 +654,7 @@ final class AccountSession: ObservableObject {
         do { try await operation() }
         catch let error as ASWebAuthenticationSessionError where error.code == .canceledLogin { return }
         catch let error as ASAuthorizationError where error.code == .canceled { return }
-        catch { errorMessage = error.localizedDescription }
+        catch { errorMessage = UserFacingIssue.message(for: error, operation: .account) }
     }
 
     private static func randomNonce() -> String {
@@ -646,7 +667,7 @@ final class AccountSession: ObservableObject {
     }
 }
 
-private enum AccountError: LocalizedError {
+enum AccountError: LocalizedError, Equatable {
     case invalidURL, invalidKey, notConfigured, invalidAppleToken, alreadyRegistered
     var errorDescription: String? {
         switch self {

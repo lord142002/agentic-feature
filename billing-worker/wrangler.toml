@@ -2,6 +2,14 @@ name = "bibbles-billing"
 main = "src/index.js"
 compatibility_date = "2026-01-01"
 
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+[observability.logs]
+enabled = true
+invocation_logs = false
+
 # Public, non-secret settings. Secrets are set with `wrangler secret put` (see README).
 [vars]
 DODO_ENV = "live"                 # live mode: needs the live API key + live webhook secret as Worker secrets

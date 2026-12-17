@@ -24,7 +24,8 @@ final class FloatingPanelController {
         onRetry: @escaping () -> Void,
         onUseTranscriptAnyway: @escaping () -> Void,
         onToggleVoice: @escaping (String) -> Void,
-        onInsert: @escaping (String) -> Void
+        onInsert: @escaping (String) -> Void,
+        onRecoveryAction: @escaping (UserFacingIssue.Action) -> Void = { _ in }
     ) {
         self.model = model
         self.onVisibilityChanged = onVisibilityChanged
@@ -38,7 +39,8 @@ final class FloatingPanelController {
             onRetry: onRetry,
             onUseTranscriptAnyway: onUseTranscriptAnyway,
             onToggleVoice: onToggleVoice,
-            onInsert: onInsert
+            onInsert: onInsert,
+            onRecoveryAction: onRecoveryAction
         ))
         panel = DraggableCardPanel(
             contentRect: NSRect(x: 0, y: 0, width: 220, height: 54),
@@ -149,8 +151,8 @@ final class FloatingPanelController {
 /// text as usual; once the pointer moves further, the card follows it and
 /// whatever was under the click is released without acting.
 final class DraggableCardPanel: NSPanel {
-    /// The agent card's task box takes typing (without bringing Bibbles to the front).
     var allowsKeyboard = false
+    var dragHeaderHeight: CGFloat?
     override var canBecomeKey: Bool { allowsKeyboard || super.canBecomeKey }
 
     private var pressed = false
@@ -162,7 +164,7 @@ final class DraggableCardPanel: NSPanel {
     override func sendEvent(_ event: NSEvent) {
         switch event.type {
         case .leftMouseDown:
-            pressed = true
+            pressed = dragHeaderHeight.map { event.locationInWindow.y >= frame.height - $0 } ?? true
             dragging = false
             startPointer = NSEvent.mouseLocation
             startOrigin = frame.origin

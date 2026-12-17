@@ -44,7 +44,12 @@ enum ScreenFileTask {
     case convertImages([URL], format: String, maxSize: Int?)
     case calculate(String)
 
-    /// Changes files (so it needs the user's Start, and Undo can put it back).
+    var requiresApproval: Bool {
+        if case .readFile = self { return true }
+        return changesFiles
+    }
+
+    /// File changes can be undone.
     var changesFiles: Bool {
         switch self {
         case .listFiles, .readFile, .calculate: return false
@@ -56,9 +61,34 @@ enum ScreenFileTask {
 /// What a file step changed, for Undo.
 enum ScreenFileChange: Equatable {
     /// A new file or folder: Undo moves it to the Trash.
-    case created(URL)
+    case created(URL, identity: ScreenFileIdentity)
     /// Moved or renamed: Undo moves it back.
-    case moved(from: URL, to: URL)
+    case moved(from: URL, to: URL, identity: ScreenFileIdentity)
+}
+
+/// Identifies the item Undo is allowed to touch.
+struct ScreenFileIdentity: Equatable {
+    let volume: UInt64
+    let inode: UInt64
+    let modifiedAt: Date
+    let directory: Bool
+
+    init?(_ url: URL, fileManager: FileManager) {
+        guard let attributes = try? fileManager.attributesOfItem(atPath: url.path),
+              let volume = attributes[.systemNumber] as? NSNumber,
+              let inode = attributes[.systemFileNumber] as? NSNumber,
+              let modifiedAt = attributes[.modificationDate] as? Date else { return nil }
+        self.volume = volume.uint64Value
+        self.inode = inode.uint64Value
+        self.modifiedAt = modifiedAt
+        directory = attributes[.type] as? FileAttributeType == .typeDirectory
+    }
+
+    func matches(_ url: URL, fileManager: FileManager) -> Bool {
+        guard let current = Self(url, fileManager: fileManager),
+              volume == current.volume, inode == current.inode, directory == current.directory else { return false }
+        return directory || modifiedAt == current.modifiedAt
+    }
 }
 
 /// What a file step gave back.
@@ -195,11 +225,11 @@ enum ScreenFileTools {
             if resolved.create, !madeFolders.contains(resolved.url.standardizedFileURL) {
                 return .failure(.init(reason: "there's no folder “\(spec)”: make it first (make_folder)"))
             }
-            return .success(resolved.url)
+            return safe(resolved.url, allowFolders: true, fileManager: fileManager)
         case .failure(let problem):
             // A folder that make_folder makes earlier in the same answer.
             if let made = madeFolders.first(where: { ToolGateText.fold($0.lastPathComponent) == ToolGateText.fold((spec as NSString).lastPathComponent) }) {
-                return .success(made)
+                return safe(made, allowFolders: true, fileManager: fileManager)
             }
             return .failure(problem)
         }
@@ -209,7 +239,7 @@ enum ScreenFileTools {
     static func file(_ name: String, folder: String?, request requestFolded: String, known: [URL], allowFolders: Bool = false,
                      fileManager: FileManager) -> Result<URL, AgentPlanParser.StepProblem> {
         let wanted = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !wanted.isEmpty else { return .failure(.init(reason: "say which file")) }
+        guard !wanted.isEmpty, !wanted.contains("/") else { return .failure(.init(reason: "say which file")) }
         let folderURL = folder.flatMap { spec -> URL? in
             if case .success(let url) = existingFolder(spec, request: requestFolded, madeFolders: [], fileManager: fileManager) { return url }
             return nil
@@ -241,7 +271,8 @@ enum ScreenFileTools {
     static func safe(_ url: URL, allowFolders: Bool, fileManager: FileManager) -> Result<URL, AgentPlanParser.StepProblem> {
         let home = fileManager.homeDirectoryForCurrentUser.standardizedFileURL.path
         let path = url.standardizedFileURL.path
-        guard path.hasPrefix(home + "/"), !path.hasPrefix(home + "/Library"), !path.contains("/.") else {
+        guard path.hasPrefix(home + "/"), !path.hasPrefix(home + "/Library"), !path.contains("/."),
+              !hasSymbolicLink(url, below: home, fileManager: fileManager) else {
             return .failure(.init(reason: "Bibbles only works with files in your own folders"))
         }
         let ext = url.pathExtension.lowercased()
@@ -250,6 +281,15 @@ enum ScreenFileTools {
         _ = fileManager.fileExists(atPath: path, isDirectory: &isDirectory)
         if isDirectory.boolValue, !allowFolders { return .failure(.init(reason: "“\(url.lastPathComponent)” is a folder")) }
         return .success(url.standardizedFileURL)
+    }
+
+    private static func hasSymbolicLink(_ url: URL, below home: String, fileManager: FileManager) -> Bool {
+        var current = url.standardizedFileURL
+        while current.path.hasPrefix(home + "/") {
+            if (try? fileManager.destinationOfSymbolicLink(atPath: current.path)) != nil { return true }
+            current.deleteLastPathComponent()
+        }
+        return false
     }
 
     /// A plain file name: no folders, not hidden, not too long.
@@ -284,6 +324,28 @@ enum ScreenFileTools {
 
     static func run(_ task: ScreenFileTask, fileManager: FileManager = .default) async -> ScreenFileOutcome {
         var outcome = ScreenFileOutcome()
+        let paths: [URL]
+        switch task {
+        case .listFiles(let folder, _), .readFile(let folder), .writeFile(let folder, _),
+             .makeFolder(let folder), .renameFile(let folder, _): paths = [folder]
+        case .moveFiles(let sources, let folder, _): paths = sources + [folder]
+        case .convertImages(let sources, _, _): paths = sources
+        case .calculate: paths = []
+        }
+        for path in paths {
+            if case .failure(let problem) = safe(path, allowFolders: true, fileManager: fileManager) {
+                outcome.problem = problem.reason
+                return outcome
+            }
+        }
+        func recordChange(at url: URL, movedFrom: URL? = nil) {
+            guard let identity = ScreenFileIdentity(url, fileManager: fileManager) else { return }
+            if let movedFrom {
+                outcome.changes.append(.moved(from: movedFrom, to: url, identity: identity))
+            } else {
+                outcome.changes.append(.created(url, identity: identity))
+            }
+        }
         switch task {
         case .listFiles(let folder, let kind):
             let (line, listed) = list(folder, kind: kind, fileManager: fileManager)
@@ -297,8 +359,8 @@ enum ScreenFileTools {
         case .writeFile(let wanted, let text):
             let url = freeURL(wanted, fileManager: fileManager)
             do {
-                try text.write(to: url, atomically: true, encoding: .utf8)
-                outcome.changes.append(.created(url))
+                try Data(text.utf8).write(to: url, options: [.withoutOverwriting])
+                recordChange(at: url)
                 outcome.known.append(url)
                 outcome.made = url
                 outcome.found.append("Wrote the file “\(url.lastPathComponent)” in \(ScreenSaveLocation.display(url.deletingLastPathComponent()))")
@@ -311,13 +373,14 @@ enum ScreenFileTools {
             let target = freeURL(url, fileManager: fileManager)
             do {
                 try fileManager.createDirectory(at: target, withIntermediateDirectories: false)
-                outcome.changes.append(.created(target))
+                recordChange(at: target)
                 outcome.known.append(target)
             } catch {
                 outcome.problem = "couldn't make the folder “\(url.lastPathComponent)”"
             }
         case .moveFiles(let urls, let folder, let copy):
             for source in urls {
+                guard !Task.isCancelled else { outcome.problem = "stopped"; break }
                 guard fileManager.fileExists(atPath: source.path) else { outcome.problem = "“\(source.lastPathComponent)” isn't there any more"; break }
                 // Already there: nothing to do.
                 if !copy, source.deletingLastPathComponent().standardizedFileURL == folder.standardizedFileURL { continue }
@@ -325,10 +388,10 @@ enum ScreenFileTools {
                 do {
                     if copy {
                         try fileManager.copyItem(at: source, to: target)
-                        outcome.changes.append(.created(target))
+                        recordChange(at: target)
                     } else {
                         try fileManager.moveItem(at: source, to: target)
-                        outcome.changes.append(.moved(from: source, to: target))
+                        recordChange(at: target, movedFrom: source)
                     }
                     outcome.known.append(target)
                 } catch {
@@ -340,7 +403,7 @@ enum ScreenFileTools {
             let target = freeURL(url.deletingLastPathComponent().appendingPathComponent(name), fileManager: fileManager)
             do {
                 try fileManager.moveItem(at: url, to: target)
-                outcome.changes.append(.moved(from: url, to: target))
+                recordChange(at: target, movedFrom: url)
                 outcome.known.append(target)
             } catch {
                 outcome.problem = "couldn't rename “\(url.lastPathComponent)”"
@@ -352,7 +415,7 @@ enum ScreenFileTools {
             for result in made {
                 switch result {
                 case .success(let url):
-                    outcome.changes.append(.created(url))
+                    recordChange(at: url)
                     outcome.known.append(url)
                 case .failure(let problem):
                     outcome.problem = outcome.problem ?? problem.reason
@@ -464,11 +527,17 @@ enum ScreenFileTools {
         var restored = 0
         for change in changes.reversed() {
             switch change {
-            case .created(let url):
-                guard fileManager.fileExists(atPath: url.path) else { continue }
+            case .created(let url, let identity):
+                guard case .success = safe(url, allowFolders: true, fileManager: fileManager),
+                      identity.matches(url, fileManager: fileManager) else { continue }
+                if identity.directory,
+                   (try? fileManager.contentsOfDirectory(atPath: url.path).isEmpty) != true { continue }
                 if (try? fileManager.trashItem(at: url, resultingItemURL: nil)) != nil { restored += 1 }
-            case .moved(let from, let to):
-                guard fileManager.fileExists(atPath: to.path), !fileManager.fileExists(atPath: from.path) else { continue }
+            case .moved(let from, let to, let identity):
+                guard case .success = safe(from, allowFolders: true, fileManager: fileManager),
+                      case .success = safe(to, allowFolders: true, fileManager: fileManager),
+                      identity.matches(to, fileManager: fileManager),
+                      !fileManager.fileExists(atPath: from.path) else { continue }
                 if (try? fileManager.moveItem(at: to, to: from)) != nil { restored += 1 }
             }
         }

@@ -237,8 +237,9 @@ enum ToolGate {
 
     /// Deep tasks left on the user's plan; nil while usage hasn't loaded.
     @MainActor static var deepTasksLeft: Int? {
-        // Local mode (developer builds): plan limits are shown, not enforced.
-        if Backends.isLocal { return Int.max }
+        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
+        if LocalMode.isOn { return nil }
+        #endif
         guard let counters = AccountSession.shared.workerUsage?.counters else { return nil }
         return counters.first { ["deep_tasks", "deep"].contains($0.id.lowercased()) }?.remaining ?? 0
     }
@@ -250,6 +251,9 @@ enum ToolGate {
                      deepTasksLeft: Int?) -> WorkerAPI.Mode {
         if route == .search || route == .weather { return .search }
         if preference == .haiku { return .ask }
+        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
+        if LocalMode.isOn { return preference == .sonnet || route == .deep ? .deep : .ask }
+        #endif
         let deepAllowed = (deepTasksLeft ?? 0) > 0
         if preference == .sonnet {
             // The user asked for advanced: the server stays the final judge

@@ -31,6 +31,7 @@ struct IntentRouter {
         func strong(_ intent: BibblesIntent) -> (intent: BibblesIntent, strength: Strength) { (intent, .strong) }
         func weak(_ intent: BibblesIntent) -> (intent: BibblesIntent, strength: Strength) { (intent, .weak) }
         if mode == .dictation { return strong(.dictate) }
+        if ScreenQuestionKind.requestsLevels(text) || ScreenSketch.isRequested(text) { return strong(.screen(question: text)) }
         if LockScreenCommand.isRequest(text) { return strong(.chat(message: text)) }
         if MusicRequest.isRequest(text) { return strong(.chat(message: text)) }
 
@@ -100,6 +101,16 @@ struct IntentRouter {
     func shouldUseFocusedText(for transcript: String) -> Bool {
         let normalized = transcript.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return Self.focusedTextSignals.contains(where: normalized.contains)
+    }
+
+    /// Explicit drafts stay in Bibbles. A request to put text in the current
+    /// app still takes the existing writing path.
+    func requestsDraftOnly(_ transcript: String) -> Bool {
+        let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = #"^(?:(?:hey )?bibbles[, ]+)?(?:(?:can|could|would|will) you )?(?:please )?draft\s+\S"#
+        let insertion = #"\b(?:draft|write|compose)\b.*\bhere\s*[.!?]*$|\b(?:type|insert|paste) (?:it |this |the draft )?(?:into|in|here)\b"#
+        return text.range(of: request, options: [.regularExpression, .caseInsensitive]) != nil
+            && text.range(of: insertion, options: [.regularExpression, .caseInsensitive]) == nil
     }
 
     /// Requests such as "write a resignation mail", "draft a reply here" or
@@ -418,17 +429,28 @@ enum SimpleDrawingCommand: String, Equatable {
     }
 
     static func parse(_ text: String) -> SimpleDrawingCommand? {
-        let normalized = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var command = trimmed
+        if trimmed.lowercased().hasPrefix("/draw ") {
+            let subject = trimmed.dropFirst(6).trimmingCharacters(in: .whitespacesAndNewlines)
+            // The composer can prefix a complete spoken-style instruction.
+            command = subject.range(of: #"^(?:(?:hey bibbles|bibbles)[, ]+)?(?:(?:can|could|would) you )?(?:please )?(?:draw|sketch|doodle|make)\b"#,
+                                    options: [.regularExpression, .caseInsensitive]) == nil ? "draw " + subject : subject
+        }
+        let normalized = command.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
         if ["clear drawings", "clear the drawings", "clear doodles", "clear annotations", "erase drawings", "erase all drawings"].contains(normalized) { return .clear }
         if ["undo drawing", "undo the drawing", "undo last drawing", "undo last doodle"].contains(normalized) { return .undo }
         // A complete command grammar keeps requests like 'draw an arrow to
         // Export' on the vision path and 'how do I draw' in conversation.
-        let pattern = #"^(?:(?:hey bibbles|bibbles)[, ]+)?(?:(?:can|could|would) you )?(?:please )?(?:draw|sketch|make) (?:me )?(?:a |an )?(?:(teal|green|cyan|blue|coral|red|pink|violet|purple|amber|yellow|orange) )?(triangle|circle|rectangle|box|arrow|line|underline|star|spotlight|house|sun|cube|happy face|sad face|surprised face|face|smiley face)(?: (?:here|center-screen|top-right-quadrant|at the center of the screen|on (?:my |the )?screen|by (?:my |the )?(?:pointer|cursor)|near (?:my |the )?(?:pointer|cursor)))?(?: in (?:teal|green|cyan|blue|coral|red|pink|violet|purple|amber|yellow|orange))?(?: please)?$"#
+        let color = "teal|green|cyan|blue|coral|red|pink|violet|purple|amber|yellow|orange|black|white"
+        let size = #"tiny|small|large|big|huge|[0-9]{1,5}(?: |-)?(?:px|pixels?|pt|points?)"#
+        let pattern = #"^(?:(?:hey bibbles|bibbles)[, ]+)?(?:(?:can|could|would) you )?(?:please )?(?:draw|sketch|doodle|make) (?:me )?(?:a |an )?(?:(?:\#(size)|\#(color)) ){0,2}(triangle|circle|rectangle|box|arrow|line|underline|star|spotlight|house|sun|cube|happy face|sad face|surprised face|face|smiley face|something)(?: (?:here|center-screen|top-right-quadrant|at the center of the screen|on (?:my |the )?screen|by (?:my |the )?(?:pointer|cursor)|near (?:my |the )?(?:pointer|cursor)))?(?: in (?:\#(color)))?(?: (?:\#(size)))?(?: step by step)?(?: please)?$"#
         guard let regex = try? NSRegularExpression(pattern: pattern),
               let match = regex.firstMatch(in: normalized, range: NSRange(normalized.startIndex..., in: normalized)),
-              let range = Range(match.range(at: 2), in: normalized) else { return nil }
+              let range = Range(match.range(at: 1), in: normalized) else { return nil }
         let shape = String(normalized[range])
+        if shape == "something" { return .star }
         if shape == "face" || shape == "smiley face" { return .happyFace }
         return SimpleDrawingCommand(rawValue: shape == "box" ? "rectangle" : shape)
     }

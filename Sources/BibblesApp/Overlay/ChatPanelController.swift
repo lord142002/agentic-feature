@@ -14,7 +14,8 @@ final class ChatPanelController: NSObject, NSWindowDelegate {
         onDismiss: @escaping () -> Void,
         onEscape: @escaping () -> Void,
         onVisibilityChanged: @escaping () -> Void,
-        onSubmit: @escaping (String, [ChatDocument], Bool) -> Bool
+        onSubmit: @escaping (String, [ChatDocument], Bool) -> Bool,
+        onRecoveryAction: @escaping (UserFacingIssue.Action) -> Void = { _ in }
     ) {
         self.store = store
         self.onVisibilityChanged = onVisibilityChanged
@@ -40,7 +41,8 @@ final class ChatPanelController: NSObject, NSWindowDelegate {
             store: store,
             onDismiss: onDismiss,
             onEscape: onEscape,
-            onSubmit: onSubmit
+            onSubmit: onSubmit,
+            onRecoveryAction: onRecoveryAction
         ))
     }
 
@@ -106,9 +108,13 @@ private struct ChatWindowView: View {
     let onDismiss: () -> Void
     let onEscape: () -> Void
     let onSubmit: (String, [ChatDocument], Bool) -> Bool
+    let onRecoveryAction: (UserFacingIssue.Action) -> Void
     @State private var prompt = ""
     @State private var documents: [ChatDocument] = []
     @State private var searchWeb = false
+    @State private var editingJob: ChatMessage?
+    @State private var revisedBrief = ""
+    @State private var researchMode = false
     @State private var searchText = ""
     @State private var dictationHint = false
     @FocusState private var composerFocused: Bool
@@ -124,6 +130,23 @@ private struct ChatWindowView: View {
         .background(ChatTheme.window)
         .environment(\.colorScheme, .dark)
         .tint(BibblesStyle.accent)
+        .sheet(item: $editingJob) { message in
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Revise research brief").font(.headline)
+                TextEditor(text: $revisedBrief).frame(minHeight: 90)
+                Text("Saving pauses this job and clears evidence from the old brief.").font(.caption)
+                HStack {
+                    Spacer()
+                    Button("Cancel") { editingJob = nil }
+                    Button("Save brief") {
+                        do { try store.reviseResearch(message.id, brief: revisedBrief) }
+                        catch { store.reportFailure(error) }
+                        editingJob = nil
+                    }
+                    .disabled(revisedBrief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || revisedBrief.count > ResearchJob.maximumGoalLength)
+                }
+            }.padding(20).frame(width: 420)
+        }
         .onExitCommand(perform: onEscape)
     }
 
@@ -134,7 +157,10 @@ private struct ChatWindowView: View {
         guard !query.isEmpty else { return store.conversations }
         return store.conversations.filter { conversation in
             conversation.title.localizedCaseInsensitiveContains(query)
-                || conversation.messages.contains { $0.text.localizedCaseInsensitiveContains(query) }
+                || conversation.messages.contains { message in
+                    message.text.localizedCaseInsensitiveContains(query)
+                        || message.research?.effectiveGoal.localizedCaseInsensitiveContains(query) == true
+                }
         }
     }
 
@@ -331,7 +357,13 @@ private struct ChatWindowView: View {
 
     /// An icon for what the conversation was about.
     private static func symbol(for conversation: ChatConversation) -> String {
-        switch kind(of: conversation) {
+        if conversation.messages.contains(where: { $0.research != nil }) { return "doc.text.magnifyingglass" }
+        guard let question = conversation.messages.first(where: { $0.role == .user })?.text else {
+            return "bubble.left"
+        }
+        let hasSources = conversation.messages.contains { $0.sources?.isEmpty == false }
+        switch TaskHistory.kind(question: question, hasSources: hasSources) {
+        case .research: return "doc.text.magnifyingglass"
         case .ask: return "bubble.left"
         case .screen: return "display"
         case .search: return "globe"
@@ -385,7 +417,7 @@ private struct ChatWindowView: View {
                     .foregroundStyle(ChatTheme.text.opacity(0.92))
                     .lineLimit(1)
                 Spacer()
-                if store.isSending {
+                if store.selectedConversationIsSending {
                     Button { store.cancel() } label: {
                         Label("Stop", systemImage: "stop.fill")
                             .font(.system(size: 12, weight: .semibold))
@@ -438,7 +470,7 @@ private struct ChatWindowView: View {
                             progressRow(activity)
                         } else if store.isRouting {
                             progressRow("Thinking…")
-                        } else if store.isSending, store.selectedConversation?.messages.last?.text.isEmpty == true {
+                        } else if store.selectedConversationIsSending, store.selectedConversation?.messages.last?.text.isEmpty == true {
                             progressRow(store.isSearchingWeb ? "Searching the web…" : "Writing a response…")
                         }
                         Color.clear.frame(height: 1).id("bottom")
@@ -457,32 +489,11 @@ private struct ChatWindowView: View {
             }
 
             if let status = store.statusMessage {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.circle.fill")
-                            .foregroundStyle(Color(red: 1.0, green: 0.55, blue: 0.6))
-                        Text("Something went wrong")
-                            .fontWeight(.semibold)
-                        Spacer()
-                        Button("Copy Error") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(status, forType: .string)
-                        }
-                        Button("Retry") { _ = store.retryLast() }
-                            .disabled(store.isSending)
-                    }
-                    ScrollView {
-                        Text(status)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
-                    }
-                    .frame(maxHeight: 100)
-                }
-                .font(.system(size: 12))
+                RecoveryNotice(issue: store.statusIssue ?? UserFacingIssue(kind: .input, title: "One small step", message: status),
+                               canRetry: store.canRetryLast, onAction: { action in
+                    if action == .retry { _ = store.retryLast() } else { onRecoveryAction(action) }
+                }, onDismiss: { store.clearNotice() })
                 .foregroundStyle(ChatTheme.text)
-                .padding(14)
-                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color(red: 1.0, green: 0.4, blue: 0.5).opacity(0.1)))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color(red: 1.0, green: 0.45, blue: 0.55).opacity(0.3)))
                 .padding(.horizontal, 30)
                 .padding(.vertical, 8)
             }
@@ -590,7 +601,7 @@ private struct ChatWindowView: View {
                 }
             }
             VStack(alignment: .leading, spacing: 8) {
-                Text(isAssistant ? "Bibbles" : "You")
+                Text(message.research != nil ? "Research" : (isAssistant ? "Bibbles" : "You"))
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(isAssistant ? AnyShapeStyle(ChatTheme.rainbow) : AnyShapeStyle(ChatTheme.faint))
                 if let card = message.agentCard {
@@ -603,20 +614,95 @@ private struct ChatWindowView: View {
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                if let sources = message.sources, !sources.isEmpty {
+                Text(message.text.isEmpty ? " " : (isAssistant ? PlainText.clean(message.text, forAppBundleID: nil) : message.text))
+                    .font(.system(size: 14.5))
+                    .foregroundStyle(ChatTheme.text.opacity(0.92))
+                    .lineSpacing(4.5)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if message.screenGoal != nil, store.continuableScreenReply?.id == message.id {
+                    Button("Continue on screen") { _ = onSubmit("Continue on screen", [], false) }
+                        .buttonStyle(.bordered).controlSize(.small)
+                        .disabled(store.isSending || store.activityMessage != nil)
+                        .help("Capture the current screen and continue this guide")
+                }
+                if !isAssistant {
+                    Button(message.pinnedForContext == true ? "Unpin instruction" : "Pin instruction") {
+                        store.toggleContextPin(message.id)
+                    }.controlSize(.small).buttonStyle(.borderless)
+                        .help("Keep this message in the context for future model replies in this chat")
+                }
+                if let job = message.research {
+                    if let brief = job.revisedBrief { Text("Revised brief · " + brief).font(.callout) }
+                    if job.isActive || job.canResume {
+                        Button("Revise brief") {
+                            revisedBrief = job.effectiveGoal
+                            editingJob = message
+                        }.buttonStyle(.borderless).controlSize(.small)
+                    }
+                    if job.isActive {
+                        Button("Stop research") { store.stopResearch(message.id) }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    } else if job.canResume {
+                        Button(job.resumeTitle) {
+                            do { try store.resumeResearch(message.id) }
+                            catch { store.reportFailure(error) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help(job.hasEvidence ? "Check the saved report locally" : "Start a new metered search for this job")
+                    }
+                }
+                if let delivery = message.delivery {
                     HStack(spacing: 8) {
-                        ForEach(sources) { source in
-                            Link(destination: source.url) {
-                                Label(source.title, systemImage: "arrow.up.right")
-                                    .lineLimit(1)
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundStyle(.white.opacity(0.85))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(Capsule().fill(Color.white.opacity(0.06)))
-                                    .overlay(Capsule().strokeBorder(ChatTheme.line, lineWidth: 1))
+                        Label(delivery == .stopped ? "Stopped · text saved" : "Interrupted · text saved", systemImage: "pause.circle")
+                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                        Button("Copy") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(PlainText.clean(message.text, forAppBundleID: nil), forType: .string)
+                        }.buttonStyle(.borderless).font(.system(size: 11))
+                    }
+                }
+                if let sources = message.sources, !sources.isEmpty {
+                    if message.research != nil {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Sources")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(ChatTheme.faint)
+                            ForEach(sources) { source in
+                                Link(destination: source.url) {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "arrow.up.right")
+                                            .font(.system(size: 10, weight: .semibold))
+                                        Text(source.title)
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
+                                        Spacer(minLength: 0)
+                                    }
+                                    .font(.system(size: 12, weight: .medium))
+                                    .padding(.vertical, 6)
+                                    .padding(.horizontal, 8)
+                                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.06)))
+                                }
+                                .help(source.url.absoluteString)
                             }
-                            .help(source.url.absoluteString)
+                        }
+                    } else {
+                        HStack(spacing: 8) {
+                            ForEach(sources) { source in
+                                Link(destination: source.url) {
+                                    Label(source.title, systemImage: "arrow.up.right")
+                                        .lineLimit(1)
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.85))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(Capsule().fill(Color.white.opacity(0.06)))
+                                        .overlay(Capsule().strokeBorder(ChatTheme.line, lineWidth: 1))
+                                }
+                                .help(source.url.absoluteString)
+                            }
                         }
                     }
                 }
@@ -668,7 +754,7 @@ private struct ChatWindowView: View {
                 .frame(minHeight: 44, maxHeight: 112)
                 .overlay(alignment: .topLeading) {
                     if prompt.isEmpty {
-                        Text(dictationHint ? "Hold fn ⌃ and speak…" : (searchWeb ? "Search the web…" : "Ask Bibbles anything…"))
+                        Text(dictationHint ? "Hold fn ⌃ and speak…" : (researchMode ? "What should Bibbles research?" : (searchWeb ? "Search the web…" : "Ask Bibbles anything…")))
                             .font(.system(size: 15))
                             .foregroundStyle(Color.white.opacity(0.35))
                             .padding(.leading, 5).padding(.top, 8)
@@ -679,8 +765,40 @@ private struct ChatWindowView: View {
                 composerButton("Attach", symbol: "paperclip", active: false, action: attachFiles)
                     .help("Attach text, code, or a searchable PDF")
                 divider
-                composerButton("Web", symbol: "globe", active: searchWeb) { searchWeb.toggle() }
-                    .help(searchWeb ? "Search the web for this question" : "Use a quick, source-linked web search")
+                composerButton("Web", symbol: "globe", active: searchWeb) {
+                    searchWeb.toggle()
+                    if searchWeb { researchMode = false }
+                }
+                .help(searchWeb ? "Search the web for this question" : "Use a quick, source-linked web search")
+                composerButton("Research", symbol: "doc.text.magnifyingglass", active: researchMode) {
+                    researchMode.toggle()
+                    if researchMode { searchWeb = false }
+                }
+                .help("Build a sourced report in the background")
+                composerButton("Window", symbol: "macwindow", active: false) {
+                    _ = onSubmit("/window", [], false)
+                }
+                .disabled(store.isSending || store.activityMessage != nil)
+                .help("Inspect the app window that was active before Chat opened")
+                Button {
+                    if !prompt.lowercased().hasPrefix("/draw ") { prompt = "/draw " + prompt }
+                    searchWeb = false
+                    researchMode = false
+                    composerFocused = true
+                } label: {
+                    Image(systemName: "pencil.tip")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Draw on screen")
+                .help("Describe a drawing for the screen overlay")
+                composerButton("Guide", symbol: "cursorarrow", active: ScreenTaskGuideRequest(prompt) != nil) {
+                    if ScreenTaskGuideRequest(prompt) == nil { prompt = "/guide " + prompt }
+                    searchWeb = false
+                    researchMode = false
+                    composerFocused = true
+                }
+                .help("Describe a task in the app or website you opened before Chat")
+
                 divider
                 Button {
                     // Dictation types into the focused box: hold fn + Control.
@@ -695,8 +813,11 @@ private struct ChatWindowView: View {
                 .buttonStyle(.plain)
                 .help("Hold fn + Control and speak to dictate here")
                 Spacer()
-                let canSend = !(store.isSending || store.activityMessage != nil
-                    || (prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && documents.isEmpty))
+                let hasText = !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let wantsResearch = researchMode || (!searchWeb && ResearchRequest.goal(in: prompt) != nil)
+                let canSend = wantsResearch ? hasText : (
+                    !store.isSending && store.activityMessage == nil && (hasText || !documents.isEmpty)
+                )
                 Button(action: send) {
                     Image(systemName: "paperplane.fill")
                         .font(.system(size: 15, weight: .semibold))
@@ -758,14 +879,16 @@ private struct ChatWindowView: View {
         guard panel.runModal() == .OK else { return }
         for url in panel.urls {
             do { documents.append(try ChatDocument.load(from: url)) }
-            catch { store.statusMessage = error.localizedDescription }
+            catch { store.reportFailure(error, operation: .attachment) }
         }
     }
 
     private func send() {
-        guard onSubmit(prompt, documents, searchWeb) else { return }
+        let request = researchMode && ResearchRequest.goal(in: prompt) == nil ? "/research " + prompt : prompt
+        guard onSubmit(request, documents, searchWeb) else { return }
         prompt = ""
         documents.removeAll()
         searchWeb = false
+        researchMode = false
     }
 }

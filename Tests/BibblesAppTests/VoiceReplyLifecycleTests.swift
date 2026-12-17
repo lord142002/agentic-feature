@@ -138,6 +138,25 @@ final class VoiceReplyLifecycleTests: XCTestCase {
     }
 
     @MainActor
+    func testLiveSpeechSignalsOnlyTheFirstPlaybackInAGeneration() async throws {
+        let first = SilentPlayback()
+        let second = SilentPlayback()
+        var players = [first, second]
+        var startSignals = 0
+        let controller = VoiceReplyController(synthesize: { _, _ in Data(repeating: 0, count: 100) },
+                                              makePlayback: { _ in players.removeFirst() })
+        controller.onSpeechStarted = { startSignals += 1 }
+        defer { controller.stop() }
+        let sentence = String(repeating: "word ", count: 45) + "end. "
+        controller.accept(sentence + sentence, final: true)
+        try await waitUntil { first.isPlaying }
+        XCTAssertTrue(controller.hasStartedCurrent)
+        first.stop()
+        try await waitUntil { second.isPlaying }
+        XCTAssertEqual(startSignals, 1)
+    }
+
+    @MainActor
     func testPlaybackRejectionSurfacesAnError() async throws {
         let playback = SilentPlayback()
         playback.allowsPlayback = false

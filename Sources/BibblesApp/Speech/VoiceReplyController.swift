@@ -28,26 +28,11 @@ protocol VoicePlayback: AnyObject {
 
 extension AVAudioPlayer: VoicePlayback {}
 
-/// Authenticated cloud speech through Bibbles' Worker. The Worker returns
-/// raw 24 kHz mono PCM, which is wrapped locally as WAV for AVAudioPlayer.
+/// Synthesizes raw 24 kHz mono PCM and wraps it as WAV for AVAudioPlayer.
 @MainActor
 final class VoiceReplyController: ObservableObject {
     @Published private(set) var isActive = false
     @Published private(set) var isPlaying = false
-    /// Runs once per answer, the moment its first audio starts playing (the
-    /// answer card waits for it, so text and voice start together).
-    var onSpeechStarted: (() -> Void)?
-    private var startedGeneration: UUID?
-    /// Changes whenever speech stops or a new answer starts.
-    var generationID: UUID { generation }
-    /// The current answer's voice has started.
-    var hasStartedCurrent: Bool { startedGeneration == generation }
-
-    private func markStarted(_ id: UUID) {
-        guard id == generation, startedGeneration != id else { return }
-        startedGeneration = id
-        onSpeechStarted?()
-    }
     @Published private(set) var errorMessage: String?
     /// How many pieces are generated ahead of the one playing.
     static let prefetchAhead = 1
@@ -63,7 +48,8 @@ final class VoiceReplyController: ObservableObject {
     typealias Synthesize = @Sendable (String, String) async throws -> Data
     typealias MakePlayback = @MainActor (Data) throws -> any VoicePlayback
 
-    private let synthesize: Synthesize
+    private let session: URLSession
+    private let customSynthesis: Synthesize?
     private let makePlayback: MakePlayback
     private var player: (any VoicePlayback)?
     private var speechTask: Task<Void, Error>?
@@ -72,11 +58,31 @@ final class VoiceReplyController: ObservableObject {
 
     init(session: URLSession = .shared, synthesize: Synthesize? = nil,
          makePlayback: @escaping MakePlayback = { try AVAudioPlayer(data: $0) }) {
-        self.synthesize = synthesize ?? { text, voice in
-            try Task.checkCancellation()
-            return try await WorkerAPI.speechPCM(text: text, voice: voice, session: session)
-        }
+        self.session = session
+        self.customSynthesis = synthesize
         self.makePlayback = makePlayback
+    }
+
+    private func makeSynthesizer() -> Synthesize {
+        if let customSynthesis { return customSynthesis }
+        let session = self.session
+        let localMode = Backends.isLocal
+        return { text, voice in
+            try Task.checkCancellation()
+            return try await WorkerAPI.speechPCM(text: text, voice: voice, session: session, expectedLocalMode: localMode)
+        }
+    }
+
+    /// Invoked once when playback starts for the current answer.
+    var onSpeechStarted: (() -> Void)?
+    private var startedGeneration: UUID?
+    var generationID: UUID { generation }
+    var hasStartedCurrent: Bool { startedGeneration == generation }
+
+    private func markStarted(_ id: UUID) {
+        guard id == generation, startedGeneration != id else { return }
+        startedGeneration = id
+        onSpeechStarted?()
     }
 
     func stop() {
@@ -147,9 +153,9 @@ final class VoiceReplyController: ObservableObject {
         // The same voice for every language: Gemini voices are multilingual.
         let chosenVoice = voice ?? OpenRouterSpeech.englishVoice
         isActive = true
+        let synthesize = makeSynthesizer()
         speechTask = Task { [weak self] in
             guard let self else { return }
-            let synthesize = self.synthesize
             var fetches: [Int: Task<Data, Error>] = [:]
             func fetch(_ index: Int) -> Task<Data, Error> {
                 let text = pieces[index].text
@@ -199,7 +205,11 @@ final class VoiceReplyController: ObservableObject {
                     playback.prepareToPlay()
                     try await self.waitForCue(generation: id)
                     guard playback.play() else { throw VoiceReplyError.invalidAudio("Bibbles") }
+                    self.player = playback
+                    self.isPlaying = true
                     self.markStarted(id)
+                    try Task.checkCancellation()
+                    guard self.generation == id else { throw CancellationError() }
                     // Each step's drawing appears when the voice reaches it.
                     var pendingMarks = pieces[index].marks[...]
                     @MainActor func fireReached() {
@@ -210,8 +220,6 @@ final class VoiceReplyController: ObservableObject {
                         }
                     }
                     fireReached()
-                    self.player = playback
-                    self.isPlaying = true
                     while playback.isPlaying {
                         try Task.checkCancellation()
                         try await Task.sleep(nanoseconds: 20_000_000)
@@ -231,7 +239,7 @@ final class VoiceReplyController: ObservableObject {
                     self.player = nil
                     self.speechTask = nil
                     if !Self.isCancellation(error) {
-                        self.errorMessage = error.localizedDescription
+                        self.errorMessage = UserFacingIssue.message(for: error, operation: .speech)
                         Diagnostics.log("voice", ["event": "stopped", "error": Self.describe(error)])
                     }
                 }
@@ -242,7 +250,7 @@ final class VoiceReplyController: ObservableObject {
 
     /// The kind of error only (never any text), for the diagnostics log.
     nonisolated static func describe(_ error: Error) -> String {
-        if let worker = error as? WorkerError { return String("worker.\(worker)".prefix(60)) }
+        if let worker = error as? WorkerError { return "worker.\(UserFacingIssue.present(worker).kind.rawValue)" }
         if let url = error as? URLError { return "url.\(url.code.rawValue)" }
         return String(describing: type(of: error))
     }
@@ -278,7 +286,7 @@ final class VoiceReplyController: ObservableObject {
     /// (three short requests the very first time, then never again).
     func prepareThinkingCues() {
         let voice = OpenRouterSpeech.englishVoice
-        let synthesize = self.synthesize
+        let synthesize = self.makeSynthesizer()
         let lines = ThinkingCueCache.lines
         let missing = lines.indices.filter { ThinkingCueCache.load(line: $0, voice: voice) == nil }
         guard !missing.isEmpty, cueTask == nil else { return }
@@ -320,6 +328,7 @@ final class VoiceReplyController: ObservableObject {
     /// makes it and it is saved on this Mac; afterwards it plays instantly
     /// from the saved file (no server request, no allowance used).
     func playPreview(voice: String) async -> Result<Void, Error> {
+        let synthesize = makeSynthesizer()
         stop()
         errorMessage = nil
         let id = generation
@@ -331,7 +340,7 @@ final class VoiceReplyController: ObservableObject {
                 if let saved = VoicePreviewCache.load(voice: voice) {
                     wav = saved
                 } else {
-                    let pcm = try await self.synthesize(VoicePreviewCache.line, voice)
+                    let pcm = try await synthesize(VoicePreviewCache.line, voice)
                     try Task.checkCancellation()
                     wav = OpenRouterSpeech.wav(fromPCM: pcm, sampleRate: 24_000)
                     VoicePreviewCache.save(wav, voice: voice)
@@ -359,7 +368,7 @@ final class VoiceReplyController: ObservableObject {
                     self.isPlaying = false
                     self.player = nil
                     self.speechTask = nil
-                    if !Self.isCancellation(error) { self.errorMessage = error.localizedDescription }
+                    if !Self.isCancellation(error) { self.errorMessage = UserFacingIssue.message(for: error, operation: .speech) }
                 }
                 throw error
             }
@@ -374,14 +383,22 @@ final class VoiceReplyController: ObservableObject {
     /// Saves every voice's preview on this Mac in the background (once per
     /// voice), so the first click on a voice card is instant too.
     func prefetchPreviews() {
-        guard !isPrefetchingPreviews, AccountSession.shared.email != nil || Backends.isLocal else { return }
+        guard !isPrefetchingPreviews else { return }
+        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
+        if Backends.isLocal {
+            guard DeveloperKeychain.has(.openrouter) else { return }
+        } else if AccountSession.shared.email == nil { return }
+        #else
+        guard AccountSession.shared.email != nil else { return }
+        #endif
+        let synthesize = makeSynthesizer()
         let missing = OpenRouterSpeech.englishVoices.map(\.id).filter { VoicePreviewCache.load(voice: $0) == nil }
         guard !missing.isEmpty else { return }
         isPrefetchingPreviews = true
         Task { [weak self] in
             for voice in missing {
-                guard let self else { return }
-                if let pcm = try? await self.synthesize(VoicePreviewCache.line, voice) {
+                guard self != nil else { return }
+                if let pcm = try? await synthesize(VoicePreviewCache.line, voice) {
                     VoicePreviewCache.save(OpenRouterSpeech.wav(fromPCM: pcm, sampleRate: 24_000), voice: voice)
                 }
             }
@@ -424,7 +441,7 @@ final class VoiceReplyController: ObservableObject {
         streamEnded = false
         let id = generation
         let chosenVoice = OpenRouterSpeech.englishVoice
-        let synthesize = self.synthesize
+        let synthesize = self.makeSynthesizer()
         isActive = true
         streamTask = Task { [weak self] in
             var fetches: [Int: Task<Data, Error>] = [:]
@@ -459,7 +476,7 @@ final class VoiceReplyController: ObservableObject {
                     guard self.generation == id, !Task.isCancelled else { break }
                     if Self.isCancellation(error) { break }
                     Diagnostics.log("voice", ["event": "live_piece_failed", "piece": index, "error": Self.describe(error)])
-                    self.errorMessage = error.localizedDescription
+                    self.errorMessage = UserFacingIssue.message(for: error, operation: .speech)
                     break
                 }
                 guard self.generation == id, !Task.isCancelled else { break }
@@ -470,9 +487,9 @@ final class VoiceReplyController: ObservableObject {
                     playback.prepareToPlay()
                     try await self.waitForCue(generation: id)
                     guard playback.play() else { throw VoiceReplyError.invalidAudio("Bibbles") }
-                    self.markStarted(id)
                     self.player = playback
                     self.isPlaying = true
+                    self.markStarted(id)
                     while playback.isPlaying, self.generation == id, !Task.isCancelled {
                         // Sentences written while this one plays start generating now.
                         prefetchUpcoming(self.streamQueue)
@@ -483,7 +500,7 @@ final class VoiceReplyController: ObservableObject {
                     self.isPlaying = false
                 } catch {
                     guard self.generation == id, !Task.isCancelled else { break }
-                    self.errorMessage = error.localizedDescription
+                    self.errorMessage = UserFacingIssue.message(for: error, operation: .speech)
                     Diagnostics.log("voice", ["event": "live_play_failed", "piece": index])
                     break
                 }

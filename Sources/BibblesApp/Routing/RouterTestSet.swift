@@ -1,4 +1,4 @@
-#if BIBBLES_DEVELOPER
+#if !BIBBLES_DISTRIBUTION
 import Foundation
 
 /// Developer test set for the AI router (see docs/ROUTER_TEST_SET.md, generated
@@ -22,7 +22,29 @@ enum RouterTestSet {
         return flags
     }
 
-    static let cases: [RouterTestCase] = [
+    static var cases: [RouterTestCase] {
+        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
+        return baseCases + agentCases
+        #else
+        return baseCases
+        #endif
+    }
+
+    #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
+    private static let agentCases: [RouterTestCase] = [
+        RouterTestCase(language: "English", flags: flags(""), expected: .agentApps, text: "Put Safari on the left and Notes on the right"),
+        RouterTestCase(language: "German", flags: flags(""), expected: .agentApps, text: "Öffne Mail und Kalender nebeneinander"),
+        RouterTestCase(language: "English", flags: flags(""), expected: .agentFiles, text: "honestly my downloads are a disaster, can you sort everything in there into folders by file type"),
+        RouterTestCase(language: "Spanish", flags: flags(""), expected: .agentFiles, text: "Pon todos los PDF del escritorio en una carpeta llamada Facturas"),
+        RouterTestCase(language: "French", flags: flags(""), expected: .agentFiles, text: "Range mes captures d'écran par mois sur le bureau"),
+        RouterTestCase(language: "Hindi", flags: flags(""), expected: .agentFiles, text: "डाउनलोड फ़ोल्डर की पुरानी dmg फ़ाइलें ट्रैश में डाल दो"),
+        RouterTestCase(language: "English", flags: flags(""), expected: .agentScreen, text: "click Export and save it as a PDF for me"),
+        RouterTestCase(language: "German", flags: flags(""), expected: .agentScreen, text: "Füll dieses Anmeldeformular mit meinen Daten aus"),
+        RouterTestCase(language: "Mixed", flags: flags(""), expected: .agentScreen, text: "is page pe remember me wala box off kar do"),
+    ]
+    #endif
+
+    private static let baseCases: [RouterTestCase] = [
         RouterTestCase(language: "English", flags: flags("T"), expected: .write, text: "I'm not liking a job where I'm working right now. So uh, I want to resign. Uh, so write a mail of resignation to my HR here."),
         RouterTestCase(language: "English", flags: flags("T"), expected: .write, text: "okay so my friend just got engaged and I wanna send her something sweet, can you, like, put a message together for her"),
         RouterTestCase(language: "Spanish", flags: flags("T"), expected: .write, text: "No me gusta mi trabajo, así que quiero renunciar… escribe un correo de renuncia a RRHH aquí"),
@@ -150,13 +172,6 @@ enum RouterTestSet {
         RouterTestCase(language: "Japanese", flags: flags(""), expected: .fileAction, text: "デスクトップに「請求書」ってフォルダ作って"),
         RouterTestCase(language: "Hindi", flags: flags(""), expected: .fileAction, text: "डाउनलोड्स में जो पुरानी फाइलें हैं उन्हें एक फोल्डर में डाल दो"),
         RouterTestCase(language: "Mixed", flags: flags(""), expected: .fileAction, text: "Mera resume kahin save kiya tha, find it on my Mac"),
-        RouterTestCase(language: "English", flags: flags(""), expected: .agentFiles, text: "honestly my downloads are a disaster, can you sort everything in there into folders by file type"),
-        RouterTestCase(language: "Spanish", flags: flags(""), expected: .agentFiles, text: "Pon todos los PDF del escritorio en una carpeta llamada Facturas"),
-        RouterTestCase(language: "French", flags: flags(""), expected: .agentFiles, text: "Range mes captures d'écran par mois sur le bureau"),
-        RouterTestCase(language: "Hindi", flags: flags(""), expected: .agentFiles, text: "डाउनलोड फ़ोल्डर की पुरानी dmg फ़ाइलें ट्रैश में डाल दो"),
-        RouterTestCase(language: "English", flags: flags(""), expected: .agentScreen, text: "click Export and save it as a PDF for me"),
-        RouterTestCase(language: "German", flags: flags(""), expected: .agentScreen, text: "Füll dieses Anmeldeformular mit meinen Daten aus"),
-        RouterTestCase(language: "Mixed", flags: flags(""), expected: .agentScreen, text: "is page pe remember me wala box off kar do"),
         RouterTestCase(language: "English", flags: flags(""), expected: .agentScreen, text: "open excel and make a table of real madrid last 5 games with scores"),
         RouterTestCase(language: "English", flags: flags(""), expected: .agentScreen, text: "get the top 5 laptops under 1 lakh and put them in a Numbers sheet"),
         RouterTestCase(language: "Mixed", flags: flags(""), expected: .agentScreen, text: "word kholo aur ek leave letter likh do"),

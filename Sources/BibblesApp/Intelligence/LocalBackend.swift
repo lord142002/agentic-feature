@@ -1,10 +1,9 @@
-#if BIBBLES_DEVELOPER
+#if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
 import Foundation
 
 /// Developer toggle "Local mode (use my keys, skip the server)", default OFF.
-/// ON: every AI feature calls the providers directly with the developer's
-/// Keychain keys, and the app makes ZERO requests to the Bibbles server
-/// (no `/v1/*` at all, not even `/v1/me`). Sign-in state is untouched.
+/// In development builds, eligible AI requests use the developer's Keychain
+/// keys. Features requiring the Bibbles Worker report that dependency.
 enum LocalMode {
     static let defaultsKey = "bibbles.dev.localMode"
     /// Tests only.
@@ -79,6 +78,14 @@ struct LocalBackend: Backend {
     static let timeout: TimeInterval = 90
     static let streamTimeout: TimeInterval = 180
     static let maxSpeechCharacters = 2_000
+    static let providerSession = URLSession(configuration: .ephemeral, delegate: RefuseRedirects(), delegateQueue: nil)
+
+    private final class RefuseRedirects: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
 
     /// Sent with every OpenRouter request: providers may not keep or train on the data.
     static let privacy: [String: Any] = ["data_collection": "deny"]
@@ -95,6 +102,7 @@ struct LocalBackend: Backend {
 
     func chat(mode: WorkerAPI.Mode, messages: [[String: String]], maxTokens: Int?,
               session: URLSession) async throws -> String {
+        guard mode != .coding else { throw LocalBackendError.serverOff }
         let started = Date()
         if mode == .deep, ModelCatalog.selected(.deep).provider == .openrouter {
             // An OpenRouter deep model (GPT-6.1 Sol): the OpenRouter key, chat-completion format.
@@ -138,6 +146,14 @@ struct LocalBackend: Backend {
 
     func chatStream(mode: WorkerAPI.Mode, messages: [[String: String]], maxTokens: Int?,
                     session: URLSession, onUpdate: @MainActor (String) -> Void) async throws -> ChatStreamResult {
+        try await chatStream(mode: mode, messages: messages, maxTokens: maxTokens, session: session,
+                             recordUsage: true, onUpdate: onUpdate)
+    }
+
+    func chatStream(mode: WorkerAPI.Mode, messages: [[String: String]], maxTokens: Int?,
+                    session: URLSession, recordUsage: Bool,
+                    onUpdate: @MainActor (String) -> Void) async throws -> ChatStreamResult {
+        guard mode != .coding else { throw LocalBackendError.serverOff }
         let started = Date()
         if mode == .deep, ModelCatalog.selected(.deep).provider == .openrouter {
             let model = ModelCatalog.selected(.deep).id
@@ -146,8 +162,9 @@ struct LocalBackend: Backend {
                                                          search: false, key: Self.key(.openrouter), effort: Self.deepEffort)
             let result = try await Self.stream(request, provider: "OpenRouter", slot: .openrouter, session: session,
                                                onUpdate: onUpdate)
-            LocalCostLog.shared.recordLastUsage(feature: "chat deep (\(Self.deepEffort))", model: model, started: started)
-            return result
+            LocalCostLog.shared.recordStream(feature: "chat deep (\(Self.deepEffort))", model: model, usage: result.usage, started: started)
+            if recordUsage { WorkerAPI.lastUsage = result.usage }
+            return result.answer
         }
         if mode == .deep {
             let model = ModelCatalog.selected(.deep).id
@@ -156,8 +173,9 @@ struct LocalBackend: Backend {
                                                               stream: true, search: false))
             let result = try await Self.stream(Self.anthropicRequest(body: body, key: Self.key(.anthropic), stream: true),
                                                provider: "Anthropic", slot: .anthropic, session: session, onUpdate: onUpdate)
-            LocalCostLog.shared.recordLastUsage(feature: "chat deep (\(Self.deepEffort))", model: model, started: started)
-            return result
+            LocalCostLog.shared.recordStream(feature: "chat deep (\(Self.deepEffort))", model: model, usage: result.usage, started: started)
+            if recordUsage { WorkerAPI.lastUsage = result.usage }
+            return result.answer
         }
         let search = mode == .search
         let limit = Self.cap(maxTokens, Self.lightMaxTokens)
@@ -168,21 +186,45 @@ struct LocalBackend: Backend {
             let request = try Self.openRouterChatRequest(model: model, messages: Self.chatMessages(messages),
                                                          maxTokens: limit, stream: true, search: search,
                                                          key: Self.key(.openrouter))
-            let result = try await Self.stream(request, provider: "OpenRouter", slot: .openrouter, session: session,
+            let result = try await Self.stream(request, provider: "OpenRouter", slot: .openrouter, session: session, requireSearchCompletion: search,
                                                onUpdate: { text in
                                                    shown.value = true
                                                    onUpdate(text)
                                                })
-            LocalCostLog.shared.recordLastUsage(feature: search ? "search" : "chat light", model: model, started: started)
-            return result
+            LocalCostLog.shared.recordStream(feature: search ? "search" : "chat light", model: model, usage: result.usage, started: started)
+            if recordUsage { WorkerAPI.lastUsage = result.usage }
+            return result.answer
         }, backup: {
             let model = ModelCatalog.haiku45.id
             let body = Self.anthropicBody(model: model, messages: messages, maxTokens: limit, stream: true, search: search)
             let result = try await Self.stream(Self.anthropicRequest(body: body, key: Self.key(.anthropic), stream: true),
-                                               provider: "Anthropic", slot: .anthropic, session: session, onUpdate: onUpdate)
-            LocalCostLog.shared.recordLastUsage(feature: (search ? "search" : "chat light") + " (backup)", model: model, started: started)
-            return result
+                                               provider: "Anthropic", slot: .anthropic, session: session,
+                                               requireSearchCompletion: search, onUpdate: onUpdate)
+            LocalCostLog.shared.recordStream(feature: (search ? "search" : "chat light") + " (backup)", model: model, usage: result.usage, started: started)
+            if recordUsage { WorkerAPI.lastUsage = result.usage }
+            return result.answer
         }, mayUseBackup: { !shown.value })
+    }
+
+    // Dedicated, non-agent drawing requests. No tools, web plugins or planner retries.
+    static let drawingModel = "anthropic/claude-sonnet-5.5"
+
+    static func drawingRequest(body: [String: Any], key: String) throws -> URLRequest {
+        try checkVisionLimits(body)
+        var json = openRouterVisionBody(body, model: drawingModel)
+        json["provider"] = privacy
+        json["reasoning"] = ["effort": "low", "exclude": true] as [String: Any]
+        var request = try openRouterRequest(path: "chat/completions", json: json, key: key)
+        request.timeoutInterval = 22
+        return request
+    }
+
+    static func drawing(body: [String: Any], session: URLSession) async throws -> Data {
+        let started = Date()
+        let request = try drawingRequest(body: body, key: key(.openrouter))
+        let data = try await send(request, provider: "OpenRouter", slot: .openrouter, session: session)
+        LocalCostLog.shared.record(feature: "drawing", model: drawingModel, reply: data, started: started)
+        return data
     }
 
     // MARK: Vision
@@ -290,6 +332,16 @@ struct LocalBackend: Backend {
 
     /// OpenRouter speech to text first; Deepgram nova-3 when that key is set.
     func transcribe(wav: Data, language: String?, session: URLSession) async throws -> String {
+        try await transcription(wav: wav, language: language, session: session).text
+    }
+
+    static func ensureTranscriptionReady() throws {
+        guard DeveloperKeychain.has(.openrouter) || DeveloperKeychain.has(.deepgram) else {
+            throw LocalBackendError.missingKey(.openrouter)
+        }
+    }
+
+    func transcription(wav: Data, language: String?, session: URLSession) async throws -> (text: String, provider: String) {
         guard wav.count <= Self.maxAudioBytes else { throw LocalBackendError.audioTooLarge }
         let started = Date()
         let seconds = Double(max(0, wav.count - 44)) / Double(PCMFrame.sampleRate * 2)
@@ -303,8 +355,9 @@ struct LocalBackend: Backend {
             return text
         }
         if DeveloperKeychain.has(.openrouter) {
-            do { return try await primary() } catch {
-                guard DeveloperKeychain.has(.deepgram), !(error is CancellationError) else { throw error }
+            do { return (try await primary(), "OpenRouter (Local mode)") } catch {
+                guard !Task.isCancelled, DeveloperKeychain.has(.deepgram),
+                      !Self.cancelled(error) else { throw error }
             }
         } else if !DeveloperKeychain.has(.deepgram) {
             throw LocalBackendError.missingKey(.openrouter)
@@ -313,7 +366,7 @@ struct LocalBackend: Backend {
                                        provider: "Deepgram", slot: .deepgram, session: session)
         guard let text = WorkerAPI.transcript(from: data) else { throw LocalBackendError.invalidResponse("Deepgram") }
         LocalCostLog.shared.record(feature: "speech to text (backup)", model: ModelCatalog.deepgramModel, cost: nil, started: started)
-        return text
+        return (text, "Deepgram (Local mode)")
     }
 
     /// The live Worker's wait: min(12 s, 5 s + 0.5 s × clip length).
@@ -375,15 +428,10 @@ struct LocalBackend: Backend {
 
     // MARK: Router, usage, account
 
-    /// Haiku directly with the Anthropic key (same body as `HybridRouter.requestBody`).
-    func routerClient() async -> RouterClient? {
-        guard let key = DeveloperKeychain.read(.anthropic), !key.isEmpty else { return nil }
-        return RouterClient(key: key)
-    }
-
     /// The last usage synced in server mode; nothing is fetched.
     func me(session: URLSession) async throws -> [String: Any] {
-        guard let cached = LocalUsageCache.load() else { throw LocalBackendError.serverOff }
+        guard let owner = await AccountSession.shared.userID,
+              let cached = LocalUsageCache.load(ownerID: owner) else { throw LocalBackendError.serverOff }
         return cached.payload
     }
 
@@ -457,21 +505,64 @@ struct LocalBackend: Backend {
         return request
     }
 
+    static func googlePlanningRequest(model: String, body: [String: Any], key: String) throws -> URLRequest {
+        let base = URL(string: "https://generativelanguage.googleapis.com/v1beta/models")!
+        var request = URLRequest(url: base.appendingPathComponent(model + ":generateContent"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = timeout
+        request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return request
+    }
+
     // MARK: Transport
 
+    static func planningDelay(attempt: Int, status: Int? = nil, retryAfter: String? = nil,
+                              network: URLError.Code? = nil) -> TimeInterval? {
+        guard (0..<2).contains(attempt) else { return nil }
+        if let network {
+            guard [.timedOut, .networkConnectionLost, .cannotConnectToHost, .dnsLookupFailed,
+                   .cannotFindHost].contains(network) else { return nil }
+        } else if ![408, 429, 500, 502, 503, 504].contains(status ?? 0) { return nil }
+        let base = (status == 429 ? 1.5 : 0.3) * pow(2, Double(attempt))
+        guard let retryAfter else { return base }
+        guard let delay = Double(retryAfter), (0...8).contains(delay) else { return nil }
+        return max(base, delay)
+    }
+
     static func send(_ request: URLRequest, provider: String, slot: DeveloperKeySlot,
-                     session: URLSession) async throws -> Data {
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw LocalBackendError.invalidResponse(provider) }
-        guard (200..<300).contains(http.statusCode) else {
-            throw LocalBackendError.from(provider: provider, slot: slot, status: http.statusCode, body: data)
+                     session: URLSession, retryPlanning: Bool = false, metrics: PlannerTransferMetrics? = nil) async throws -> Data {
+        let transport = session === URLSession.shared ? providerSession : session
+        var attempt = 0
+        while true {
+            try Task.checkCancellation()
+            let delay: TimeInterval
+            do {
+                let (data, response) = try await transport.data(for: request, delegate: metrics)
+                try Task.checkCancellation()
+                guard let http = response as? HTTPURLResponse else { throw LocalBackendError.invalidResponse(provider) }
+                if (200..<300).contains(http.statusCode) { return data }
+                guard retryPlanning, let wait = planningDelay(attempt: attempt, status: http.statusCode,
+                    retryAfter: http.value(forHTTPHeaderField: "Retry-After")) else {
+                    throw LocalBackendError.from(provider: provider, slot: slot, status: http.statusCode, body: data)
+                }
+                delay = wait
+            } catch let error as URLError {
+                guard retryPlanning, let wait = planningDelay(attempt: attempt, network: error.code) else { throw error }
+                delay = wait
+            }
+            attempt += 1
+            try await Task.sleep(for: .seconds(delay + Double.random(in: 0...0.15)))
         }
-        return data
     }
 
     static func stream(_ request: URLRequest, provider: String, slot: DeveloperKeySlot, session: URLSession,
-                       onUpdate: @MainActor (String) -> Void) async throws -> ChatStreamResult {
-        let (bytes, response) = try await session.bytes(for: request)
+                       requireSearchCompletion: Bool = false,
+                       onUpdate: @MainActor (String) -> Void) async throws -> WorkerAPI.CollectedStream {
+        let transport = session === URLSession.shared ? providerSession : session
+        try Task.checkCancellation()
+        let (bytes, response) = try await transport.bytes(for: request)
         guard let http = response as? HTTPURLResponse else { throw LocalBackendError.invalidResponse(provider) }
         guard (200..<300).contains(http.statusCode) else {
             var data = Data()
@@ -481,8 +572,7 @@ struct LocalBackend: Backend {
             }
             throw LocalBackendError.from(provider: provider, slot: slot, status: http.statusCode, body: data)
         }
-        WorkerAPI.lastUsage = nil
-        return try await WorkerAPI.collectStream(bytes.lines, onUpdate: onUpdate)
+        return try await WorkerAPI.collectStream(bytes.lines, requireSearchCompletion: requireSearchCompletion, onUpdate: onUpdate)
     }
 
     /// Light tasks: OpenRouter first; the Anthropic backup when OpenRouter fails
@@ -491,12 +581,17 @@ struct LocalBackend: Backend {
                                    mayUseBackup: () -> Bool = { true }) async throws -> T {
         if DeveloperKeychain.has(.openrouter) {
             do { return try await primary() } catch {
-                guard DeveloperKeychain.has(.anthropic), !(error is CancellationError), mayUseBackup() else { throw error }
+                guard !Task.isCancelled, DeveloperKeychain.has(.anthropic), !cancelled(error), mayUseBackup() else { throw error }
             }
         } else if !DeveloperKeychain.has(.anthropic) {
             throw LocalBackendError.missingKey(.openrouter)
         }
+        try Task.checkCancellation()
         return try await backup()
+    }
+
+    private static func cancelled(_ error: Error) -> Bool {
+        error is CancellationError || (error as? URLError)?.code == .cancelled
     }
 }
 
@@ -519,16 +614,17 @@ struct LocalUsageCache {
 
     var snapshot: WorkerUsageSnapshot? { WorkerUsageSnapshot(payload) }
 
-    static func save(_ payload: [String: Any], at date: Date = Date(), defaults: UserDefaults = .standard) {
+    static func save(_ payload: [String: Any], ownerID: String, at date: Date = Date(),
+                     defaults: UserDefaults = .standard) {
         var kept: [String: Any] = [:]
         for field in keptFields { if let value = payload[field] { kept[field] = value } }
         guard JSONSerialization.isValidJSONObject(kept),
               let data = try? JSONSerialization.data(withJSONObject: kept) else { return }
-        defaults.set(["payload": data, "syncedAt": date.timeIntervalSince1970], forKey: defaultsKey)
+        defaults.set(["payload": data, "syncedAt": date.timeIntervalSince1970], forKey: defaultsKey + "." + ownerID)
     }
 
-    static func load(defaults: UserDefaults = .standard) -> LocalUsageCache? {
-        guard let stored = defaults.dictionary(forKey: defaultsKey),
+    static func load(ownerID: String, defaults: UserDefaults = .standard) -> LocalUsageCache? {
+        guard let stored = defaults.dictionary(forKey: defaultsKey + "." + ownerID),
               let data = stored["payload"] as? Data,
               let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let seconds = stored["syncedAt"] as? Double else { return nil }
@@ -536,6 +632,10 @@ struct LocalUsageCache {
     }
 
     /// "Last synced 29 Oct, 14:05 (Local mode — not counting)".
+    static func clear(ownerID: String, defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: defaultsKey + "." + ownerID)
+    }
+
     var label: String {
         let formatter = DateFormatter()
         formatter.dateStyle = .medium
@@ -626,10 +726,9 @@ final class LocalCostLog {
     }
 
     /// After a stream: the usage it reported.
-    func recordLastUsage(feature: String, model: String, started: Date) {
-        let usage = WorkerAPI.lastUsage
-        record(Entry(date: Date(), feature: feature, model: model, inputTokens: usage?.input, outputTokens: usage?.output,
-                     cost: ModelCatalog.estimatedCost(model: model, inputTokens: usage?.input, outputTokens: usage?.output),
+    func recordStream(feature: String, model: String, usage: (input: Int?, output: Int?), started: Date) {
+        record(Entry(date: Date(), feature: feature, model: model, inputTokens: usage.input, outputTokens: usage.output,
+                     cost: ModelCatalog.estimatedCost(model: model, inputTokens: usage.input, outputTokens: usage.output),
                      milliseconds: Int(Date().timeIntervalSince(started) * 1000)))
     }
 

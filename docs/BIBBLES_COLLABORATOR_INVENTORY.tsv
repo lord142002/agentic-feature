@@ -1,0 +1,222 @@
+Collaborator path	Change since previous branch	Comparison with working tree	Disposition
+.env.example	unchanged	identical	Same bytes
+.gitignore	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Install-Bibbles.command	unchanged	identical	Same bytes
+Package.resolved	unchanged	identical	Same bytes
+Package.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Push-to-GitHub.command	unchanged	identical	Same bytes
+README.md	updated	diverged	Documented through the Realtime guide and collaborator review
+Resources/AgentRobot.png	removed	diverged	Retain destination asset and optional task entry
+Resources/AppleSignIn.entitlements	unchanged	identical	Same bytes
+Resources/Bibbles.icns	unchanged	identical	Same bytes
+Resources/BrandLogo.png	unchanged	identical	Same bytes
+Resources/BrandMark.png	unchanged	identical	Same bytes
+Resources/CredentialImporter-Info.plist	unchanged	identical	Same bytes
+Resources/Info.plist	updated	diverged	Adapted Apple Events permission description
+Sources/BibblesApp/Agents/AgentCursor.swift	removed	diverged	Retain existing cursor and action feedback
+Sources/BibblesApp/Agents/AgentFramework.swift	updated	diverged	Integrated preference, caching, reasoning and cost
+Sources/BibblesApp/Agents/AgentPlanTestSet.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Agents/AgentSelfTest.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Agents/AppsAgent.swift	added	absent	Integrated preview, app and window operations, Stop and Undo
+Sources/BibblesApp/Agents/BrowserPage.swift	added	absent	Integrated opt-in selected-window reader
+Sources/BibblesApp/Agents/FilesAgent.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Agents/FilesAgentSession.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Agents/MyDetails.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Agents/ScreenAgent.swift	updated	diverged	Combined capabilities with destination executor and scope checks
+Sources/BibblesApp/Agents/ScreenAgentSession.swift	updated	diverged	Combined checklist, batching and retries with window-scoped capture
+Sources/BibblesApp/Agents/ScreenFileTools.swift	added	absent	Integrated and constrained to validated paths
+Sources/BibblesApp/Agents/ScreenPlanMemory.swift	updated	diverged	Updated supported steps and retained account scope
+Sources/BibblesApp/Agents/ScreenTable.swift	added	absent	Integrated tables and protected CSV output
+Sources/BibblesApp/App/BibblesMain.swift	updated	diverged	Integrated Apps routing and Notch Island with history and Live
+Sources/BibblesApp/App/TextComposerController.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Audio/MicrophoneCapture.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Audio/PCMFrame.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Audio/VoiceActivityMeter.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Benchmarking/STTEvaluation.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Configuration/AccountSession.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Configuration/BibblesConfiguration.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Configuration/DeveloperKeychain.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Configuration/DeviceIdentity.swift	unchanged	absent	Older optional hardware fingerprint; keep destination credential scope
+Sources/BibblesApp/Configuration/OAuthWebFlow.swift	unchanged	absent	Older auth wrapper; destination AccountSession owns login
+Sources/BibblesApp/Intelligence/Backend.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Intelligence/BillingAPI.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Intelligence/ChatConversationStore.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Intelligence/ClaudeAPI.swift	updated	diverged	Integrated recovery for malformed planner JSON
+Sources/BibblesApp/Intelligence/CommandAgent.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Intelligence/LiveWeather.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Intelligence/LocalBackend.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Intelligence/LocalQuickAnswer.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Intelligence/MessagesVisionProvider.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Intelligence/MessagesVisualExplanationProvider.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Intelligence/ModelCatalog.swift	updated	diverged	Added Kimi K3 and retained destination selections
+Sources/BibblesApp/Intelligence/ScreenComplexity.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Intelligence/ScreenQuestionKind.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Intelligence/ScreenWriter.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Intelligence/VisionGroundingProvider.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Intelligence/VisualExplanation.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Intelligence/WorkerAPI.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Interaction/AppleMusicCatalog.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Interaction/FileActions.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Interaction/FocusedContextReader.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Interaction/FocusedTextInserter.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Interaction/FormFieldFiller.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Interaction/GlobalHotkeyMonitor.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Interaction/HotkeyInterpreter.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Interaction/InteractionState.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Interaction/LockScreenAction.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Interaction/MacActions.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Interaction/MusicActions.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Interaction/TextFixer.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Interaction/WorkMemory.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Overlay/AgentIslandController.swift	added	absent	Integrated Screen task progress and approval
+Sources/BibblesApp/Overlay/AgentPanelController.swift	updated	diverged	Integrated Apps card and retained Live, Act and Teach
+Sources/BibblesApp/Overlay/AgentPointerController.swift	added	absent	Use equivalent behavior in destination cursor
+Sources/BibblesApp/Overlay/AgentRobotController.swift	removed	diverged	Retain task entry; Screen progress moves to notch
+Sources/BibblesApp/Overlay/AnnotationGeometry.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Overlay/BibblesBrand.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Overlay/BibblesStyle.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Overlay/ChatPanelController.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Overlay/CircleFocusController.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Overlay/DoodleArtwork.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Overlay/DoodleShape.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Overlay/FirstRunTutorial.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Overlay/FloatingPanelController.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Overlay/FloatingPillView.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Overlay/NotchPillController.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Overlay/PlansWindowController.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Overlay/SettingsWindowController.swift	updated	diverged	Added switches to destination Settings
+Sources/BibblesApp/Overlay/StreamingAnswerView.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Overlay/TargetHighlightController.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Overlay/TaskHistoryPanelController.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Overlay/VisualExplanationController.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Overlay/VoiceActivityView.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Overlay/WelcomeWindowController.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Permissions/PermissionService.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Routing/DeveloperControls.swift	updated	diverged	Mapped switches to destination Settings view
+Sources/BibblesApp/Routing/HybridRouter.swift	updated	diverged	Integrated Apps route with Local mode checks
+Sources/BibblesApp/Routing/IntentRouter.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Routing/RouterPrompt.swift	updated	diverged	Added Apps route and examples
+Sources/BibblesApp/Routing/RouterSelfTest.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Routing/RouterTestRunner.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Routing/RouterTestSet.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Routing/RoutingText.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Routing/ToolGate.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Routing/ToolGateLexicon.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Spatial/CaptureCropPlanner.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Spatial/CircleFocusGeometry.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Spatial/CoordinateMapper.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Spatial/PriceAxis.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Spatial/ScreenCaptureService.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Spatial/VisionOCRService.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Speech/CorrectionObservationStore.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Speech/DictationProcessing.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Speech/LocalUsageMetrics.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Speech/OpenRouterSpeech.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Speech/SpeechLanguage.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Speech/SpeechPipeline.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Speech/SpeechVocabularyStore.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Speech/TranscriptionStreaming.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Speech/VoiceReplyController.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Speech/VoiceReplyText.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Speech/WorkerTranscriptionStream.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Sources/BibblesApp/Support/BibblesIdentity.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Support/Diagnostics.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Support/LatencyTrace.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Support/LaunchAtLogin.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Support/NetworkRecovery.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Support/PlainText.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Support/ProductAnalytics.swift	unchanged	identical	Same bytes
+Sources/BibblesApp/Support/UsageMeter.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/AccountIsolationTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/AccountSessionTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/AgentRobotTests.swift	removed	absent	Removed by collaborator; retained destination controls
+Tests/BibblesAppTests/AnnotationLifecycleTests.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Tests/BibblesAppTests/AnswerScrollPolicyTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/AppsAgentTests.swift	added	absent	Integrated with Local mode and agent toggle checks
+Tests/BibblesAppTests/BibblesConfigurationTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/BillingAPITests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/CaptureCropPlannerTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/ChartAndModelTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/ChatStreamCollectorTests.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Tests/BibblesAppTests/ChatStreamParserTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/CircleFocusTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/ClaudeAPITests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/CommandAgentTests.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Tests/BibblesAppTests/CoordinateMapperTests.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Tests/BibblesAppTests/CorrectionObservationStoreTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/CustomerBuildTests.swift	unchanged	absent	Older tests; use destination build checks
+Tests/BibblesAppTests/DeveloperKeychainTests.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Tests/BibblesAppTests/DictationProcessingTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/DoodleArtworkTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/FileActionTests.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Tests/BibblesAppTests/FilesAgentTests.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Tests/BibblesAppTests/FirstRunTutorialTests.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Tests/BibblesAppTests/FriendlyErrorTests.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Tests/BibblesAppTests/GroundingCoordinatorTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/GuideTests.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Tests/BibblesAppTests/HotkeyInterpreterTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/HybridRouterTests.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Tests/BibblesAppTests/IntentRouterTests.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Tests/BibblesAppTests/InteractionModelTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/LiveInfoTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/LocalBackendTests.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Tests/BibblesAppTests/LocalQuickAnswerTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/LocalUsageMetricsTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/LockScreenActionTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/MessagesVisionProviderTests.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Tests/BibblesAppTests/ModelCatalogTests.swift	unchanged	absent	Older tests; applicable planner cases covered locally
+Tests/BibblesAppTests/MusicActionTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/NetworkRecoveryTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/NotchEntryGateTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/NotchHistorySnapshotTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/NotchVisibilityTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/OCRSnappingTests.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Tests/BibblesAppTests/PCMFrameChunkerTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/PlainTextTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/ProductAnalyticsTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/STTEvaluationTests.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Tests/BibblesAppTests/ScreenAgentTests.swift	updated	diverged	Combined both suites and checked blocked dependent actions
+Tests/BibblesAppTests/ScreenHandOverTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/SpeechBufferingTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/SpeechVocabularyStoreTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/TaskHistoryTests.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Tests/BibblesAppTests/ToolGateTests.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Tests/BibblesAppTests/VisualExplanationTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/VoiceActivityMeterTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/VoicePreviewCancellationTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/VoiceReplyLifecycleTests.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Tests/BibblesAppTests/VoiceReplyTextTests.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Tests/BibblesAppTests/WorkMemoryTests.swift	unchanged	identical	Same bytes
+Tests/BibblesAppTests/WorkerAPITests.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Tests/BibblesAppTests/WriteIntentTests.swift	unchanged	diverged	No update on collaborator branch; keep destination implementation
+Tools/CredentialImporterMain.swift	unchanged	identical	Same bytes
+billing-worker/README.md	unchanged	diverged	No update on collaborator branch; keep destination implementation
+billing-worker/package.json	unchanged	identical	Same bytes
+billing-worker/schema.sql	unchanged	diverged	No update on collaborator branch; keep destination implementation
+billing-worker/src/index.js	unchanged	diverged	No update on collaborator branch; keep destination implementation
+billing-worker/test/billing.test.mjs	unchanged	diverged	No update on collaborator branch; keep destination implementation
+billing-worker/wrangler.toml	unchanged	diverged	No update on collaborator branch; keep destination implementation
+docs/AGENT_TEST_SHEET.md	updated	absent	Reference manual cases retained in clone
+docs/ANALYTICS.md	unchanged	identical	Same bytes
+docs/ANALYTICS_VERIFICATION_2026-10-16.md	unchanged	identical	Same bytes
+docs/AUTH_SETUP.md	unchanged	identical	Same bytes
+docs/BUILD_PLAN.md	unchanged	identical	Same bytes
+docs/COMPETITIVE_PRODUCT_STRATEGY_2026-09-29.md	unchanged	identical	Same bytes
+docs/DOODLE_GUIDANCE.md	unchanged	identical	Same bytes
+docs/LATENCY_TEST_2026-09-21.md	unchanged	identical	Same bytes
+docs/MODELS.md	updated	absent	Model behavior recorded in review and code
+docs/QUALITY_REVIEW_2026-10-17.md	unchanged	identical	Same bytes
+docs/ROUTER_TEST_SET.md	unchanged	identical	Same bytes
+docs/STT_BENCHMARK_PROTOCOL.md	unchanged	identical	Same bytes
+docs/TOOL_GATE_TEST_SHEET.md	unchanged	identical	Same bytes
+docs/WORKER_MIGRATION.md	unchanged	identical	Same bytes
+docs/pricing/bibbles-plans-with-agents.html	unchanged	absent	Older draft pricing art
+docs/pricing/bibbles-plans-with-agents.png	unchanged	absent	Older draft pricing art
+scripts/DoodlePreview.swift	unchanged	identical	Same bytes
+scripts/GenerateBrandIcon.swift	unchanged	identical	Same bytes
+scripts/build-credential-importer.sh	unchanged	identical	Same bytes
+scripts/build-dev-app.sh	updated	diverged	Keep destination Realtime packaging
+scripts/check-builds.sh	unchanged	absent	Older script; use destination build and signing checks
+scripts/check-phase1.sh	unchanged	diverged	No update on collaborator branch; keep destination implementation
+website/privacy.html	unchanged	identical	Same bytes
+website/terms.html	unchanged	identical	Same bytes

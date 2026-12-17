@@ -12,6 +12,25 @@ Mac app ──(Supabase token)──▶ bibbles-billing Worker ──(secret API
 
 The **Dodo API key never goes in the Mac app**. Anyone can unpack an app and read keys out of it. The key lives only in this Worker, as an encrypted Cloudflare secret.
 
+## Account deletion
+
+The updated `DELETE /v1/account` handler is invoked through the API Worker's
+`BILLING` service binding and authenticates the user's Supabase session again.
+It confirms Dodo cancellation before deleting the auth identity. A provider
+failure retains the account and gives a retryable public error. It checks older
+subscriptions for the same billing customer and avoids another account's
+subscriptions or unrelated products.
+
+A minimal `account_deletions` UUID record survives deletion to stop renewal from
+late checkout webhooks. It contains no email, payment details, token or prompt,
+is inaccessible to app users, and prevents a new checkout while deletion is
+pending. Account confirmation copy explains subscription cancellation and loss
+of remaining paid access. Reflect this limited retention in the privacy policy.
+
+Deployment order: apply the additive schema, deploy this billing Worker, add
+the API service binding, then deploy the API Worker. See the launch-hardening
+status document before assuming the live deployment has these changes.
+
 ## One-time setup (about 15 minutes)
 
 ### 1. Create the two paid products in Dodo

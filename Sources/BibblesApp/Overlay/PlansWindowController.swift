@@ -67,7 +67,7 @@ final class PlansModel: ObservableObject {
             } catch {
                 guard !Task.isCancelled, let self else { return }
                 if case .loaded = self.state { return } // keep showing the last good list
-                self.state = .failed(error.localizedDescription)
+                self.state = .failed(UserFacingIssue.message(for: error, operation: .billing))
             }
         }
     }

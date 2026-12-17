@@ -1,0 +1,24 @@
+{
+  "name": "bibbles-api",
+  "main": "src/index.js",
+  "compatibility_date": "2026-10-01",
+  "keep_vars": true,
+  "observability": { "enabled": true, "head_sampling_rate": 1, "logs": { "enabled": true, "invocation_logs": false } },
+  "services": [{ "binding": "BILLING", "service": "bibbles-billing" }],
+  "durable_objects": {
+    "bindings": [{ "name": "GEMINI_LIVE_SESSIONS", "class_name": "GeminiLiveSession" }]
+  },
+  "migrations": [{ "tag": "gemini-live-v1", "new_sqlite_classes": ["GeminiLiveSession"] }],
+  "triggers": { "crons": ["17 3 * * *"] },
+  "vars": {
+    "SUPABASE_URL": "https://eoaybgiwtjshmfdoqxqx.supabase.co",
+    "SUPABASE_ANON_KEY": "sb_publishable_daO3QzOQITgAc-zSkmsGzg_68ZrF8ta"
+  },
+  "ratelimits": [
+    {
+      "name": "ROUTE_LIMITER",
+      "namespace_id": "1001",
+      "simple": { "limit": 30, "period": 60 }
+    }
+  ]
+}

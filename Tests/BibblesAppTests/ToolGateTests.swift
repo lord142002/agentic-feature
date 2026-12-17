@@ -207,8 +207,9 @@ final class ToolGateTests: XCTestCase {
         XCTAssertEqual(SpeechLanguage.resolve(saved: nil, preferred: ["no-NO"]).code, "nb")
         XCTAssertEqual(SpeechLanguage.resolve(saved: nil, preferred: ["el-GR"]), .auto)
         XCTAssertNil(SpeechLanguage.auto.requestCode)
-        // Auto and English-only are distinct choices in addition to the language list.
-        XCTAssertEqual(SpeechLanguage.all.count, SpeechLanguage.supported.count + 2)
+        // Auto is additional; English-only replaces the legacy English/Hinglish row.
+        XCTAssertEqual(SpeechLanguage.all.count, SpeechLanguage.supported.count + 1)
+        XCTAssertEqual(Set(SpeechLanguage.all.map(\.code)).count, SpeechLanguage.all.count)
     }
 
     func testTranscribeSendsTheLanguageOnlyWhenChosen() {

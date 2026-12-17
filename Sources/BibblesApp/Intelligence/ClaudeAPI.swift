@@ -1,7 +1,6 @@
 import Foundation
 
-/// Compatibility adapter for older Messages-shaped planners. All transport
-/// goes through the authenticated Bibbles Worker.
+/// Compatibility adapter for older Messages-shaped planners.
 enum ClaudeAPI {
     static let baseURL = WorkerAPI.baseURL.absoluteString
     static let version = "2023-06-01"
@@ -104,14 +103,6 @@ enum ClaudeAPI {
     }
 
     static func taskLabel(for model: String) -> String {
-        #if BIBBLES_DEVELOPER
-        // Developer builds: a small LOCAL MODE badge on the answer card.
-        if LocalMode.isOn { return baseTaskLabel(for: model) + " · LOCAL MODE" }
-        #endif
-        return baseTaskLabel(for: model)
-    }
-
-    private static func baseTaskLabel(for model: String) -> String {
         if model == fastModel || model.contains("haiku") { return "Light Task" }
         if model.contains("sonnet") || model.contains("opus") { return "Deep Task" }
         return model // "Live weather" and similar, which name no model
@@ -136,10 +127,10 @@ enum ClaudeAPI {
         return body["model"] as? String
     }
 
-    /// Adapts legacy text-only Messages-shaped call sites to the authenticated
-    /// Worker. Multimodal call sites use WorkerAPI.vision directly.
+    /// Adapts legacy text-only Messages-shaped call sites to the selected backend.
     static func data(for request: URLRequest, session: URLSession = .shared) async throws -> (Data, URLResponse) {
-        try await Backends.current.ensureReady()
+        let backend = Backends.current
+        try await backend.ensureReady()
         guard let raw = request.httpBody,
               let body = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
               let items = body["messages"] as? [[String: Any]] else { throw WorkerError.invalidResponse }
@@ -152,7 +143,7 @@ enum ClaudeAPI {
         }
         let model = requestedModel(of: request) ?? Self.model
         let mode = WorkerAPI.mode(for: model)
-        let text = try await WorkerAPI.chat(mode: mode, messages: messages,
+        let text = try await backend.chat(mode: mode, messages: messages,
                                             maxTokens: body["max_tokens"] as? Int, session: session)
         record(model)
         let response = try JSONSerialization.data(withJSONObject: ["content": [["type": "text", "text": text]]])

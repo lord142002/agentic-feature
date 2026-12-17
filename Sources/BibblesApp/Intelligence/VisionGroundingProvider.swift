@@ -8,6 +8,20 @@ struct VisionGroundingRequest {
     let descriptor: CaptureDescriptor
     var pointerInImage: CGPoint? = nil
     var kind: ScreenQuestionKind = .general
+    var pinnedInstructions: [String] = []
+    var priorGuide: String? = nil
+
+    var contextualQuestion: String {
+        var sections: [String] = []
+        if !pinnedInstructions.isEmpty {
+            sections.append("Earlier instructions pinned by the user in this chat:\n" + pinnedInstructions.joined(separator: "\n"))
+        }
+        if let priorGuide {
+            sections.append("Previous guide for context. Check the new screenshot before placing any mark or inferring progress.\n" + priorGuide)
+        }
+        guard !sections.isEmpty else { return question }
+        return (sections + ["Current request: " + question]).joined(separator: "\n\n")
+    }
 }
 
 struct GroundedAnswer: Equatable {
@@ -50,7 +64,9 @@ extension GroundedAnswer {
     var withoutMarks: GroundedAnswer {
         GroundedAnswer(answer: answer, confidence: confidence, target: nil, model: model, annotations: [],
                        visualExplanation: visualExplanation,
-                       priceLevels: priceLevels, guideSteps: guideSteps, walkthrough: walkthrough)
+                       priceLevels: priceLevels,
+                       guideSteps: guideSteps.map { GuideStep(title: $0.title, explanation: $0.explanation, target: nil) },
+                       walkthrough: walkthrough)
     }
 }
 
@@ -104,7 +120,7 @@ enum VisionGroundingError: LocalizedError, Equatable {
         case .invalidResponse: return "The vision model returned an invalid grounding response."
         case .invalidTarget: return "The vision model returned an unsafe target rectangle."
         case .screenNotAnalyzed: return "Bibbles captured the screen, but the vision model could not analyze it. Try again."
-        case let .server(_, message): return message
+        case .server: return "Screen help couldn’t finish. Please try again."
         }
     }
 }

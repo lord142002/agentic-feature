@@ -17,18 +17,22 @@ final class MicrophoneCapture {
     var onFrame: ((PCMFrame) -> Void)?
     var onError: ((Error) -> Void)?
 
-    private let engine = AVAudioEngine()
+    private var engine: AVAudioEngine?
     private let lock = NSLock()
     private var converter: AVAudioConverter?
     private var outputFormat: AVAudioFormat?
     private var chunker = PCMFrameChunker()
     private var running = false
 
-    func start() throws {
+    func start() throws { try start(deviceID: nil) }
+
+    func start(deviceID: AudioDeviceID?) throws {
         guard !running else { return }
+        let engine = AVAudioEngine()
         let input = engine.inputNode
+        if let deviceID { try input.auAudioUnit.setDeviceID(deviceID) }
         let inputFormat = input.outputFormat(forBus: 0)
-        guard inputFormat.channelCount > 0,
+        guard inputFormat.channelCount > 0, inputFormat.sampleRate > 0,
               let outputFormat = AVAudioFormat(
                 commonFormat: .pcmFormatInt16,
                 sampleRate: Double(PCMFrame.sampleRate),
@@ -49,6 +53,7 @@ final class MicrophoneCapture {
         engine.prepare()
         do {
             try engine.start()
+            self.engine = engine
             running = true
         } catch {
             input.removeTap(onBus: 0)
@@ -59,19 +64,26 @@ final class MicrophoneCapture {
     }
 
     func stop() {
-        guard running else { return }
+        guard let engine else { return }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         running = false
+        self.engine = nil
+        lock.lock()
         converter = nil
         outputFormat = nil
-        lock.lock()
         chunker.reset()
         lock.unlock()
     }
 
     private func consume(_ inputBuffer: AVAudioPCMBuffer) {
+        lock.lock()
+        defer { lock.unlock() }
         guard let converter, let outputFormat else { return }
+        guard inputBuffer.format == converter.inputFormat else {
+            onError?(MicrophoneCaptureError.unavailable)
+            return
+        }
         let ratio = outputFormat.sampleRate / inputBuffer.format.sampleRate
         let capacity = AVAudioFrameCount(ceil(Double(inputBuffer.frameLength) * ratio)) + 1
         guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity) else {
@@ -98,9 +110,7 @@ final class MicrophoneCapture {
         }
 
         let bytes = Data(bytes: audioBuffer, count: Int(outputBuffer.audioBufferList.pointee.mBuffers.mDataByteSize))
-        lock.lock()
         let frames = chunker.append(bytes)
-        lock.unlock()
         frames.forEach { onFrame?($0) }
     }
 }

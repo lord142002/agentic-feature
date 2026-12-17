@@ -25,6 +25,16 @@ struct CaptureDescriptor: Equatable {
     let capturedAt: Date
 }
 
+extension CaptureDescriptor {
+    func matches(displayID: CGDirectDisplayID, frame: CGRect, scale: CGFloat, rotation: Int,
+                 lastChange: Date, now: Date = Date(), maximumAge: TimeInterval) -> Bool {
+        let age = now.timeIntervalSince(capturedAt)
+        return self.displayID == displayID && displayFrameInQuartzPoints == frame
+            && backingScaleFactor == scale && rotationDegrees == rotation
+            && lastChange < capturedAt && age >= 0 && age <= maximumAge
+    }
+}
+
 enum CoordinateMappingError: Error, Equatable {
     case invalidNormalizedRect
     case invalidDescriptor
@@ -33,6 +43,16 @@ enum CoordinateMappingError: Error, Equatable {
 }
 
 enum CoordinateMapper {
+    /// Accessibility positions and CGDisplayBounds use top-left global screen points.
+    static func appKitRect(forAXFrame frame: CGRect, displayBounds: CGRect, screenFrame: CGRect) -> CGRect? {
+        guard frame.width > 0, frame.height > 0,
+              [frame.minX, frame.minY, frame.width, frame.height].allSatisfy(\.isFinite),
+              displayBounds.size == screenFrame.size, displayBounds.contains(frame) else { return nil }
+        return CGRect(x: screenFrame.minX + frame.minX - displayBounds.minX,
+                      y: screenFrame.maxY - (frame.maxY - displayBounds.minY),
+                      width: frame.width, height: frame.height)
+    }
+
     static func normalizedPoint(for cursor: CGPoint, descriptor: CaptureDescriptor) -> CGPoint? {
         let crop = descriptor.cropRectInQuartzPoints
         guard crop.width > 0, crop.height > 0, crop.contains(cursor) else { return nil }
@@ -62,7 +82,8 @@ enum CoordinateMapper {
               [0, 90, 180, 270].contains(descriptor.rotationDegrees)
         else { throw CoordinateMappingError.invalidDescriptor }
 
-        guard now.timeIntervalSince(descriptor.capturedAt) <= maximumAge else {
+        let age = now.timeIntervalSince(descriptor.capturedAt)
+        guard age >= 0, age <= maximumAge else {
             throw CoordinateMappingError.staleDescriptor
         }
 

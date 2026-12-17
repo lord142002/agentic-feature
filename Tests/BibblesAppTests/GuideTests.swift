@@ -23,4 +23,39 @@ final class GuideTests: XCTestCase {
         XCTAssertNil(answer.guideSteps[1].target)
         XCTAssertTrue(answer.annotations.isEmpty)
     }
+
+    func testGuideLeavesWrongOCRReferencesAndDuplicateLabelsUnmarked() {
+        let file = OCRObservation(text: "File", confidence: 1,
+                                  normalizedRect: NormalizedRect(x: 0.05, y: 0.01, width: 0.02, height: 0.015))
+        let otherFile = OCRObservation(text: "File", confidence: 1,
+                                       normalizedRect: NormalizedRect(x: 0.55, y: 0.51, width: 0.02, height: 0.015))
+        let steps = MessagesVisionProvider.guideSteps(from: [
+            ["title": "Click Export", "ocrId": 1, "target": ["x": 0.05, "y": 0.01, "width": 0.02, "height": 0.02]],
+            ["title": "Open the File menu", "ocrId": 1]
+        ], ocr: [file, otherFile], imageSize: nil)
+        XCTAssertEqual(steps.count, 2)
+        XCTAssertTrue(steps.allSatisfy { $0.target == nil })
+    }
+
+    func testWindowGuideKeepsTextOnlyAnswersAndDoesNotInferProgressFromBrowsing() {
+        let target = NormalizedRect(x: 0.1, y: 0.1, width: 0.06, height: 0.02)
+        let plain = ScreenTaskGuidePresentation(answer: GroundedAnswer(
+            answer: "Open the File menu first.", confidence: 0.9, target: target, model: "test"))
+        XCTAssertTrue(plain.lesson.isValid)
+        XCTAssertEqual(plain.lesson.steps.first?.explanation, "Open the File menu first.")
+        XCTAssertEqual(plain.targets, [nil])
+
+        let guide = GroundedAnswer(answer: "Open File, then Export.", confidence: 0.9, target: nil, model: "test",
+            guideSteps: [
+                GuideStep(title: "Open File", explanation: "", target: target),
+                GuideStep(title: "Choose Export", explanation: "Select Export.", target: nil)
+            ])
+        let presentation = ScreenTaskGuidePresentation(answer: guide)
+        XCTAssertEqual(presentation.targets, [target, nil])
+        XCTAssertEqual(ScreenTaskGuidePresentation(answer: guide.withoutMarks).targets, [nil, nil])
+        let context = presentation.continuationContext(goal: "Export the document", viewedStep: 1)
+        XCTAssertTrue(context.contains("Last step viewed: Choose Export"))
+        XCTAssertTrue(context.contains("does not confirm it was done"))
+        XCTAssertTrue(context.contains("Goal: Export the document"))
+    }
 }

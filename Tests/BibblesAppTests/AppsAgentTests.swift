@@ -1,4 +1,4 @@
-#if BIBBLES_DEVELOPER
+#if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
 import Foundation
 import XCTest
 @testable import BibblesApp
@@ -21,6 +21,41 @@ final class AppsAgentTests: XCTestCase {
         AppsSnapshot(running: [app("Slack"), app("Xcode"), app("Finder", "com.apple.finder"), app("Music")],
                      installed: [app("Google Chrome", running: false), app("Notes", running: false)],
                      frontmost: "Xcode")
+    }
+
+    private func local(_ phrase: String) -> LiveAppPlan? {
+        LiveAppPlan.parse(phrase).flatMap { LiveAppPlan($0, snapshot: snapshot) }
+    }
+
+    func testLivePlansResolveWholeCommandsOnly() {
+        let pair = local("Please open Slack and Chrome side by side.")
+        XCTAssertEqual(pair?.preview.operations.map { $0.target.name }, ["Slack", "Google Chrome"])
+        XCTAssertEqual(pair?.preview.operations.map { $0.position }, [.left, .right])
+        XCTAssertEqual(local("Arrange Xcode on the left and Notes on the right")?.preview.operations.map { $0.position }, [.left, .right])
+        XCTAssertEqual(local("Open Notes, then maximize Slack and center Music")?.preview.operations.map { $0.action }, [.open, .arrange, .arrange])
+        for phrase in ["Open Sl", "Open Slack and delete Notes", "Don't open Slack", "Open Notes and then",
+                       "Quit Music", "Open Notes and Notes", "The screen says open Notes", "Move Slack",
+                       "Open Notes and Missing side by side", "Open Notes if I say yes", "Open Slack|Music"] {
+            XCTAssertNil(local(phrase), phrase)
+        }
+    }
+
+    func testLiveRejectsAmbiguousInstances() throws {
+        var apps = snapshot
+        apps.running.append(app("Slack"))
+        XCTAssertNil(LiveAppPlan(try XCTUnwrap(LiveAppPlan.parse("open Slack")), snapshot: apps))
+    }
+
+    @MainActor
+    func testLivePlanWithMacInventory() throws {
+        let start = ContinuousClock.now
+        let apps = AppsSnapshot.current(liveNames: ["safari", "notes"])
+        let plan = LiveAppPlan(try XCTUnwrap(LiveAppPlan.parse("Open Safari and Notes side by side")), snapshot: apps)
+        print("Local layout planning including Mac inventory:", start.duration(to: .now))
+        let matches = (apps.running + apps.installed).filter { ["Safari", "Notes"].contains($0.name) }
+        print("Layout candidates:", matches.map { $0.url?.lastPathComponent ?? $0.name })
+        XCTAssertEqual(Set(matches.map(\.name)), ["Safari", "Notes"])
+        XCTAssertEqual(plan?.preview.operations.count, 2)
     }
 
     // MARK: Parsing
@@ -125,6 +160,9 @@ final class AppsAgentTests: XCTestCase {
     }
 
     func testRoutingOnlyWhileTheToggleIsOn() {
+        let prior = LocalMode.testOverride
+        defer { LocalMode.testOverride = prior }
+        LocalMode.testOverride = true
         AgentSettings.testOverride = false
         AgentSettings.screenTestOverride = false
         AgentSettings.appsTestOverride = false
@@ -134,8 +172,8 @@ final class AppsAgentTests: XCTestCase {
         XCTAssertEqual(HybridRouter.accept(RouterResult(route: .agentApps, confidence: 0.95)), .agentApps)
         XCTAssertTrue(RouterPrompt.system.contains("agent_apps"))
         XCTAssertTrue(RouterPrompt.system.contains(#""open Spotify" -> {"route":"command""#))
-        XCTAssertEqual(HybridRouter.keywordVerdict(for: "put Slack on the left", flags: RouterFlags()),
-                       .unclear("agents on: router decides"))
+        LocalMode.testOverride = false
+        XCTAssertNil(HybridRouter.accept(RouterResult(route: .agentApps, confidence: 0.95)))
     }
 }
 #endif

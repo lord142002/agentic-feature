@@ -18,10 +18,10 @@ const env = {
 // ---- in-memory Supabase (PostgREST subset) + Dodo fake --------------------
 function fakeBackend() {
   const tables = { subscriptions: [], billing_plan_periods: [], billing_checkouts: [], billing_webhook_events: [],
-    profiles: [{ id: USER, plan: "alpha", plan_expires_at: null }] };
+    account_deletions: [], profiles: [{ id: USER, plan: "alpha", plan_expires_at: null }] };
   const dodoCalls = [];
   const dodoState = { product: "pdt_sigma", next: new Date(Date.now() + 30 * 86_400_000).toISOString() };
-  const keys = { subscriptions: "user_id", billing_checkouts: "session_id", billing_webhook_events: "id" };
+  const keys = { subscriptions: "user_id", billing_checkouts: "session_id", billing_webhook_events: "id", account_deletions:'user_id' };
   let seq = 0;
 
   function filters(params) {
@@ -47,6 +47,10 @@ function fakeBackend() {
     if (url.host === "proj.supabase.co" && url.pathname === "/auth/v1/user") {
       return init.headers.Authorization === "Bearer good-token"
         ? ok({ id: USER.toUpperCase(), email: "mo@example.com" }) : ok({ msg: "bad" }, 401);
+    }
+    if (url.host === 'proj.supabase.co' && url.pathname === `/auth/v1/admin/users/${USER}` && method === 'DELETE') {
+      dodoState.deleted=true;
+      return ok({id:USER});
     }
     if (url.host === "proj.supabase.co" && url.pathname.startsWith("/rest/v1/")) {
       assert.equal(init.headers.apikey, "service");
@@ -89,21 +93,75 @@ function fakeBackend() {
         dodoState.product = body.product_id;
         return ok({ payment_id: null, payment_link: null });
       }
-      if (method === "PATCH" && url.pathname.startsWith("/subscriptions/")) {
-        if (dodoState.patchFails) return ok({ code: "INTERNAL", message: "down" }, 500);
-        if (body.status && !dodoState.ignoreCancel) dodoState.status = body.status;
-        return ok({});
-      }
       if (method === "GET" && url.pathname.startsWith("/subscriptions/")) {
-        return ok({ subscription_id: url.pathname.split("/")[2], status: dodoState.status || "active", product_id: dodoState.product,
+        return ok({ subscription_id: url.pathname.split("/")[2], status: dodoState.statuses?.[url.pathname.split('/')[2]] || dodoState.status || "active", product_id: dodoState.product,
                     next_billing_date: dodoState.next, customer: { customer_id: "cus_1", email: "mo@example.com", name: "mo" },
                     metadata: {}, created_at: "2026-10-11T00:00:00Z" });
+      }
+      if(method==='GET' && url.pathname==='/subscriptions') {
+        return ok({items:url.searchParams.get('page_number')==='1' ? dodoState.list || [] : []});
+      }
+      if (method==='PATCH' && url.pathname.startsWith('/subscriptions/')) {
+        if(dodoState.cancelFails) return ok({code:'unavailable'},503);
+        dodoState.status=body.status;
+        if(dodoState.statuses) dodoState.statuses[url.pathname.split('/')[2]]=body.status;
+        return ok({subscription_id:url.pathname.split('/')[2],status:body.status});
       }
     }
     throw new Error(`unexpected fetch ${method} ${url}`);
   }
   return { tables, dodoCalls, dodoState, handler };
 }
+
+test('paid account deletion confirms cancellation before deleting identity', async()=>{
+  const backend=fakeBackend(), original=globalThis.fetch;
+  backend.tables.subscriptions.push({user_id:USER,dodo_subscription_id:'sub_test',plan:'sigma',status:'active'});
+  globalThis.fetch=backend.handler;
+  try {
+    const r=await call('/v1/account',{method:'DELETE',token:'good-token'});
+    assert.equal(r.status,200);assert.equal(backend.dodoState.deleted,true);
+    assert.equal(backend.dodoState.status,'cancelled');
+    assert.equal(backend.tables.account_deletions.length,1);
+    assert.ok(backend.dodoCalls.some(c=>c.method==='PATCH' && c.body.cancel_at_next_billing_date===false));
+  } finally {globalThis.fetch=original;}
+});
+
+test('cancellation failure retains identity and blocks new checkout', async()=>{
+  const backend=fakeBackend(), original=globalThis.fetch;
+  backend.tables.subscriptions.push({user_id:USER,dodo_subscription_id:'sub_test',plan:'sigma',status:'active'});
+  backend.dodoState.cancelFails=true;globalThis.fetch=backend.handler;
+  try {
+    const r=await call('/v1/account',{method:'DELETE',token:'good-token'});
+    assert.equal(r.status,503);assert.equal(backend.dodoState.deleted,undefined);
+    const checkout=await call('/v1/billing/checkout',{method:'POST',token:'good-token',body:JSON.stringify({plan:'sigma'})});
+    assert.equal(checkout.status,409);
+  } finally {globalThis.fetch=original;}
+});
+
+test('deletion stops older same-account subscriptions but does not touch another owner',async()=>{
+  const backend=fakeBackend(),original=globalThis.fetch;
+  backend.tables.subscriptions.push({user_id:USER,dodo_subscription_id:'sub_current',dodo_customer_id:'cus_1',plan:'sigma',status:'active'});
+  backend.dodoState.statuses={sub_current:'active',sub_old:'active',sub_other:'active'};
+  backend.dodoState.list=[{subscription_id:'sub_old',product_id:PRODUCT,metadata:{bibbles_user_id:USER}},
+    {subscription_id:'sub_other',product_id:PRODUCT,metadata:{bibbles_user_id:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'}}];
+  globalThis.fetch=backend.handler;
+  try {
+    const r=await call('/v1/account',{method:'DELETE',token:'good-token'});
+    assert.equal(r.status,200);assert.equal(backend.dodoState.statuses.sub_old,'cancelled');
+    assert.equal(backend.dodoState.statuses.sub_other,'active');
+  } finally {globalThis.fetch=original;}
+});
+
+test('late webhook for a deleted account cancels renewal without restoring entitlement', async()=>{
+  const backend=fakeBackend(), original=globalThis.fetch;
+  backend.tables.account_deletions.push({user_id:USER});globalThis.fetch=backend.handler;
+  try {
+    const event={type:'subscription.active',data:{subscription_id:'sub_late',product_id:PRODUCT,status:'active',metadata:{bibbles_user_id:USER}}};
+    const r=await call('/v1/webhooks/dodo',{method:'POST',...signed(event)});
+    assert.equal(r.status,200);assert.equal(backend.dodoState.status,'cancelled');
+    assert.equal(backend.tables.subscriptions.length,0);assert.equal(backend.tables.billing_plan_periods.length,0);
+  } finally {globalThis.fetch=original;}
+});
 
 function call(path, { method = "GET", token, body, headers = {}, useEnv = env } = {}) {
   const h = { ...headers };
@@ -404,64 +462,4 @@ test("when Dodo has payment-link plan changes turned off, the switch falls back 
   assert.equal(changes.length, 2);
   assert.equal(changes[1].body.collect_via_payment_link, undefined);
   assert.equal(changes[1].body.return_url, undefined);
-});
-
-// ---- account deletion -------------------------------------------------------
-const delEnv = { ...env, PLAN_SYNC_TABLE: "profiles", PLAN_SYNC_COLUMN: "plan", PLAN_SYNC_USER_COLUMN: "id",
-                 PLAN_SYNC_EXPIRES_COLUMN: "plan_expires_at" };
-function paidRow(extra = {}) {
-  backend.tables.subscriptions.push({ user_id: USER, plan: "sigma", status: "active", dodo_subscription_id: "sub_1",
-    dodo_customer_id: "cus_1", renews_at: future(20), access_ends_at: null, ...extra });
-  backend.tables.billing_plan_periods.push({ user_id: USER, plan: "sigma", started_at: future(-10), ended_at: null });
-  backend.tables.profiles[0].plan = "sigma";
-}
-const cancel = (token = "good-token") => call("/v1/billing/cancel-for-deletion", { method: "POST", token, useEnv: delEnv });
-
-test("deletion: active subscription is cancelled at Dodo, stored and plan reset", async () => {
-  paidRow();
-  const res = await cancel();
-  assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { cancelled: true, had_subscription: true });
-  const patch = backend.dodoCalls.find((c) => c.method === "PATCH");
-  assert.equal(patch.path, "/subscriptions/sub_1");
-  assert.deepEqual(patch.body, { status: "cancelled" });
-  assert.equal(backend.tables.subscriptions[0].status, "cancelled");
-  assert.ok(backend.tables.billing_plan_periods[0].ended_at);
-  assert.equal(backend.tables.billing_plan_periods[0].end_reason, "account_deleted");
-  assert.equal(backend.tables.profiles[0].plan, "alpha");
-});
-
-test("deletion: no subscription means nothing to cancel and no Dodo call", async () => {
-  const res = await cancel();
-  assert.deepEqual(await res.json(), { cancelled: false, had_subscription: false });
-  assert.equal(backend.dodoCalls.length, 0);
-});
-
-test("deletion: already cancelled at Dodo is not cancelled again", async () => {
-  paidRow({ status: "cancelled", access_ends_at: future(5) });
-  backend.dodoState.status = "cancelled";
-  const res = await cancel();
-  assert.deepEqual(await res.json(), { cancelled: false, had_subscription: true });
-  assert.equal(backend.dodoCalls.filter((c) => c.method === "PATCH").length, 0);
-});
-
-test("deletion: Dodo failure or unconfirmed cancel returns an error and keeps the plan", async () => {
-  paidRow();
-  backend.dodoState.patchFails = true;
-  let res = await cancel();
-  assert.equal(res.status, 502);
-  assert.equal(backend.tables.subscriptions[0].status, "active");
-  backend.dodoState.patchFails = false;
-  backend.dodoState.ignoreCancel = true;
-  res = await cancel();
-  assert.equal(res.status, 502);
-  assert.equal((await res.json()).error, "cancel_not_confirmed");
-  assert.equal(backend.tables.profiles[0].plan, "sigma");
-});
-
-test("deletion: requires the user's own sign-in", async () => {
-  paidRow();
-  const res = await cancel("bad-token");
-  assert.equal(res.status, 401);
-  assert.equal(backend.dodoCalls.length, 0);
 });

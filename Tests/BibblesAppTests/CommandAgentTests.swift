@@ -42,6 +42,58 @@ final class CommandAgentTests: XCTestCase {
         XCTAssertEqual(plan.text, "Opening it.")
     }
 
+    func testWorkerPlanRejectsInvalidArgumentsAndOutOfScopeCalls() throws {
+        let invalid = [
+            #"{"name":"open_app","input":{}}"#,
+            #"{"name":"open_app","input":{"name":"Safari","extra":true}}"#,
+            #"{"name":"open_folder","input":{"location":"shared"}}"#,
+            #"{"name":"set_volume","input":{"action":"set"}}"#,
+            #"{"name":"set_volume","input":{"action":"set","level":"40"}}"#,
+            #"{"name":"set_volume","input":{"action":"set","level":40.25}}"#,
+            #"{"name":"set_volume","input":{"action":"set","level":true}}"#,
+            #"{"name":"set_brightness","input":{"action":"up","steps":17}}"#,
+            #"{"name":"create_calendar_event","input":{"title":"Sync","start":"2026-10-03T10:00","end":"2026-10-03T09:00"}}"#,
+            #"{"name":"create_folder","input":{"name":"nested/path"}}"#,
+            #"{"name":"find_files","input":{}}"#
+        ]
+        for call in invalid {
+            XCTAssertThrowsError(try CommandAgent.parseWorkerPlan("{\"calls\":[\(call)]}"), call)
+        }
+
+        let scoped = #"{"calls":[{"name":"find_files","input":{"file_type":"pdf","modified_within_days":2}}]}"#
+        XCTAssertEqual(try CommandAgent.parseWorkerPlan(scoped, allowedTools: ["find_files"]).calls.count, 1)
+        XCTAssertThrowsError(try CommandAgent.parseWorkerPlan(
+            #"{"calls":[{"name":"find_files","input":{"name":"report"}},{"name":"open_app","input":{"name":"Finder"}}]}"#,
+            allowedTools: ["find_files"]
+        ))
+    }
+
+    func testDuplicateCalendarWritesAreRejectedBeforeApproval() {
+        let event = #"{"name":"create_calendar_event","input":{"title":"Sync","start":"2026-10-03T10:00"}}"#
+        XCTAssertThrowsError(try CommandAgent.parseWorkerPlan("{\"calls\":[\(event),\(event)]}"))
+    }
+
+    @MainActor
+    func testExecutorRejectsCancellationAndInvalidCallsBeforeApproval() async throws {
+        var asked = false
+        let call = AgentToolCall(name: "rename_item", input: ["from": .string("name")])
+        do {
+            _ = try await CommandAgent.run(call) { _ in asked = true; return true }
+            XCTFail("Missing destination should fail")
+        } catch is CommandPlanError {}
+        XCTAssertFalse(asked)
+
+        let task = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await CommandAgent.run(call) { _ in asked = true; return true }
+        }
+        do {
+            _ = try await task.value
+            XCTFail("Cancelled commands should not execute")
+        } catch is CancellationError {}
+        XCTAssertFalse(asked)
+    }
+
     func testAppMatchingAndWebsiteURLs() {
         let apps = ["/Applications/Spotify.app", "/System/Applications/System Settings.app", "/Applications/Safari.app"]
             .map { URL(fileURLWithPath: $0) }

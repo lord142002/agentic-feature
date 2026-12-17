@@ -1,4 +1,4 @@
-#if BIBBLES_DEVELOPER
+#if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
 import Foundation
 import XCTest
 @testable import BibblesApp
@@ -89,6 +89,17 @@ final class FilesAgentTests: XCTestCase {
         XCTAssertEqual(match.newerThanDays, 400)
         XCTAssertEqual(match.minSize, 1_500_000)
         XCTAssertEqual(match.maxSize, 2_000_000_000)
+    }
+
+    func testMalformedMatchNeverBroadensAValidRule() {
+        let modifiers = [#""older_than_days":"1e60""#, #""newer_than_days":1.5"#,
+                         #""min_size":"1e300 GB""#, #""max_size":true"#, #""name_contains":false"#]
+        for modifier in modifiers {
+            let raw = "{\"summary\":\"x\",\"steps\":[{\"action\":\"trash\",\"match\":{\"ext\":[\"pdf\"]," + modifier + "}}]}"
+            let parsed = AgentPlanParser.parse(raw)
+            XCTAssertEqual(parsed.plan?.steps, [], modifier)
+            XCTAssertEqual(parsed.dropped.count, 1, modifier)
+        }
     }
 
     func testSchemaAllowsOnlyTheFourActions() {
@@ -267,7 +278,7 @@ final class FilesAgentTests: XCTestCase {
         // Nothing changed before Start.
         XCTAssertTrue(fileManager.fileExists(atPath: installer.path))
 
-        let result = AgentExecutor().run(preview.operations)
+        let result = AgentExecutor().run(preview)
         if result.firstError != nil, result.trashed == 0 { throw XCTSkip("The Trash isn't available here: \(result.firstError!)") }
         XCTAssertEqual(result.moved, 1)
         XCTAssertEqual(result.renamed, 1)
@@ -283,7 +294,7 @@ final class FilesAgentTests: XCTestCase {
         XCTAssertEqual(trashed.count, 1)
         XCTAssertTrue(fileManager.fileExists(atPath: trashed[0].path))
         XCTAssertTrue(trashed[0].path.contains(".Trash") || trashed[0].path.contains("Trash"))
-        XCTAssertTrue(result.undo.isAvailable(at: now))
+        XCTAssertTrue(result.undo.isAvailable(at: result.undo.createdAt))
         XCTAssertFalse(result.undo.isAvailable(at: now.addingTimeInterval(31 * 60)), "Undo lasts 30 minutes")
 
         let undone = AgentExecutor.undo(result.undo)
@@ -299,7 +310,7 @@ final class FilesAgentTests: XCTestCase {
         try file("a.pdf")
         let preview = FilesPlanApplier.apply(plan([AgentStep(action: .move, match: AgentMatch(ext: ["pdf"]), to: "PDFs")]),
                                              to: try scan(), allowed: [root], now: now)
-        let result = AgentExecutor().run(preview.operations)
+        let result = AgentExecutor().run(preview)
         try file("mine.txt", in: root.appendingPathComponent("PDFs"))
         let undone = AgentExecutor.undo(result.undo)
         XCTAssertEqual(undone.removedFolders, 0)
@@ -311,7 +322,7 @@ final class FilesAgentTests: XCTestCase {
         let preview = FilesPlanApplier.apply(plan([AgentStep(action: .move, match: AgentMatch(ext: ["pdf"]), to: "PDFs")]),
                                              to: try scan(), allowed: [root], now: now)
         let executor = AgentExecutor()
-        let result = executor.run(preview.operations) { done, _, _ in
+        let result = executor.run(preview) { done, _, _ in
             if done == 2 { executor.stop() }
         }
         XCTAssertTrue(result.stopped)
@@ -328,10 +339,79 @@ final class FilesAgentTests: XCTestCase {
                                              to: try scan(), allowed: [root], now: now)
         try fileManager.createDirectory(at: root.appendingPathComponent("PDFs"), withIntermediateDirectories: true)
         try file("a.pdf", bytes: 99, in: root.appendingPathComponent("PDFs"))
-        let result = AgentExecutor().run(preview.operations)
+        let result = AgentExecutor().run(preview)
         XCTAssertEqual(result.moved, 1)
         XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("PDFs/a.pdf")).count, 99)
         XCTAssertTrue(fileManager.fileExists(atPath: root.appendingPathComponent("PDFs/a 2.pdf").path))
+    }
+
+    func testReplacedSourceCannotBeMovedAfterApproval() throws {
+        let source = try file("a.pdf")
+        let preview = FilesPlanApplier.apply(plan([AgentStep(action: .move, match: AgentMatch(ext: ["pdf"]), to: "PDFs")]),
+                                             to: try scan(), allowed: [root], now: now)
+        let original = root.appendingPathComponent("original.txt")
+        try fileManager.moveItem(at: source, to: original)
+        try file("a.pdf", bytes: 6)
+
+        let result = AgentExecutor().run(preview)
+        XCTAssertEqual(result.moved, 0)
+        XCTAssertEqual(result.failed, 1)
+        XCTAssertEqual(try Data(contentsOf: source).count, 6)
+        XCTAssertTrue(fileManager.fileExists(atPath: original.path))
+    }
+
+    func testReplacedDestinationLinkCannotEscapeScope() throws {
+        let source = try file("a.pdf")
+        let destination = root.appendingPathComponent("PDFs", isDirectory: true)
+        let outside = root.deletingLastPathComponent().appendingPathComponent("Other-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fileManager.removeItem(at: outside) }
+        try fileManager.createDirectory(at: outside, withIntermediateDirectories: false)
+        let preview = FilesPlanApplier.apply(plan([AgentStep(action: .move, match: AgentMatch(ext: ["pdf"]), to: "PDFs")]),
+                                             to: try scan(), allowed: [root], now: now)
+        try fileManager.createSymbolicLink(at: destination, withDestinationURL: outside)
+        let result = AgentExecutor().run(preview)
+        XCTAssertEqual(result.moved, 0)
+        XCTAssertTrue(fileManager.fileExists(atPath: source.path))
+        XCTAssertTrue(try fileManager.contentsOfDirectory(atPath: outside.path).isEmpty)
+    }
+
+    func testChangedTargetAliasCannotRedirectAPreviewedMoveInsideScope() throws {
+        let source = try file("a.pdf")
+        let first = root.appendingPathComponent("First", isDirectory: true)
+        let second = root.appendingPathComponent("Second", isDirectory: true)
+        try fileManager.createDirectory(at: first, withIntermediateDirectories: false)
+        try fileManager.createDirectory(at: second, withIntermediateDirectories: false)
+        let alias = root.appendingPathComponent("PDFs")
+        try fileManager.createSymbolicLink(at: alias, withDestinationURL: first)
+
+        let preview = FilesPlanApplier.apply(plan([AgentStep(action: .move, match: AgentMatch(ext: ["pdf"]), to: "PDFs")]),
+                                             to: try scan(), allowed: [root], now: now)
+        XCTAssertEqual(preview.moves, 1)
+        try fileManager.removeItem(at: alias)
+        try fileManager.createSymbolicLink(at: alias, withDestinationURL: second)
+
+        let result = AgentExecutor().run(preview)
+        XCTAssertEqual(result.moved, 0)
+        XCTAssertEqual(result.failed, 1)
+        XCTAssertTrue(fileManager.fileExists(atPath: source.path))
+        XCTAssertTrue(try fileManager.contentsOfDirectory(atPath: second.path).isEmpty)
+    }
+
+    func testUndoDoesNotMoveAReplacementFile() throws {
+        let source = try file("a.pdf")
+        let preview = FilesPlanApplier.apply(plan([AgentStep(action: .move, match: AgentMatch(ext: ["pdf"]), to: "PDFs")]),
+                                             to: try scan(), allowed: [root], now: now)
+        let result = AgentExecutor().run(preview)
+        let destination = root.appendingPathComponent("PDFs/a.pdf")
+        let movedElsewhere = root.appendingPathComponent("moved.pdf")
+        try fileManager.moveItem(at: destination, to: movedElsewhere)
+        try file("a.pdf", bytes: 6, in: destination.deletingLastPathComponent())
+        let outcome = AgentExecutor.undo(result.undo)
+        XCTAssertEqual(outcome.restored, 0)
+        XCTAssertGreaterThan(outcome.failed, 0)
+        XCTAssertFalse(fileManager.fileExists(atPath: source.path))
+        XCTAssertEqual(try Data(contentsOf: destination).count, 6)
+        XCTAssertTrue(fileManager.fileExists(atPath: movedElsewhere.path))
     }
 
     // MARK: Detection, toggles, strings
@@ -356,35 +436,37 @@ final class FilesAgentTests: XCTestCase {
     }
 
     func testTogglesOffKeepTodaysBehaviour() {
-        AgentSettings.testOverride = nil
         let saved = UserDefaults.standard.object(forKey: AgentSettings.filesKey)
-        defer { UserDefaults.standard.set(saved, forKey: AgentSettings.filesKey) }
+        let savedMode = LocalMode.testOverride
+        defer {
+            UserDefaults.standard.set(saved, forKey: AgentSettings.filesKey)
+            LocalMode.testOverride = savedMode
+        }
         UserDefaults.standard.removeObject(forKey: AgentSettings.filesKey)
-        XCTAssertFalse(AgentSettings.filesEnabled, "off by default")
-        XCTAssertEqual(RouterPrompt.system, RouterPrompt.base)
+        LocalMode.testOverride = true
+        XCTAssertFalse(AgentSettings.filesEnabled)
         XCTAssertFalse(RouterPrompt.system.contains("agent_files"))
         XCTAssertNil(HybridRouter.accept(RouterResult(route: .agentFiles, confidence: 0.99)))
         AgentSettings.testOverride = true
         XCTAssertTrue(RouterPrompt.system.contains("agent_files"))
         XCTAssertEqual(HybridRouter.accept(RouterResult(route: .agentFiles, confidence: 0.99)), .agentFiles)
+        LocalMode.testOverride = false
+        XCTAssertNil(HybridRouter.accept(RouterResult(route: .agentFiles, confidence: 0.99)))
     }
 
     func testFileRequestsGoToTheAIRouterWhileTheAgentIsOn() async {
         let text = "rename all the screenshot image file on my desktop to trip 1 trip 2 trip 3"
-        AgentSettings.testOverride = false
-        if case .unclear = HybridRouter.keywordVerdict(for: text, flags: RouterFlags()) {
-            XCTFail("agent off: keywords decide, as today")
-        }
+        let savedMode = LocalMode.testOverride
+        defer { LocalMode.testOverride = savedMode }
+        LocalMode.testOverride = true
         AgentSettings.testOverride = true
-        XCTAssertEqual(HybridRouter.keywordVerdict(for: text, flags: RouterFlags()), .unclear("agents on: router decides"))
-        // The router's answer is used.
         struct Agent: RouterTransport {
             func send(_ request: URLRequest) async throws -> (Data, Int) {
-                (Data(#"{"content":[{"type":"text","text":"agent_files\",\"confidence\":0.93}"}]}"#.utf8), 200)
+                (try JSONSerialization.data(withJSONObject: ["content": [["type": "text", "text": #"{"route":"agent_files","confidence":0.95}"#]]]), 200)
             }
         }
         let decision = await HybridRouter.decide(text: text, flags: RouterFlags(),
-                                                 client: RouterClient(serverToken: "t", transport: Agent()), timeout: 1)
+                                                 client: RouterClient(key: "fixture-key", transport: Agent()), timeout: 1)
         XCTAssertEqual(decision.source, .router)
         XCTAssertEqual(decision.override, .agentFiles)
     }

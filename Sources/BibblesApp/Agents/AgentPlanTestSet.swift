@@ -1,4 +1,4 @@
-#if BIBBLES_DEVELOPER
+#if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
 import Foundation
 
 /// Developer test set for the agent planner: 30 Files requests in EN, ES, DE,
@@ -167,7 +167,7 @@ enum AgentPlanTestRunner {
             while let finished = await group.next() {
                 rows.append(finished)
                 await progress(rows.count, jobs.count)
-                if next < jobs.count { add() }
+                if !Task.isCancelled, next < jobs.count { add() }
             }
         }
         return rows.sorted { ($0.model.id, $0.index) < ($1.model.id, $1.index) }

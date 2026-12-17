@@ -1,0 +1,8 @@
+# Build-only dependencies. The realtime runtime has its own pinned file.
+-r requirements.txt
+pyinstaller==6.16.0
+pyinstaller-hooks-contrib==2026.11
+altgraph==0.17.5
+macholib==1.16.4
+packaging==26.4
+setuptools==84.2.1

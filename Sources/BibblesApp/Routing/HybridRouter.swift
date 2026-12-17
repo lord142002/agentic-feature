@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Foundation
+import LocalAuthentication
 import Security
 
 // MARK: - Routes and flags
@@ -14,10 +15,8 @@ enum HybridRoute: String, CaseIterable, Codable {
     case translate, screen, search, deep, command
     case formFill = "form_fill"
     case fileAction = "file_action"
-    #if BIBBLES_DEVELOPER
-    /// The Files agent (developer builds, only with "AI Agents (Files)" on).
+    #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
     case agentFiles = "agent_files"
-    /// The Screen agent (developer builds, only with "AI Agents (Screen)" on).
     case agentScreen = "agent_screen"
     /// The Apps & windows agent (developer builds, only with "AI Agents (Apps & windows)" on).
     case agentApps = "agent_apps"
@@ -52,35 +51,23 @@ struct RouterFlags: Equatable {
     }
 }
 
+enum DeepEffort: String, CaseIterable {
+    case low, medium
+
+    @TaskLocal static var current: DeepEffort = .medium
+
+    static func from(_ name: String?, probability: Double = 1) -> DeepEffort? {
+        guard probability.isFinite, probability >= HybridRouter.acceptThreshold,
+              let name else { return nil }
+        return DeepEffort(rawValue: name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+}
+
 /// The router's answer.
 struct RouterResult: Equatable {
     let route: HybridRoute
     let confidence: Double
-    /// How hard a deep task should think (Local mode routers only; nil = not given or unsure).
     var effort: DeepEffort? = nil
-}
-
-/// The thinking level for deep tasks, chosen per request by the router (Local
-/// mode). Only "low" and "medium"; anything unsure stays "medium". Used only by
-/// deep requests: light tasks, agents and the router ignore it.
-enum DeepEffort: String, CaseIterable {
-    case low, medium
-
-    private static let lock = NSLock()
-    private static var stored = DeepEffort.medium
-
-    /// The level for the next deep request. Every new request resets it first.
-    static var current: DeepEffort {
-        get { lock.lock(); defer { lock.unlock() }; return stored }
-        set { lock.lock(); stored = newValue; lock.unlock() }
-    }
-
-    /// The router's level is used only when the router was sure enough of it.
-    static func from(_ name: String?, probability: Double = 1) -> DeepEffort? {
-        guard let name, let effort = DeepEffort(rawValue: name.trimmingCharacters(in: .whitespaces).lowercased()),
-              probability >= HybridRouter.acceptThreshold else { return nil }
-        return effort
-    }
 }
 
 /// Where the final route came from (developer log).
@@ -105,13 +92,12 @@ struct RoutingDecision: Equatable {
     var keywordStrength: IntentRouter.Strength
     var routerRoute: HybridRoute?
     var routerConfidence: Double?
-    /// The router's deep-task effort (Local mode), nil when not given or unsure.
-    var routerEffort: DeepEffort?
     var routerMilliseconds: Int?
     var jsonParsed: Bool?
     /// Developer-only reason, never the user's words.
     var reason: String
     var decisionMilliseconds = 0
+    var effort: DeepEffort = .medium
 }
 
 // MARK: - Hybrid router
@@ -122,18 +108,16 @@ struct RoutingDecision: Equatable {
 enum HybridRouter {
     static let enabledKey = "bibbles.aiRouterEnabled"
     static let model = "claude-haiku-4-5-20251001"
-    #if BIBBLES_DEVELOPER
-    /// Developer builds only: Haiku called directly with the developer's key.
     static let messagesURL = URL(string: "https://api.anthropic.com/v1/messages")!
     static let modelsURL = URL(string: "https://api.anthropic.com/v1/models?limit=1")!
-    #endif
     /// The router's answer is used only at or above this confidence.
     static let acceptThreshold = 0.75
     /// Live requests wait at most this long for the router.
     static let liveTimeout: TimeInterval = 1.0
     /// Through the Bibbles server there is one more hop, so a little longer.
     static let serverTimeout: TimeInterval = 1.5
-    #if BIBBLES_DEVELOPER
+
+    #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
     /// While an agent is on, the router decides every request.
     static let agentsTimeout: TimeInterval = 2.5
     /// Router through OpenRouter (Jev Router, Local mode only).
@@ -267,17 +251,6 @@ enum HybridRouter {
         let words = improvements ? RoutingText.wordCount(text) : text.split(whereSeparator: { $0.isWhitespace }).count
         let clauses = improvements ? clauseRoutes(for: text, flags: flags, intentRouter: intentRouter) : []
         let today = baselineRoute(for: text, flags: flags, intentRouter: intentRouter)
-        #if BIBBLES_DEVELOPER
-        // With an agent on, the AI router decides every request (however it is
-        // phrased). Keywords keep only the trivial ones: the time and date,
-        // and greetings.
-        if AgentSettings.anyEnabled {
-            let gate = ToolGate.classify(text)
-            if gate.route == .localAnswer { return .keep(decision.strength) }
-            if gate.route == .simple, gate.reason == "greeting" { return .keep(.none) }
-            return .unclear("agents on: router decides")
-        }
-        #endif
 
         switch decision.strength {
         case .strong:
@@ -412,11 +385,6 @@ enum HybridRouter {
                        useRouter: Bool = true,
                        improvements: Bool = keywordImprovementsEnabled) async -> RoutingDecision {
         let started = Date()
-        var timeout = timeout
-        #if BIBBLES_DEVELOPER
-        // Every request depends on the router while an agent is on: give it time.
-        if AgentSettings.anyEnabled { timeout = max(timeout, agentsTimeout) }
-        #endif
         let strength = intentRouter.decide(transcript: text, mode: .command).strength
         #if BIBBLES_DEVELOPER
         // A request for a connected app (Gmail, Notion…) goes to the screen agent, which uses the app's
@@ -432,7 +400,15 @@ enum HybridRouter {
         }
         #endif
         var decision: RoutingDecision
-        switch keywordVerdict(for: text, flags: flags, intentRouter: intentRouter, improvements: improvements) {
+        let verdict = keywordVerdict(for: text, flags: flags, intentRouter: intentRouter, improvements: improvements)
+        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
+        let agentsEnabled = LocalMode.isOn && AgentSettings.anyEnabled
+        let effectiveVerdict = agentsEnabled && useRouter && LocalQuickAnswer.answer(for: text) == nil
+            ? KeywordVerdict.unclear("agent routing enabled") : verdict
+        #else
+        let effectiveVerdict = verdict
+        #endif
+        switch effectiveVerdict {
         case .keep(let kept):
             decision = RoutingDecision(source: .keyword, override: nil, keywordStrength: kept, reason: "keywords confident")
         case .clause(let route):
@@ -444,23 +420,20 @@ enum HybridRouter {
             if !useRouter {
                 decision.reason = "router off"
             } else if let client = await RouterClient.resolve(client) {
-                let base = client.viaServer ? max(timeout, serverTimeout) : timeout
-                #if BIBBLES_DEVELOPER
-                // Jev Router passes the request on to the model it picks: give it longer.
-                // (Jev itself decides directly and keeps the normal limit.)
-                let limit = client.openRouterModel != nil && !client.usesDecisionsAPI ? max(base, openRouterTimeout) : base
-                #else
-                let limit = base
+                var budget = client.viaServer ? max(timeout, serverTimeout) : timeout
+                #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
+                if agentsEnabled { budget = max(budget, agentsTimeout) }
+                if client.openRouterModel != nil { budget = max(budget, openRouterTimeout) }
                 #endif
-                let outcome = await client.classify(text: text, flags: flags, timeout: limit)
+                let outcome = await client.classify(text: text, flags: flags, timeout: budget)
                 decision.routerMilliseconds = outcome.milliseconds
                 decision.jsonParsed = outcome.jsonParsed
                 decision.routerRoute = outcome.result?.route
                 decision.routerConfidence = outcome.result?.confidence
-                decision.routerEffort = outcome.result?.effort
                 if let accepted = accept(outcome.result) {
                     decision.source = .router
                     decision.override = accepted
+                    decision.effort = outcome.result?.effort ?? .medium
                     decision.reason = "router"
                 } else {
                     decision.reason = outcome.failure ?? "router unsure"
@@ -477,11 +450,10 @@ enum HybridRouter {
     static func accept(_ result: RouterResult?) -> HybridRoute? {
         guard let result, result.route != .unclear, result.confidence.isFinite,
               (acceptThreshold...1).contains(result.confidence) else { return nil }
-        #if BIBBLES_DEVELOPER
-        // The Files agent route exists only while its developer toggle is on.
-        if result.route == .agentFiles, !AgentSettings.filesEnabled { return nil }
-        if result.route == .agentScreen, !AgentSettings.screenEnabled { return nil }
-        if result.route == .agentApps, !AgentSettings.appsEnabled { return nil }
+        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
+        if result.route == .agentFiles, !LocalMode.isOn || !AgentSettings.filesEnabled { return nil }
+        if result.route == .agentScreen, !LocalMode.isOn || !AgentSettings.screenEnabled { return nil }
+        if result.route == .agentApps, !LocalMode.isOn || !AgentSettings.appsEnabled { return nil }
         #endif
         return result.route
     }
@@ -569,32 +541,17 @@ struct RouterOutcome: Equatable {
 }
 
 struct RouterClient {
+    let key: String
     var transport: RouterTransport = URLSessionRouterTransport()
     /// Set: the request goes to the Bibbles server's /v1/route with the
     /// user's sign-in token, and the server calls Haiku with its own key.
-    var serverToken: String?
-    #if BIBBLES_DEVELOPER
-    /// Developer builds only: the developer's own Anthropic key (empty when
-    /// the request goes to the server).
-    var key = ""
+    var serverToken: String? = nil
+
+    #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
     /// Local mode with an OpenRouter router model (Jev or Jev Router): `key` is the OpenRouter key.
     var openRouterModel: String?
     /// Jev itself: OpenRouter's Decisions API (Jev picks the route, no other model involved).
     var usesDecisionsAPI: Bool { openRouterModel.map { $0.hasPrefix("typesafe/jev-1") || $0 == "~typesafe/jev-latest" } ?? false }
-    #endif
-
-    /// Customer builds always go through the Bibbles server.
-    init(serverToken: String, transport: RouterTransport = URLSessionRouterTransport()) {
-        self.serverToken = serverToken
-        self.transport = transport
-    }
-
-    #if BIBBLES_DEVELOPER
-    init(key: String, transport: RouterTransport = URLSessionRouterTransport()) {
-        self.key = key
-        self.serverToken = nil
-        self.transport = transport
-    }
     #endif
 
     var viaServer: Bool { serverToken != nil }
@@ -602,32 +559,32 @@ struct RouterClient {
     /// Self-test only: never call the server.
     static var serverAllowed = true
 
-    #if BIBBLES_DEVELOPER
-    /// The developer's own Anthropic key (Settings → Developer → API keys);
-    /// nil without one.
+    /// The developer's own key (testing, router test set); nil without one.
     static func developer() -> RouterClient? {
-        // Local mode with Jev or Jev Router picked (Settings → Developer → Models): the OpenRouter key.
-        let choice = ModelCatalog.selected(.router)
-        if LocalMode.isOn, choice.provider == .openrouter {
-            guard let key = DeveloperKeychain.read(.openrouter), !key.isEmpty else { return nil }
+        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
+        if LocalMode.isOn {
+            let selected = ModelCatalog.selected(.router)
+            let choices = [selected, ModelCatalog.jev, ModelCatalog.haiku45]
+            guard let choice = choices.first(where: { DeveloperKeychain.has($0.provider.keySlot) }),
+                  let key = DeveloperKeychain.read(choice.provider.keySlot) else { return nil }
             var client = RouterClient(key: key)
-            client.openRouterModel = choice.id
+            if choice.provider == .openrouter { client.openRouterModel = choice.id }
             return client
         }
-        guard let key = DeveloperKeychain.read(.anthropic), !key.isEmpty else { return nil }
+        #endif
+        guard let key = RouterKeychain.read(), !key.isEmpty else { return nil }
         return RouterClient(key: key)
     }
-    #endif
 
-    /// Developer builds: the developer key when one is saved. Otherwise the
-    /// current backend: the Bibbles server for any signed-in user (Local
-    /// mode never contacts it). nil (not signed in, no key) means "skip the
-    /// router".
+    /// The developer key when one is saved, otherwise the Bibbles server
+    /// for any signed-in user. nil (not signed in) means "skip the router".
     static func live() async -> RouterClient? {
-        #if BIBBLES_DEVELOPER
         if let developer = developer() { return developer }
+        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
+        if LocalMode.isOn { return nil }
         #endif
-        return await Backends.current.routerClient()
+        guard serverAllowed, let token = try? await AccountSession.shared.workerAccessToken() else { return nil }
+        return RouterClient(key: "", serverToken: token)
     }
 
     static func resolve(_ given: RouterClient?) async -> RouterClient? {
@@ -636,7 +593,7 @@ struct RouterClient {
     }
 
     func urlRequest(text: String, flags: RouterFlags) throws -> URLRequest {
-        #if BIBBLES_DEVELOPER
+        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
         if serverToken == nil, let model = openRouterModel {
             var request = URLRequest(url: usesDecisionsAPI ? HybridRouter.decisionsURL : HybridRouter.openRouterURL)
             request.httpMethod = "POST"
@@ -649,20 +606,18 @@ struct RouterClient {
         }
         #endif
         let body = try JSONSerialization.data(withJSONObject: HybridRouter.requestBody(text: text, flags: flags))
-        #if BIBBLES_DEVELOPER
-        if serverToken == nil {
-            var request = URLRequest(url: HybridRouter.messagesURL)
-            request.httpMethod = "POST"
-            request.setValue("application/json", forHTTPHeaderField: "content-type")
-            request.setValue(key, forHTTPHeaderField: "x-api-key")
-            request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-            request.httpBody = body
+        if let serverToken {
+            var request = WorkerAPI.request(path: "v1/route", method: "POST", contentType: "application/json",
+                                            body: body, token: serverToken)
+            request.timeoutInterval = 10
             return request
         }
-        #endif
-        var request = WorkerAPI.request(path: "v1/route", method: "POST", contentType: "application/json",
-                                        body: body, token: serverToken ?? "")
-        request.timeoutInterval = 10
+        var request = URLRequest(url: HybridRouter.messagesURL)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "content-type")
+        request.setValue(key, forHTTPHeaderField: "x-api-key")
+        request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        request.httpBody = body
         return request
     }
 
@@ -688,22 +643,18 @@ struct RouterClient {
             guard (200..<300).contains(status) else {
                 return RouterOutcome(result: nil, milliseconds: elapsed(), jsonParsed: false, failure: "http \(status)")
             }
-            #if BIBBLES_DEVELOPER
-            // Cost log: which model Jev Router picked, and what it cost.
+            let decoded = ClaudeAPI.responseText(from: data).flatMap(HybridRouter.parse)
+            #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
             if let model = openRouterModel {
                 LocalCostLog.shared.recordRouter(model: model, reply: data, milliseconds: elapsed())
-            } else if serverToken == nil {
-                // Haiku with the developer's Anthropic key: logged too (log only, nothing else changes).
+            } else if LocalMode.isOn, serverToken == nil {
                 LocalCostLog.shared.recordAnthropicRouter(model: HybridRouter.model, reply: data, milliseconds: elapsed())
             }
-            #endif
-            #if BIBBLES_DEVELOPER
-            let decided = usesDecisionsAPI ? HybridRouter.parseDecision(data)
-                : ClaudeAPI.responseText(from: data).flatMap(HybridRouter.parse)
+            let result = usesDecisionsAPI ? HybridRouter.parseDecision(data) : decoded
             #else
-            let decided = ClaudeAPI.responseText(from: data).flatMap(HybridRouter.parse)
+            let result = decoded
             #endif
-            guard let result = decided else {
+            guard let result else {
                 return RouterOutcome(result: nil, milliseconds: elapsed(), jsonParsed: false, failure: "json")
             }
             return RouterOutcome(result: result, milliseconds: elapsed(), jsonParsed: true, failure: nil)
@@ -717,23 +668,21 @@ struct RouterClient {
         }
     }
 
-    #if BIBBLES_DEVELOPER
     /// Opens the connection early (free endpoint) so the first real request
     /// doesn't pay for the TLS handshake.
     func warmUp() async {
-        // OpenRouter: no free endpoint worth calling; the first request opens the connection.
-        guard openRouterModel == nil else { return }
+        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
+        if openRouterModel != nil { return }
+        #endif
         var request = URLRequest(url: HybridRouter.modelsURL)
         request.setValue(key, forHTTPHeaderField: "x-api-key")
         request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         _ = try? await transport.send(request)
     }
-    #endif
 }
 
 enum RouterError: Error { case timeout }
 
-#if BIBBLES_DEVELOPER
 /// Keeps the connection warm while the router is in use, at most once a minute.
 @MainActor
 enum RouterWarmUp {
@@ -744,7 +693,69 @@ enum RouterWarmUp {
         Task.detached(priority: .utility) { await client.warmUp() }
     }
 }
-#endif
+
+// MARK: - Developer key (Keychain only)
+
+/// The developer's Anthropic key for router testing. Stored only in this
+/// Mac's Keychain; never in code, defaults, logs or the app bundle.
+enum RouterKeychain {
+    static let service = CredentialScope.current.routerService
+    static let account = "anthropic-router-test-key"
+    private static var cached: String??
+    /// Self-test only: when set, the Keychain is never touched.
+    static var testOverride: String??
+
+    static func read() -> String? {
+        if let testOverride { return testOverride }
+        if let cached { return cached }
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        if CredentialScope.current.disallowsInteraction {
+            let context = LAContext()
+            context.interactionNotAllowed = true
+            query[kSecUseAuthenticationContext as String] = context
+        }
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        let value = status == errSecSuccess ? (item as? Data).flatMap { String(data: $0, encoding: .utf8) } : nil
+        cached = .some(value)
+        return value
+    }
+
+    @discardableResult
+    static func save(_ key: String) -> Bool {
+        delete()
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return false }
+        let attributes: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            kSecValueData as String: data
+        ]
+        let ok = SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess
+        cached = .some(ok ? trimmed : nil)
+        return ok
+    }
+
+    static func delete() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+        cached = .some(nil)
+    }
+
+    static var hasKey: Bool { read()?.isEmpty == false }
+}
 
 // MARK: - Context flags (Accessibility only, no text leaves the Mac)
 

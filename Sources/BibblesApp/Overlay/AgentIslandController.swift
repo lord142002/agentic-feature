@@ -1,11 +1,11 @@
-#if BIBBLES_DEVELOPER
+#if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
 import AppKit
 import Combine
 import SwiftUI
 
 /// The Screen agent lives in the notch: while a task runs, the notch grows down
 /// into a black island that shows the step and progress, asks when Bibbles needs
-/// the user (amber), and shows the result with Undo when done (green). It shrinks
+/// the user (amber), and shows the result with Undo when done (lavender). It shrinks
 /// back into the notch a few seconds after the task ends (not while the pointer is on it).
 ///
 /// The AI never sees it (screenshots leave Bibbles' windows out) and its clicks
@@ -39,8 +39,9 @@ final class AgentIslandController {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
-        // Just above the notch bar, so the island grows out of it.
+        // The activity card sits below the status bar.
         panel.level = NSWindow.Level(rawValue: NotchGeometry.overlayLevel.rawValue + 1)
+        panel.title = "Bibbles Agent Activity"
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.isMovable = false
@@ -48,21 +49,20 @@ final class AgentIslandController {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
     }
 
+    var onVisibilityChanged: (() -> Void)?
     var isVisible: Bool { panel.isVisible }
     var frame: CGRect { panel.frame }
 
     /// A new Screen agent task: the island shows it from now on.
     func follow(_ session: ScreenAgentSession) {
+        if self.session !== session { self.session?.detachCompanion() }
         self.session = session
         panel.allowsKeyboard = false
         appsSession = nil
         filesSession = nil
         hideWork?.cancel()
         hovering = false
-        let screen = NotchGeometry.preferredScreen()
-        let notch = screen.flatMap(NotchGeometry.notchRect(on:))
-        let topInset = notch?.height ?? NSStatusBar.system.thickness
-        let view = AgentIslandView(session: session, topInset: topInset, notchWidth: notch?.width ?? 0,
+        let view = AgentIslandView(session: session, topInset: NotchGeometry.activityHeaderHeight, notchWidth: 0,
                                    onClose: { [weak self] in self?.close() },
                                    onHover: { [weak self] inside in self?.hovering = inside })
             .background(GeometryReader { proxy in
@@ -73,8 +73,11 @@ final class AgentIslandController {
             }
             .frame(width: Self.islandWidth + 2 * Self.margin, alignment: .top)
         panel.contentView = NotchHostingView(rootView: view)
-        watch = session.$phase.sink { [weak self] phase in
-            Task { @MainActor in self?.phaseChanged(phase) }
+        watch = session.$phase.sink { [weak self, weak session] phase in
+            Task { @MainActor in
+                guard let self, let session, self.session === session else { return }
+                self.phaseChanged(phase)
+            }
         }
         // Waited 5 minutes for a code: tuck away (the chat shows Resume).
         pausedWatch = session.$handoffPaused.dropFirst().sink { [weak self] paused in
@@ -85,6 +88,16 @@ final class AgentIslandController {
 
     /// Close (✕, Cancel or Close): before Start the task is cancelled, a waiting
     /// question is answered no; a running task keeps going with the island shown.
+    func reset() {
+        session?.detachCompanion()
+        watch?.cancel()
+        watch = nil
+        hideWork?.cancel()
+        hideWork = nil
+        session = nil
+        hide()
+    }
+
     /// Waiting for the user's code it only tucks away: "continue" or Resume still work.
     func close() {
         if askingForTask {
@@ -112,6 +125,7 @@ final class AgentIslandController {
             return
         }
         guard let session else { hide(); return }
+        session.dismissDryTarget()
         if session.pendingConfirmation != nil { session.answerConfirmation(false) }
         switch session.phase {
         case .looking, .planning, .preview:
@@ -179,7 +193,7 @@ final class AgentIslandController {
     private var askingForTask = false
 
     /// The task box in the notch: type a task and press Return, or tap the mic and say it.
-    func askForTask(_ entry: AgentTaskEntry) {
+    func askForTask(_ entry: AgentTaskEntry, openLive: @escaping () -> Void) {
         session = nil
         appsSession = nil
         filesSession = nil
@@ -188,6 +202,7 @@ final class AgentIslandController {
         let (topInset, notchWidth) = beginFollowing()
         host(TaskBoxIslandView(entry: entry, topInset: topInset, notchWidth: notchWidth,
                                onClose: { [weak self] in self?.close() },
+                               onLive: { [weak self] in self?.close(); openLive() },
                                onHover: { [weak self] inside in self?.hovering = inside }))
         // Keys for the text box, without bringing Bibbles to the front: the
         // user's app stays the one the agent works in.
@@ -196,15 +211,13 @@ final class AgentIslandController {
         panel.makeKey()
     }
 
-    /// The notch's size, and a clean start for a new task.
+    /// A clean start for a new task with a header below the status bar.
     private func beginFollowing() -> (topInset: CGFloat, notchWidth: CGFloat) {
         if session != nil || appsSession != nil || filesSession != nil { askingForTask = false }
         pausedWatch = nil
         hideWork?.cancel()
         hovering = false
-        let screen = NotchGeometry.preferredScreen()
-        let notch = screen.flatMap(NotchGeometry.notchRect(on:))
-        return (notch?.height ?? NSStatusBar.system.thickness, notch?.width ?? 0)
+        return (NotchGeometry.activityHeaderHeight, 0)
     }
 
     private func host<Content: View>(_ content: Content) {
@@ -232,6 +245,7 @@ final class AgentIslandController {
     private func phaseChanged(_ phase: ScreenAgentSession.Phase) {
         hideWork?.cancel()
         switch phase {
+        case .done where session?.mode.canExecute == false: scheduleHide(after: 45)
         case .done:
             let answered = session?.answer?.isEmpty == false && session?.card?.status == .done
             scheduleHide(after: answered ? Self.answerLifetime : Self.doneLifetime)
@@ -263,6 +277,7 @@ final class AgentIslandController {
         let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         panel.alphaValue = animate ? 0 : 1
         panel.orderFrontRegardless()
+        onVisibilityChanged?()
         if animate {
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.18
@@ -282,6 +297,7 @@ final class AgentIslandController {
             Task { @MainActor in
                 guard let self, self.panel.alphaValue < 0.05 else { return }
                 self.panel.orderOut(nil)
+                self.onVisibilityChanged?()
             }
         })
     }
@@ -293,12 +309,13 @@ final class AgentIslandController {
         if panel.isVisible { place() }
     }
 
-    /// Hangs from the top of the notch screen, centred on the notch.
+    /// Place the card below the status bar so both surfaces remain clickable.
     private func place() {
         guard let screen = NotchGeometry.preferredScreen() else { return }
         let width = Self.islandWidth + 2 * Self.margin
-        let centre = NotchGeometry.notchRect(on: screen)?.midX ?? screen.frame.midX
-        let frame = NSRect(x: (centre - width / 2).rounded(), y: (screen.frame.maxY - contentHeight).rounded(),
+        let statusBar = NotchGeometry.barFrame(on: screen)
+        let frame = NSRect(x: (statusBar.midX - width / 2).rounded(),
+                           y: (statusBar.minY - NotchGeometry.panelGap - contentHeight).rounded(),
                            width: width, height: contentHeight)
         if panel.frame != frame { panel.setFrame(frame, display: true) }
     }
@@ -342,7 +359,8 @@ private struct AgentIslandView: View {
     enum Mood { case working, needsYou, done, failed }
 
     static let amber = Color(red: 1.0, green: 0.706, blue: 0.29)
-    static let green = Color(red: 0.133, green: 0.773, blue: 0.545)
+    static let green = AgentPalette.lavender
+    @Environment(\.accessibilityReduceMotion) private var reduced
     static let red = Color(red: 1.0, green: 0.42, blue: 0.48)
 
     private var mood: Mood {
@@ -358,7 +376,7 @@ private struct AgentIslandView: View {
                 default: return .failed
                 }
             }
-            return session.resultSummary.contains("Stopped") ? .failed : .done
+            return session.resultNeedsAttention ? .failed : .done
         case .failed: return .failed
         default: return .working
         }
@@ -366,9 +384,9 @@ private struct AgentIslandView: View {
 
     private var tint: Color {
         switch mood {
-        case .working: return BibblesStyle.accent
+        case .working: return AgentPalette.lavender
         case .needsYou: return Self.amber
-        case .done: return Self.green
+        case .done: return AgentPalette.lavender
         case .failed: return Self.red
         }
     }
@@ -397,7 +415,9 @@ private struct AgentIslandView: View {
         .frame(width: AgentIslandController.islandWidth, alignment: .leading)
         .background(
             IslandShape(radius: 24)
-                .fill(Color.black)
+                .fill(LinearGradient(colors: [.black, Color(red: 0.095, green: 0.078, blue: 0.14)],
+                                     startPoint: .top, endPoint: .bottom))
+                .overlay(IslandShape(radius: 24).stroke(AgentPalette.lilac.opacity(0.14), lineWidth: 0.8))
                 .shadow(color: .black.opacity(0.5), radius: 14, y: 8)
         )
         .contentShape(IslandShape(radius: 24))
@@ -405,7 +425,7 @@ private struct AgentIslandView: View {
         .padding(.horizontal, AgentIslandController.margin)
         .padding(.bottom, AgentIslandController.margin)
         .environment(\.colorScheme, .dark)
-        .animation(.easeOut(duration: 0.2), value: mood)
+        .animation(reduced ? nil : .easeOut(duration: 0.2), value: mood)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Bibbles agent")
     }
@@ -419,8 +439,7 @@ private struct AgentIslandView: View {
                 .resizable()
                 .aspectRatio(contentMode: .fit)
                 .frame(height: 14)
-                .foregroundStyle(.white)
-                .shadow(color: tint.opacity(0.7), radius: 4)
+                .foregroundStyle(tint)
             Text(moodWord)
                 .font(.system(size: 11.5, weight: .bold, design: .rounded))
                 .foregroundStyle(tint)
@@ -461,7 +480,7 @@ private struct AgentIslandView: View {
             case .looking:
                 working(session.round > 1 ? "Looking again…" : "Looking at the app…")
             case .planning:
-                working(session.strings.planning)
+                working(session.mode.canExecute ? session.strings.planning : session.planSummary.isEmpty ? "Preparing preview…" : session.planSummary)
             case .preview:
                 approval
             case .running(let done, let total):
@@ -495,7 +514,7 @@ private struct AgentIslandView: View {
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 6)
-                if stoppable { pill(session.strings.stop, primary: false) { session.stop() } }
+                if stoppable { pill(session.strings.stop, primary: false) { session.requestStop() } }
             }
             progress(done: done, total: total)
             if let detail = workingDetail {
@@ -542,8 +561,8 @@ private struct AgentIslandView: View {
 
     private func segmentColor(_ state: ScreenChecklist.State) -> Color {
         switch state {
-        case .done: return BibblesStyle.accent
-        case .now: return BibblesStyle.accent.opacity(0.45)
+        case .done: return AgentPalette.lavender
+        case .now: return AgentPalette.lavender.opacity(0.45)
         case .failed: return Self.red
         case .waiting: return Color.white.opacity(0.12)
         }
@@ -588,9 +607,18 @@ private struct AgentIslandView: View {
                     pill(session.strings.cancel, primary: false, action: onClose)
                     pill(session.startTitle, primary: true) { session.confirm() }
                     Spacer()
+                    #if BIBBLES_WEBRTC
+                    pill("Voice start", primary: false) { session.armVoiceStart() }
+                    #else
                     Text("or say “continue”").font(.system(size: 11)).foregroundStyle(.white.opacity(0.45))
+                    #endif
                 }
                 .padding(.top, 2)
+                #if BIBBLES_WEBRTC
+                if let status = session.voiceStartStatus {
+                    Text(status).font(.caption).foregroundStyle(.white.opacity(0.78))
+                }
+                #endif
             }
         }
     }
@@ -598,7 +626,15 @@ private struct AgentIslandView: View {
     /// The result: what came out (headline + app icon), table size, the plan with times,
     /// then Undo, Close and Show table / Show in <app>.
     @ViewBuilder private var finished: some View {
-        if let card = session.card, card.status == .done, card.table == nil, let answer = session.answer, !answer.isEmpty {
+        if !session.mode.canExecute {
+            ScrollView {
+                Text(session.resultSummary).font(.system(size: 13.5)).foregroundStyle(.white).textSelection(.enabled)
+            }.frame(height: min(230, CGFloat(session.resultSummary.count / 49 + 1) * 22))
+            HStack {
+                if session.hasDryTarget { pill("Show target", primary: false) { session.showDryTarget() } }
+                pill("Close", primary: false, action: onClose)
+            }
+        } else if let card = session.card, card.status == .done, card.table == nil, let answer = session.answer, !answer.isEmpty {
             answered(answer, card: card)
         } else if let card = session.card {
             VStack(alignment: .leading, spacing: 11) {
@@ -865,7 +901,7 @@ private struct AgentIslandView: View {
     }
 
     private var gradient: LinearGradient {
-        LinearGradient(colors: [BibblesStyle.accent, BibblesStyle.accentSecondary], startPoint: .leading, endPoint: .trailing)
+        LinearGradient(colors: [AgentPalette.lavender, AgentPalette.lilac], startPoint: .leading, endPoint: .trailing)
     }
 
     private func pill(_ title: String, primary: Bool, action: @escaping () -> Void) -> some View {
@@ -894,6 +930,7 @@ private struct TaskBoxIslandView: View {
     let topInset: CGFloat
     let notchWidth: CGFloat
     let onClose: () -> Void
+    let onLive: () -> Void
     let onHover: (Bool) -> Void
     @State private var text = ""
     @FocusState private var focused: Bool
@@ -944,6 +981,7 @@ private struct TaskBoxIslandView: View {
                         .foregroundStyle(.white.opacity(0.55))
                 }
                 Spacer()
+                AgentLiveButton(title: "Go Live", symbol: "waveform", action: onLive)
                 IslandPill(title: "Close", primary: false, action: onClose)
             }
         }

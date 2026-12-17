@@ -1,14 +1,23 @@
-#if BIBBLES_DEVELOPER
+#if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
 import Foundation
 
 /// Who serves a model in Local mode (which developer key it needs).
 enum ModelProvider: String {
-    case openrouter, anthropic
+    case openrouter, anthropic, google
 
     var keySlot: DeveloperKeySlot {
         switch self {
         case .openrouter: return .openrouter
         case .anthropic: return .anthropic
+        case .google: return .google
+        }
+    }
+
+    var name: String {
+        switch self {
+        case .openrouter: return "OpenRouter"
+        case .anthropic: return "Anthropic"
+        case .google: return "Google"
         }
     }
 }
@@ -22,6 +31,7 @@ struct ModelChoice: Identifiable, Equatable {
     let outputPerMillion: Double
     /// Whether the provider accepts `temperature` for this model.
     var acceptsTemperature = true
+    var strictFormat = false
 }
 
 /// What a model is used for. Developer builds only; customers never see model names.
@@ -89,6 +99,32 @@ enum ModelCatalog {
                                     name: "Kimi K3", inputPerMillion: 1.50, outputPerMillion: 7.50)
     static let gemini38Flash = ModelChoice(id: "google/gemini-3.8-flash", provider: .openrouter,
                                            name: "Gemini 3.8 Flash", inputPerMillion: 0.825, outputPerMillion: 4.125)
+    static let gemini38FlashDirect: ModelChoice = {
+        let standardPricing = Date() >= Date(timeIntervalSince1970: 1_798_761_600) // 2027-01-01 UTC
+        return ModelChoice(id: "gemini-3.8-flash", provider: .google, name: "Gemini 3.8 Flash (Google)",
+                           inputPerMillion: standardPricing ? 1.50 : 0.75, outputPerMillion: standardPricing ? 7.50 : 3.75)
+    }()
+
+    static let sonnet55OpenRouter = ModelChoice(id: "anthropic/claude-sonnet-5.5", provider: .openrouter,
+                                                name: "Claude Sonnet 5.5", inputPerMillion: 2, outputPerMillion: 10,
+                                                acceptsTemperature: false)
+
+    static let liveScreenModels = [gpt61Terra, sonnet55OpenRouter]
+
+    static func liveScreenModels(preferred id: String?, directAnthropic: Bool = false, directGoogle: Bool = false,
+                                 openRouter: Bool = true) -> [ModelChoice] {
+        let direct: [ModelChoice] = (directGoogle ? [gemini38FlashDirect] : []) + (directAnthropic ? [sonnet55] : [])
+        let routes = openRouter
+            ? [gpt61Terra, direct.first ?? sonnet55OpenRouter]
+            : direct
+        guard let id, let preferred = routes.first(where: { $0.id == id }) else { return routes }
+        return [preferred] + routes.filter { $0.id != id }
+    }
+
+    /// Screen agent option to test against GPT-5 mini: reads screenshots, strict structured output.
+    static let qwen38Max = ModelChoice(id: "qwen/qwen3.8-max-0902", provider: .openrouter,
+                                       name: "Qwen 3.8 Max", inputPerMillion: 2.00, outputPerMillion: 6.00,
+                                       strictFormat: true)
 
     /// Speech (OpenRouter), and Deepgram as the speech-to-text backup.
     static let speechToText = "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b"
@@ -99,7 +135,8 @@ enum ModelCatalog {
     static let textToSpeechOutputPerMillion = 6.00
     static let deepgramModel = "nova-3"
 
-    static let all: [ModelChoice] = [deepSeekFlash, haiku45, haiku55, sonnet55, gpt5Mini, gemini38Flash, jev, gpt61Sol, gpt61Terra, kimiK3]
+    static let all: [ModelChoice] = [deepSeekFlash, haiku45, haiku55, sonnet55, gpt5Mini, gemini38Flash, gemini38FlashDirect,
+                                     gpt61Terra, jev, gpt61Sol, kimiK3, qwen38Max, sonnet55OpenRouter]
 
     // MARK: Choices
 
@@ -111,12 +148,13 @@ enum ModelCatalog {
         case .agentPlanner: return [gpt5Mini, haiku55, gemini38Flash, haiku45, sonnet55]
         case .agentBackup: return [haiku45, haiku55]
         // GPT-5 mini: cheapest reliable screen planner in testing (2026-10-29).
-        case .screenAgent: return [gpt5Mini, gemini38Flash, haiku55, sonnet55, kimiK3]
+        case .screenAgent: return [gpt5Mini, gemini38Flash, gpt61Terra, haiku55, sonnet55, kimiK3, qwen38Max]
         }
     }
 
     static func defaultChoice(for feature: ModelFeature) -> ModelChoice {
-        choices(for: feature)[0]
+        if feature == .router { return jev }
+        return choices(for: feature)[0]
     }
 
     static func defaultsKey(for feature: ModelFeature) -> String { "bibbles.dev.model." + feature.rawValue }

@@ -1,7 +1,69 @@
 #if BIBBLES_DEVELOPER
 import AppKit
 import ApplicationServices
+import AVFoundation
 import Foundation
+import Speech
+
+@MainActor
+final class SpokenHandoffCode {
+    private let engine = AVAudioEngine()
+    private var speech: SFSpeechRecognitionTask?
+    private var timeout: Task<Void, Never>?
+    private var completion: ((String?) -> Void)?
+    private var tapped = false
+
+    func start(expectedLength: Int?, completion: @escaping (String?) -> Void) throws {
+        let recognizer = SFSpeechRecognizer()
+        guard SFSpeechRecognizer.authorizationStatus() == .authorized,
+              AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+              let recognizer, recognizer.supportsOnDeviceRecognition, recognizer.isAvailable else {
+            completion(nil)
+            return
+        }
+        self.completion = completion
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.requiresOnDeviceRecognition = true
+        request.shouldReportPartialResults = true
+        let input = engine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else { finish(nil); return }
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in request.append(buffer) }
+        tapped = true
+        do { try engine.start() }
+        catch { stop(); throw error }
+        speech = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            let code = result.flatMap { ScreenHandoff.spokenCode($0.bestTranscription.formattedString) }
+            let isFinal = result?.isFinal == true || error != nil
+            Task { @MainActor in
+                guard let self else { return }
+                if let code, expectedLength.map({ code.count == $0 }) ?? isFinal { self.finish(code) }
+                else if isFinal { self.finish(nil) }
+            }
+        }
+        timeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(12))
+            guard !Task.isCancelled else { return }
+            self?.finish(nil)
+        }
+    }
+
+    func stop() {
+        completion = nil
+        timeout?.cancel()
+        timeout = nil
+        speech?.cancel()
+        speech = nil
+        if tapped { engine.inputNode.removeTap(onBus: 0); tapped = false }
+        engine.stop()
+    }
+
+    private func finish(_ code: String?) {
+        let reply = completion
+        stop()
+        reply?(code)
+    }
+}
 
 /// A moment only the user can get past: a one-time code, a CAPTCHA, a password,
 /// an approval on their phone, a link in their email. Bibbles never guesses these:

@@ -5,10 +5,10 @@ import XCTest
 /// no Developer page, no agent route, no Local mode, no direct provider path.
 final class CustomerBuildTests: XCTestCase {
     func testEveryBuildUsesTheWorkerUnlessLocalModeIsOn() {
-        if !Backends.isLocal { XCTAssertTrue(Backends.current is WorkerBackend) }
+        if !Backends.isLocal { XCTAssertEqual(String(describing: type(of: Backends.current)), "WorkerBackend") }
     }
 
-    #if !BIBBLES_DEVELOPER
+    #if BIBBLES_DISTRIBUTION
     func testNoDeveloperSettingsPage() {
         XCTAssertFalse(SettingsSection.allCases.map(\.rawValue).contains("developer"))
         XCTAssertFalse(SettingsSection.allCases.map(\.title).contains("Developer"))
@@ -18,12 +18,11 @@ final class CustomerBuildTests: XCTestCase {
         XCTAssertNil(HybridRoute(rawValue: "agent_files"))
         XCTAssertNil(HybridRoute(rawValue: "agent_screen"))
         XCTAssertFalse(RouterPrompt.system.contains("agent_files"))
-        XCTAssertEqual(RouterPrompt.system, RouterPrompt.base)
     }
 
     func testNoLocalModeAndOnlyTheWorker() {
         XCTAssertFalse(Backends.isLocal)
-        XCTAssertTrue(Backends.current is WorkerBackend)
+        XCTAssertEqual(String(describing: type(of: Backends.current)), "WorkerBackend")
     }
 
     func testRouterNeverHasAProviderKey() async {

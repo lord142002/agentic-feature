@@ -1,16 +1,17 @@
 import AppKit
 import SwiftUI
 
-/// One finished task: what the user asked and what Bibbles did.
+/// A task and its latest progress or result.
 struct TaskHistoryItem: Identifiable, Equatable {
     enum Kind: Equatable {
-        case ask, screen, search, action, fix, write
+        case ask, screen, search, research, action, fix, write
 
         var symbol: String {
             switch self {
             case .ask: return "sparkles"
             case .screen: return "viewfinder"
             case .search: return "globe"
+            case .research: return "text.magnifyingglass"
             case .action: return "bolt.fill"
             case .fix: return "wrench.and.screwdriver.fill"
             case .write: return "square.and.pencil"
@@ -22,6 +23,7 @@ struct TaskHistoryItem: Identifiable, Equatable {
             case .ask: return "Answer"
             case .screen: return "Screen help"
             case .search: return "Web search"
+            case .research: return "Research"
             case .action: return "Mac action"
             case .fix: return "Fix"
             case .write: return "Writing"
@@ -33,7 +35,7 @@ struct TaskHistoryItem: Identifiable, Equatable {
             switch self {
             case .ask: return Color(red: 1.0, green: 0.58, blue: 0.45)      // coral
             case .screen: return Color(red: 0.45, green: 0.75, blue: 1.0)   // sky blue
-            case .search: return Color(red: 0.38, green: 0.86, blue: 0.82)  // teal
+            case .search, .research: return Color(red: 0.38, green: 0.86, blue: 0.82)  // teal
             case .action: return Color(red: 1.0, green: 0.74, blue: 0.38)   // amber
             case .fix: return Color(red: 0.96, green: 0.45, blue: 0.72)     // pink
             case .write: return Color(red: 0.45, green: 0.88, blue: 0.6)    // mint
@@ -45,10 +47,23 @@ struct TaskHistoryItem: Identifiable, Equatable {
             switch self {
             case .ask: return [Color(red: 0.765, green: 0.714, blue: 1.0), Color(red: 0.541, green: 0.459, blue: 0.957)]
             case .screen: return [Color(red: 0.557, green: 0.663, blue: 1.0), Color(red: 0.373, green: 0.290, blue: 0.839)]
-            case .search: return [Color(red: 0.463, green: 0.851, blue: 0.894), Color(red: 0.302, green: 0.522, blue: 0.957)]
+            case .search, .research: return [Color(red: 0.463, green: 0.851, blue: 0.894), Color(red: 0.302, green: 0.522, blue: 0.957)]
             case .action: return [Color(red: 1.0, green: 0.776, blue: 0.443), Color(red: 0.957, green: 0.533, blue: 0.369)]
             case .fix: return [Color(red: 0.996, green: 0.588, blue: 0.616), Color(red: 0.851, green: 0.369, blue: 0.588)]
             case .write: return [Color(red: 0.525, green: 0.918, blue: 0.667), Color(red: 0.239, green: 0.698, blue: 0.592)]
+            }
+        }
+    }
+
+    enum JobAction: Equatable {
+        case stopCommand(UUID)
+        case stopResearch(UUID)
+        case resumeResearch(UUID, title: String)
+
+        var isActive: Bool {
+            switch self {
+            case .stopCommand, .stopResearch: return true
+            case .resumeResearch: return false
             }
         }
     }
@@ -61,11 +76,15 @@ struct TaskHistoryItem: Identifiable, Equatable {
     let kind: Kind
     let questionPreview: String
     let answerPreview: String
+    let action: JobAction?
+    let sourceCount: Int
+
+    var isActive: Bool { action?.isActive == true }
     /// An agent task's result: the row shows its title, app and status.
     let card: AgentTaskCard?
 
     init(id: UUID, conversationID: UUID, question: String, answer: String, date: Date, kind: Kind,
-         card: AgentTaskCard? = nil) {
+         action: JobAction?, sourceCount: Int, card: AgentTaskCard? = nil) {
         self.card = card
         self.id = id
         self.conversationID = conversationID
@@ -75,43 +94,72 @@ struct TaskHistoryItem: Identifiable, Equatable {
         self.kind = kind
         // One-line display strings never need to process a whole long answer during hover.
         questionPreview = TaskHistory.preview(String(question.prefix(512)))
-        answerPreview = TaskHistory.preview(String(answer.prefix(512)))
+        self.action = action
+        self.sourceCount = sourceCount
+        let preview = action?.isActive == true ? answer.split(separator: "\n").last.map(String.init) ?? answer : answer
+        answerPreview = TaskHistory.preview(String(preview.prefix(512)))
     }
 }
 
 enum TaskHistory {
-    /// Every question and its answer across saved conversations, newest first.
+    /// Active jobs first, followed by recent task history.
     static func items(from conversations: [ChatConversation], limit: Int = 60) -> [TaskHistoryItem] {
-        var candidates: [(id: UUID, conversationID: UUID, question: String, answer: String, date: Date, sources: Bool,
-                          card: AgentTaskCard?)] = []
-        for conversation in conversations.prefix(80) {
+        var candidates: [(id: UUID, conversationID: UUID, question: String, answer: String, date: Date,
+                          sourceCount: Int, isResearch: Bool, action: TaskHistoryItem.JobAction?, card: AgentTaskCard?)] = []
+        for (conversationIndex, conversation) in conversations.enumerated() {
             guard !Task.isCancelled else { return [] }
             let messages = conversation.messages
+            let isRecent = conversationIndex < 80
+            if !isRecent && !messages.contains(where: { $0.activeCommand == true || $0.research?.isActive == true }) {
+                continue
+            }
             for (index, message) in messages.enumerated() where message.role == .user {
                 guard !Task.isCancelled else { return [] }
                 guard index + 1 < messages.count else { continue }
                 let reply = messages[index + 1]
+                let action = jobAction(for: reply)
+                guard isRecent || action?.isActive == true else { continue }
                 let answer = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard reply.role == .assistant, !answer.isEmpty else { continue }
-                let question = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let question = (reply.research?.effectiveGoal ?? message.text).trimmingCharacters(in: .whitespacesAndNewlines)
                 candidates.append((
                     id: message.id,
                     conversationID: conversation.id,
                     question: question.isEmpty ? "Task" : question,
                     answer: answer,
                     date: reply.createdAt,
-                    sources: reply.sources?.isEmpty == false,
-                    card: reply.agentCard
+                    sourceCount: reply.sources?.count ?? 0,
+                    isResearch: reply.research != nil,
+                    action: action, card: reply.agentCard
                 ))
             }
         }
         // Classify and format only the rows we will actually display.
-        return candidates.sorted { $0.date > $1.date }.prefix(max(0, limit)).map {
-            TaskHistoryItem(id: $0.id, conversationID: $0.conversationID, question: $0.question,
-                            answer: $0.answer, date: $0.date,
-                            kind: $0.card != nil ? .action : kind(question: $0.question, hasSources: $0.sources),
-                            card: $0.card)
+        let ordered = candidates.sorted {
+            let firstIsActive = $0.action?.isActive == true
+            let secondIsActive = $1.action?.isActive == true
+            if firstIsActive != secondIsActive { return firstIsActive }
+            return $0.date > $1.date
         }
+        return ordered.prefix(max(0, limit)).map { candidate in
+            let taskKind: TaskHistoryItem.Kind
+            if candidate.isResearch { taskKind = .research }
+            else if candidate.card != nil { taskKind = .action }
+            else if case .stopCommand? = candidate.action { taskKind = .action }
+            else { taskKind = kind(question: candidate.question, hasSources: candidate.sourceCount > 0) }
+            return TaskHistoryItem(id: candidate.id, conversationID: candidate.conversationID,
+                                   question: candidate.question, answer: candidate.answer, date: candidate.date,
+                                   kind: taskKind, action: candidate.action, sourceCount: candidate.sourceCount, card: candidate.card)
+        }
+    }
+
+    private static func jobAction(for reply: ChatMessage) -> TaskHistoryItem.JobAction? {
+        if let research = reply.research {
+            if research.isActive { return .stopResearch(reply.id) }
+            if research.canResume { return .resumeResearch(reply.id, title: research.resumeTitle) }
+        }
+        if reply.activeCommand == true { return .stopCommand(reply.id) }
+        return nil
     }
 
     static func kind(question: String, hasSources: Bool) -> TaskHistoryItem.Kind {
@@ -206,12 +254,13 @@ final class TaskHistorySnapshot: ObservableObject {
 }
 
 /// A dark panel that drops down from the notch when the pointer reaches the
-/// top centre of the screen, listing the tasks Bibbles has finished.
+/// top centre of the screen and shows active jobs and past results.
 @MainActor
 final class TaskHistoryPanelController {
     static let width: CGFloat = 460
     private let panel: NSPanel
     private let history: TaskHistorySnapshot
+    private let hasCodingChooser: Bool
     private let pointerIsNearNotch: () -> Bool
     private let onVisibilityChanged: () -> Void
     private var watchTimer: Timer?
@@ -223,14 +272,19 @@ final class TaskHistoryPanelController {
         store: ChatConversationStore,
         pointerIsNearNotch: @escaping () -> Bool,
         onOpenItem: @escaping (TaskHistoryItem) -> Void,
+        onStopCommand: ((UUID) -> Void)? = nil,
+        onStopResearch: ((UUID) -> Void)? = nil,
+        onResumeResearch: ((UUID) -> Void)? = nil,
         onOpenChat: @escaping () -> Void,
         onNewChat: @escaping () -> Void,
+        onOpenCoding: (() -> Void)? = nil,
         onOpenSettings: @escaping () -> Void,
         onShowHelp: @escaping () -> Void,
         onQuit: @escaping () -> Void,
         onVisibilityChanged: @escaping () -> Void
     ) {
         self.history = store.taskHistory
+        hasCodingChooser = onOpenCoding != nil
         self.pointerIsNearNotch = pointerIsNearNotch
         self.onVisibilityChanged = onVisibilityChanged
         panel = NSPanel(
@@ -242,6 +296,7 @@ final class TaskHistoryPanelController {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
+        panel.title = "Bibbles Task History"
         // Same layer and Spaces as the notch bar, so it also opens over
         // full-screen apps.
         panel.level = NotchGeometry.overlayLevel
@@ -254,39 +309,50 @@ final class TaskHistoryPanelController {
         panel.contentView = NotchHostingView(rootView: TaskHistoryView(
             history: store.taskHistory,
             onOpenItem: { item in hideSelf(); onOpenItem(item) },
+            onStopCommand: onStopCommand,
+            onStopResearch: onStopResearch,
+            onResumeResearch: onResumeResearch,
             onOpenChat: { hideSelf(); onOpenChat() },
             onNewChat: { hideSelf(); onNewChat() },
+            onOpenCoding: onOpenCoding.map { action in { hideSelf(); action() } },
             onOpenSettings: { hideSelf(); onOpenSettings() },
             onShowHelp: { hideSelf(); onShowHelp() },
-            onQuit: onQuit
+            onQuit: onQuit,
+            onClose: { hideSelf() }
         ))
         hideSelf = { [weak self] in self?.hide() }
     }
 
     var isVisible: Bool { presented && panel.isVisible }
+    var isPinned: Bool { isVisible && watchTimer == nil }
 
     /// Shows the panel just below `anchor` (the Bibbles bar around the
     /// notch), or below the top centre of the pointer's screen.
-    func showBelowNotch(anchor: CGRect? = nil) {
+    func showBelowNotch(anchor: CGRect? = nil, dismissOnPointerExit: Bool = true) {
         let point = anchor.map { CGPoint(x: $0.midX, y: $0.midY) } ?? NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) ?? NSScreen.main else { return }
         let count = history.items.count
         // Header + footer + one row per task, between a compact and a tall panel.
         let height = min(max(150 + CGFloat(count) * 80, count == 0 ? 250 : 240), min(620, screen.visibleFrame.height - 40))
+        let chooserHeight: CGFloat = hasCodingChooser ? 54 : 0
+        let panelHeight = min(height + chooserHeight, screen.visibleFrame.height - 40)
         let topInset = max(screen.safeAreaInsets.top, NSStatusBar.system.thickness)
         let top = anchor.map { $0.minY } ?? (screen.frame.maxY - topInset)
         let centerX = anchor?.midX ?? screen.frame.midX
         let target = NSRect(
             x: (centerX - Self.width / 2).rounded(),
-            y: (top - 6 - height).rounded(),
+            y: (top - (hasCodingChooser ? 0 : 6) - panelHeight).rounded(),
             width: Self.width,
-            height: height
+            height: panelHeight
         )
+        let needsPresentation = !isVisible
+        let level = NotchGeometry.overlayLevel.rawValue + (dismissOnPointerExit ? 0 : 2)
+        panel.level = NSWindow.Level(rawValue: level)
         leftAt = nil
         presentationGeneration &+= 1
         presented = true
         let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        if !panel.isVisible || watchTimer == nil {
+        if needsPresentation {
             panel.alphaValue = animate ? 0 : 1
             // Lay out once: resizing the hosting window every animation frame stalls scrolling.
             panel.setFrame(target, display: false)
@@ -300,7 +366,12 @@ final class TaskHistoryPanelController {
             panel.animator().alphaValue = 1
             panel.setFrame(target, display: true)
         }
-        startWatchingPointer()
+        if dismissOnPointerExit {
+            startWatchingPointer()
+        } else {
+            watchTimer?.invalidate()
+            watchTimer = nil
+        }
         onVisibilityChanged()
     }
 
@@ -383,11 +454,16 @@ private enum TaskTheme {
 private struct TaskHistoryView: View {
     @ObservedObject var history: TaskHistorySnapshot
     let onOpenItem: (TaskHistoryItem) -> Void
+    let onStopCommand: ((UUID) -> Void)?
+    let onStopResearch: ((UUID) -> Void)?
+    let onResumeResearch: ((UUID) -> Void)?
     let onOpenChat: () -> Void
     let onNewChat: () -> Void
+    let onOpenCoding: (() -> Void)?
     let onOpenSettings: () -> Void
     let onShowHelp: () -> Void
     let onQuit: () -> Void
+    let onClose: () -> Void
     @State private var hovered: UUID?
     @State private var filter: Filter = .all
 
@@ -431,6 +507,18 @@ private struct TaskHistoryView: View {
         let list = self.items
         let showFilters = history.items.contains { $0.card != nil }
         VStack(spacing: 0) {
+            if let onOpenCoding {
+                HStack(spacing: 10) {
+                    Button(action: onOpenChat) { Label("Ask Bibbles", systemImage: "sparkles") }
+                    Button(action: onOpenCoding) { Label("Coding", systemImage: "chevron.left.forwardslash.chevron.right") }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color(red: 0.36, green: 0.31, blue: 0.68))
+                    Spacer()
+                }
+                .controlSize(.large)
+                .padding(.horizontal, 18)
+                .padding(.top, 14)
+            }
             header(count: history.items.count)
             if showFilters { filterBar }
             Rectangle().fill(TaskTheme.line).frame(height: 1).padding(.horizontal, 16)
@@ -448,7 +536,10 @@ private struct TaskHistoryView: View {
                                 .padding(.top, 10)
                                 .padding(.bottom, 2)
                             ForEach(section.items) { item in
-                                row(item, highlighted: hovered == item.id || (hovered == nil && item.id == list.first?.id))
+                                HStack(spacing: 4) {
+                                    row(item, highlighted: hovered == item.id || (hovered == nil && item.id == list.first?.id))
+                                    jobButton(for: item)
+                                }
                                 if item.id != section.items.last?.id {
                                     Rectangle().fill(TaskTheme.line).frame(height: 1).padding(.horizontal, 16)
                                 }
@@ -491,6 +582,7 @@ private struct TaskHistoryView: View {
                 headerButton("info.circle", "Getting started", onShowHelp)
                 headerButton("slider.horizontal.3", "Settings", onOpenSettings)
                 headerButton("arrow.up.left.and.arrow.down.right", "Open chat", onOpenChat)
+                headerButton("xmark", "Close task history", onClose)
             }
         }
         .padding(.horizontal, 18)
@@ -532,16 +624,41 @@ private struct TaskHistoryView: View {
         .accessibilityLabel(label)
     }
 
+    @ViewBuilder
+    private func jobButton(for item: TaskHistoryItem) -> some View {
+        switch item.action {
+        case let .stopCommand(id):
+            if let onStopCommand { jobButton("Stop", accessibilityLabel: "Stop Mac action") { onStopCommand(id) } }
+        case let .stopResearch(id):
+            if let onStopResearch { jobButton("Stop", accessibilityLabel: "Stop research") { onStopResearch(id) } }
+        case let .resumeResearch(id, title):
+            if let onResumeResearch { jobButton(title, accessibilityLabel: title) { onResumeResearch(id) } }
+        case nil:
+            EmptyView()
+        }
+    }
+
+    private func jobButton(_ label: String, accessibilityLabel: String, action: @escaping () -> Void) -> some View {
+        Button(label, action: action)
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .padding(.trailing, 18)
+            .accessibilityLabel(accessibilityLabel)
+    }
+
     /// A simple outline icon for what the task was.
     private static func symbol(for item: TaskHistoryItem) -> String {
         let text = item.question.lowercased()
         func has(_ words: [String]) -> Bool { words.contains(where: text.contains) }
-        if has(["chart", "candle", "support", "resistance", "price"]) { return "chart.bar.xaxis" }
-        if has(["calendar", "meeting", "event", "remind"]) { return "calendar" }
+        if item.kind != .research {
+            if has(["chart", "candle", "support", "resistance", "price"]) { return "chart.bar.xaxis" }
+            if has(["calendar", "meeting", "event", "remind"]) { return "calendar" }
+        }
         switch item.kind {
         case .action: return has(["folder"]) ? "folder.badge.plus" : "bolt"
         case .screen: return has(["folder", "file"]) ? "folder" : "display"
         case .search: return "globe"
+        case .research: return item.kind.symbol
         case .fix: return "doc.text"
         case .write: return "square.and.pencil"
         case .ask:
@@ -552,7 +669,13 @@ private struct TaskHistoryView: View {
     }
 
     private func row(_ item: TaskHistoryItem, highlighted: Bool) -> some View {
-        Button { onOpenItem(item) } label: {
+        let detail: String
+        if item.kind == .research, item.sourceCount > 0 {
+            detail = "\(item.sourceCount) source\(item.sourceCount == 1 ? "" : "s")"
+        } else {
+            detail = TaskHistory.timeLabel(for: item.date)
+        }
+        return Button { onOpenItem(item) } label: {
             HStack(alignment: .center, spacing: 16) {
                 if let card = item.card {
                     AgentAppIcon(card: card, size: 30)
@@ -587,7 +710,7 @@ private struct TaskHistoryView: View {
                             .padding(.vertical, 3)
                             .background(Capsule().fill(item.kind.tint.opacity(0.14)))
                             .fixedSize()
-                        Text(TaskHistory.timeLabel(for: item.date))
+                        Text(detail)
                             .font(.system(size: 12))
                             .foregroundStyle(.white.opacity(0.5))
                             .fixedSize()
@@ -612,11 +735,14 @@ private struct TaskHistoryView: View {
         .onHover { inside in hovered = inside ? item.id : (hovered == item.id ? nil : hovered) }
         .help("\(item.kind.label) · open in chat")
         .accessibilityLabel("\(item.kind.label): \(item.question)")
+        .accessibilityValue(item.answerPreview)
         .contextMenu {
             Button("Open in Chat") { onOpenItem(item) }
-            Button("Copy Answer") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(PlainText.clean(item.answer, forAppBundleID: nil), forType: .string)
+            if !item.isActive {
+                Button("Copy Answer") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(PlainText.clean(item.answer, forAppBundleID: nil), forType: .string)
+                }
             }
         }
     }

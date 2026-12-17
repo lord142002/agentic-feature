@@ -1,4 +1,4 @@
-#if BIBBLES_DEVELOPER
+#if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
 import XCTest
 @testable import BibblesApp
 
@@ -13,7 +13,7 @@ final class ModelCatalogTests: XCTestCase {
     func testDefaultsMatchTheTask() {
         XCTAssertEqual(ModelCatalog.selected(.light, defaults: defaults).id, "deepseek/deepseek-v4.1-flash")
         XCTAssertEqual(ModelCatalog.selected(.deep, defaults: defaults).id, "claude-sonnet-5-5")
-        XCTAssertEqual(ModelCatalog.selected(.router, defaults: defaults).id, "claude-haiku-4-5-20251001")
+        XCTAssertEqual(ModelCatalog.selected(.router, defaults: defaults).id, "typesafe/jev-1.14")
         XCTAssertEqual(ModelCatalog.selected(.agentPlanner, defaults: defaults).id, "openai/gpt-5-mini")
         XCTAssertEqual(ModelCatalog.selected(.agentBackup, defaults: defaults).id, "claude-haiku-4-5-20251001")
         XCTAssertEqual(ModelCatalog.selected(.screenAgent, defaults: defaults).id, "openai/gpt-5-mini")
@@ -95,14 +95,11 @@ final class ModelCatalogTests: XCTestCase {
         // Haiku: an extra JSON field.
         XCTAssertEqual(HybridRouter.parse(#"deep","confidence":0.9,"effort":"low"}"#)?.effort, .low)
         XCTAssertNil(HybridRouter.parse(#"deep","confidence":0.9,"effort":"high"}"#)?.effort, "only low or medium")
-        XCTAssertTrue(RouterPrompt.withEffort(RouterPrompt.base).contains(#""effort":"low|medium""#))
+        let instruction = #"Reply with JSON only: {"route":"<route>","confidence":<0.0-1.0>}"#
+        XCTAssertTrue(RouterPrompt.withEffort(instruction).contains(#""effort":"low|medium""#))
         // Deep requests use the current level; it starts at medium.
-        let saved = DeepEffort.current
-        defer { DeepEffort.current = saved }
-        DeepEffort.current = .low
-        XCTAssertEqual(LocalBackend.deepEffort, "low")
-        DeepEffort.current = .medium
-        XCTAssertEqual(LocalBackend.deepEffort, "medium")
+        DeepEffort.$current.withValue(.low) { XCTAssertEqual(LocalBackend.deepEffort, "low") }
+        DeepEffort.$current.withValue(.medium) { XCTAssertEqual(LocalBackend.deepEffort, "medium") }
     }
 
     func testOnlyPinnedIDs() {

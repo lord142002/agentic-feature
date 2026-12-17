@@ -1,4 +1,4 @@
-#if BIBBLES_DEVELOPER
+#if !BIBBLES_DISTRIBUTION
 import Foundation
 
 /// Developer-only: sends every `RouterTestSet` phrase (with its flags) to the
@@ -67,10 +67,7 @@ enum RouterTestRunner {
     }
 
     static func row(for item: RouterTestCase, index: Int, client: RouterClient) async -> RouterTestRow {
-        // Jev Router hands each request to another model: allow it the live limit it gets in the app.
-        let limit = client.openRouterModel != nil && !client.usesDecisionsAPI
-            ? max(measurementTimeout, HybridRouter.openRouterTimeout) : measurementTimeout
-        let outcome = await client.classify(text: item.text, flags: item.flags, timeout: limit)
+        let outcome = await client.classify(text: item.text, flags: item.flags, timeout: measurementTimeout)
         let local = localRoutes(for: item)
         let keywordRoute: HybridRoute?
         switch local.verdict {

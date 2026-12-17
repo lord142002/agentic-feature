@@ -10,8 +10,6 @@
 //   POST /v1/billing/checkout   (signed in)  {plan} -> { checkout_url } or { changed: true }
 //   POST /v1/billing/portal     (signed in)  -> { url }   manage / cancel
 //   GET  /v1/billing/status     (signed in)  -> plan, subscription, plan_history
-//   POST /v1/billing/cancel-for-deletion (signed in) -> { cancelled, had_subscription }
-//        Stops all future charges before the account is deleted (called by bibbles-api).
 //   GET  /v1/billing/return     (browser)    -> "back to Bibbles" page
 //   POST /v1/webhooks/dodo      (Dodo only)  -> verified subscription events
 //   GET  /health
@@ -30,11 +28,12 @@ export default {
       return await route(request, env, ctx);
     } catch (error) {
       if (error instanceof HttpError) {
+        if(error.status>=500) console.error(JSON.stringify({event:'billing_request_failed',code:error.code,status:error.status}));
         const body = error.status >= 500 ? { error: error.code } : { error: error.code, message: error.message };
         return json(body, error.status);
       }
       // Never log request bodies, tokens or billing identifiers.
-      console.error("billing_error", error && error.name, error && error.message);
+      console.error(JSON.stringify({event:'billing_error',error:error?.name || 'Error'}));
       return json({ error: "server_error" }, 500);
     }
   },
@@ -50,6 +49,10 @@ export async function route(request, env, ctx) {
   if (path === "/v1/webhooks/dodo" && request.method === "POST") return handleWebhook(request, env);
   if (path === "/v1/billing/return" && request.method === "GET") return returnPage(url, env);
   if (path === "/v1/billing/plans" && request.method === "GET") return json({ plans: await publicPlans(env) });
+  if (path === "/v1/account" && request.method === "DELETE") {
+    const user=await authenticate(request,env);
+    return deleteAccount(user,env);
+  }
 
   if (path === "/v1/billing/checkout" && request.method === "POST") {
     const user = await authenticate(request, env);
@@ -59,10 +62,6 @@ export async function route(request, env, ctx) {
   if (path === "/v1/billing/portal" && request.method === "POST") {
     const user = await authenticate(request, env);
     return createPortal(user, url, env);
-  }
-  if (path === "/v1/billing/cancel-for-deletion" && request.method === "POST") {
-    const user = await authenticate(request, env);
-    return json(await cancelForDeletion(env, user.id));
   }
   if (path === "/v1/billing/status" && request.method === "GET") {
     const user = await authenticate(request, env);
@@ -90,6 +89,7 @@ export async function authenticate(request, env) {
 // ---------------------------------------------------------------- checkout / portal
 
 async function createCheckout(user, url, env, requestedPlan) {
+  if (await isDeletingAccount(env,user.id)) throw new HttpError(409,'account_deletion_pending','Your account deletion is in progress. Please finish deleting your account before starting a new checkout.');
   requireConfig(env, ["DODO_PAYMENTS_API_KEY"]);
   const plan = choosePaidPlan(env, requestedPlan);
   const existing = await getSubscriptionRow(env, user.id);
@@ -335,7 +335,7 @@ export async function refreshFromDodo(env, row, { force = false } = {}) {
   try {
     const sub = await dodo(env, "GET", `/subscriptions/${encodeURIComponent(row.dodo_subscription_id)}`);
     if (!sub || !sub.subscription_id) return row;
-    console.log("dodo_sync", sub.status, sub.product_id, "card_on_file:", sub.has_payment_method);
+    console.log(JSON.stringify({event:'billing_sync',status:sub.status}));
     await applySubscriptionEvent(env, {
       type: "subscription.synced",
       timestamp: new Date().toISOString(),
@@ -343,48 +343,9 @@ export async function refreshFromDodo(env, row, { force = false } = {}) {
     });
     return (await getSubscriptionRow(env, row.user_id)) || row;
   } catch (error) {
-    console.error("dodo_sync_failed", error && error.message);
+    console.error(JSON.stringify({event:'billing_sync_failed',error:error?.name || 'Error'}));
     return row;
   }
-}
-
-// ---------------------------------------------------------------- account deletion
-
-/** Subscription states in which Dodo may still charge the card. */
-const CHARGEABLE = new Set(["active", "pending", "past_due", "on_hold", "paused"]);
-
-/** Cancels the user's subscription at Dodo immediately so no further payment is
- *  taken, then records it. Safe to call more than once. Throws (502) if Dodo
- *  can't confirm, so the caller must NOT delete the account in that case. */
-export async function cancelForDeletion(env, userId) {
-  const stored = await getSubscriptionRow(env, userId);
-  if (!stored || !stored.dodo_subscription_id) return { cancelled: false, had_subscription: false };
-  requireConfig(env, ["DODO_PAYMENTS_API_KEY"]);
-  const id = encodeURIComponent(stored.dodo_subscription_id);
-  // Read Dodo's real state; the stored row can lag behind webhooks.
-  const live = await dodo(env, "GET", `/subscriptions/${id}`);
-  const status = String((live && live.status) || stored.status || "").toLowerCase();
-  if (CHARGEABLE.has(status)) {
-    await dodo(env, "PATCH", `/subscriptions/${id}`, { status: "cancelled" });
-    const check = await dodo(env, "GET", `/subscriptions/${id}`);
-    if (CHARGEABLE.has(String((check && check.status) || "").toLowerCase())) {
-      throw new HttpError(502, "cancel_not_confirmed", "Your subscription could not be cancelled. Please try again.");
-    }
-  }
-  const now = new Date().toISOString();
-  await supabase(env, "PATCH", "subscriptions", {
-    query: `user_id=eq.${userId}`,
-    body: { status: "cancelled", access_ends_at: now, updated_at: now },
-    prefer: "return=minimal",
-  });
-  await supabase(env, "PATCH", "billing_plan_periods", {
-    query: `user_id=eq.${userId}&ended_at=is.null`,
-    body: { ended_at: now, end_reason: "account_deleted" },
-    prefer: "return=minimal",
-  });
-  await syncPlanColumn(env, userId, freePlan(env), null);
-  console.log("billing_cancelled_for_deletion", status);
-  return { cancelled: CHARGEABLE.has(status), had_subscription: true };
 }
 
 // ---------------------------------------------------------------- webhooks
@@ -438,6 +399,10 @@ export async function applySubscriptionEvent(env, event) {
   const userId = await resolveUser(env, sub);
   if (!userId) {
     console.warn("billing_unmatched_subscription", event.type);
+    return;
+  }
+  if (await isDeletingAccount(env,userId)) {
+    await stopSubscription(env,sub.subscription_id);
     return;
   }
 
@@ -568,6 +533,62 @@ async function getSubscriptionRow(env, userId) {
   return Array.isArray(rows) && rows[0] ? rows[0] : null;
 }
 
+async function isDeletingAccount(env,userId) {
+  const rows=await supabase(env,'GET','account_deletions',{query:`user_id=eq.${userId}&select=user_id&limit=1`});
+  return Array.isArray(rows) && rows.length>0;
+}
+
+async function stopSubscription(env,id) {
+  requireConfig(env,['DODO_PAYMENTS_API_KEY']);
+  let sub=await dodo(env,'GET',`/subscriptions/${encodeURIComponent(id)}`);
+  if (!['cancelled','expired','failed'].includes(sub.status)) {
+    await dodo(env,'PATCH',`/subscriptions/${encodeURIComponent(id)}`,{
+      status:'cancelled',cancel_at_next_billing_date:false,cancel_reason:'cancelled_by_customer'
+    });
+    sub=await dodo(env,'GET',`/subscriptions/${encodeURIComponent(id)}`);
+  }
+  if (!['cancelled','expired','failed'].includes(sub.status)) {
+    throw new HttpError(503,'account_delete_unavailable','We could not confirm your subscription has stopped. Your account has been kept safe. Please retry.');
+  }
+}
+
+export async function deleteAccount(user,env) {
+  // Persist intent before external cancellation. Retries resume safely and
+  // late checkout webhooks stop renewal instead of resurrecting the account.
+  await supabase(env,'POST','account_deletions',{body:{user_id:user.id},
+    query:'on_conflict=user_id',prefer:'resolution=ignore-duplicates,return=minimal'});
+  const row=await getSubscriptionRow(env,user.id);
+  if(row?.dodo_subscription_id) {
+    try {
+      const ids=new Set([row.dodo_subscription_id]);
+      if(row.dodo_customer_id) {
+        // Include older Bibbles subscriptions for the same account, not just
+        // the latest entitlement row. Never cancel another product/account.
+        let finished=false;
+        for(let page=1;page<=20;page++) {
+          const result=await dodo(env,'GET',`/subscriptions?customer_id=${encodeURIComponent(row.dodo_customer_id)}&page_number=${page}`);
+          if(!Array.isArray(result.items)) throw new Error('invalid_subscription_list');
+          if(!result.items.length) {finished=true;break;}
+          for(const sub of result.items) {
+            const owner=sub.metadata?.bibbles_user_id;
+            if(sub.subscription_id && planForProduct(env,sub.product_id)
+                && (!owner || typeof owner==='string' && owner.toLowerCase()===user.id)) ids.add(sub.subscription_id);
+          }
+        }
+        if(!finished) throw new Error('subscription_list_incomplete');
+      }
+      for(const id of ids) await stopSubscription(env,id);
+    }
+    catch {throw new HttpError(503,'account_delete_unavailable','We could not confirm your subscription has stopped. Your account has been kept safe. Please retry.');}
+  }
+  const key=env.SUPABASE_SERVICE_ROLE_KEY;
+  const headers={apikey:key};
+  if(key.startsWith('eyJ')) headers.Authorization=`Bearer ${key}`;
+  const response=await fetch(`${supabaseURL(env)}/auth/v1/admin/users/${user.id}`,{method:'DELETE',headers});
+  if(!response.ok) throw new HttpError(503,'account_delete_unavailable','Your account could not be deleted yet. Please retry.');
+  return json({deleted:true});
+}
+
 async function dodo(env, method, path, body) {
   const response = await fetch(`${DODO_BASE[dodoMode(env)]}${path}`, {
     method,
@@ -576,7 +597,7 @@ async function dodo(env, method, path, body) {
   });
   if (!response.ok) {
     const detail = (await response.text().catch(() => "")).slice(0, 400);
-    console.error("dodo_error", method, path.split("?")[0].replace(/cus_[A-Za-z0-9]+/, "cus_…"), response.status, detail);
+    console.error(JSON.stringify({event:'payment_provider_error',method,resource:path.split('/')[1],status:response.status}));
     const error = new HttpError(502, "payments_unavailable", "Payments are unavailable right now. Please try again.");
     try { error.dodoCode = JSON.parse(detail).code; } catch { /* not JSON */ }
     throw error;
@@ -596,8 +617,7 @@ async function supabase(env, method, table, { query = "", body, prefer } = {}) {
     method, headers, body: body ? JSON.stringify(body) : undefined,
   });
   if (!response.ok) {
-    const detail = (await response.text().catch(() => "")).slice(0, 400);
-    console.error("supabase_error", method, table, response.status, detail);
+    console.error(JSON.stringify({event:'billing_storage_error',method,table,status:response.status}));
     throw new HttpError(500, "server", "Billing storage error.");
   }
   if (response.status === 204) return null;

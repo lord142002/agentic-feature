@@ -46,7 +46,7 @@ enum TranscriptionStreamError: LocalizedError {
         case .noAudio: return "No speech was detected. Hold the shortcut while speaking and try again."
         case .finalizationTimedOut: return "Transcription took too long to finish. If a partial transcript is shown, you can use it anyway."
         case .audioBacklog: return "Your connection is too slow to send the recording, so nothing was cut. Check your network and try again."
-        case let .server(message): return "Transcription failed: \(message)"
+        case .server: return "The recording couldn’t be processed. Please record again; any available transcript can still be used."
         }
     }
 }

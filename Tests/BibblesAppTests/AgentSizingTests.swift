@@ -49,6 +49,9 @@ final class AgentSizingTests: XCTestCase {
     }
 
     func testMediumThinkingIsSentToEveryProvider() throws {
+        let original = DeveloperKeychain.testOverride
+        DeveloperKeychain.testOverride = [.openrouter: "fixture-openrouter", .anthropic: "fixture-anthropic"]
+        defer { DeveloperKeychain.testOverride = original }
         let terra = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.gpt61Terra, system: "S", user: "U",
                                                                        effort: "medium"))
         XCTAssertEqual((terra["reasoning"] as? [String: Any])?["effort"] as? String, "medium")

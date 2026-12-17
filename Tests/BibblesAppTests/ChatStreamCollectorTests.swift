@@ -34,6 +34,20 @@ final class ChatStreamCollectorTests: XCTestCase {
         XCTAssertNoThrow(try feed([#"{"choices":[{"delta":{"content":"Hi"}}]}"#, "[DONE]"]).result())
     }
 
+    func testSearchRequiresParsedCompletionEventsBeforePublishingEvidence() throws {
+        let report = [text("message_stop"), citation]
+        for trailer in [[], [endTurn], [stop]] {
+            let collector = try feed(report + trailer)
+            XCTAssertThrowsError(try collector.result(requireSearchCompletion: true)) { error in
+                XCTAssertEqual(error as? WorkerError, .incompleteResponse)
+            }
+        }
+        XCTAssertFalse(try feed(report).sawDone)
+        let complete = try feed(report + [endTurn, stop]).result(requireSearchCompletion: true)
+        XCTAssertEqual(try ResearchJob.validate(.init(text: complete.text, sources: complete.sources,
+                                                     stopReason: complete.stopReason)).sources.count, 1)
+    }
+
     func testLengthLimitIsSaidOutLoud() throws {
         let result = try feed([text("A long essay"), #"{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}"#]).result()
         XCTAssertEqual(result.stopReason, "length")
