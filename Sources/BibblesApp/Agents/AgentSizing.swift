@@ -40,10 +40,12 @@ enum AgentSize: String, CaseIterable, Codable {
     static let criteria: [String: String] = [
         "small": "One or two simple steps in one app or one connected app, nothing to read or compare: "
             + "open, quit or arrange apps, take a screenshot, type a sum in Calculator, send one short email, "
-            + "add one to-do, read a single number such as a follower count.",
+            + "add one to-do, read a single number such as a follower count. "
+            + "Any tidy-up of files and folders is small, however many files: move, copy, rename or sort files, "
+            + "make a new folder, e.g. move all the images on the Desktop into a new folder, sort Downloads by type.",
         "medium": "A few steps in one app, website or connected app, or reading something short and then acting on it: "
             + "make a Notion page with a few to-dos, reply to an email, fill a short form, read the unread emails, "
-            + "post an image with a caption, find a file and open it.",
+            + "post an image with a caption, find a file by what is inside it and open it.",
         "hard": "Many steps, several apps or websites, comparing or researching, building a table or document from what was "
             + "found, long forms, or anything where one mistake spoils the result: compare prices on several sites, "
             + "research and make a table, move information between apps."
