@@ -23,6 +23,8 @@ final class AgentIslandController {
     private(set) var session: ScreenAgentSession?
     /// An Apps & windows task shows here too, in its own simpler view.
     private(set) var appsSession: AppsAgentSession?
+    /// A Files task (organise, move, rename) shows here too.
+    private(set) var filesSession: FilesAgentSession?
     private var watch: AnyCancellable?
     private var pausedWatch: AnyCancellable?
     private var hideWork: Task<Void, Never>?
@@ -51,6 +53,7 @@ final class AgentIslandController {
     func follow(_ session: ScreenAgentSession) {
         self.session = session
         appsSession = nil
+        filesSession = nil
         hideWork?.cancel()
         hovering = false
         let screen = NotchGeometry.preferredScreen()
@@ -81,6 +84,15 @@ final class AgentIslandController {
     /// question is answered no; a running task keeps going with the island shown.
     /// Waiting for the user's code it only tucks away: "continue" or Resume still work.
     func close() {
+        if let files = filesSession {
+            switch files.phase {
+            case .scanning, .planning, .preview: files.cancel()
+            case .running, .stopping, .undoing: return
+            default: break
+            }
+            hide()
+            return
+        }
         if let apps = appsSession {
             switch apps.phase {
             case .planning, .preview: apps.cancel()
@@ -105,7 +117,7 @@ final class AgentIslandController {
 
     /// Brings the island back (Resume in the chat).
     func reshow() {
-        guard session != nil || appsSession != nil else { return }
+        guard session != nil || appsSession != nil || filesSession != nil else { return }
         hideWork?.cancel()
         show()
     }
@@ -114,15 +126,56 @@ final class AgentIslandController {
     func follow(_ apps: AppsAgentSession) {
         appsSession = apps
         session = nil
+        filesSession = nil
+        let (topInset, notchWidth) = beginFollowing()
+        host(AppsIslandView(session: apps, topInset: topInset, notchWidth: notchWidth,
+                            onClose: { [weak self] in self?.close() },
+                            onHover: { [weak self] inside in self?.hovering = inside }))
+        watch = apps.$phase.sink { [weak self] phase in
+            Task { @MainActor in
+                switch phase {
+                case .done, .undone: self?.finished(failed: false)
+                case .failed: self?.finished(failed: true)
+                default: self?.working()
+                }
+            }
+        }
+        show()
+    }
+
+    /// A new Files task (organise, move, rename): the island shows it from now on.
+    func follow(_ files: FilesAgentSession) {
+        filesSession = files
+        session = nil
+        appsSession = nil
+        let (topInset, notchWidth) = beginFollowing()
+        host(FilesIslandView(session: files, topInset: topInset, notchWidth: notchWidth,
+                             onClose: { [weak self] in self?.close() },
+                             onHover: { [weak self] inside in self?.hovering = inside }))
+        watch = files.$phase.sink { [weak self] phase in
+            Task { @MainActor in
+                switch phase {
+                case .done, .undone: self?.finished(failed: false)
+                case .failed: self?.finished(failed: true)
+                default: self?.working()
+                }
+            }
+        }
+        show()
+    }
+
+    /// The notch's size, and a clean start for a new task.
+    private func beginFollowing() -> (topInset: CGFloat, notchWidth: CGFloat) {
         pausedWatch = nil
         hideWork?.cancel()
         hovering = false
         let screen = NotchGeometry.preferredScreen()
         let notch = screen.flatMap(NotchGeometry.notchRect(on:))
-        let topInset = notch?.height ?? NSStatusBar.system.thickness
-        let view = AppsIslandView(session: apps, topInset: topInset, notchWidth: notch?.width ?? 0,
-                                  onClose: { [weak self] in self?.close() },
-                                  onHover: { [weak self] inside in self?.hovering = inside })
+        return (notch?.height ?? NSStatusBar.system.thickness, notch?.width ?? 0)
+    }
+
+    private func host<Content: View>(_ content: Content) {
+        let view = content
             .background(GeometryReader { proxy in
                 Color.clear.preference(key: IslandHeightKey.self, value: proxy.size.height)
             })
@@ -131,18 +184,16 @@ final class AgentIslandController {
             }
             .frame(width: Self.islandWidth + 2 * Self.margin, alignment: .top)
         panel.contentView = NotchHostingView(rootView: view)
-        watch = apps.$phase.sink { [weak self] phase in
-            Task { @MainActor in
-                guard let self else { return }
-                self.hideWork?.cancel()
-                switch phase {
-                case .done, .undone: self.scheduleHide(after: Self.doneLifetime)
-                case .failed: self.scheduleHide(after: Self.failedLifetime)
-                default: self.show()
-                }
-            }
-        }
+    }
+
+    private func working() {
+        hideWork?.cancel()
         show()
+    }
+
+    private func finished(failed: Bool) {
+        hideWork?.cancel()
+        scheduleHide(after: failed ? Self.failedLifetime : Self.doneLifetime)
     }
 
     private func phaseChanged(_ phase: ScreenAgentSession.Phase) {
@@ -751,6 +802,274 @@ private struct IslandModelLine: View {
             .font(.system(size: 11, weight: .medium))
             .foregroundStyle(.white.opacity(0.5))
             .lineLimit(1)
+    }
+}
+
+/// What the island shows for a Files task: what Bibbles is looking at, the plan
+/// (Start), progress (Stop), then the result with Undo.
+private struct FilesIslandView: View {
+    @ObservedObject var session: FilesAgentSession
+    let topInset: CGFloat
+    let notchWidth: CGFloat
+    let onClose: () -> Void
+    let onHover: (Bool) -> Void
+    @State private var showList = false
+
+    private var strings: FilesAgentStrings { session.strings }
+
+    private enum Mood { case working, needsYou, done, failed }
+
+    private var mood: Mood {
+        switch session.phase {
+        case .preview: return .needsYou
+        case .done, .undone: return .done
+        case .failed: return .failed
+        default: return .working
+        }
+    }
+
+    private var tint: Color {
+        switch mood {
+        case .working: return BibblesStyle.accent
+        case .needsYou: return AgentIslandView.amber
+        case .done: return AgentIslandView.green
+        case .failed: return AgentIslandView.red
+        }
+    }
+
+    private var moodWord: String {
+        switch mood {
+        case .working: return "Working"
+        case .needsYou: return "Needs you"
+        case .done: return session.phase == .undone ? "Undone" : "Done"
+        case .failed: return "Problem"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            IslandHeader(tint: tint, word: moodWord, counter: counter, notchWidth: notchWidth).frame(height: topInset)
+            content
+        }
+        .modifier(IslandChrome(onHover: onHover))
+        .animation(.easeOut(duration: 0.2), value: mood)
+    }
+
+    private var counter: String {
+        if case let .running(done, total) = session.phase { return "\(done) / \(total)" }
+        return strings.label
+    }
+
+    @ViewBuilder private var content: some View {
+        switch session.phase {
+        case .scanning:
+            IslandWorking(title: strings.looking, tint: tint)
+        case .planning:
+            IslandWorking(title: strings.planning, tint: tint)
+        case .preview:
+            approval
+        case .running(let done, let total):
+            IslandWorking(title: session.progressText, tint: tint, done: done, total: total,
+                          stop: (strings.stop, { session.stop() }))
+        case .stopping:
+            IslandWorking(title: strings.stop + "…", tint: tint)
+        case .undoing:
+            IslandWorking(title: strings.undo + "…", tint: tint)
+        case .done:
+            VStack(alignment: .leading, spacing: 10) {
+                Label(session.resultSummary, systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(.white)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let model = session.modelNote { IslandModelLine(text: model) }
+                HStack(spacing: 8) {
+                    Spacer()
+                    if session.undoAvailable { IslandPill(title: strings.undo, primary: false) { session.undo() } }
+                    IslandPill(title: strings.close, primary: true, action: onClose)
+                }
+            }
+        case .undone:
+            IslandMessage(text: strings.undone, icon: "arrow.uturn.backward.circle.fill", close: strings.close, onClose: onClose)
+        case .failed(let problem):
+            IslandMessage(text: problem, icon: "exclamationmark.triangle.fill", close: strings.close, onClose: onClose)
+        }
+    }
+
+    /// The plan, waiting for Start: nothing changes on disk before it.
+    private var approval: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            if !session.planSummary.isEmpty {
+                Text(session.planSummary)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.white.opacity(0.7))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text(strings.previewLine(session.preview))
+                .font(.system(size: 14.5, weight: .bold))
+                .foregroundStyle(.white)
+                .fixedSize(horizontal: false, vertical: true)
+            if !session.preview.lines.isEmpty {
+                Button { showList.toggle() } label: {
+                    Label("\(session.preview.lines.count) files", systemImage: showList ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.6))
+                }
+                .buttonStyle(.plain)
+                if showList {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 4) {
+                            ForEach(session.preview.lines) { line in
+                                HStack(spacing: 6) {
+                                    Image(systemName: line.isTrash ? "trash.fill" : "doc").font(.system(size: 10))
+                                    Text(line.name).lineLimit(1).truncationMode(.middle)
+                                    Spacer(minLength: 6)
+                                    Text(line.detail).lineLimit(1).truncationMode(.head).foregroundStyle(.white.opacity(0.45))
+                                }
+                                .font(.system(size: 11))
+                                .foregroundStyle(line.isTrash ? AgentIslandView.red : .white.opacity(0.85))
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 140)
+                }
+            }
+            if !session.preview.dropped.isEmpty {
+                Text(session.preview.dropped.map { "Step \($0.index + 1) not used: \($0.reason)" }.joined(separator: "\n"))
+                    .font(.system(size: 11)).foregroundStyle(AgentIslandView.amber)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 8) {
+                IslandPill(title: session.preview.isEmpty ? strings.close : strings.cancel, primary: false, action: onClose)
+                if !session.preview.isEmpty { IslandPill(title: strings.start, primary: true) { session.confirm() } }
+                Spacer()
+            }
+            .padding(.top, 2)
+        }
+    }
+}
+
+/// The island's header row beside the camera: the Bibbles mark, the mood and a counter.
+private struct IslandHeader: View {
+    let tint: Color
+    let word: String
+    let counter: String
+    let notchWidth: CGFloat
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(nsImage: BibblesBrandIcon.menuBarImage())
+                .renderingMode(.template)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(height: 14)
+                .foregroundStyle(.white)
+                .shadow(color: tint.opacity(0.7), radius: 4)
+            Text(word)
+                .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                .foregroundStyle(tint)
+                .lineLimit(1)
+            Spacer(minLength: notchWidth + 12)
+            Text(counter)
+                .font(.system(size: 11.5, weight: .semibold, design: .rounded).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.6))
+                .lineLimit(1)
+        }
+    }
+}
+
+/// The island's black shape hanging from the notch.
+private struct IslandChrome: ViewModifier {
+    let onHover: (Bool) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, 18)
+            .padding(.bottom, 16)
+            .frame(width: AgentIslandController.islandWidth, alignment: .leading)
+            .background(
+                IslandShape(radius: 24)
+                    .fill(Color.black)
+                    .shadow(color: .black.opacity(0.5), radius: 14, y: 8)
+            )
+            .contentShape(IslandShape(radius: 24))
+            .onHover(perform: onHover)
+            .padding(.horizontal, AgentIslandController.margin)
+            .padding(.bottom, AgentIslandController.margin)
+            .environment(\.colorScheme, .dark)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Bibbles agent")
+    }
+}
+
+/// A step in progress: spinner, what is happening, the bar and Stop.
+private struct IslandWorking: View {
+    let title: String
+    let tint: Color
+    var done = 0
+    var total = 0
+    var stop: (String, () -> Void)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 9) {
+                ProgressView().controlSize(.small).tint(tint)
+                Text(title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 6)
+                if let stop { IslandPill(title: stop.0, primary: false, action: stop.1) }
+            }
+            if total > 0 {
+                GeometryReader { proxy in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.white.opacity(0.12))
+                        Capsule().fill(IslandPill.gradient)
+                            .frame(width: proxy.size.width * CGFloat(done) / CGFloat(max(1, total)))
+                    }
+                }
+                .frame(height: 4)
+            }
+        }
+    }
+}
+
+private struct IslandMessage: View {
+    let text: String
+    let icon: String
+    let close: String
+    let onClose: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(text, systemImage: icon)
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(.white)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack { Spacer(); IslandPill(title: close, primary: true, action: onClose) }
+        }
+    }
+}
+
+private struct IslandPill: View {
+    static let gradient = LinearGradient(colors: [BibblesStyle.accent, BibblesStyle.accentSecondary],
+                                         startPoint: .leading, endPoint: .trailing)
+    let title: String
+    let primary: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(primary ? Color(red: 0.07, green: 0.06, blue: 0.14) : Color.white)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 6.5)
+                .background(Capsule().fill(primary ? AnyShapeStyle(Self.gradient) : AnyShapeStyle(Color.white.opacity(0.13))))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 }
 

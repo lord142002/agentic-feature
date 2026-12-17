@@ -113,7 +113,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             #if BIBBLES_DEVELOPER
             // A Files agent run that can still be undone: show its Done · Undo card.
             if let session = AgentUndoRegistry.shared.session(forAnswer: item.answer) {
-                self.agentPanel.show(session)
+                self.agentIsland.follow(session)
                 return
             }
             #endif
@@ -2635,15 +2635,18 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             guard let self else { return }
             self.chatStore.recordAction(userText: transcript, summary: summary, app: "Finder", bundleID: "com.apple.finder",
                                         model: session?.modelNote)
+            // The island in the notch shows the result (with Undo); the pill stops saying "Thinking".
+            self.interaction.transition(to: .idle)
             self.interaction.modelLabel = label
             if speak { self.voiceReply.speak(AgentSpeech.short(summary)) }
-            self.showAgentResult(summary)
         }
         activeFilesSession = session
         activeScreenSession = nil
         activeAppsSession = nil
-        agentPanel.attach(session)
-        agentPanel.present()
+        // Every agent task lives in the notch, never in the side panel.
+        agentPanel.hideCard()
+        agentIsland.follow(session)
+        interaction.transition(to: .idle)
         session.start()
     }
 
@@ -2881,7 +2884,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
 
     @objc private func undoLastAgentTask() {
         guard let session = AgentUndoRegistry.shared.latest else { return }
-        agentPanel.show(session)
+        agentIsland.follow(session)
         session.undo()
     }
     #endif
