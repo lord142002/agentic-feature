@@ -2631,9 +2631,10 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         overlay.hide()
         let session = FilesAgentSession(text: transcript, layer: layer)
         let label = session.strings.label
-        session.onFinished = { [weak self] summary in
+        session.onFinished = { [weak self, weak session] summary in
             guard let self else { return }
-            self.chatStore.recordAction(userText: transcript, summary: summary, app: "Finder", bundleID: "com.apple.finder")
+            self.chatStore.recordAction(userText: transcript, summary: summary, app: "Finder", bundleID: "com.apple.finder",
+                                        model: session?.modelNote)
             self.interaction.modelLabel = label
             if speak { self.voiceReply.speak(AgentSpeech.short(summary)) }
             self.showAgentResult(summary)
@@ -2720,9 +2721,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         dismissTask?.cancel()
         overlay.hide()
         let session = AppsAgentSession(text: transcript, layer: layer)
-        session.onFinished = { [weak self] summary in
+        session.onFinished = { [weak self, weak session] summary in
             guard let self else { return }
-            self.chatStore.recordAction(userText: transcript, summary: summary)
+            self.chatStore.recordAction(userText: transcript, summary: summary, model: session?.modelNote)
             // The island in the notch shows the result (with Undo); the pill stops saying "Thinking".
             self.interaction.transition(to: .idle)
             self.interaction.modelLabel = AppsAgentSession.label

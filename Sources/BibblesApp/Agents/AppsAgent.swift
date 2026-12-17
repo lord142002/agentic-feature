@@ -699,6 +699,8 @@ final class AppsAgentSession: ObservableObject, Identifiable {
     @Published private(set) var planSummary = ""
     @Published private(set) var resultSummary = ""
     @Published private(set) var canUndo = false
+    /// "Haiku 5.5 · small task": the model that planned it, shown when it's done (testing).
+    @Published private(set) var modelNote: String?
 
     private var result: AppsResult?
     private var executor: AppsExecutor?
@@ -736,14 +738,18 @@ final class AppsAgentSession: ObservableObject, Identifiable {
                 let snapshot = AppsSnapshot.current()
                 self.log.filesScanned = snapshot.running.count
                 let planStarted = Date()
-                let models = [ModelCatalog.selected(.agentPlanner), ModelCatalog.selected(.agentBackup)]
+                // Jev sizes the task; the size picks the planner (medium thinking).
+                let sizing = AgentSize.isOn ? await AgentSizer.size(for: text) : nil
+                try Task.checkCancellation()
+                let models = sizing?.size.models ?? [ModelCatalog.selected(.agentPlanner), ModelCatalog.selected(.agentBackup)]
                 let user = AppsAgentPrompt.user(request: text, running: snapshot.running.map(\.name),
                                                 installed: snapshot.installed.prefix(400).map(\.name),
                                                 frontmost: snapshot.frontmost)
                 let (reply, parsed) = try await AgentPlanner.planned(
                     system: AppsAgentPrompt.system(replyLanguage: ToolGate.replyLanguageRule), user: user,
                     models: models, schema: AppsPlanParser.schema, schemaName: "apps_plan",
-                    maxTokens: 900, timeLimit: 8, session: .shared) { raw -> AppsParseResult? in
+                    maxTokens: 900, timeLimit: 8, effort: sizing == nil ? nil : AgentSize.thinking,
+                    session: .shared) { raw -> AppsParseResult? in
                         let parsed = AppsPlanParser.parse(raw)
                         return parsed.isValid ? parsed : nil
                     }
@@ -751,6 +757,8 @@ final class AppsAgentSession: ObservableObject, Identifiable {
                 self.log.planMilliseconds = Int(Date().timeIntervalSince(planStarted) * 1000)
                 self.log.plannerModel = reply.model.id + (reply.usedBackup ? " (backup)" : "")
                 self.log.estimatedCost = reply.estimatedCost
+                self.modelNote = sizing.map { AgentSizing.note(model: reply.model, size: $0.size, backup: reply.usedBackup) }
+                    ?? reply.model.name
                 guard let plan = parsed.plan else { throw AgentError.planFailed("invalid plan") }
                 let preview = AppsPlanApplier.apply(plan, to: snapshot, dropped: parsed.dropped)
                 self.log.stepsPlanned = plan.steps.count + parsed.dropped.count

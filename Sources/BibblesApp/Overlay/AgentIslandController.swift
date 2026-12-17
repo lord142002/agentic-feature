@@ -527,6 +527,7 @@ private struct AgentIslandView: View {
                                 .foregroundStyle(.white.opacity(0.55))
                                 .lineLimit(2)
                         }
+                        if let model = card.model { IslandModelLine(text: model) }
                     }
                 }
                 if let table = card.table, card.status == .done {
@@ -741,6 +742,18 @@ private struct AgentIslandView: View {
     }
 }
 
+/// "Haiku 5.5 · small task": which model planned it (shown while testing).
+private struct IslandModelLine: View {
+    let text: String
+
+    var body: some View {
+        Label(text, systemImage: "cpu")
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.white.opacity(0.5))
+            .lineLimit(1)
+    }
+}
+
 /// What the island shows for an Apps & windows task: the plan (Start), progress
 /// (Stop), then the result with Undo. Same look as the Screen agent's island.
 private struct AppsIslandView: View {
@@ -849,6 +862,7 @@ private struct AppsIslandView: View {
                     .font(.system(size: 13.5, weight: .medium))
                     .foregroundStyle(.white)
                     .fixedSize(horizontal: false, vertical: true)
+                if let model = session.modelNote { IslandModelLine(text: model) }
                 HStack(spacing: 8) {
                     Spacer()
                     if session.undoAvailable { pill("Undo", primary: false) { session.undo() } }

@@ -237,8 +237,9 @@ final class ChatConversationStore: ObservableObject {
     }
 
     /// A Mac action or agent result given as text: saved with a card made from it.
-    func recordAction(userText: String, summary: String, app: String? = nil, bundleID: String? = nil) {
-        let card = AgentTaskCard.fromSummary(question: userText, summary: summary, app: app, bundleID: bundleID)
+    func recordAction(userText: String, summary: String, app: String? = nil, bundleID: String? = nil, model: String? = nil) {
+        var card = AgentTaskCard.fromSummary(question: userText, summary: summary, app: app, bundleID: bundleID)
+        card.model = model
         recordExchange(userText: userText, assistantText: summary, card: card)
     }
 

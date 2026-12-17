@@ -2148,6 +2148,8 @@ private struct AppLogoTile: View {
 private struct DeveloperPage: View {
     @ObservedObject private var controls = DeveloperControls.shared
     @State private var detailsDraft = MyDetailsStore.load()
+    /// Jev sizes each agent task and the size picks the planner.
+    @AppStorage(AgentSize.enabledKey) private var agentSizing = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -2290,6 +2292,14 @@ private struct DeveloperPage: View {
             }
             SectionLabel(text: "Models (local testing)")
             Card {
+                SettingRow(title: "Jev picks the agent model",
+                           detail: "Jev sizes each agent task: small → Haiku 5.5, medium → GPT-6.1 Terra, hard → Sonnet 5.5, "
+                               + "all thinking at medium. A plan the model can't make goes one size up. Off: the agent planner "
+                               + "and screen agent models below.") {
+                    Toggle("", isOn: $agentSizing).toggleStyle(.switch).labelsHidden()
+                        .accessibilityLabel("Jev picks the agent model")
+                }
+                RowDivider()
                 ForEach(Array(ModelFeature.allCases.enumerated()), id: \.element) { index, feature in
                     if index > 0 { RowDivider() }
                     modelRow(feature)

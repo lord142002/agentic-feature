@@ -96,6 +96,8 @@ struct AgentTaskCard: Codable, Equatable {
     var recipe: TableRecipe?
     /// A link to what the task made in a connected app (a Notion page).
     var link: String?
+    /// The model that planned the task and the task's size ("Haiku 5.5 · small task"). Developer testing.
+    var model: String?
 
     init(title: String, headline: String, detail: String = "", status: Status, app: String? = nil,
          bundleID: String? = nil, seconds: Int? = nil, stepCount: Int = 0, steps: [Step] = [],
@@ -130,6 +132,7 @@ struct AgentTaskCard: Codable, Equatable {
         if let app, !app.isEmpty { parts.append(app) }
         if stepCount > 0 { parts.append("\(stepCount) step\(stepCount == 1 ? "" : "s")") }
         if let seconds { parts.append(Self.duration(seconds)) }
+        if let model, !model.isEmpty { parts.append(model) }
         return parts.joined(separator: " · ")
     }
 

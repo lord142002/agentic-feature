@@ -30,6 +30,8 @@ final class FilesAgentSession: ObservableObject, Identifiable {
     @Published private(set) var planSummary = ""
     @Published private(set) var resultSummary = ""
     @Published private(set) var canUndo = false
+    /// "Haiku 5.5 · small task": the model that planned it, shown when it's done (testing).
+    @Published private(set) var modelNote: String?
 
     private(set) var result: AgentResult?
     private var scan: FolderScan?
@@ -85,11 +87,17 @@ final class FilesAgentSession: ObservableObject, Identifiable {
                 self.phase = .planning
                 let summary = FolderSummarizer.summarize(scan, folderName: target.displayName)
                 let planStarted = Date()
+                // Jev sizes the task; the size picks the planner (medium thinking).
+                let sizing = AgentSize.isOn ? await AgentSizer.size(for: text) : nil
+                try Task.checkCancellation()
                 let attempt = try await AgentPlanner.plan(system: FilesAgentPrompt.system(replyLanguage: ToolGate.replyLanguageRule),
-                                                          user: FilesAgentPrompt.user(request: text, summary: summary))
+                                                          user: FilesAgentPrompt.user(request: text, summary: summary),
+                                                          size: sizing?.size)
                 try Task.checkCancellation()
                 self.log.planMilliseconds = Int(Date().timeIntervalSince(planStarted) * 1000)
                 self.log.plannerModel = attempt.reply.model.id + (attempt.reply.usedBackup ? " (backup)" : "")
+                self.modelNote = sizing.map { AgentSizing.note(model: attempt.reply.model, size: $0.size,
+                                                              backup: attempt.reply.usedBackup) } ?? attempt.reply.model.name
                 self.log.estimatedCost = attempt.reply.estimatedCost
                 guard let plan = attempt.parsed.plan else { throw AgentError.planFailed("invalid plan") }
                 let dropped = attempt.parsed.dropped

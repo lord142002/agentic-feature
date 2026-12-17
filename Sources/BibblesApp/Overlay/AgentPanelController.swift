@@ -344,6 +344,9 @@ private struct AgentCardView: View {
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
+                if let model = session.modelNote {
+                    Label(model, systemImage: "cpu").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                }
                 HStack {
                     Spacer()
                     if session.undoAvailable {
@@ -480,6 +483,9 @@ private struct AppsAgentCardView: View {
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
+                if let model = session.modelNote {
+                    Label(model, systemImage: "cpu").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                }
                 HStack {
                     Spacer()
                     if session.undoAvailable {

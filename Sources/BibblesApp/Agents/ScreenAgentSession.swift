@@ -56,6 +56,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     @Published private(set) var checklist = ScreenChecklist()
     /// The finished task's result for the island, the chat and the task history.
     @Published private(set) var card: AgentTaskCard?
+    /// How big Jev said the task is (asked once, before the first plan).
+    private(set) var sizing: AgentSizing?
+    /// "Haiku 5.5 · small task": the model that planned it, shown when it's done (testing).
+    @Published private(set) var modelNote: String?
     /// The planner's short name for the task (first answer).
     private var taskTitle: String?
     /// What the user must do now (phase .needsYou).
@@ -229,6 +233,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     let snapshot = ScreenSnapshot(appName: app.localizedName ?? "this app", menus: [], controls: [], fields: [])
                     self.madeOnMac = true
                     self.log.plannerModel = "on this Mac (no AI)"
+                    self.modelNote = "Made on this Mac (no AI)"
                     self.planSummary = quick.summary
                     self.preview = ScreenPlanValidator.preview(quick, snapshot: snapshot, request: text, details: MyDetails())
                     self.planDone = true
@@ -284,6 +289,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     self.usedMemory = true
                     self.madeOnMac = true
                     self.log.plannerModel = "remembered plan (no AI)"
+                    self.modelNote = "Made on this Mac (no AI)"
                 } else if isFirst, ScreenAgentDetector.isDetailsFill(text) {
                     // Personal details: matched on the Mac, never sent to an AI.
                     guard !details.isEmpty else {
@@ -295,6 +301,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     plan = ScreenPlanValidator.detailsPlan(fields: snapshot.fields, details: details)
                     self.madeOnMac = true
                     self.log.plannerModel = "on this Mac (no AI)"
+                    self.modelNote = "Made on this Mac (no AI)"
                 } else {
                     // A screenshot lets the planner click what Accessibility can't describe.
                     // "open the holi7 file in Downloads" needs none: faster and cheaper.
@@ -311,7 +318,13 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     snapshot.screenFrame = capture?.frame
                     self.phase = .planning
                     let started = Date()
-                    let models = [ModelCatalog.selected(.screenAgent), ModelCatalog.selected(.agentBackup)]
+                    // Jev sizes the task once; the size picks the planner (medium thinking).
+                    if AgentSize.isOn, self.sizing == nil {
+                        self.sizing = await AgentSizer.size(for: text)
+                        try Task.checkCancellation()
+                    }
+                    let sizing = self.sizing
+                    let models = sizing?.size.models ?? [ModelCatalog.selected(.screenAgent), ModelCatalog.selected(.agentBackup)]
                     let userMessage = ScreenAgentPrompt.user(request: text, snapshot: snapshot.describe(details: details),
                                                              history: self.history, checklist: self.checklist)
                     func ask(_ message: String) async throws -> (AgentPlannerReply, ScreenParseResult) {
@@ -321,7 +334,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                             user: message, models: models, schema: ScreenPlanParser.schema, schemaName: "screen_plan",
                             strictSchema: ScreenPlanParser.strictSchema,
                             maxTokens: 4_000, timeLimit: 45, image: capture?.jpeg,
-                            careful: careful || message != userMessage, session: .shared) { raw -> ScreenParseResult? in
+                            careful: careful || message != userMessage,
+                            effort: sizing == nil ? nil : AgentSize.thinking, session: .shared) { raw -> ScreenParseResult? in
                             let candidate = ScreenPlanParser.parse(raw)
                             return candidate.isValid ? candidate : nil
                         }
@@ -342,6 +356,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     self.log.planMilliseconds = (self.log.planMilliseconds ?? 0) + Int(Date().timeIntervalSince(started) * 1000)
                     self.log.plannerModel = reply.model.id + (reply.usedBackup ? " (backup)" : "")
                     self.log.estimatedCost = (self.log.estimatedCost ?? 0) + (reply.estimatedCost ?? 0)
+                    self.modelNote = sizing.map { AgentSizing.note(model: reply.model, size: $0.size, backup: reply.usedBackup) }
+                        ?? reply.model.name
                 }
                 var preview = ScreenPlanValidator.preview(plan, snapshot: snapshot, request: text, details: details, dropped: dropped,
                                                           knownFiles: self.knownFiles)
@@ -848,12 +864,14 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             let ran = history.filter { !$0.hasPrefix("Not done (skipped): ") && !$0.hasPrefix("Remember: ") && !$0.hasPrefix("The user did this themselves") && !$0.hasPrefix("CHECK before finishing") && !ScreenAgentPrompt.isData($0) }
             lines = ran.suffix(4).map { AgentTaskCard.Step(text: String($0.prefix(80)), done: true, seconds: nil) }
         }
-        return AgentTaskCard(title: title, headline: headline, detail: detail.joined(separator: " · "), status: status,
+        var card = AgentTaskCard(title: title, headline: headline, detail: detail.joined(separator: " · "), status: status,
                              app: appName, bundleID: bundleID, seconds: elapsedSeconds, stepCount: steps, steps: lines,
                              table: preview, sources: table?.sources ?? [], savedFile: result.savedFile?.path,
                              link: result.connectedLink?.absoluteString,
                              recipe: table.map { AgentTaskCard.TableRecipe(title: $0.title, rows: $0.rows, app: $0.app,
                                                                            subtitle: $0.subtitle, note: $0.note, sources: $0.sources) })
+        card.model = modelNote
+        return card
     }
 
     var undoAvailable: Bool {

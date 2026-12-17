@@ -74,6 +74,10 @@ enum ModelCatalog {
     static let jevRouter = ModelChoice(id: "typesafe/jev-router", provider: .openrouter,
                                        name: "Jev Router (TypeSafe)", inputPerMillion: -1, outputPerMillion: -1,
                                        acceptsTemperature: false)
+    /// Medium-size agent tasks (OpenRouter): between Haiku 5.5 and Sonnet 5.5 in price; takes screenshots and strict JSON.
+    static let gpt61Terra = ModelChoice(id: "openai/gpt-6.1-terra", provider: .openrouter,
+                                        name: "GPT-6.1 Terra", inputPerMillion: 1.00, outputPerMillion: 5.00,
+                                        acceptsTemperature: false)
     /// Deep task option (OpenRouter): same price as Sonnet 5.5; thinks by default, no temperature.
     static let gpt61Sol = ModelChoice(id: "openai/gpt-6.1-sol", provider: .openrouter,
                                       name: "GPT-6.1 Sol", inputPerMillion: 2.00, outputPerMillion: 10.00,
@@ -95,7 +99,7 @@ enum ModelCatalog {
     static let textToSpeechOutputPerMillion = 6.00
     static let deepgramModel = "nova-3"
 
-    static let all: [ModelChoice] = [deepSeekFlash, haiku45, haiku55, sonnet55, gpt5Mini, gemini38Flash, jev, gpt61Sol, kimiK3]
+    static let all: [ModelChoice] = [deepSeekFlash, haiku45, haiku55, sonnet55, gpt5Mini, gemini38Flash, jev, gpt61Sol, gpt61Terra, kimiK3]
 
     // MARK: Choices
 

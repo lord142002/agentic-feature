@@ -541,9 +541,12 @@ enum AgentPlanner {
         let parsed: AgentParseResult
     }
 
-    static func plan(system: String, user: String, session: URLSession = .shared) async throws -> Attempt {
+    static func plan(system: String, user: String, size: AgentSize? = nil,
+                     session: URLSession = .shared) async throws -> Attempt {
         let (reply, parsed) = try await planned(system: system, user: user,
-                                                models: [ModelCatalog.selected(.agentPlanner), ModelCatalog.selected(.agentBackup)],
+                                                models: size?.models
+                                                    ?? [ModelCatalog.selected(.agentPlanner), ModelCatalog.selected(.agentBackup)],
+                                                effort: size == nil ? nil : AgentSize.thinking,
                                                 session: session) { text -> AgentParseResult? in
             let parsed = AgentPlanParser.parse(text)
             return parsed.isValid ? parsed : nil
@@ -557,9 +560,11 @@ enum AgentPlanner {
                                 schema: [String: Any] = AgentPlanParser.schema, schemaName: String = "agent_plan",
                                 strictSchema: [String: Any]? = nil,
                                 maxTokens: Int = maxOutputTokens, timeLimit: TimeInterval = timeout, image: Data? = nil,
-                                careful: Bool = true, session: URLSession,
+                                careful: Bool = true, effort: String? = nil, session: URLSession,
                                 parse: (String) -> Parsed?) async throws -> (AgentPlannerReply, Parsed) {
         guard LocalMode.isOn else { throw AgentError.needsLocalMode }
+        // A set thinking level (agent sizes think at "medium"): room and time to think.
+        let timeLimit = effort == nil ? timeLimit : max(timeLimit, 30)
         // Each model's own problem, so the card says what really went wrong.
         var problems: [String] = []
         for (index, model) in models.enumerated() {
@@ -569,7 +574,7 @@ enum AgentPlanner {
                 let reply = try await withTimeout(timeLimit) {
                     try await ask(model: model, system: system, user: user, backup: index > 0, session: session,
                                   schema: schema, schemaName: schemaName, strictSchema: strictSchema,
-                                  maxTokens: maxTokens, image: image, careful: careful)
+                                  maxTokens: maxTokens, image: image, careful: careful, effort: effort)
                 }
                 if let parsed = parse(reply.text) { return (reply, parsed) }
                 // Which kind of slip, for the developer log (never the reply itself: it may hold screen text).
@@ -600,10 +605,12 @@ enum AgentPlanner {
     static func ask(model: ModelChoice, system: String, user: String, backup: Bool,
                     session: URLSession, schema: [String: Any] = AgentPlanParser.schema,
                     schemaName: String = "agent_plan", strictSchema: [String: Any]? = nil,
-                    maxTokens: Int = maxOutputTokens, image: Data? = nil, careful: Bool = true) async throws -> AgentPlannerReply {
+                    maxTokens: Int = maxOutputTokens, image: Data? = nil, careful: Bool = true,
+                    effort: String? = nil) async throws -> AgentPlannerReply {
         let started = Date()
         let request = try request(model: model, system: system, user: user, schema: schema, schemaName: schemaName,
-                                  strictSchema: strictSchema, maxTokens: maxTokens, image: image, careful: careful)
+                                  strictSchema: strictSchema, maxTokens: maxTokens, image: image, careful: careful,
+                                  effort: effort)
         let provider = model.provider == .anthropic ? "Anthropic" : "OpenRouter"
         let data = try await LocalBackend.send(request, provider: provider, slot: model.provider.keySlot, session: session)
         guard var text = ClaudeAPI.responseText(from: data), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -646,7 +653,10 @@ enum AgentPlanner {
     static func request(model: ModelChoice, system: String, user: String,
                         schema: [String: Any] = AgentPlanParser.schema, schemaName: String = "agent_plan",
                         strictSchema: [String: Any]? = nil,
-                        maxTokens: Int = maxOutputTokens, image: Data? = nil, careful: Bool = true) throws -> URLRequest {
+                        maxTokens: Int = maxOutputTokens, image: Data? = nil, careful: Bool = true,
+                        effort: String? = nil) throws -> URLRequest {
+        // Thinking counts toward the limit: a set level gets room for it.
+        let maxTokens = effort == nil ? maxTokens : maxTokens + 3_000
         switch model.provider {
         case .openrouter:
             // A screenshot, when there is one, goes with the text as a data URL.
@@ -665,7 +675,7 @@ enum AgentPlanner {
                 "messages": [["role": "system", "content": cachedSystem(system, for: model)], ["role": "user", "content": userContent]],
                 "max_tokens": maxTokens,
                 "provider": LocalBackend.privacy,
-                "reasoning": ["effort": reasoningEffort(for: model, careful: careful)],
+                "reasoning": ["effort": effort ?? reasoningEffort(for: model, careful: careful)],
                 "usage": ["include": true]
             ]
             if model.id.hasPrefix("openai/"), let strictSchema {
@@ -702,7 +712,7 @@ enum AgentPlanner {
             } else {
                 // Sonnet 5.5 thinks at "high" by default, billed as output: a plan needs less,
                 // and a routine look (same screen, last part went fine) less still: faster.
-                body["output_config"] = ["effort": careful ? "medium" : "low"]
+                body["output_config"] = ["effort": effort ?? (careful ? "medium" : "low")]
             }
             return try LocalBackend.anthropicRequest(body: body, key: LocalBackend.key(.anthropic))
         }
