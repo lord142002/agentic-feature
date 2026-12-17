@@ -3351,8 +3351,10 @@ enum ScreenAgentPrompt {
     static let apiOnlyNote = """
 
     NO SCREEN THIS TIME: this request is for a connected app, so Bibbles didn't read the screen or take a screenshot. \
-    Do it with the app's actions (find_app_action, then app_action), remember, look_up and the off-screen tools, and give \
-    the answer as soon as the results show it. If a part truly needs the screen, plan that screen step: Bibbles will then \
+    Do it with the app's actions, remember, look_up and the off-screen tools, and give \
+    the answer as soon as the results show it. Bibbles already looked up the actions that match this request (in Already \
+    done): when one fits, run it now with app_action; use find_app_action only when none does. If a part truly needs the \
+    screen, plan that screen step: Bibbles will then \
     look at the screen and ask you again.
     """
 

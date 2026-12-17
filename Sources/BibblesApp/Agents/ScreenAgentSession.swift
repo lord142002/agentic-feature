@@ -456,6 +456,12 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     else { self.onWaiting?() }
                     return
                 }
+                // Jev sizes the task while the screen is read (not after it): one wait instead of two.
+                let pendingSizing: Task<AgentSizing, Never>? = !self.fromLive && self.benchmarkModel == nil && AgentSize.isOn && self.sizing == nil
+                    && !ScreenAgentDetector.isDetailsFill(text) ? Task { await AgentSizer.size(for: text) } : nil
+                // A connected-app task: Bibbles looks up the app's matching actions itself, so the
+                // planner can run one straight away instead of spending a round asking for them.
+                let pendingActions: Task<[String], Never>? = isFirst && self.apiOnly ? Task { await Self.findActions(for: text) } : nil
                 // A connected-app task done through the API: no window feed, screenshot or screen reading.
                 let apiOnly = self.apiOnly
                 if self.live, self.mode.canExecute, self.targetWindow == nil,
@@ -562,7 +568,15 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     self.phase = .planning
                     let started = Date()
                     if !self.fromLive, self.benchmarkModel == nil, AgentSize.isOn, self.sizing == nil {
-                        self.sizing = await AgentSizer.size(for: text)
+                        if let pendingSizing { self.sizing = await pendingSizing.value } else { self.sizing = await AgentSizer.size(for: text) }
+                        try Task.checkCancellation()
+                    }
+                    if let pendingActions {
+                        let found = await pendingActions.value
+                        self.history += found
+                        if !found.isEmpty, let app = ConnectedAppRouting.app(for: text, among: ConnectedAppsStore.shared.connectedApps) {
+                            self.result.connectedApp = app
+                        }
                         try Task.checkCancellation()
                     }
                     let sizing = self.sizing
@@ -595,7 +609,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                             user: message, models: models, schema: ScreenPlanParser.schema, schemaName: "screen_plan",
                             strictSchema: ScreenPlanParser.strictSchema,
                             maxTokens: fastPlanner ? 1600 : 4_000, timeLimit: deadline, image: capture?.jpeg,
-                            careful: careful || message != userMessage, effort: sizing?.size.thinking, session: .shared, metrics: self.timing.transfer,
+                            careful: careful || message != userMessage,
+                            effort: sizing.map { careful || message != userMessage ? $0.size.thinking : "low" },
+                            session: .shared, metrics: self.timing.transfer,
                             retryProvider: !fastPlanner,
                             backupDelay: self.fromLive ? .milliseconds(1800) : nil,
                             accessibilityBackup: accessibilityBackup) { raw -> ScreenParseResult? in
@@ -1590,12 +1606,18 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         }
         // Connected apps answer through their APIs: nothing on screen to check.
         guard let app, !app.isTerminated, handoffsDone < 2, !apiOnly else { finish(); return }
+        // Only a sign-in, a submit, a "Continue"… can lead to a code or CAPTCHA page: after anything
+        // else, done is done (no waiting). Nothing pressed (the planner said done on what it saw): one look now.
+        guard live || actions.isEmpty || Self.mayLeadToUserStep(actions) else { finish(); return }
         let isBrowser = ScreenSnapshot.browserIDs.contains(app.bundleIdentifier ?? "")
+        let quickLook = actions.isEmpty && !live
+        let looks = quickLook ? 1 : 2
         phase = .looking
         work = Task { [weak self] in
             // The next page may still be loading: look twice before calling it done.
-            for attempt in 0..<2 {
-                try? await Task.sleep(nanoseconds: attempt == 0 ? 1_200_000_000 : 1_500_000_000)
+            for attempt in 0..<looks {
+                let pause: UInt64 = quickLook ? 0 : attempt == 0 ? 1_200_000_000 : 1_500_000_000
+                if pause > 0 { try? await Task.sleep(nanoseconds: pause) }
                 guard let self, !Task.isCancelled else { return }
                 let scan = ScreenCodeBoxes.scan(in: app)
                 guard !Task.isCancelled else { return }
@@ -1611,9 +1633,42 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         }
     }
 
+    /// Words on a button that can open a code, CAPTCHA or sign-in step.
+    static let userStepWords = ["sign in", "log in", "login", "verify", "continue", "next", "submit", "confirm", "send code",
+                                "get code", "sign up", "register", "create account", "checkout", "pay", "place order"]
+
+    /// Pressing these can bring up a page only the user can get past.
+    static func mayLeadToUserStep(_ actions: [ScreenAction]) -> Bool {
+        func matches(_ label: String) -> Bool {
+            let folded = " " + label.lowercased() + " "
+            return userStepWords.contains { folded.contains(" " + $0) }
+        }
+        return actions.contains { action in
+            switch action {
+            case let .click(_, label, final): return final || matches(label)
+            case let .key(keys, final): return final || ["return", "enter"].contains(keys.lowercased())
+            case let .press(target): return matches(target)
+            default: return false
+            }
+        }
+    }
+
+    /// The connected apps' actions that match the request (as "Already done" lines), looked up before the first plan.
+    static func findActions(for text: String) async -> [String] {
+        let apps = ConnectedAppRouting.apps(for: text, among: ConnectedAppsStore.shared.connectedApps).prefix(2)
+        var lines: [String] = []
+        for app in apps {
+            let query = String(text.prefix(200))
+            if case .success(let found) = await ConnectedAppsStore.shared.findActions(app: app, query: query) {
+                lines.append("Connected app \(app.name), actions for “\(query)” (use these names exactly):\n" + found)
+            }
+        }
+        return lines
+    }
+
     /// Tasks of several parts or plan items, planned by the AI, with time and looks left.
     private var shouldCheck: Bool {
-        checks < 2 && !madeOnMac && !apiOnly && (checklist.items.count >= 2 || round > 1) && round < Self.maxRounds
+        checks < 2 && !madeOnMac && !apiOnly && (sizing.map { $0.size == .hard } ?? true) && (checklist.items.count >= 2 || round > 1) && round < Self.maxRounds
             && Date().timeIntervalSince(startedAt) < Self.maxDuration - 30
     }
 
