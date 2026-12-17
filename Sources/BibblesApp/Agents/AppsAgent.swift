@@ -748,7 +748,7 @@ final class AppsAgentSession: ObservableObject, Identifiable {
                 let (reply, parsed) = try await AgentPlanner.planned(
                     system: AppsAgentPrompt.system(replyLanguage: ToolGate.replyLanguageRule), user: user,
                     models: models, schema: AppsPlanParser.schema, schemaName: "apps_plan",
-                    maxTokens: 900, timeLimit: 8, effort: sizing == nil ? nil : AgentSize.thinking,
+                    maxTokens: 900, timeLimit: 8, effort: sizing?.size.thinking,
                     session: .shared) { raw -> AppsParseResult? in
                         let parsed = AppsPlanParser.parse(raw)
                         return parsed.isValid ? parsed : nil

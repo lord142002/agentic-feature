@@ -559,7 +559,7 @@ enum AgentPlanner {
         let (reply, parsed) = try await planned(system: system, user: user,
                                                 models: size?.models
                                                     ?? [ModelCatalog.selected(.agentPlanner), ModelCatalog.selected(.agentBackup)],
-                                                effort: size == nil ? nil : AgentSize.thinking,
+                                                effort: size?.thinking,
                                                 session: session) { text -> AgentParseResult? in
             let parsed = AgentPlanParser.parse(text)
             return parsed.isValid ? parsed : nil

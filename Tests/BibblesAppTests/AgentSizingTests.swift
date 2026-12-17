@@ -12,7 +12,17 @@ final class AgentSizingTests: XCTestCase {
         XCTAssertEqual(AgentSize.small.models.map(\.id), [ModelCatalog.haiku55.id, ModelCatalog.gpt61Terra.id])
         XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt61Terra.id, ModelCatalog.sonnet55.id])
         XCTAssertEqual(AgentSize.hard.models.first?.id, ModelCatalog.sonnet55.id)
-        XCTAssertEqual(AgentSize.thinking, "medium")
+        XCTAssertEqual(AgentSize.allCases.map(\.thinking), ["medium", "medium", "medium"])
+    }
+
+    func testMediumCanUseSonnetAtLowThinking() {
+        let defaults = UserDefaults.standard
+        defaults.set(AgentSize.mediumSonnetLow, forKey: AgentSize.mediumModelKey)
+        defer { defaults.removeObject(forKey: AgentSize.mediumModelKey) }
+        XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.sonnet55.id, ModelCatalog.gpt61Sol.id])
+        XCTAssertEqual(AgentSize.medium.thinking, "low")
+        XCTAssertEqual(AgentSize.small.thinking, "medium")
+        XCTAssertEqual(AgentSize.hard.thinking, "medium")
     }
 
     func testJevsSizeIsUsedAsGivenEvenWhenUnsure() {
@@ -33,9 +43,9 @@ final class AgentSizingTests: XCTestCase {
     }
 
     func testTheModelNoteNamesModelAndSize() {
-        XCTAssertEqual(AgentSizing.note(model: ModelCatalog.haiku55, size: .small, backup: false), "Haiku 5.5 · small task")
+        XCTAssertEqual(AgentSizing.note(model: ModelCatalog.haiku55, size: .small, backup: false), "Haiku 5.5 · small task · medium thinking")
         XCTAssertEqual(AgentSizing.note(model: ModelCatalog.gpt61Terra, size: .small, backup: true),
-                       "GPT-6.1 Terra · small task (stepped up)")
+                       "GPT-6.1 Terra · small task · medium thinking (stepped up)")
     }
 
     func testMediumThinkingIsSentToEveryProvider() throws {

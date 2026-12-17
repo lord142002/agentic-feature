@@ -335,7 +335,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                             strictSchema: ScreenPlanParser.strictSchema,
                             maxTokens: 4_000, timeLimit: 45, image: capture?.jpeg,
                             careful: careful || message != userMessage,
-                            effort: sizing == nil ? nil : AgentSize.thinking, session: .shared) { raw -> ScreenParseResult? in
+                            effort: sizing?.size.thinking, session: .shared) { raw -> ScreenParseResult? in
                             let candidate = ScreenPlanParser.parse(raw)
                             return candidate.isValid ? candidate : nil
                         }

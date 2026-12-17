@@ -2150,6 +2150,7 @@ private struct DeveloperPage: View {
     @State private var detailsDraft = MyDetailsStore.load()
     /// Jev sizes each agent task and the size picks the planner.
     @AppStorage(AgentSize.enabledKey) private var agentSizing = true
+    @AppStorage(AgentSize.mediumModelKey) private var agentMediumModel = AgentSize.mediumTerra
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -2293,11 +2294,23 @@ private struct DeveloperPage: View {
             SectionLabel(text: "Models (local testing)")
             Card {
                 SettingRow(title: "Jev picks the agent model",
-                           detail: "Jev sizes each agent task: small → Haiku 5.5, medium → GPT-6.1 Terra, hard → Sonnet 5.5, "
-                               + "all thinking at medium. A plan the model can't make goes one size up. Off: the agent planner "
+                           detail: "Jev sizes each agent task: small → Haiku 5.5, medium → the model below, hard → Sonnet 5.5, "
+                               + "thinking at medium. A plan the model can't make goes one size up. Off: the agent planner "
                                + "and screen agent models below.") {
                     Toggle("", isOn: $agentSizing).toggleStyle(.switch).labelsHidden()
                         .accessibilityLabel("Jev picks the agent model")
+                }
+                RowDivider()
+                SettingRow(title: "Medium tasks",
+                           detail: "The model for tasks Jev calls medium. Sonnet 5.5 thinks at low; GPT-6.1 Terra at medium.") {
+                    Picker("", selection: $agentMediumModel) {
+                        Text("GPT-6.1 Terra · medium thinking").tag(AgentSize.mediumTerra)
+                        Text("Sonnet 5.5 · low thinking").tag(AgentSize.mediumSonnetLow)
+                    }
+                    .labelsHidden()
+                    .frame(width: 240)
+                    .disabled(!agentSizing)
+                    .accessibilityLabel("Model for medium tasks")
                 }
                 RowDivider()
                 ForEach(Array(ModelFeature.allCases.enumerated()), id: \.element) { index, feature in

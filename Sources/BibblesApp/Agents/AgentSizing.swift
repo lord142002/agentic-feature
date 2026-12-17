@@ -10,9 +10,23 @@ enum AgentSize: String, CaseIterable, Codable {
     var model: ModelChoice {
         switch self {
         case .small: return ModelCatalog.haiku55
-        case .medium: return ModelCatalog.gpt61Terra
+        case .medium: return AgentSize.mediumUsesSonnet ? ModelCatalog.sonnet55 : ModelCatalog.gpt61Terra
         case .hard: return ModelCatalog.sonnet55
         }
+    }
+
+    /// Thinking level: medium for every size, except medium tasks on Sonnet 5.5 (low).
+    var thinking: String {
+        self == .medium && AgentSize.mediumUsesSonnet ? "low" : "medium"
+    }
+
+    /// Settings → Developer: the model for medium tasks.
+    static let mediumModelKey = "bibbles.dev.agentMediumModel"
+    static let mediumTerra = "terra"
+    static let mediumSonnetLow = "sonnetLow"
+    /// Medium tasks on Sonnet 5.5 at low thinking instead of GPT-6.1 Terra at medium.
+    static var mediumUsesSonnet: Bool {
+        UserDefaults.standard.string(forKey: mediumModelKey) == mediumSonnetLow
     }
 
     /// Planner first, then the backup: the next size up (a plan the small model
@@ -20,7 +34,8 @@ enum AgentSize: String, CaseIterable, Codable {
     var models: [ModelChoice] {
         switch self {
         case .small: return [ModelCatalog.haiku55, ModelCatalog.gpt61Terra]
-        case .medium: return [ModelCatalog.gpt61Terra, ModelCatalog.sonnet55]
+        case .medium: return AgentSize.mediumUsesSonnet ? [ModelCatalog.sonnet55, ModelCatalog.gpt61Sol]
+                                                         : [ModelCatalog.gpt61Terra, ModelCatalog.sonnet55]
         case .hard: return [ModelCatalog.sonnet55, ModelCatalog.gpt61Sol]
         }
     }
@@ -32,9 +47,6 @@ enum AgentSize: String, CaseIterable, Codable {
         case .medium, .hard: return .hard
         }
     }
-
-    /// The thinking level for every size.
-    static let thinking = "medium"
 
     /// What Jev chooses between.
     static let criteria: [String: String] = [
@@ -72,7 +84,7 @@ struct AgentSizing: Equatable {
 
     /// "Haiku 5.5 · small task", what the card and the notch show.
     static func note(model: ModelChoice, size: AgentSize, backup: Bool) -> String {
-        model.name + " · \(size.rawValue) task" + (backup ? " (stepped up)" : "")
+        model.name + " · \(size.rawValue) task · \(size.thinking) thinking" + (backup ? " (stepped up)" : "")
     }
 }
 
