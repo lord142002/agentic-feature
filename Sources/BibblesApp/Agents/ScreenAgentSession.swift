@@ -318,17 +318,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     snapshot.screenFrame = capture?.frame
                     self.phase = .planning
                     let started = Date()
-                    // Jev sizes the task once; the size picks the planner (medium thinking). A request
-                    // for a connected app also gets its likely actions now, at the same time: one look fewer.
+                    // Jev sizes the task once; the size picks the planner (medium thinking).
                     if AgentSize.isOn, self.sizing == nil {
-                        async let sized = AgentSizer.size(for: text)
-                        async let found = isFirst ? Self.actionsAhead(for: text) : nil
-                        let (sizing, actions) = await (sized, found)
-                        self.sizing = sizing
-                        if let actions { self.history.append(actions) }
+                        self.sizing = await AgentSizer.size(for: text)
                         try Task.checkCancellation()
-                    } else if isFirst, let actions = await Self.actionsAhead(for: text) {
-                        self.history.append(actions)
                     }
                     let sizing = self.sizing
                     let models = sizing?.size.models ?? [ModelCatalog.selected(.screenAgent), ModelCatalog.selected(.agentBackup)]
@@ -431,16 +424,6 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     }
 
     /// The screen under the app's window, as JPEG, plus where that display is.
-    /// A request for a connected app ("the latest comment on my Instagram post"): its likely
-    /// actions, found before the first look, so the planner can run them straight away.
-    static func actionsAhead(for text: String) async -> String? {
-        let store = ConnectedAppsStore.shared
-        guard let app = ConnectedAppRouting.app(for: text, among: store.connectedApps),
-              case .success(let lines) = await store.findActions(app: app, query: text) else { return nil }
-        return "Connected app \(app.name), actions found for this request before the first look "
-            + "(use these names exactly):\n" + lines
-    }
-
     private static func screenshot(of app: NSRunningApplication) async -> (jpeg: Data, frame: CGRect)? {
         let center = windowCenter(of: app) ?? NSEvent.mouseLocation
         return await Task.detached(priority: .userInitiated) { await capture(center: center) }.value

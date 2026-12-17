@@ -16,13 +16,8 @@ final class AgentSizingTests: XCTestCase {
     }
 
     func testJevsSizeIsUsedWhenSureAndGoesUpWhenNot() {
-        let sure = AgentSizer.parse(reply("small", 0.9))
-        XCTAssertEqual(sure?.size, .small)
-        XCTAssertEqual(sure?.logLabel, "small (Jev 90%)")
-        let unsure = AgentSizer.parse(reply("small", 0.4))
-        XCTAssertEqual(unsure?.size, .medium)
-        XCTAssertEqual(unsure?.logLabel, "medium (Jev said small 40%: one size up)")
-        XCTAssertEqual(AgentSizing(size: .medium, source: "default (no answer)").logLabel, "medium (default (no answer))")
+        XCTAssertEqual(AgentSizer.parse(reply("small", 0.9)), AgentSizing(size: .small, source: "Jev"))
+        XCTAssertEqual(AgentSizer.parse(reply("small", 0.4))?.size, .medium)
         XCTAssertEqual(AgentSizer.parse(reply("hard", 0.3))?.size, .hard)
         XCTAssertNil(AgentSizer.parse(reply("huge", 0.9)))
         XCTAssertNil(AgentSizer.parse(Data("nope".utf8)))

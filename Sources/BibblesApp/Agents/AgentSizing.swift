@@ -41,14 +41,12 @@ enum AgentSize: String, CaseIterable, Codable {
         "small": "One or two simple steps in one app or one connected app, nothing to read or compare: "
             + "open, quit or arrange apps, take a screenshot, type a sum in Calculator, send one short email, "
             + "add one to-do, read a single number such as a follower count.",
-        "medium": "A few steps in ONE app, website or connected app, including finding and reading something there and "
-            + "answering about it: the latest post, comment, like, message or email; the unread emails; what is in a "
-            + "file or page. Also: make a Notion page with a few to-dos, reply to an email, fill a short form, post an "
-            + "image with a caption, find a file and open it. Words like \"find\", \"check\" or \"read\" about one "
-            + "app are medium, not hard.",
-        "hard": "Work across SEVERAL apps or websites, comparing or researching many sources, building a table or "
-            + "document from what was found, long forms, or anything where one mistake spoils the result: compare "
-            + "prices on several sites, research a topic and make a table, move information between apps."
+        "medium": "A few steps in one app, website or connected app, or reading something short and then acting on it: "
+            + "make a Notion page with a few to-dos, reply to an email, fill a short form, read the unread emails, "
+            + "post an image with a caption, find a file and open it.",
+        "hard": "Many steps, several apps or websites, comparing or researching, building a table or document from what was "
+            + "found, long forms, or anything where one mistake spoils the result: compare prices on several sites, "
+            + "research and make a table, move information between apps."
     ]
 
     /// Off: the models picked in Settings → Developer → Models, as before.
@@ -61,17 +59,6 @@ struct AgentSizing: Equatable {
     let size: AgentSize
     /// "Jev", "Jev, unsure: one size up" or "default (…)".
     let source: String
-    /// What Jev itself said, and how sure it was (nil when Jev didn't answer).
-    var jevSize: AgentSize? = nil
-    var probability: Double? = nil
-
-    /// "medium (Jev 72%)", "hard (Jev said medium 45%: one size up)", "medium (default: no answer)".
-    var logLabel: String {
-        guard let jevSize, let probability else { return size.rawValue + " (" + source + ")" }
-        let percent = Int((probability * 100).rounded())
-        return jevSize == size ? "\(size.rawValue) (Jev \(percent)%)"
-            : "\(size.rawValue) (Jev said \(jevSize.rawValue) \(percent)%: one size up)"
-    }
 
     /// "Haiku 5.5 · small task", what the card and the notch show.
     static func note(model: ModelChoice, size: AgentSize, backup: Bool) -> String {
@@ -105,14 +92,10 @@ enum AgentSizer {
         do {
             let (data, response) = try await session.data(for: request)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            let sizing = (200..<300).contains(status)
-                ? parse(data) ?? AgentSizing(size: fallback, source: "default (unreadable answer)")
-                : AgentSizing(size: fallback, source: "default (http \(status))")
-            // Its own line in the cost log: "agent size: medium (Jev 72%)".
             LocalCostLog.shared.recordRouter(model: ModelCatalog.jev.id, reply: data,
-                                             milliseconds: Int(Date().timeIntervalSince(started) * 1000),
-                                             feature: "agent size: " + sizing.logLabel)
-            return sizing
+                                             milliseconds: Int(Date().timeIntervalSince(started) * 1000))
+            guard (200..<300).contains(status) else { return AgentSizing(size: fallback, source: "default (http \(status))") }
+            return parse(data) ?? AgentSizing(size: fallback, source: "default (unreadable answer)")
         } catch {
             return AgentSizing(size: fallback, source: "default (no answer)")
         }
@@ -137,22 +120,16 @@ enum AgentSizer {
 
     /// Jev's size; not sure enough of it: one size up.
     static func parse(_ data: Data) -> AgentSizing? {
-        guard let (size, probability) = answer(in: data) else { return nil }
-        guard probability >= sureEnough else {
-            return AgentSizing(size: size.larger, source: "Jev, unsure: one size up", jevSize: size, probability: probability)
-        }
-        return AgentSizing(size: size, source: "Jev", jevSize: size, probability: probability)
-    }
-
-    /// Jev's chosen size and its probability.
-    static func answer(in data: Data) -> (AgentSize, Double)? {
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let answer = (object["answers"] as? [String: Any])?["size"] as? [String: Any],
               let name = answer["choice"] as? String,
               let size = AgentSize(rawValue: name.trimmingCharacters(in: .whitespaces).lowercased()) else { return nil }
         let probability = ((answer["probabilities"] as? [String: Any])?[name] as? NSNumber)?.doubleValue
             ?? (answer["confidence"] as? NSNumber)?.doubleValue ?? 0
-        return (size, probability.isFinite ? probability : 0)
+        guard probability.isFinite, probability >= sureEnough else {
+            return AgentSizing(size: size.larger, source: "Jev, unsure: one size up")
+        }
+        return AgentSizing(size: size, source: "Jev")
     }
 }
 #endif
