@@ -228,6 +228,7 @@ final class TaskHistoryPanelController {
         onOpenSettings: @escaping () -> Void,
         onShowHelp: @escaping () -> Void,
         onQuit: @escaping () -> Void,
+        liveButton: AnyView? = nil,
         onVisibilityChanged: @escaping () -> Void
     ) {
         self.history = store.taskHistory
@@ -258,7 +259,8 @@ final class TaskHistoryPanelController {
             onNewChat: { hideSelf(); onNewChat() },
             onOpenSettings: { hideSelf(); onOpenSettings() },
             onShowHelp: { hideSelf(); onShowHelp() },
-            onQuit: onQuit
+            onQuit: onQuit,
+            liveButton: liveButton
         ))
         hideSelf = { [weak self] in self?.hide() }
     }
@@ -388,6 +390,8 @@ private struct TaskHistoryView: View {
     let onOpenSettings: () -> Void
     let onShowHelp: () -> Void
     let onQuit: () -> Void
+    /// Live mode on/off (developer builds with Live), before Quit.
+    let liveButton: AnyView?
     @State private var hovered: UUID?
     @State private var filter: Filter = .all
 
@@ -487,6 +491,7 @@ private struct TaskHistoryView: View {
             }
             Spacer()
             HStack(spacing: 6) {
+                if let liveButton { liveButton }
                 headerButton("power", "Quit Bibbles", onQuit)
                 headerButton("info.circle", "Getting started", onShowHelp)
                 headerButton("slider.horizontal.3", "Settings", onOpenSettings)

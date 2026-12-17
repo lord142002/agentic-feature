@@ -985,6 +985,25 @@ private struct IslandLiveButton: View {
     }
 }
 
+/// Task history's header: Live on/off, the same size and look as Quit and Settings.
+struct HistoryLiveButton: View {
+    @ObservedObject var live: RealtimeSession
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: live.active ? "waveform.circle.fill" : "waveform")
+                .font(.system(size: 15, weight: .regular))
+                .foregroundStyle(live.active ? AnyShapeStyle(IslandPill.gradient) : AnyShapeStyle(Color.white.opacity(0.85)))
+                .frame(width: 30, height: 30)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(live.active ? "Stop Live" : "Go Live: keep listening and do each task you say")
+        .accessibilityLabel(live.active ? "Stop Live" : "Go Live")
+    }
+}
+
 /// While Live listens: what it heard and what it is doing.
 private struct IslandLiveStatus: View {
     @ObservedObject var live: RealtimeSession

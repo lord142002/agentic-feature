@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import Combine
+import SwiftUI
 
 @main
 enum BibblesMain {
@@ -130,8 +131,18 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         onOpenSettings: { [weak self] in self?.openSettings() },
         onShowHelp: { [weak self] in self?.showGettingStarted() },
         onQuit: { [weak self] in self?.quit() },
+        liveButton: historyLiveButton(),
         onVisibilityChanged: { [weak self] in self?.updateEscapeCapture() }
     )
+
+    /// Task history's Live button, before Quit (developer builds with Live only).
+    private func historyLiveButton() -> AnyView? {
+        #if BIBBLES_DEVELOPER && BIBBLES_WEBRTC
+        return AnyView(HistoryLiveButton(live: agentPanel.entry.realtime) { [weak self] in self?.toggleLive() })
+        #else
+        return nil
+        #endif
+    }
     #if BIBBLES_DEVELOPER
     private lazy var agentPanel = AgentPanelController()
     /// The notch island: where Screen agent (robot) tasks show their steps, questions and results.
