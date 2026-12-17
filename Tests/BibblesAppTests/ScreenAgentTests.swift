@@ -1769,5 +1769,18 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(AgentTaskCard.Status.waiting.label, "Needs you")
         XCTAssertEqual(AgentTaskCard.Status.handedOver.label, "Your turn")
     }
+
+    func testConnectedAppTasksSkipTheScreen() {
+        let apps = ConnectedApp.all
+        XCTAssertTrue(ConnectedAppRouting.isAPIOnly("find the latest comment on my insta latest post", among: apps))
+        XCTAssertTrue(ConnectedAppRouting.isAPIOnly("make a notion page called Launch Checklist with 5 to-dos", among: apps))
+        XCTAssertTrue(ConnectedAppRouting.isAPIOnly("send a mail to myself saying hello", among: apps))
+        XCTAssertFalse(ConnectedAppRouting.isAPIOnly("summarize this email", among: apps))
+        XCTAssertFalse(ConnectedAppRouting.isAPIOnly("open instagram website and like the latest post", among: apps))
+        XCTAssertFalse(ConnectedAppRouting.isAPIOnly("reply to the latest email from rahul in apple mail", among: apps))
+        XCTAssertFalse(ConnectedAppRouting.isAPIOnly("send a mail to myself", among: []))
+        XCTAssertTrue(ScreenStep.appAction(tool: "GMAIL_SEND_EMAIL", arguments: "{}").worksWithoutScreen)
+        XCTAssertFalse(ScreenStep.type("hello").worksWithoutScreen)
+    }
 }
 #endif
