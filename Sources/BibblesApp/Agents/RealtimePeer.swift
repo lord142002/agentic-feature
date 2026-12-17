@@ -8,9 +8,15 @@ struct RealtimeEvent: Decodable {
 }
 
 enum RealtimeProvider: String {
-    case openrouter, google
+    case openrouter, google, qwen
 
-    var name: String { self == .google ? "Gemini Live" : "OpenRouter" }
+    var name: String {
+        switch self {
+        case .openrouter: return "OpenRouter"
+        case .google: return "Gemini Live"
+        case .qwen: return "Qwen Live"
+        }
+    }
 
     func describe(_ error: RealtimeError) -> String {
         error.localizedDescription.replacingOccurrences(of: "OpenRouter", with: name)

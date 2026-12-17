@@ -272,13 +272,14 @@ final class RealtimeSession: ObservableObject {
             startManagedGemini(target: target, inputDevice: inputDevice, directKey: key)
             return
         }
-        cloudProvider = .openrouter
-        let slot: DeveloperKeySlot = cloudProvider == .google ? .google : .openrouter
-        let windowRequired = cloudProvider == .openrouter
+        cloudProvider = LiveVoiceModel.usesQwen ? .qwen : .openrouter
+        let slot: DeveloperKeySlot = cloudProvider == .google ? .google : cloudProvider == .qwen ? .empirio : .openrouter
+        let windowRequired = cloudProvider != .google
         let key = deviceVoiceOnly || (windowRequired && target == nil) ? nil : DeveloperKeychain.read(slot, refresh: true)
         let onDevice = deviceVoiceOnly || (windowRequired && target == nil) || (self.automaticCommands && (key?.isEmpty ?? true))
         guard onDevice || key?.isEmpty == false else {
-            fail("Choose On-device voice or add an OpenRouter key in Developer settings.")
+            fail(cloudProvider == .qwen ? "Add an EmpirioLabs key in Developer settings to use Qwen Live."
+                 : "Choose On-device voice or add an OpenRouter key in Developer settings.")
             return
         }
         guard target == nil || AXIsProcessTrusted(), onDevice || target == nil || CGPreflightScreenCaptureAccess() else {

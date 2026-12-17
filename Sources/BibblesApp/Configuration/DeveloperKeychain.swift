@@ -5,7 +5,7 @@ import Security
 
 /// The developer's own provider keys for local testing. Developer builds only.
 enum DeveloperKeySlot: String, CaseIterable, Identifiable {
-    case openrouter, anthropic, deepgram, openai, google, composio
+    case openrouter, anthropic, deepgram, openai, google, empirio, composio
 
     var id: String { rawValue }
 
@@ -16,6 +16,7 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
         case .deepgram: return "Deepgram"
         case .openai: return "OpenAI (optional)"
         case .google: return "Google (optional)"
+        case .empirio: return "EmpirioLabs (Live, optional)"
         case .composio: return "Composio (connected apps)"
         }
     }
@@ -28,6 +29,7 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
         case .deepgram: return "Backup speech to text."
         case .openai: return "Optional, only to call OpenAI models directly."
         case .google: return "Optional, only to call Google models directly."
+        case .empirio: return "Qwen 3.8 Omni Flash Realtime, when Live uses Qwen (Settings → Developer → Live)."
         case .composio: return "Lets agents use apps you connect below (Notion, Gmail, Calendar…) through their own API, off-screen."
         }
     }
@@ -39,9 +41,21 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
         case .deepgram: return "Deepgram key"
         case .openai: return "sk-…"
         case .google: return "AIza…"
+        case .empirio: return "EmpirioLabs key"
         case .composio: return "Composio project key"
         }
     }
+}
+
+/// Which model listens and watches in Live mode.
+enum LiveVoiceModel {
+    static let key = "bibbles.dev.liveVoiceModel"
+    /// Gemini 3.8 Live through OpenRouter (the OpenRouter key).
+    static let gemini = "gemini"
+    /// Qwen 3.8 Omni Flash Realtime through EmpirioLabs (the EmpirioLabs key).
+    static let qwen = "qwen"
+
+    static var usesQwen: Bool { UserDefaults.standard.string(forKey: key) == qwen }
 }
 
 /// Provider keys, stored ONLY in this Mac's Keychain (one item per provider,
@@ -224,6 +238,9 @@ enum DeveloperKeyTester {
         case .google:
             request = URLRequest(url: URL(string: "https://generativelanguage.googleapis.com/v1beta/models")!)
             request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+        case .empirio:
+            request = URLRequest(url: URL(string: "https://api.empiriolabs.ai/v1/models")!)
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         case .composio:
             request = URLRequest(url: URL(string: "https://backend.composio.dev/api/v3.1/auth_configs?limit=1")!)
             request.setValue(key, forHTTPHeaderField: "x-api-key")

@@ -29,7 +29,7 @@ swift build --configuration release --product Bibbles
 BINARY="$(swift build --configuration release --show-bin-path)/Bibbles"
 FOUND=0
 for needle in 'api.anthropic.com' 'x-api-key' 'com.bibbles.dev' 'Developer' 'Router test' 'Local mode' \
-              'openrouter.ai' 'api.deepgram.com' 'api.openai.com' 'generativelanguage.googleapis.com'; do
+              'openrouter.ai' 'api.deepgram.com' 'api.openai.com' 'generativelanguage.googleapis.com' 'api.empiriolabs.ai'; do
   MATCHES=$(strings "$BINARY" | grep -i -- "$needle" || true)
   if [ -n "$MATCHES" ]; then
     echo "-- '$needle' found:"

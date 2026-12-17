@@ -97,7 +97,7 @@ if [ "${BIBBLES_WEBRTC:-0}" = "1" ]; then
   rm -rf "$CONTENTS/Frameworks/WebRTC.framework"
   cp -R "$BIN_PATH/WebRTC.framework" "$CONTENTS/Frameworks/WebRTC.framework"
   cp "$PROJECT_DIR/Tools/Realtime/quick_scroll.py" "$PROJECT_DIR/Tools/Realtime/bridge.py" \
-     "$PROJECT_DIR/Tools/Realtime/openrouter.py" "$CONTENTS/Resources/"
+     "$PROJECT_DIR/Tools/Realtime/openrouter.py" "$PROJECT_DIR/Tools/Realtime/qwen.py" "$CONTENTS/Resources/"
   RUNTIME="$SCRATCH_PATH/rtc-python"
   # The bridge needs Python 3.10 to 3.12 (3.13 removed a module it uses).
   PYTHON=""

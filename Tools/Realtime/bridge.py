@@ -9,6 +9,7 @@ from pathlib import Path
 from PIL import ImageChops
 sys.path.insert(0, str(Path(__file__).parent))
 from openrouter import OpenRouterSocket, ENDPOINT as OPENROUTER_ENDPOINT
+from qwen import QwenSocket, ENDPOINT as QWEN_ENDPOINT
 
 from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription
 from websockets.asyncio.client import connect
@@ -290,7 +291,9 @@ class Bridge:
         await self.ended.wait()
 
     async def connect_model(self, key):
-        if self.provider == "openrouter":
+        if self.provider in ("openrouter", "qwen"):
+            endpoint, socket_type = ((QWEN_ENDPOINT, QwenSocket) if self.provider == "qwen"
+                                     else (OPENROUTER_ENDPOINT, OpenRouterSocket))
             context = ssl.create_default_context(cafile="/etc/ssl/cert.pem")
             for attempt in range(2):
                 ws = None
@@ -298,11 +301,11 @@ class Bridge:
                 try:
                     setup_deadline = 7 if attempt == 0 else 8
                     async with asyncio.timeout(setup_deadline):
-                        ws = await connect(OPENROUTER_ENDPOINT, additional_headers={"Authorization": "Bearer " + key},
+                        ws = await connect(endpoint, additional_headers={"Authorization": "Bearer " + key},
                                            open_timeout=setup_deadline, close_timeout=1,
                                            ping_interval=15, ping_timeout=10,
                                            max_size=4_000_000, ssl=context)
-                        adapter = OpenRouterSocket(ws)
+                        adapter = socket_type(ws)
                         await self.setup_model(adapter)
                     configured = True
                     return await self.run_model(adapter, configured=True)
@@ -336,7 +339,7 @@ class Bridge:
 async def main():
     request = json.loads(sys.stdin.buffer.readline(128_000))
     source = request.get("provider", "openrouter")
-    if source not in ("openrouter", "google"):
+    if source not in ("openrouter", "google", "qwen"):
         raise ValueError("unknown realtime provider")
     bridge = Bridge(source)
     provider = asyncio.create_task(bridge.connect_model(request["key"]))

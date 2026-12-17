@@ -2151,6 +2151,7 @@ private struct DeveloperPage: View {
     /// Jev sizes each agent task and the size picks the planner.
     @AppStorage(AgentSize.enabledKey) private var agentSizing = true
     @AppStorage(AgentSize.mediumModelKey) private var agentMediumModel = AgentSize.mediumTerra
+    @AppStorage(LiveVoiceModel.key) private var liveVoiceModel = LiveVoiceModel.gemini
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -2263,6 +2264,20 @@ private struct DeveloperPage: View {
                 ForEach(Array(DeveloperKeySlot.allCases.enumerated()), id: \.element) { index, slot in
                     if index > 0 { RowDivider() }
                     keyRow(slot)
+                }
+            }
+            SectionLabel(text: "Live")
+            Card {
+                SettingRow(title: "Live voice model",
+                           detail: "Listens and watches the front window while Live is on. Gemini uses your OpenRouter key; "
+                               + "Qwen uses your EmpirioLabs key. With no key, Live hears you on this Mac instead.") {
+                    Picker("", selection: $liveVoiceModel) {
+                        Text("Gemini 3.8 Live · OpenRouter").tag(LiveVoiceModel.gemini)
+                        Text("Qwen 3.8 Omni Flash Realtime · EmpirioLabs").tag(LiveVoiceModel.qwen)
+                    }
+                    .labelsHidden()
+                    .frame(width: 280)
+                    .accessibilityLabel("Live voice model")
                 }
             }
             SectionLabel(text: "Connected apps")
