@@ -2879,7 +2879,8 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
 
     /// The task box: type or say a task for the agents.
     @objc private func showAgentRobot() {
-        agentPanel.present()
+        agentPanel.hideCard()
+        agentIsland.askForTask(agentPanel.entry)
     }
 
     @objc private func undoLastAgentTask() {

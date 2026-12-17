@@ -19,7 +19,7 @@ final class AgentIslandController {
     static let doneLifetime: UInt64 = 12
     static let failedLifetime: UInt64 = 30
 
-    private let panel: NSPanel
+    private let panel: IslandPanel
     private(set) var session: ScreenAgentSession?
     /// An Apps & windows task shows here too, in its own simpler view.
     private(set) var appsSession: AppsAgentSession?
@@ -32,7 +32,7 @@ final class AgentIslandController {
     private var contentHeight: CGFloat = 120
 
     init() {
-        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: Self.islandWidth + 2 * Self.margin, height: 140),
+        panel = IslandPanel(contentRect: NSRect(x: 0, y: 0, width: Self.islandWidth + 2 * Self.margin, height: 140),
                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -52,6 +52,7 @@ final class AgentIslandController {
     /// A new Screen agent task: the island shows it from now on.
     func follow(_ session: ScreenAgentSession) {
         self.session = session
+        panel.allowsKeyboard = false
         appsSession = nil
         filesSession = nil
         hideWork?.cancel()
@@ -84,6 +85,12 @@ final class AgentIslandController {
     /// question is answered no; a running task keeps going with the island shown.
     /// Waiting for the user's code it only tucks away: "continue" or Resume still work.
     func close() {
+        if askingForTask {
+            askingForTask = false
+            panel.allowsKeyboard = false
+            hide()
+            return
+        }
         if let files = filesSession {
             switch files.phase {
             case .scanning, .planning, .preview: files.cancel()
@@ -125,6 +132,7 @@ final class AgentIslandController {
     /// A new Apps & windows task: the island shows it from now on.
     func follow(_ apps: AppsAgentSession) {
         appsSession = apps
+        panel.allowsKeyboard = false
         session = nil
         filesSession = nil
         let (topInset, notchWidth) = beginFollowing()
@@ -146,6 +154,7 @@ final class AgentIslandController {
     /// A new Files task (organise, move, rename): the island shows it from now on.
     func follow(_ files: FilesAgentSession) {
         filesSession = files
+        panel.allowsKeyboard = false
         session = nil
         appsSession = nil
         let (topInset, notchWidth) = beginFollowing()
@@ -164,8 +173,30 @@ final class AgentIslandController {
         show()
     }
 
+    /// Typing a task for the agents ("New Agent Task…"): the island holds the task box.
+    private var askingForTask = false
+
+    /// The task box in the notch: type a task and press Return, or tap the mic and say it.
+    func askForTask(_ entry: AgentTaskEntry) {
+        session = nil
+        appsSession = nil
+        filesSession = nil
+        watch = nil
+        askingForTask = true
+        let (topInset, notchWidth) = beginFollowing()
+        host(TaskBoxIslandView(entry: entry, topInset: topInset, notchWidth: notchWidth,
+                               onClose: { [weak self] in self?.close() },
+                               onHover: { [weak self] inside in self?.hovering = inside }))
+        // Keys for the text box, without bringing Bibbles to the front: the
+        // user's app stays the one the agent works in.
+        panel.allowsKeyboard = true
+        show()
+        panel.makeKey()
+    }
+
     /// The notch's size, and a clean start for a new task.
     private func beginFollowing() -> (topInset: CGFloat, notchWidth: CGFloat) {
+        if session != nil || appsSession != nil || filesSession != nil { askingForTask = false }
         pausedWatch = nil
         hideWork?.cancel()
         hovering = false
@@ -790,6 +821,84 @@ private struct AgentIslandView: View {
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// The island's window: it takes the keyboard only while the task box is shown.
+final class IslandPanel: NSPanel {
+    var allowsKeyboard = false
+    override var canBecomeKey: Bool { allowsKeyboard }
+}
+
+/// "What should I do?" in the notch: type a task and press Return, or tap the mic and say it.
+private struct TaskBoxIslandView: View {
+    @ObservedObject var entry: AgentTaskEntry
+    let topInset: CGFloat
+    let notchWidth: CGFloat
+    let onClose: () -> Void
+    let onHover: (Bool) -> Void
+    @State private var text = ""
+    @FocusState private var focused: Bool
+
+    private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            IslandHeader(tint: BibblesStyle.accent, word: entry.listening ? "Listening" : "New task",
+                         counter: LocalMode.isOn ? "Agent · Local mode" : "Agent", notchWidth: notchWidth)
+                .frame(height: topInset)
+            Text("What should I do? I can click, type, fill, export, organise files and arrange apps for you.")
+                .font(.system(size: 12))
+                .foregroundStyle(.white.opacity(0.6))
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                TextField("", text: $text, prompt: Text("e.g. Export this to PDF on my Desktop").foregroundColor(.white.opacity(0.35)))
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(.white)
+                    .focused($focused)
+                    .onSubmit(submit)
+                    .padding(.horizontal, 11).padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.08)))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.white.opacity(0.14)))
+                Button(action: entry.onToggleVoice) {
+                    Image(systemName: entry.listening ? "stop.circle.fill" : "mic.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(entry.listening ? AgentIslandView.red : .white.opacity(0.85))
+                }
+                .buttonStyle(.plain)
+                .help(entry.listening ? "Stop listening and start the task" : "Say the task")
+                .accessibilityLabel(entry.listening ? "Stop listening" : "Say the task")
+                Button(action: submit) {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.system(size: 22))
+                        .foregroundStyle(trimmed.isEmpty ? AnyShapeStyle(Color.white.opacity(0.3)) : AnyShapeStyle(IslandPill.gradient))
+                }
+                .buttonStyle(.plain)
+                .disabled(trimmed.isEmpty)
+                .help("Start the task")
+                .accessibilityLabel("Start the task")
+            }
+            HStack {
+                if entry.listening {
+                    Text("Listening… tap the red button when you're done.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+                Spacer()
+                IslandPill(title: "Close", primary: false, action: onClose)
+            }
+        }
+        .modifier(IslandChrome(onHover: onHover))
+        .onAppear { focused = true }
+        .onExitCommand(perform: onClose)
+    }
+
+    private func submit() {
+        let task = trimmed
+        guard !task.isEmpty else { return }
+        text = ""
+        entry.onTask(task)
     }
 }
 
