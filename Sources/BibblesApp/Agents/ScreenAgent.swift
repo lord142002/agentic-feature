@@ -79,6 +79,17 @@ enum ScreenStep: Equatable {
 
 /// A point on the screenshot (0…1 from the top left).
 extension ScreenStep {
+    /// What a step does, for spotting a plan that repeats the last one: a click is the same
+    /// click when it lands within 25 points (0-1000), whatever its label says.
+    var repeatKey: String {
+        switch self {
+        case let .click(x, y, _, _): return "click \(Int(x / 25)),\(Int(y / 25))"
+        case let .clickItem(number, _, _): return "item \(number)"
+        case let .drag(x, y, toX, toY, _, _): return "drag \(Int(x / 25)),\(Int(y / 25)) \(Int(toX / 25)),\(Int(toY / 25))"
+        default: return String(describing: self)
+        }
+    }
+
     /// Steps that need no look at the screen: connected-app actions, facts, web search,
     /// the off-screen file tools, and notes and tables Bibbles makes itself.
     var worksWithoutScreen: Bool {
