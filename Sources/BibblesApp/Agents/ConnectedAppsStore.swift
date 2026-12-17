@@ -1,6 +1,5 @@
 #if BIBBLES_DEVELOPER
 import AppKit
-import Combine
 import CryptoKit
 import Foundation
 import ImageIO
@@ -24,46 +23,23 @@ final class ConnectedAppsStore: ObservableObject {
     private static let userKey = "BibblesConnectedAppUser"
     /// Signing in may take a while (2-step login, choosing pages).
     static let connectTimeout: TimeInterval = 5 * 60
-    private var profile = ConnectedAppsStore.currentProfile
-    private var profileObserver: AnyCancellable?
 
     private init() {
-        accounts = UserDefaults.standard.dictionary(forKey: Self.accountsKey + "." + profile) as? [String: String] ?? [:]
-        profileObserver = AccountSession.shared.$userID.sink { [weak self] _ in
-            Task { @MainActor in self?.synchronizeProfile() }
-        }
-    }
-
-    private static var currentProfile: String {
-        let owner = AccountSession.shared.userID ?? "local-developer"
-        return SHA256.hash(data: Data(owner.utf8)).map { String(format: "%02x", $0) }.joined()
-    }
-
-    private func synchronizeProfile() {
-        let current = Self.currentProfile
-        guard current != profile else { return }
-        profile = current
-        accounts = UserDefaults.standard.dictionary(forKey: Self.accountsKey + "." + current) as? [String: String] ?? [:]
-        connecting.removeAll()
-        doneCalls.removeAll()
-        failedTools.removeAll()
-        toolSchemas.removeAll()
-        message = nil
+        accounts = UserDefaults.standard.dictionary(forKey: Self.accountsKey) as? [String: String] ?? [:]
     }
 
     var hasKey: Bool { DeveloperKeychain.has(.composio) }
 
     /// The apps the agent may use now (a key and an active account).
-    var connectedApps: [ConnectedApp] { hasKey && profile == Self.currentProfile ? ConnectedApp.all.filter { accounts[$0.slug] != nil } : [] }
+    var connectedApps: [ConnectedApp] { hasKey ? ConnectedApp.all.filter { accounts[$0.slug] != nil } : [] }
 
-    func isConnected(_ slug: String) -> Bool { hasKey && profile == Self.currentProfile && accounts[slug] != nil }
+    func isConnected(_ slug: String) -> Bool { hasKey && accounts[slug] != nil }
 
     /// Who this Mac is at Composio: a random id made once, nothing about the user or the Mac.
     static var userID: String {
-        let preference = userKey + "." + currentProfile
-        if let saved = UserDefaults.standard.string(forKey: preference) { return saved }
+        if let saved = UserDefaults.standard.string(forKey: userKey) { return saved }
         let made = "bibbles-dev-" + UUID().uuidString.lowercased()
-        UserDefaults.standard.set(made, forKey: preference)
+        UserDefaults.standard.set(made, forKey: userKey)
         return made
     }
 
@@ -73,35 +49,28 @@ final class ConnectedAppsStore: ObservableObject {
 
     /// Opens the app's sign-in in the browser and waits (up to 5 minutes) until it's active.
     func connect(_ app: ConnectedApp) {
-        synchronizeProfile()
         guard let key, !connecting.contains(app.slug) else { return }
-        let owner = profile
-        let user = Self.userID
         connecting.insert(app.slug)
         say("Opening \(app.name)'s sign-in in your browser…")
         Task {
-            defer { if profile == owner { connecting.remove(app.slug) } }
+            defer { connecting.remove(app.slug) }
             let config: String
             switch await authConfig(for: app, key: key) {
             case .success(let id): config = id
             case .failure(let problem): say(problem.message, error: true); return
             }
-            guard owner == Self.currentProfile, self.key == key else { return }
-            let body: [String: Any] = ["auth_config_id": config, "user_id": user]
+            let body: [String: Any] = ["auth_config_id": config, "user_id": Self.userID]
             guard case .success(let reply) = await Composio.send(Composio.request("connected_accounts/link", method: "POST", body: body, key: key)),
                   let link = Composio.link(in: reply) else {
                 say("Couldn't start \(app.name)'s sign-in. Check the Composio key, then try again.", error: true); return
             }
-            guard owner == Self.currentProfile, self.key == key, link.url.scheme == "https" else { return }
             NSWorkspace.shared.open(link.url)
             let started = Date()
             while Date().timeIntervalSince(started) < Self.connectTimeout {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
-                guard !Task.isCancelled, owner == Self.currentProfile, self.key == key else { return }
                 guard case .success(let account) = await Composio.send(Composio.request("connected_accounts/\(link.account)", key: key)) else { continue }
                 switch (account["status"] as? String ?? "").uppercased() {
                 case "ACTIVE":
-                    guard owner == Self.currentProfile, self.key == key else { return }
                     accounts[app.slug] = link.account
                     save()
                     say("\(app.name) is connected ✓")
@@ -119,7 +88,6 @@ final class ConnectedAppsStore: ObservableObject {
 
     /// Forgets the app here and asks Composio to remove the account.
     func disconnect(_ app: ConnectedApp) {
-        synchronizeProfile()
         guard let account = accounts[app.slug] else { return }
         accounts[app.slug] = nil
         save()
@@ -130,15 +98,11 @@ final class ConnectedAppsStore: ObservableObject {
 
     /// Asks Composio which accounts are active (after connecting on another Mac, or removing one there).
     func refresh() {
-        synchronizeProfile()
         guard let key else { return }
-        let owner = profile
-        let user = Self.userID
         Task {
-            let query = ["user_ids": user, "statuses": "ACTIVE", "limit": "100"]
+            let query = ["user_ids": Self.userID, "statuses": "ACTIVE", "limit": "100"]
             switch await Composio.send(Composio.request("connected_accounts", query: query, key: key)) {
             case .success(let reply):
-                guard owner == Self.currentProfile, self.key == key else { return }
                 accounts = Composio.activeAccounts(in: reply)
                 save()
                 say(accounts.isEmpty ? "No apps connected yet." : "\(accounts.count) app\(accounts.count == 1 ? "" : "s") connected.")
@@ -150,14 +114,12 @@ final class ConnectedAppsStore: ObservableObject {
 
     /// The app's auth config: one already made in the dashboard, else a Composio-managed one made now.
     private func authConfig(for app: ConnectedApp, key: String) async -> Result<String, Composio.Problem> {
-        let fingerprint = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
-        let preference = Self.authConfigsKey + "." + fingerprint
-        var saved = UserDefaults.standard.dictionary(forKey: preference) as? [String: String] ?? [:]
+        var saved = UserDefaults.standard.dictionary(forKey: Self.authConfigsKey) as? [String: String] ?? [:]
         if let id = saved[app.slug] { return .success(id) }
         if case .success(let list) = await Composio.send(Composio.request("auth_configs", query: ["toolkit_slug": app.slug, "limit": "50"], key: key)),
            let id = Composio.authConfigID(in: list, app: app.slug) {
             saved[app.slug] = id
-            UserDefaults.standard.set(saved, forKey: preference)
+            UserDefaults.standard.set(saved, forKey: Self.authConfigsKey)
             return .success(id)
         }
         let body: [String: Any] = ["toolkit": ["slug": app.slug],
@@ -168,7 +130,7 @@ final class ConnectedAppsStore: ObservableObject {
                 return .failure(.init(message: "Composio didn't make a sign-in for \(app.name)"))
             }
             saved[app.slug] = id
-            UserDefaults.standard.set(saved, forKey: preference)
+            UserDefaults.standard.set(saved, forKey: Self.authConfigsKey)
             return .success(id)
         case .failure(let problem):
             return .failure(.init(message: "\(app.name): \(problem.message). Make a \(app.name) auth config in the Composio dashboard, then try again."))
@@ -203,23 +165,18 @@ final class ConnectedAppsStore: ObservableObject {
     }
 
     /// "app_action": runs one action for this user's account.
-    func run(tool: String, arguments: [String: Any], approvedFiles: [URL: ScreenFileIdentity]) async -> Result<(text: String, link: URL?), Composio.Problem> {
+    func run(tool: String, arguments: [String: Any]) async -> Result<(text: String, link: URL?), Composio.Problem> {
         guard let key else { return .failure(.init(message: "add a Composio key in Settings → Developer")) }
-        guard let app = ConnectedApp.owner(ofTool: tool), isConnected(app.slug), let account = accounts[app.slug] else {
+        guard let app = ConnectedApp.owner(ofTool: tool), let account = accounts[app.slug] else {
             return .failure(.init(message: "“\(tool)” belongs to an app that isn't connected"))
         }
-        let owner = profile
-        let user = Self.userID
         // Files from the Mac go to Composio's storage first; the action gets {name, mimetype, s3key}.
         var arguments = arguments
-        switch await uploadFiles(tool: tool, app: app, arguments: arguments, key: key, owner: owner, approvedFiles: approvedFiles) {
+        switch await uploadFiles(tool: tool, app: app, arguments: arguments, key: key) {
         case .success(let uploaded): arguments = uploaded
         case .failure(let problem): return .failure(problem)
         }
-        guard !Task.isCancelled, owner == Self.currentProfile, self.key == key, accounts[app.slug] == account else {
-            return .failure(.init(message: "the connection changed before dispatch"))
-        }
-        let body: [String: Any] = ["user_id": user, "connected_account_id": account, "arguments": arguments]
+        let body: [String: Any] = ["user_id": Self.userID, "connected_account_id": account, "arguments": arguments]
         let outcome: Result<String, Composio.Problem>
         var link: URL?
         switch await Composio.send(Composio.request("tools/execute/\(tool)", method: "POST", body: body, key: key)) {
@@ -256,8 +213,7 @@ final class ConnectedAppsStore: ObservableObject {
         .compactMap { Composio.localPath($0).flatMap { Composio.fileURL($0, home: home) } }
     }
 
-    private func uploadFiles(tool: String, app: ConnectedApp, arguments: [String: Any], key: String, owner: String,
-                             approvedFiles: [URL: ScreenFileIdentity]) async
+    private func uploadFiles(tool: String, app: ConnectedApp, arguments: [String: Any], key: String) async
         -> Result<[String: Any], Composio.Problem> {
         guard let schema = await schema(of: tool, key: key) else { return .success(arguments) }
         let fileArguments = Composio.fileArguments(in: schema)
@@ -272,11 +228,7 @@ final class ConnectedAppsStore: ObservableObject {
                 guard let url = Composio.fileURL(path, home: home) else {
                     return .failure(.init(message: "Bibbles only sends files from your home folder (not hidden folders or Library): \(path)"))
                 }
-                guard !Task.isCancelled, owner == Self.currentProfile, self.key == key,
-                      approvedFiles[url]?.matches(url, fileManager: .default) == true else {
-                    return .failure(.init(message: "the file or account changed after approval"))
-                }
-                switch await upload(url, tool: tool, app: app, key: key, owner: owner) {
+                switch await upload(url, tool: tool, app: app, key: key) {
                 case .success(let file): uploaded.append(file)
                 case .failure(let problem): return .failure(problem)
                 }
@@ -287,7 +239,7 @@ final class ConnectedAppsStore: ObservableObject {
     }
 
     /// One file to Composio's storage: {name, mimetype, s3key} for the action.
-    private func upload(_ url: URL, tool: String, app: ConnectedApp, key: String, owner: String) async -> Result<[String: Any], Composio.Problem> {
+    private func upload(_ url: URL, tool: String, app: ConnectedApp, key: String) async -> Result<[String: Any], Composio.Problem> {
         guard var data = try? Data(contentsOf: url) else { return .failure(.init(message: "no file at \(url.path)")) }
         guard data.count <= 50_000_000 else { return .failure(.init(message: "\(url.lastPathComponent) is over 50 MB")) }
         var filename = url.lastPathComponent
@@ -309,16 +261,13 @@ final class ConnectedAppsStore: ObservableObject {
         case .failure(let problem): return .failure(problem)
         }
         if let destination = target.url {
-            guard !Task.isCancelled, owner == Self.currentProfile, self.key == key, destination.scheme == "https" else {
-                return .failure(.init(message: "the upload was stopped before sending"))
-            }
             // The upload link is signed: no Composio key goes with it.
             var request = URLRequest(url: destination)
             request.httpMethod = "PUT"
             request.setValue(mimetype, forHTTPHeaderField: "Content-Type")
             request.timeoutInterval = 120
             do {
-                let (_, response) = try await LocalBackend.providerSession.upload(for: request, from: data)
+                let (_, response) = try await URLSession.shared.upload(for: request, from: data)
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 guard (200..<300).contains(status) else { return .failure(.init(message: "uploading \(filename) failed (http \(status))")) }
             } catch {
@@ -375,7 +324,7 @@ final class ConnectedAppsStore: ObservableObject {
         return failedTools[tool] != nil
     }
 
-    private func save() { UserDefaults.standard.set(accounts, forKey: Self.accountsKey + "." + profile) }
+    private func save() { UserDefaults.standard.set(accounts, forKey: Self.accountsKey) }
 
     private func say(_ text: String, error: Bool = false) {
         message = text

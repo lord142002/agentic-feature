@@ -51,7 +51,7 @@ enum LockScreenAction {
     ) async throws -> MacActionResult {
         try Task.checkCancellation()
         guard isTrusted() else {
-            throw MacActionError.accessibilityDenied
+            throw MacActionError.failed("Enable Bibbles in System Settings → Privacy & Security → Accessibility to lock your screen, then try again.")
         }
         // A voice shortcut or confirmation click can leave physical modifiers held.
         // Wait briefly instead of sending an unintended key combination.
@@ -62,7 +62,7 @@ enum LockScreenAction {
         }
         try Task.checkCancellation()
         guard modifiers().intersection(held).isEmpty else {
-            throw MacActionError.releaseShortcut
+            throw MacActionError.failed("Release the shortcut keys, then ask Bibbles to lock your screen again.")
         }
         try send(shortcut)
         // Posting a shortcut is not proof that the OS completed the lock.

@@ -1,5 +1,4 @@
-#if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-import CoreGraphics
+#if BIBBLES_DEVELOPER
 import Foundation
 import XCTest
 @testable import BibblesApp
@@ -85,12 +84,14 @@ final class LocalBackendTests: XCTestCase {
         StubURLProtocol.reset()
         DeveloperKeychain.testOverride = [:]
         LocalMode.testOverride = false
+        WorkerAPI.testAccessToken = "test-token"
     }
 
     override func tearDown() {
         StubURLProtocol.reset()
         DeveloperKeychain.testOverride = nil
         LocalMode.testOverride = nil
+        WorkerAPI.testAccessToken = nil
         super.tearDown()
     }
 
@@ -98,58 +99,94 @@ final class LocalBackendTests: XCTestCase {
         DeveloperKeychain.testOverride = Dictionary(uniqueKeysWithValues: slots.map { ($0, "test-\($0.rawValue)-key") })
     }
 
-    func testLivePlannerStartsIndependentBackupOnRejectedPlan() async throws {
-        LocalMode.testOverride = true
-        useKeys([.google, .openrouter])
-        StubURLProtocol.reply = { request in
-            if request.url?.host == "generativelanguage.googleapis.com" {
-                return .init(body: Data(#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"{}"}]}}]}"#.utf8))
-            }
-            return .init(body: Data(#"{"choices":[{"message":{"content":"{\"steps\":[]}"}}]}"#.utf8))
-        }
-        let (reply, _) = try await AgentPlanner.planned(system: "Return a plan.", user: "Fixture task",
-            models: [ModelCatalog.gemini38FlashDirect, ModelCatalog.gpt61Terra], timeLimit: 1,
-            image: Data([1, 2, 3]), session: StubURLProtocol.session(), retryProvider: false, backupDelay: .seconds(8)) {
-                $0.contains("steps") ? $0 : nil
-            }
-        XCTAssertTrue(reply.usedBackup)
-        XCTAssertEqual(reply.model, ModelCatalog.gpt61Terra)
-        XCTAssertEqual(StubURLProtocol.requests.compactMap { $0.url?.host }, ["generativelanguage.googleapis.com", "openrouter.ai"])
-        let google = try XCTUnwrap(StubURLProtocol.requests.first)
-        XCTAssertEqual(google.value(forHTTPHeaderField: "x-goog-api-key"), "test-google-key")
-        XCTAssertNil(google.url?.query)
-        XCTAssertNotNil((StubURLProtocol.json(of: google)["contents"] as? [[String: Any]])?.first?["parts"])
-    }
-
-    func testAccessibilityBackupSendsTextAndUsesItsOwnValidator() async throws {
-        LocalMode.testOverride = true
-        useKeys([.openrouter])
-        StubURLProtocol.reply = { request in
-            if StubURLProtocol.json(of: request)["model"] as? String == ModelCatalog.sonnet55OpenRouter.id {
-                return .init(status: 503)
-            }
-            return .init(body: Data(#"{"choices":[{"message":{"content":"coordinate click"}}]}"#.utf8))
-        }
-        do {
-            _ = try await AgentPlanner.planned(system: "Return a plan.", user: "Fixture",
-                models: [ModelCatalog.sonnet55OpenRouter, ModelCatalog.gpt61Terra], timeLimit: 1,
-                image: Data([1]), session: StubURLProtocol.session(), retryProvider: false, backupDelay: .seconds(8),
-                accessibilityBackup: { $0 == "named press" ? $0 : nil }, parse: { $0 })
-            XCTFail("The normal parser must not authorize a text-only coordinate proposal.")
-        } catch let error as AgentError {
-            guard case let .planFailed(reason) = error else { return XCTFail("Unexpected planner error") }
-            XCTAssertTrue(reason.contains("temporary network failure (HTTP 503)"))
-        }
-        let requests = StubURLProtocol.requests
-        XCTAssertEqual(requests.count, 2)
-        let backup = try XCTUnwrap(requests.last)
-        let messages = try XCTUnwrap(StubURLProtocol.json(of: backup)["messages"] as? [[String: Any]])
-        let user = try XCTUnwrap(messages.last?["content"] as? String)
-        XCTAssertTrue(user.contains("exact button name"))
-    }
-
     private var bibblesRequests: [URLRequest] {
         StubURLProtocol.requests.filter { $0.url?.host?.contains("bibbles") == true }
+    }
+
+    // MARK: Local mode OFF = today's Worker requests
+
+    /// The request today's code built before Local mode existed: same URL,
+    /// method, headers and JSON body. (The Idempotency-Key is a fresh UUID per
+    /// action by design, so only its presence is compared.)
+    private func assertSameAsBefore(_ request: URLRequest, path: String, method: String, contentType: String?,
+                                    body expected: [String: Any]?, query: String? = nil,
+                                    file: StaticString = #filePath, line: UInt = #line) {
+        var url = WorkerAPI.baseURL.appendingPathComponent(path)
+        if let query { url = URL(string: url.absoluteString + "?" + query)! }
+        XCTAssertEqual(request.url, url, file: file, line: line)
+        XCTAssertEqual(request.httpMethod, method, file: file, line: line)
+        XCTAssertEqual(request.timeoutInterval, 120, file: file, line: line)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer test-token", file: file, line: line)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), contentType, file: file, line: line)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Idempotency-Key") != nil, method != "GET", file: file, line: line)
+        XCTAssertEqual(request.value(forHTTPHeaderField: DeviceIdentity.headerName), DeviceIdentity.hashedID, file: file, line: line)
+        let headers = Set((request.allHTTPHeaderFields ?? [:]).keys.map { $0.lowercased() })
+        XCTAssertTrue(headers.isSubset(of: ["authorization", "content-type", "idempotency-key", DeviceIdentity.headerName.lowercased()]),
+                      "no new headers: \(headers)", file: file, line: line)
+        if let expected {
+            XCTAssertEqual(StubURLProtocol.json(of: request) as NSDictionary, expected as NSDictionary, file: file, line: line)
+        }
+    }
+
+    func testLocalModeOffChatRequestIsUnchanged() async throws {
+        StubURLProtocol.reply = { _ in .init(body: self.anthropicReply) }
+        let text = try await WorkerAPI.chat(mode: .ask, messages: messages, maxTokens: 700, session: StubURLProtocol.session())
+        XCTAssertEqual(text, "hello")
+        let request = try XCTUnwrap(StubURLProtocol.requests.first)
+        assertSameAsBefore(request, path: "v1/chat", method: "POST", contentType: "application/json",
+                           body: ["mode": "ask", "messages": [["role": "user", "content": "hi"]], "stream": false,
+                                  "system": "Be brief.", "max_tokens": 700])
+        XCTAssertEqual(StubURLProtocol.requests.count, 1)
+    }
+
+    func testLocalModeOffStreamRequestIsUnchanged() async throws {
+        StubURLProtocol.reply = { _ in
+            .init(body: Data("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n".utf8))
+        }
+        let result = try await WorkerAPI.chatStream(mode: .deep, messages: messages, maxTokens: 4_096,
+                                                    session: StubURLProtocol.session(), onUpdate: { _ in })
+        XCTAssertEqual(result.text, "hi")
+        assertSameAsBefore(try XCTUnwrap(StubURLProtocol.requests.first), path: "v1/chat", method: "POST",
+                           contentType: "application/json",
+                           body: ["mode": "deep", "messages": [["role": "user", "content": "hi"]], "stream": true,
+                                  "system": "Be brief.", "max_tokens": 4_096])
+    }
+
+    func testLocalModeOffSpeechVisionTranscribeAndUsageAreUnchanged() async throws {
+        let session = StubURLProtocol.session()
+        StubURLProtocol.reply = { request in
+            switch request.url?.path {
+            case "/v1/tts": return .init(body: Data(repeating: 1, count: 200))
+            case "/v1/transcribe": return .init(body: Data(#"{"text":"hello there"}"#.utf8))
+            case "/v1/me": return .init(body: Data(#"{"plan":"alpha","month":"2026-10","usage":{},"limits":{}}"#.utf8))
+            default: return .init(body: self.anthropicReply)
+            }
+        }
+        _ = try await WorkerAPI.speechPCM(text: "Hi", voice: "Kore", session: session)
+        _ = try await WorkerAPI.vision(body: ["model": "m", "max_tokens": 10, "messages": [["role": "user", "content": "x"]]],
+                                       tier: .light, session: session)
+        let wav = Data("RIFF".utf8) + Data(repeating: 0, count: 100)
+        let text = try await WorkerAPI.transcribe(wav: wav, language: "de", session: session)
+        XCTAssertEqual(text, "hello there")
+        _ = try await WorkerAPI.me(session: session)
+        let requests = StubURLProtocol.requests
+        XCTAssertEqual(requests.count, 4)
+        assertSameAsBefore(requests[0], path: "v1/tts", method: "POST", contentType: "application/json",
+                           body: ["text": "Hi", "voice": "Kore"])
+        assertSameAsBefore(requests[1], path: "v1/vision", method: "POST", contentType: "application/json",
+                           body: ["tier": "light", "max_tokens": 10, "messages": [["role": "user", "content": "x"]]])
+        assertSameAsBefore(requests[2], path: "v1/transcribe", method: "POST", contentType: "audio/wav", body: nil,
+                           query: "language=de")
+        XCTAssertEqual(StubURLProtocol.body(of: requests[2]), wav)
+        assertSameAsBefore(requests[3], path: "v1/me", method: "GET", contentType: nil, body: nil)
+    }
+
+    func testLocalModeOffRouterUsesTheServer() async throws {
+        XCTAssertTrue(Backends.current is WorkerBackend)
+        let routerClient = await Backends.current.routerClient()
+        let client = try XCTUnwrap(routerClient)
+        XCTAssertTrue(client.viaServer)
+        XCTAssertEqual(try client.urlRequest(text: "hi", flags: RouterFlags()).url?.path, "/v1/route")
     }
 
     func testLocalModeIsOffByDefault() {
@@ -159,39 +196,6 @@ final class LocalBackendTests: XCTestCase {
         UserDefaults.standard.removeObject(forKey: LocalMode.defaultsKey)
         XCTAssertFalse(LocalMode.isOn)
         XCTAssertFalse(Backends.isLocal)
-    }
-
-    func testLegacyChatAndVisionUseLocalProviderWithoutWorkerSignIn() async throws {
-        LocalMode.testOverride = true
-        useKeys([.openrouter])
-        let session = StubURLProtocol.session()
-        StubURLProtocol.reply = { _ in
-            let answer = #"{"answer":"A local fixture.","confidence":0.95}"#
-            return .init(body: try! JSONSerialization.data(withJSONObject:
-                ["choices": [["message": ["content": answer]]]]))
-        }
-        var request = ClaudeAPI.request(apiKey: "fixture")
-        request.httpBody = try JSONSerialization.data(withJSONObject:
-            ["messages": [["role": "user", "content": "Describe the fixture."]]])
-        let (reply, _) = try await ClaudeAPI.data(for: request, session: session)
-        XCTAssertTrue(ClaudeAPI.responseText(from: reply)?.contains("A local fixture.") == true)
-
-        let context = try XCTUnwrap(CGContext(data: nil, width: 16, height: 16, bitsPerComponent: 8,
-                                              bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
-                                              bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
-        let image = try XCTUnwrap(context.makeImage())
-        let frame = CGRect(x: 0, y: 0, width: 16, height: 16)
-        let descriptor = CaptureDescriptor(displayID: 1, displayFrameInQuartzPoints: frame,
-                                            capturePixelSize: frame.size, cropRectInCapturePixels: frame,
-                                            cropRectInQuartzPoints: frame, backingScaleFactor: 1,
-                                            rotationDegrees: 0, capturedAt: Date())
-        let provider = MessagesVisionProvider(apiKey: nil, baseURL: ClaudeAPI.baseURL,
-                                              model: ClaudeAPI.defaultModel, session: session)
-        let answer = try await provider.ground(.init(question: "Describe the fixture.", image: image,
-                                                     ocr: [], descriptor: descriptor))
-        XCTAssertEqual(answer.answer, "A local fixture.")
-        XCTAssertEqual(StubURLProtocol.requests.count, 2)
-        XCTAssertTrue(StubURLProtocol.requests.allSatisfy { $0.url?.host == "openrouter.ai" })
     }
 
     // MARK: Local mode ON = zero contact with the Bibbles server
@@ -218,6 +222,10 @@ final class LocalBackendTests: XCTestCase {
                                        tier: .light, session: session)
         _ = try await WorkerAPI.vision(body: ["max_tokens": 10, "messages": [["role": "user", "content": "x"]]],
                                        tier: .deep, session: session)
+        let liveRouter = await RouterClient.live()
+        let router = try XCTUnwrap(liveRouter)
+        XCTAssertFalse(router.viaServer)
+        XCTAssertEqual(try router.urlRequest(text: "hi", flags: RouterFlags()).url?.host, "api.anthropic.com")
         do {
             _ = try await WorkerAPI.me(session: session)
         } catch {}
@@ -393,93 +401,25 @@ final class LocalBackendTests: XCTestCase {
     func testUsageCacheKeepsOnlyUsageNumbers() throws {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: "bibbles.tests.usage.\(UUID().uuidString)"))
         LocalUsageCache.save(["plan": "sigma", "month": "2026-10", "usage": ["asks": 4], "limits": ["asks": 500],
-                              "email": "someone@example.com", "token": "secret"], ownerID: "owner-a", defaults: defaults)
-        let cached = try XCTUnwrap(LocalUsageCache.load(ownerID: "owner-a", defaults: defaults))
-        XCTAssertNil(LocalUsageCache.load(ownerID: "owner-b", defaults: defaults))
-        LocalUsageCache.clear(ownerID: "owner-a", defaults: defaults)
-        XCTAssertNil(LocalUsageCache.load(ownerID: "owner-a", defaults: defaults))
+                              "email": "someone@example.com", "token": "secret"], defaults: defaults)
+        let cached = try XCTUnwrap(LocalUsageCache.load(defaults: defaults))
         XCTAssertEqual(Set(cached.payload.keys), ["plan", "month", "usage", "limits"])
         XCTAssertEqual(cached.snapshot?.counters.first?.remaining, 496)
         XCTAssertTrue(cached.label.hasPrefix("Last synced "))
         XCTAssertTrue(cached.label.hasSuffix("(Local mode — not counting)"))
     }
 
-    func testDirectSearchRequiresFinishReasonAndTerminatorToPublishSources() async throws {
+    func testPlanLimitsAreNotEnforcedInLocalMode() async {
         LocalMode.testOverride = true
-        useKeys([.openrouter])
-        let evidence = #"data: {"choices":[{"delta":{"content":"A sourced answer","annotations":[{"type":"url_citation","url_citation":{"url":"https://example.org/reference","title":"Reference"}}]}}]}"#
-        let finish = #"data: {"choices":[{"finish_reason":"stop"}]}"#
-        let session = StubURLProtocol.session()
-        StubURLProtocol.reply = { _ in .init(body: Data([evidence, finish, ""].joined(separator: "\n").utf8)) }
-        do {
-            _ = try await WorkerAPI.chatStream(mode: .search, messages: messages, session: session) { _ in }
-            XCTFail("An incomplete direct search cannot publish a result")
-        } catch {
-            XCTAssertEqual(error as? WorkerError, .incompleteResponse)
-        }
-
-        StubURLProtocol.reply = { _ in .init(body: Data([evidence, finish, "data: [DONE]", ""].joined(separator: "\n").utf8)) }
-        let complete = try await WorkerAPI.chatStream(mode: .search, messages: messages, session: session) { _ in }
-        XCTAssertEqual(complete.text, "A sourced answer")
-        XCTAssertEqual(complete.stopReason, "stop")
-        XCTAssertEqual(complete.sources.map { $0.url.absoluteString }, ["https://example.org/reference"])
-        XCTAssertTrue(bibblesRequests.isEmpty)
+        let left = await MainActor.run { ToolGate.deepTasksLeft }
+        XCTAssertEqual(left, Int.max)
     }
 
-    func testOwnerMismatchCannotStartDirectResearch() async {
+    func testAnswerCardShowsTheLocalModeBadgeNeverAModelName() {
         LocalMode.testOverride = true
-        useKeys([.openrouter])
-        let session = StubURLProtocol.session()
-        do {
-            _ = try await WorkerAPI.chatStream(mode: .search, messages: messages, session: session,
-                                               expectedUserID: "not-current-user") { _ in }
-            XCTFail("Mismatched owner cannot send a request")
-        } catch {
-            XCTAssertTrue(error is CancellationError)
-        }
-        XCTAssertTrue(StubURLProtocol.requests.isEmpty)
-    }
-
-    func testLocalTranscriptionStreamReportsItsBackupAndSkipsTheWorker() async throws {
-        LocalMode.testOverride = true
-        useKeys([.openrouter, .deepgram])
-        StubURLProtocol.reply = { request in
-            request.url?.host == "openrouter.ai"
-                ? .init(status: 503, body: Data("{}".utf8))
-                : .init(body: Data(#"{"text":"sample transcription"}"#.utf8))
-        }
-        let stream = WorkerTranscriptionStream(session: StubURLProtocol.session())
-        let completed = expectation(description: "transcript")
-        stream.onUpdate = { update in
-            XCTAssertEqual(update, TranscriptionUpdate(text: "sample transcription", isFinal: true, completesUtterance: true))
-            XCTAssertEqual(SpeechToText.lastUsed, "Deepgram (Local mode)")
-            completed.fulfill()
-        }
-        stream.onError = { error in XCTFail("Local transcription failed: \(error)") }
-        try await stream.connect()
-        try await stream.send(PCMFrame(sequence: 0, capturedAt: .now, linearPCM16: Data(repeating: 0, count: PCMFrame.byteCount)))
-        try await stream.finalizeUtterance()
-        await fulfillment(of: [completed], timeout: 3)
-        await stream.disconnect()
-        SpeechToText.lastUsed = nil
-        XCTAssertEqual(StubURLProtocol.requests.compactMap { $0.url?.host }, ["openrouter.ai", "api.deepgram.com"])
-    }
-
-    func testChangingBackendDiscardsTheUnsentRecording() async throws {
-        LocalMode.testOverride = true
-        useKeys([.openrouter])
-        let stream = WorkerTranscriptionStream(session: StubURLProtocol.session())
-        try await stream.connect()
-        try await stream.send(PCMFrame(sequence: 0, capturedAt: .now, linearPCM16: Data(repeating: 0, count: PCMFrame.byteCount)))
+        XCTAssertEqual(ClaudeAPI.taskLabel(for: ClaudeAPI.smartModel), "Deep Task · LOCAL MODE")
         LocalMode.testOverride = false
-        do {
-            try await stream.finalizeUtterance()
-            XCTFail("A changed backend cannot send audio recorded in the previous mode")
-        } catch {
-            XCTAssertTrue(error is CancellationError)
-        }
-        await stream.disconnect()
-        XCTAssertTrue(StubURLProtocol.requests.isEmpty)
+        XCTAssertEqual(ClaudeAPI.taskLabel(for: ClaudeAPI.fastModel), "Light Task")
     }
 
     func testCostEstimatesUseThePriceTable() {

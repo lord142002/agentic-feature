@@ -54,11 +54,8 @@ struct ConnectedApp: Identifiable, Equatable {
                                 "SHARE", "PUBLISH", "MERGE", "CLOSE", "TRANSFER", "PERMISSION", "REVOKE", "DESTROY"]
 
     static func asksFirst(_ tool: String) -> Bool {
-        let parts = tool.uppercased().split(separator: "_").map(String.init)
-        guard let app = owner(ofTool: tool) else { return true }
-        let verb = parts.dropFirst(app.slug.split(separator: "_").count).first
-        let safeReadVerbs = ["GET", "LIST", "SEARCH", "FETCH", "FIND", "READ", "RETRIEVE"]
-        return askFirstWords.contains(where: parts.contains) || verb.map { !safeReadVerbs.contains($0) } != false
+        let parts = Set(tool.uppercased().split(separator: "_").map(String.init))
+        return askFirstWords.contains { parts.contains($0) }
     }
 }
 
@@ -127,8 +124,7 @@ enum Composio {
 
     static func send(_ request: URLRequest, session: URLSession = .shared) async -> Result<[String: Any], Problem> {
         do {
-            let transport = session === URLSession.shared ? LocalBackend.providerSession : session
-            let (data, response) = try await transport.data(for: request)
+            let (data, response) = try await session.data(for: request)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
             guard (200..<300).contains(status) else { return .failure(problem(status: status, object: object)) }

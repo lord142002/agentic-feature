@@ -12,7 +12,6 @@ struct FloatingPillView: View {
     let onUseTranscriptAnyway: () -> Void
     let onToggleVoice: (String) -> Void
     let onInsert: (String) -> Void
-    var onRecoveryAction: (UserFacingIssue.Action) -> Void = { _ in }
 
     var body: some View {
         Group {
@@ -143,7 +142,8 @@ struct FloatingPillView: View {
             .frame(width: 500)
 
             if let error = voiceReply.errorMessage {
-                RecoveryNotice(issue: UserFacingIssue(kind: .unavailable, title: "Audio paused", message: error))
+                Text(error).foregroundStyle(.orange)
+                    .font(.system(size: 11))
             }
             // Which AI model answered stays private; only the status shows.
             Text(model.canCancel ? "Writing…" : (voiceReply.isActive ? "Speaking…" : "Copy, insert, listen, or continue in chat"))
@@ -159,12 +159,17 @@ struct FloatingPillView: View {
     private func failureCard(_ message: String) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                BibblesBrandMark(size: 26)
-                Text("Bibbles")
+                if message.localizedCaseInsensitiveContains("microphone") {
+                    VoiceActivityView(meter: meter, mode: .disabled)
+                } else {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(Color.red)
+                }
+                Text("Bibbles needs attention")
                     .font(.system(size: 13, weight: .semibold, design: .rounded))
                 Spacer()
                 Button(action: { copy(message) }) {
-                    Label("Copy message", systemImage: "doc.on.doc")
+                    Label("Copy", systemImage: "doc.on.doc")
                 }
                 .help("Copy the full message")
                 Button(action: onClose) {
@@ -174,31 +179,33 @@ struct FloatingPillView: View {
             }
             .buttonStyle(.borderless)
 
-            RecoveryNotice(issue: model.issue ?? (model.state.headline == "Stopped" ? .stopped :
-                UserFacingIssue(kind: .input, title: "One small step", message: message)),
-                canRetry: model.canRetry, onAction: { action in
-                    if action == .retry { onRetry() } else { onRecoveryAction(action) }
-                })
-                .frame(width: 500)
+            Divider()
+
+            ScrollView {
+                Text(message)
+                    .font(.system(size: 14))
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(width: 500)
+            .frame(minHeight: 70, maxHeight: 260)
 
             if let recoveryText = model.recoveryText {
                 HStack {
-                    Text("Your saved text")
+                    Text("Final dictation is ready to copy")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("Copy saved text") { copy(recoveryText) }
+                    Button("Copy Final Text") { copy(recoveryText) }
                         .buttonStyle(.borderedProminent)
                 }
-                ScrollView {
-                    Text(recoveryText).font(.system(size: 13)).textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }.frame(maxHeight: 180)
             }
 
             if model.canRetry || model.canUseTranscriptAnyway {
                 HStack {
-                    if model.canRetry, model.issue?.action != .retry {
+                    if model.canRetry {
                         Button("Retry", action: onRetry)
                     }
                     if model.canUseTranscriptAnyway {
@@ -209,7 +216,7 @@ struct FloatingPillView: View {
                 .buttonStyle(.borderedProminent)
             }
 
-            Text("Nothing is retried automatically.")
+            Text("Scroll to read the complete message")
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
         }
@@ -217,7 +224,7 @@ struct FloatingPillView: View {
         .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(BibblesStyle.hairline, lineWidth: 0.7)
+                .strokeBorder(Color.red.opacity(0.4), lineWidth: 0.8)
         )
         .shadow(color: .black.opacity(0.17), radius: 24, y: 10)
     }

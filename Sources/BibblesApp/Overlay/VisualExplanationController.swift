@@ -72,7 +72,6 @@ final class VisualExplanationController: NSObject, NSWindowDelegate {
     private let onClose: () -> Void
     private let onVisibilityChanged: () -> Void
     var isVisible: Bool { panel.isVisible }
-    var frame: CGRect { panel.frame }
 
     init(onClose: @escaping () -> Void, onVisibilityChanged: @escaping () -> Void) {
         self.onClose = onClose
@@ -97,16 +96,15 @@ final class VisualExplanationController: NSObject, NSWindowDelegate {
         guard player.load(lesson) else { return }
         player.onStep = onStep
         panel.contentView = NSHostingView(rootView: VisualExplanationView(player: player, provenance: provenance, onClose: onClose, onRefresh: onRefresh, refreshTitle: refreshTitle))
-        let point = target.map { CGPoint(x: $0.midX, y: $0.midY) } ?? NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { $0.frame.contains(point) } ?? NSScreen.main
+        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
         if let safe = screen?.visibleFrame {
             let size = NSSize(width: min(550, safe.width - 24), height: min(650, safe.height - 24))
             var frame = NSRect(x: safe.maxX - size.width - 12, y: safe.midY - size.height / 2, width: size.width, height: size.height)
             if let target, frame.intersects(target) { frame.origin.x = safe.minX + 12 }
             panel.setFrame(frame, display: true)
         }
-        panel.makeKeyAndOrderFront(nil)
         player.move(to: 0)
+        panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         onVisibilityChanged()
     }
@@ -165,10 +163,8 @@ struct VisualExplanationView: View {
                 }
                 HStack {
                     Button { player.stop(); player.move(to: player.index - 1) } label: { Image(systemName: "chevron.left") }.disabled(player.index == 0).help("Previous step")
-                    if !player.hasScreenGuidance {
-                        Button { player.togglePlayback() } label: { Label(player.playing ? "Pause" : "Play", systemImage: player.playing ? "pause.fill" : "play.fill") }
-                        Button { player.replay() } label: { Image(systemName: "arrow.counterclockwise") }.help("Replay")
-                    }
+                    Button { player.togglePlayback() } label: { Label(player.playing ? "Pause" : "Play", systemImage: player.playing ? "pause.fill" : "play.fill") }
+                    Button { player.replay() } label: { Image(systemName: "arrow.counterclockwise") }.help("Replay")
                     Spacer()
                     Button {
                         NSPasteboard.general.clearContents()

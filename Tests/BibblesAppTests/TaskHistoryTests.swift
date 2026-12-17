@@ -21,51 +21,6 @@ final class TaskHistoryTests: XCTestCase {
         XCTAssertEqual(items.first?.conversationID, first.id)
     }
 
-    func testActiveCommandShowsCurrentStepAndKeepsEarlierResults() throws {
-        var chat = conversation([("open Safari and add a reminder",
-                                  "Opened Safari.\nStep 2 of 2 · Waiting for approval", Date())])
-        chat.messages[1].activeCommand = true
-        let item = try XCTUnwrap(TaskHistory.items(from: [chat]).first)
-        XCTAssertEqual(item.action, .stopCommand(chat.messages[1].id))
-        XCTAssertTrue(item.isActive)
-        XCTAssertEqual(item.kind, .action)
-        XCTAssertEqual(item.answerPreview, "Step 2 of 2 · Waiting for approval")
-        XCTAssertTrue(item.answer.contains("Opened Safari."))
-    }
-
-    func testBackgroundResearchRemainsVisibleAfterNewChats() throws {
-        let now = Date()
-        let newer = (0..<81).map { _ in conversation([("What is Bibbles?", "A Mac agent.", now)]) }
-        var research = conversation([("Compare file formats", "Looking for sources…", now.addingTimeInterval(-60))])
-        research.messages[1].research = ResearchCheckpoint(goal: "Compare file formats", phase: .searching)
-        let item = try XCTUnwrap(TaskHistory.items(from: newer + [research], limit: 1).first)
-        XCTAssertEqual(item.kind, .research)
-        XCTAssertEqual(item.conversationID, research.id)
-        XCTAssertEqual(item.action, .stopResearch(research.messages[1].id))
-        XCTAssertTrue(item.isActive)
-    }
-
-    func testInterruptedResearchOffersAnExplicitNewSearch() throws {
-        var research = conversation([("Compare file formats", "Search was interrupted.", Date())])
-        research.messages[1].research = ResearchCheckpoint(goal: "Compare file formats", phase: .interrupted)
-        let item = try XCTUnwrap(TaskHistory.items(from: [research]).first)
-        XCTAssertEqual(item.kind, .research)
-        XCTAssertEqual(item.action, .resumeResearch(research.messages[1].id, title: "Search again"))
-        XCTAssertFalse(item.isActive)
-    }
-
-    func testCompletedResearchShowsItsSourceCount() throws {
-        var research = conversation([("Compare file formats", "Here are the tradeoffs.", Date())])
-        research.messages[1].research = ResearchCheckpoint(goal: "Compare file formats", phase: .completed)
-        research.messages[1].sources = [
-            WebSearchSource(title: "Format standards", url: try XCTUnwrap(URL(string: "https://example.org/formats")))
-        ]
-        let item = try XCTUnwrap(TaskHistory.items(from: [research]).first)
-        XCTAssertEqual(item.kind, .research)
-        XCTAssertEqual(item.sourceCount, 1)
-        XCTAssertNil(item.action)
-    }
-
     func testUnansweredQuestionsAreLeftOut() {
         var chat = ChatConversation()
         chat.messages.append(ChatMessage(role: .user, text: "still thinking"))

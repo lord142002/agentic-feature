@@ -51,7 +51,7 @@ enum VisualExplanationError: LocalizedError {
         switch self {
         case .missingKey: return "Please sign in to Bibbles to create an AI visual explanation."
         case .invalidPlan: return "Bibbles couldn't build a complete visual explanation. Try a shorter question or tap Retry."
-        case .server: return "The visual explanation couldn’t finish. Please try again."
+        case .server(let status): return "The visual explanation service could not complete the request (HTTP \(status)). Tap Retry."
         }
     }
 }

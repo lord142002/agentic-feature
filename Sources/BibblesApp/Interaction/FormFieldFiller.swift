@@ -60,7 +60,7 @@ struct FormFieldScanner {
         }
         // Always offer the box that has the cursor, even when the app does not
         // report it as a standard text field (rich-text and web editors).
-        if let focused, Self.isUsable(focused), Self.isTextEditable(focused),
+        if let focused, Self.isTextEditable(focused),
            !found.contains(where: { CFEqual($0, focused) }) {
             found.insert(focused, at: 0)
         }
@@ -71,7 +71,7 @@ struct FormFieldScanner {
                 element: element,
                 role: Self.string(element, kAXRoleAttribute) ?? "AXTextField",
                 label: Self.displayLabel(for: element),
-                value: Self.string(element, kAXValueAttribute) ?? "",
+                value: String((Self.string(element, kAXValueAttribute) ?? "").prefix(400)),
                 hasCursor: focused.map { CFEqual($0, element) } ?? false
             )
         }
@@ -106,8 +106,7 @@ struct FormFieldScanner {
         }
     }
 
-    fileprivate static func isUsable(_ element: AXUIElement) -> Bool {
-        if string(element, kAXSubroleAttribute) == "AXSecureTextField" { return false }
+    private static func isUsable(_ element: AXUIElement) -> Bool {
         if let enabled = value(element, kAXEnabledAttribute) as? Bool, !enabled { return false }
         if label(for: element).lowercased().contains("search") { return false }
         guard let raw = value(element, kAXSizeAttribute), CFGetTypeID(raw) == AXValueGetTypeID() else { return true }
@@ -162,100 +161,73 @@ struct FormFieldScanner {
     }
 }
 
+/// Spots an email request made in a mail compose window (Apple Mail,
+/// Gmail, Outlook), so the recipient, subject and message go into their
+/// own boxes instead of all landing where the cursor is.
+enum MailCompose {
+    /// "write a mail to soham@gmail.com", "email my boss about …".
+    static func isEmailRequest(_ text: String) -> Bool {
+        let lowered = text.lowercased()
+        if lowered.range(of: #"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}"#, options: .regularExpression) != nil { return true }
+        return lowered.range(of: #"\b(e-?mails?|mails?)\b"#, options: .regularExpression) != nil
+    }
+
+    /// True when the boxes include a recipients box and a subject box.
+    static func isComposeWindow(labels: [String]) -> Bool {
+        let names = labels.map {
+            $0.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ":")))
+        }
+        let hasRecipients = names.contains { name in
+            name == "to" || name.hasPrefix("to ") || name.contains("recipient") || name.hasPrefix("send to")
+        }
+        let hasSubject = names.contains { $0.contains("subject") }
+        return hasRecipients && hasSubject
+    }
+}
+
 /// Moves the cursor to each planned field and types the text there.
 @MainActor
 struct FormFieldFiller {
     let inserter: FocusedTextInserter
 
-    struct Result {
-        var verified: [FormFillAction] = []
-        var submittedWithoutReadback = false
-    }
-
-    static func canSetValue(of element: AXUIElement) -> Bool {
-        var settable = DarwinBoolean(false)
-        return AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable) == .success
-            && settable.boolValue
-    }
-
-    static func setValue(_ value: String, on element: AXUIElement) -> AXError {
-        AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, value as CFString)
-    }
-
-    static func setSelectedText(_ value: String, on element: AXUIElement) -> AXError {
-        AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, value as CFString)
-    }
-
-    func fill(_ actions: [FormFillAction], fields: [FormField], target: NSRunningApplication,
-              onVerifiedField: (CGRect) -> Void = { _ in }) async -> Result {
-        var result = Result()
-        var clipboard: FocusedTextInserter.ClipboardSnapshot?
-        var lastPasteChange: Int?
+    /// Returns how many fields were filled. Never presses Send or Return.
+    func fill(_ actions: [FormFillAction], fields: [FormField]) async -> Int {
+        let saved = inserter.snapshotClipboard()
+        let restorer = inserter
         defer {
-            if let clipboard, let lastPasteChange {
-                let restorer = inserter
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                    if NSPasteboard.general.changeCount == lastPasteChange { restorer.restoreClipboard(clipboard) }
-                }
-            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { restorer.restoreClipboard(saved) }
         }
-        let pid = target.processIdentifier
-        let app = AXUIElementCreateApplication(pid)
-        let window = FormFieldScanner.element(app, kAXFocusedWindowAttribute)
-        func ownsWindow(_ field: FormField) -> Bool {
-            guard !Task.isCancelled, AXIsProcessTrusted(), !target.isTerminated,
-                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-                  let window, let current = FormFieldScanner.element(app, kAXFocusedWindowAttribute),
-                  let owner = FormFieldScanner.element(field.element, kAXWindowAttribute) else { return false }
-            return CFEqual(window, current) && CFEqual(window, owner) && FormFieldScanner.isUsable(field.element)
-        }
+        var filled = 0
         for action in actions {
-            guard let field = fields.first(where: { $0.id == action.field }), ownsWindow(field),
-                  let before = FormFieldScanner.string(field.element, kAXValueAttribute), before == field.value else { break }
-            let after = action.replace ? action.text : before + action.text
-            if Self.canSetValue(of: field.element) {
-                // A targeted write cannot spill into a different app when focus changes.
-                let status = Self.setValue(after, on: field.element)
-                if status != .success {
-                    result.submittedWithoutReadback = status == .cannotComplete
-                    break
-                }
+            guard !Task.isCancelled,
+                  let field = fields.first(where: { $0.id == action.field }) else { continue }
+            AXUIElementSetAttributeValue(field.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            if action.replace, !field.value.isEmpty {
+                inserter.pressSelectAll()
+                try? await Task.sleep(nanoseconds: 120_000_000)
             } else {
-                // Rich text editors use paste. Verify the actual AX element after focusing,
-                // and set a range on that element instead of posting a global Select All.
-                _ = AXUIElementSetAttributeValue(field.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-                try? await Task.sleep(nanoseconds: 100_000_000)
-                guard ownsWindow(field), let focused = FormFieldScanner.element(app, kAXFocusedUIElementAttribute),
-                      CFEqual(focused, field.element),
-                      FormFieldScanner.string(field.element, kAXValueAttribute) == before else { break }
-                let length = (before as NSString).length
-                var range = CFRange(location: action.replace ? 0 : length, length: action.replace ? length : 0)
-                guard let axRange = AXValueCreate(.cfRange, &range),
-                      AXUIElementSetAttributeValue(field.element, kAXSelectedTextRangeAttribute as CFString, axRange) == .success
-                else { break }
-                if clipboard == nil || lastPasteChange != NSPasteboard.general.changeCount {
-                    clipboard = inserter.snapshotClipboard()
-                }
-                do { try inserter.paste(action.text, restoringClipboard: false) } catch { break }
-                lastPasteChange = NSPasteboard.general.changeCount
-                try? await Task.sleep(nanoseconds: 180_000_000)
+                moveCaretToEnd(of: field)
             }
-            // Chromium can acknowledge an AX write before publishing the new value.
-            // Poll only the same field and never repeat an uncertain write.
-            for _ in 0..<8 {
-                guard ownsWindow(field),
-                      FormFieldScanner.string(field.element, kAXValueAttribute) == before,
-                      before != after else { break }
-                try? await Task.sleep(for: .milliseconds(40))
+            do {
+                try inserter.paste(action.text, restoringClipboard: false)
+                filled += 1
+            } catch {
+                continue
             }
-            guard ownsWindow(field), FormFieldScanner.string(field.element, kAXValueAttribute) == after else {
-                result.submittedWithoutReadback = true
-                break
-            }
-            result.verified.append(action)
-            if ownsWindow(field), let frame = ScreenControlAnchor.frame(of: field.element) { onVerifiedField(frame) }
+            // Let the app read the clipboard before the next field changes it.
+            try? await Task.sleep(nanoseconds: 450_000_000)
         }
-        return result
+        return filled
+    }
+
+    private func moveCaretToEnd(of field: FormField) {
+        let length = (field.value as NSString).length
+        guard length > 0 else { return }
+        var range = CFRange(location: length, length: 0)
+        if let value = AXValueCreate(.cfRange, &range) {
+            AXUIElementSetAttributeValue(field.element, kAXSelectedTextRangeAttribute as CFString, value)
+        }
     }
 }
 
@@ -276,7 +248,7 @@ enum FormFillError: LocalizedError {
         switch self {
         case .missingKey: return "Please sign in to Bibbles first."
         case .invalidPlan: return "Bibbles couldn't work out which boxes to fill. Click into the box you want and try again."
-        case .server: return "Bibbles couldn’t prepare the fields reliably. Check the form before asking again."
+        case let .server(_, message): return message
         }
     }
 }
@@ -290,7 +262,7 @@ enum ClaudeFormPlanner {
     mode is "replace" to overwrite the box or "append" to add after its current text.
     Rules:
     - Fill only the boxes the request is about. Never fill search boxes.
-    - Email: put recipients in the To / recipients box as plain email addresses only. Convert spoken forms such as "hr at microsoft dot com" to hr@microsoft.com, and drop words like "mail is" or "send it to". Put the subject in the Subject box without a "Subject:" prefix. Put the message in the body / message box with plain line breaks and no subject line.
+    - Email: put recipients in the To / recipients box as plain email addresses only. Convert spoken forms such as "hr at microsoft dot com" to hr@microsoft.com, and drop words like "mail is" or "send it to". Use only addresses the user said; never invent one, and leave the To box alone when the user gave none. Put the subject in the Subject box without a "Subject:" prefix. Put the message in the body / message box with plain line breaks and no subject line.
     - If the user gives only one detail (for example "mail is hr@x.com" or "subject is leave request"), fill only that box.
     - When asked to write something, write the finished text itself: no introduction, explanation, quotation marks or Markdown. Use square-bracket placeholders such as [Your Name] for details you do not know. Match the user's language.
     - If the request applies to the box with the cursor and no better box fits, use that box.
@@ -345,18 +317,14 @@ enum ClaudeFormPlanner {
             guard let json = value.data(using: .utf8) else { return nil }
             return (try? JSONSerialization.jsonObject(with: json)) as? [String: Any]
         }.first
-        guard let object = parsed, Set(object.keys).isSubset(of: ["actions", "note"]),
-              let entries = object["actions"] as? [[String: Any]], entries.count <= 8 else { throw FormFillError.invalidPlan }
-        var seen = Set<Int>()
-        let actions = try entries.map { entry -> FormFillAction in
-            guard Set(entry.keys) == ["field", "text", "mode"], let number = entry["field"] as? NSNumber,
-                  CFGetTypeID(number) != CFBooleanGetTypeID(), number.doubleValue == Double(number.intValue),
-                  validIDs.contains(number.intValue), seen.insert(number.intValue).inserted,
-                  let text = entry["text"] as? String, text.count <= 20_000,
-                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  let mode = entry["mode"] as? String, ["append", "replace"].contains(mode)
-            else { throw FormFillError.invalidPlan }
-            return FormFillAction(field: number.intValue, text: text, replace: mode == "replace")
+        guard let object = parsed else { throw FormFillError.invalidPlan }
+        let entries = object["actions"] as? [[String: Any]] ?? []
+        let actions: [FormFillAction] = entries.prefix(8).compactMap { entry in
+            guard let field = (entry["field"] as? Int) ?? (entry["field"] as? String).flatMap(Int.init),
+                  validIDs.contains(field),
+                  let text = entry["text"] as? String,
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return FormFillAction(field: field, text: String(text.prefix(20_000)), replace: (entry["mode"] as? String) != "append")
         }
         let note = (object["note"] as? String).map { String($0.prefix(200)) }
         return FormFillPlan(actions: actions, note: note)

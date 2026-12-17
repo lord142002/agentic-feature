@@ -1037,7 +1037,7 @@ final class RealtimeSession: ObservableObject {
                 LiveCompanion.shared.preview(at: point, label: anchor.label)
             } else {
                 self.marker.show(rect: rect, from: NSEvent.mouseLocation)
-                self.marker.trackSingleControl(anchor)
+                _ = anchor
                 LiveCompanion.shared.working(at: point, label: anchor.label)
             }
             let marked = self.dryRun ? LiveCompanion.shared.phase == .preview : self.marker.visibleBounds != nil

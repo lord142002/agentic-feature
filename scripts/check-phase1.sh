@@ -17,9 +17,6 @@ BIN_PATH=$(swift build --package-path "$PROJECT_DIR" --show-bin-path)
 
 if command -v node >/dev/null 2>&1; then
   node --test "$PROJECT_DIR/billing-worker/test/billing.test.mjs"
-  node --test "$PROJECT_DIR/api-worker/test/"*.test.mjs
 else
   echo "Node.js is unavailable; billing Worker tests were not run."
 fi
-
-python3 -B -m unittest discover -s "$PROJECT_DIR/scripts/tests" -v

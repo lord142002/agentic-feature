@@ -42,6 +42,14 @@ sh scripts/build-dev-app.sh
 ```
 
 The bundle is written to `.build/dev-app/Bibbles.app`.
+
+### Developer build (your own keys, Local mode, agents)
+
+```bash
+DEVELOPER=1 ./scripts/build-dev-app.sh
+```
+
+This compiles with `-Xswiftc -DBIBBLES_DEVELOPER` into `.build-dev` and writes `.build-dev/dev-app/Bibbles.app`, with a `.dev` bundle id (its own permissions and Keychain items). Only this build has Settings → Developer: API keys (Keychain only), Local mode (calls the providers directly, never the Bibbles server), Models (docs/MODELS.md), AI Agents (Files, Screen, and Apps & windows) and the test-set runners. Customer builds (`./scripts/build-dev-app.sh`, `swift build`) contain none of it. `sh scripts/check-builds.sh` builds and tests both and greps the customer binary for developer strings. Manual agent tests: docs/AGENT_TEST_SHEET.md.
 The bundle includes Bibbles' four-bar app icon. The same mark appears in the menu bar, chat sidebar, and response card. During push-to-talk and dictation, the floating panel shows a four-bar voice indicator driven by the existing microphone frames at up to 25 visual updates per second. It rests when idle and becomes static when microphone input is unavailable; macOS Reduce Motion removes the animated movement.
 The build script uses an available Apple Development signing identity automatically, or one supplied through `BIBBLES_CODESIGN_IDENTITY`. If neither exists, it falls back to ad-hoc signing. Ad-hoc signing changes the app's macOS privacy identity on every rebuild: a Bibbles switch can remain on in System Settings while screen capture is denied. Set up an Apple Development certificate in Xcode before repeated physical testing. If you are using an ad-hoc build, remove the old Bibbles entry from **Privacy & Security → Screen & System Audio Recording**, add the exact `.build/dev-app/Bibbles.app` built most recently, enable it, then quit and reopen Bibbles. Do this only after the final rebuild.
 
@@ -98,18 +106,6 @@ Timing logs are off by default; set `BIBBLES_LATENCY_LOG=1` to write them to `/t
 - **Fixing text sends only what you agree to.** A selection is sent as is. Sending the whole editor's text, selecting and copying it in apps that don't share their text, or adding a screenshot (only for requests about errors or things on screen) first shows exactly what will go through the authenticated Bibbles Worker. You can choose "Don't ask again".
 - **Pushing to GitHub is reviewed.** `Push-to-GitHub.command` builds and tests first. It stages only app files (tracked changes plus new files in `Sources`, `Tests`, `Resources`, `scripts`, `docs` and `Tools`), blocks API keys and files over 5 MB, and lists everything before asking you to type `y`.
 
-## Background research
-
-Choose **Research** in chat, type `/research <question>`, or say “Research…” to start a public-web report. Bibbles keeps one research job running in the background while you use chat. Follow its progress and use **Stop** in the notch or the report conversation. Completed reports include clickable source links.
-
-Bibbles saves interrupted research to the signed-in account’s local history. **Finish report** checks saved evidence locally. **Search again** starts a new web search and uses the existing search allowance. Live sourced reports require the Worker citation-forwarding update described in [the architecture roadmap](docs/AGENT_UPGRADE.md).
-
-## Drafts and command progress
-
-Say “Draft a reply to my manager” or type it into chat to prepare a labeled draft in Bibbles. An explicit request such as “draft a reply here” still uses the existing in-app writing path. Mac actions show step-by-step progress, and the notch history keeps the last saved progress and any confirmed results. A stopped or interrupted action may need checking in its destination before trying again.
-
-See [docs/AGENT_UPGRADE.md](docs/AGENT_UPGRADE.md) for the architecture roadmap and verification status.
-
 ## Tests
 
 ```bash
@@ -126,35 +122,3 @@ sh scripts/check-phase1.sh
 ```
 
 See [docs/BUILD_PLAN.md](docs/BUILD_PLAN.md) for phase gates and ownership boundaries.
-
-## Private beta DMG
-
-```bash
-DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer bash scripts/build-beta-dmg.sh
-```
-
-Requires full Xcode, Python 3.9+ and Node.js. It first runs the local validation
-suite, then builds both Apple silicon and Intel with `BIBBLES_DISTRIBUTION`.
-The app excludes internal router test tooling, self-test commands and developer
-menus; XCTest sources and local data are never packaged. Regression tests stay
-in the repository. The resulting `dist/` directory is Git-ignored.
-
-This creates an **ad-hoc-only, unnotarized** beta—not a Developer ID signed
-public release—and does not read your Keychain, `.env` files or signing
-certificate. The generated bundle uses `com.bibbles.desktop.beta`, leaving the
-development app untouched. Native Apple sign-in is disabled; configured web
-sign-in remains available. Analytics project settings are not embedded.
-Beta credentials are isolated from development credentials and scoped to the
-ad-hoc signing hash. A changed beta build requires a new sign-in rather than
-requesting access to another build's Keychain entries. Blocked beta Keychain
-operations fail without a password dialog; tokens are never stored in plaintext.
-The packager audits bundle contents, verifies both architectures/signatures,
-checks the DMG and writes a SHA-256 sidecar. Existing outputs are never replaced.
-It removes only SwiftPM's known Xcode-toolchain fallback from staged thin
-executables before signing, then rejects any remaining non-portable or dangling
-runtime search paths in every packaged Mach-O slice. Read/execute permissions,
-CPU slices, macOS platform and minimum OS are checked independently. These are
-integrity/portability gates, not proof of Gatekeeper approval or notarization.
-See [docs/BETA_TESTING.md](docs/BETA_TESTING.md) for installation, safety and
-testing instructions. Set `BIBBLES_DMG_OUTPUT` to an absolute new `.dmg` path,
-or `BIBBLES_BETA_ARCHS=arm64` for an Apple-silicon-only beta.

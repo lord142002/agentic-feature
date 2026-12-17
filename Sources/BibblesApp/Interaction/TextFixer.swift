@@ -44,7 +44,7 @@ enum TextFixError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .nothingToFix: return "Bibbles couldn't read any text to fix. Click into the text or select the part to fix, then ask again."
-        case .failed: return "Bibbles couldn’t prepare that edit. Please review the text before trying again."
+        case .failed(let message): return "Bibbles couldn't fix that: \(message)"
         }
     }
 }

@@ -9,12 +9,12 @@ final class FriendlyErrorTests: XCTestCase {
         let overloaded = #"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#
         XCTAssertTrue(ChatHTTPError.friendly(status: 500, body: overloaded).contains("busy"))
         let credit = #"{"error":{"message":"Your credit balance is too low to access the Anthropic API."}}"#
-        XCTAssertTrue(ChatHTTPError.friendly(status: 400, body: credit).contains("temporarily unavailable"))
+        XCTAssertTrue(ChatHTTPError.friendly(status: 400, body: credit).contains("out of credit"))
     }
 
-    func testOtherErrorsNeverEchoProviderReasonOrStatus() {
+    func testOtherErrorsKeepTheProviderReason() {
         let body = #"{"error":{"message":"messages: text content blocks must be non-empty"}}"#
-        XCTAssertFalse(ChatHTTPError.friendly(status: 400, body: body).contains("content blocks"))
-        XCTAssertFalse(ChatHTTPError.friendly(status: 418, body: "").contains("418"))
+        XCTAssertEqual(ChatHTTPError.friendly(status: 400, body: body), "messages: text content blocks must be non-empty")
+        XCTAssertTrue(ChatHTTPError.friendly(status: 418, body: "").contains("418"))
     }
 }

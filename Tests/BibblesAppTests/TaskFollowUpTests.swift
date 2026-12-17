@@ -1,7 +1,7 @@
 import XCTest
 @testable import BibblesApp
 
-final class CollaboratorTaskFollowUpTests: XCTestCase {
+final class TaskFollowUpTests: XCTestCase {
     private let mail = "send a mail to myself saying hello"
 
     func testDoingItAgainIsTheLastTask() {

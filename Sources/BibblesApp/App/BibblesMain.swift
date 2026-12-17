@@ -1,23 +1,13 @@
 import AppKit
-import ApplicationServices
 import AVFoundation
 import Combine
 
 @main
 enum BibblesMain {
     static func main() {
-        #if !BIBBLES_DISTRIBUTION
-        // Internal builds only: no self-test entry point in the shared beta.
+        // Developer-only: hybrid router checks without XCTest (no network).
         if CommandLine.arguments.contains("--router-self-test") { RouterSelfTest.runAndExit() }
-        #endif
         let application = NSApplication.shared
-        if CommandLine.arguments.contains(DesktopDemoWindow.argument) {
-            let demo = DesktopDemoWindow()
-            application.delegate = demo
-            application.setActivationPolicy(.regular)
-            withExtendedLifetime(demo) { application.run() }
-            return
-        }
         let delegate = BibblesApplicationDelegate()
         application.delegate = delegate
         application.setActivationPolicy(.accessory)
@@ -49,7 +39,6 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     private let intentRouter = IntentRouter()
     private let screenCapture = ScreenCaptureService()
     private let ocr = VisionOCRService()
-    private let pointedButton = PointedButtonController()
     private let targetHighlight = TargetHighlightController()
     private let circleFocus = CircleFocusController()
     private var focusCaptureTask: Task<ScreenCaptureResult, Error>?
@@ -68,6 +57,11 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             Diagnostics.log("speak_flag", ["to": shouldSpeakNextAnswer, "by": callers.joined(separator: "<")])
         }
     }
+    /// An answer card waiting for its voice to start, and which speech it waits for.
+    private var heldAnswer: (show: () -> Void, voice: UUID)?
+    private var heldAnswerTimeout: Task<Void, Never>?
+    /// The speech whose wait already timed out: the rest of that answer shows at once.
+    private var stoppedWaitingFor: UUID?
     private var voiceRepliesEnabled: Bool {
         get { (UserDefaults.standard.object(forKey: "bibbles.voiceRepliesEnabled") as? Bool) ?? true }
         set { UserDefaults.standard.set(newValue, forKey: "bibbles.voiceRepliesEnabled") }
@@ -85,8 +79,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         onRetry: { [weak self] in self?.retryLastOperation() },
         onUseTranscriptAnyway: { [weak self] in self?.useTranscriptAnyway() },
         onToggleVoice: { [weak self] answer in self?.toggleVoice(answer) },
-        onInsert: { [weak self] answer in self?.typeAnswer(answer, into: self?.lastExternalApp) },
-        onRecoveryAction: { [weak self] action in self?.performRecovery(action) }
+        onInsert: { [weak self] answer in self?.typeAnswer(answer, into: self?.lastExternalApp) }
     )
     private lazy var composer = TextComposerController()
     /// The request a follow-up ("do this again") became: it stays in the same chat.
@@ -97,6 +90,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     )
     private lazy var chatStore = ChatConversationStore()
     /// A chat-window request waiting for the router.
+    private var chatRoutingTask: Task<Void, Never>?
     private lazy var chatPanel = ChatPanelController(
         store: chatStore,
         onDismiss: { [weak self] in self?.closeChatPanel() },
@@ -104,23 +98,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         onVisibilityChanged: { [weak self] in self?.updateEscapeCapture() },
         onSubmit: { [weak self] text, documents, searchWeb in
             self?.submitFromChat(text, documents: documents, searchWeb: searchWeb) ?? false
-        },
-        onRecoveryAction: { [weak self] action in self?.performRecovery(action) }
+        }
     )
-    #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-    private let agentPanel = AgentPanelController()
-    private let agentIsland = AgentIslandController()
-    private var activeAppsAgent: AppsAgentSession?
-    private var activeFilesAgent: FilesAgentSession?
-    private var activeScreenAgent: ScreenAgentSession?
-    private var agentHistoryID: UUID?
-    private var agentHistoryObserver: AnyCancellable?
-    private var agentFileUndoIDs: [UUID: UUID] = [:]
-    private var lastScreenAgentReplyID: UUID?
-    #endif
-    private lazy var codingFixtureWorkspace = CodingFixtureWorkspace()
-
-    /// Drops down from the notch with task progress and results.
+    /// Drops down from the notch with the tasks Bibbles has finished.
     private lazy var taskHistory: TaskHistoryPanelController = TaskHistoryPanelController(
         store: chatStore,
         pointerIsNearNotch: { [weak self] in
@@ -130,20 +110,10 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         },
         onOpenItem: { [weak self] item in
             guard let self else { return }
-            #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-            if item.id == self.agentHistoryID || item.id == self.lastScreenAgentReplyID {
-                if let session = self.activeScreenAgent {
-                    self.agentIsland.follow(session)
-                } else {
-                    self.agentPanel.present()
-                }
-                self.updateEscapeCapture()
-                return
-            }
-            if let sessionID = self.agentFileUndoIDs[item.id],
-               let session = AgentUndoRegistry.shared.session(forID: sessionID) {
-                AgentRobotController.shared.follow(session)
-                self.agentPanel.show(session)
+            #if BIBBLES_DEVELOPER
+            // A Files agent run that can still be undone: show its Done · Undo card.
+            if let session = AgentUndoRegistry.shared.session(forAnswer: item.answer) {
+                self.agentIsland.follow(session)
                 return
             }
             #endif
@@ -152,27 +122,30 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             }
             self.openChat()
         },
-        onStopCommand: { [weak self] id in self?.stopCommandFromNotch(id) },
-        onStopResearch: { [weak self] id in self?.chatStore.stopResearch(id) },
-        onResumeResearch: { [weak self] id in
-            guard let self else { return }
-            do { try self.chatStore.resumeResearch(id) }
-            catch {
-                self.chatStore.reportFailure(error)
-                self.openChat()
-            }
-        },
         onOpenChat: { [weak self] in self?.openChat() },
         onNewChat: { [weak self] in
             self?.chatStore.createConversation()
             self?.openChat()
         },
-        onOpenCoding: CodingFixtureWorkspace.isEnabled ? { [weak self] in self?.openCodingComposerFromNotch() } : nil,
         onOpenSettings: { [weak self] in self?.openSettings() },
         onShowHelp: { [weak self] in self?.showGettingStarted() },
         onQuit: { [weak self] in self?.quit() },
         onVisibilityChanged: { [weak self] in self?.updateEscapeCapture() }
     )
+    #if BIBBLES_DEVELOPER
+    private lazy var agentPanel = AgentPanelController()
+    /// The notch island: where Screen agent (robot) tasks show their steps, questions and results.
+    private lazy var agentIsland = AgentIslandController()
+    /// The agent task on screen, for "stop" / "continue" said by voice.
+    private weak var activeScreenSession: ScreenAgentSession?
+    private weak var activeFilesSession: FilesAgentSession?
+    private weak var activeAppsSession: AppsAgentSession?
+    /// The robot's mic is listening: the next thing said is an agent task (no router).
+    private var robotVoiceStarted: Date?
+    /// The mic is open only for a code the page asks for (nothing else is acted on).
+    private var codeListening = false
+    private var codeListenTask: Task<Void, Never>?
+    #endif
     /// The "Welcome to Bibbles" guide (first launch, the notch's info button, Help).
     private lazy var welcomeWindow: WelcomeWindowController = WelcomeWindowController(
         onSetUpPermissions: { [weak self] in self?.showPermissionStatus() },
@@ -210,7 +183,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             // Saved previews play instantly; new ones are fetched once and saved.
             if case .failure(let error) = await self.voiceReply.playPreview(voice: voice ?? OpenRouterSpeech.englishVoice) {
                 if VoiceReplyController.isCancellation(error) { return nil }
-                return UserFacingIssue.message(for: error)
+                return error.localizedDescription
             }
             return nil
         },
@@ -221,13 +194,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         clearChatHistory: { [weak self] in self?.clearChatHistory() },
         showPermissions: { [weak self] in self?.showPermissionStatus() },
         showGettingStarted: { [weak self] in self?.showGettingStarted() },
-        prefetchVoicePreviews: { [weak self] in self?.voiceReply.prefetchPreviews() },
-        runScreenAgent: { [weak self] goal in
-            guard let self else { return }
-            self.settingsWindow.hide()
-            self.openChat()
-            self.beginDesktopDemo(goal, fromChat: true)
-        }
+        prefetchVoicePreviews: { [weak self] in self?.voiceReply.prefetchPreviews() }
     ))
     /// The Bibbles bar that wraps the notch; hovering it opens the task history.
     private lazy var notchPill: NotchPillController = NotchPillController(
@@ -236,32 +203,19 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         interactionActive: { [weak self] in
             guard let self else { return false }
             return self.speechTurnIsActive || self.overlay.isVisible || self.composer.isVisible
-                || self.chatPanel.isVisible || self.voiceReply.isPlaying || self.desktopAgentTask != nil
+                || self.chatPanel.isVisible || self.voiceReply.isPlaying
         },
         onHover: { [weak self] in self?.showTaskHistoryFromNotch() },
-        onHidden: { [weak self] in
-            guard let self else { return }
-            self.taskHistory.hideImmediately()
-            if CodingFixtureWorkspace.isEnabled { self.codingFixtureWorkspace.hideNotchComposer() }
-        },
-        onOpenBibbles: { [weak self] in self?.openBibblesFromNotch() },
-        onHistory: { [weak self] in self?.toggleTaskHistoryFromNotch() },
-        onStopDesktop: { [weak self] id in self?.stopCommandFromNotch(id) }
+        onHidden: { [weak self] in self?.taskHistory.hideImmediately() },
+        // Clicking only opens it: hovering usually opened it a moment
+        // before, and a toggle would close it again.
+        onClick: { [weak self] in self?.showTaskHistoryFromNotch() }
     )
     /// What Bibbles is doing, shown on the notch bar (nil when idle).
     private var notchActivity: String? {
         if speechTurnIsActive { return activeSpeechMode == .dictation ? "Dictating" : "Listening" }
         if voiceReply.isPlaying { return "Speaking" }
-        #if BIBBLES_WEBRTC && BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        switch agentPanel.entry.realtime.phase {
-        case .connecting: return "Connecting"
-        case .listening: return "Live"
-        case .draining: return "Finishing"
-        case .idle: break
-        }
-        #endif
         if chatStore.isSending || chatStore.activityMessage != nil || chatStore.isRouting { return "Thinking" }
-        if desktopAgentTask != nil { return "Working" }
         if case .working = interaction.state { return "Thinking" }
         return nil
     }
@@ -277,10 +231,8 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     private var speechStartTask: Task<Bool, Never>?
     private var statusItem: NSStatusItem?
     private var dismissTask: Task<Void, Never>?
-    #if !BIBBLES_DISTRIBUTION
     private var selfTestContinuation: CheckedContinuation<Void, Never>?
     private var selfTestRunning = false
-    #endif
     private var transcriptVisibleThisTurn = false
     private var activeSpeechMode: SpeechMode = .command
     private var liveDictationSession: LiveFocusedTextSession?
@@ -301,27 +253,12 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     private var walkthroughMarks: [DoodleMark?] = []
     private var walkthroughSays: [String] = []
     private var walkthroughShownThrough = -1
-    private var sceneChangedAt = Date.distantPast
-    private var selectionObservedAt = Date.distantPast
-    private var spaceObserver: NSObjectProtocol?
     private var screenQuestionGeneration = UUID()
     private var speechTurnIsActive = false
-    private var acceptsSpeechResult: Bool {
-        #if BIBBLES_DISTRIBUTION
-        return speechTurnIsActive
-        #else
-        return speechTurnIsActive || selfTestRunning
-        #endif
-    }
     private var pendingVisualQuestion: String?
     private var activeScreenChatID: UUID?
     /// The last app the user worked in other than Bibbles; answers are typed here.
     private var lastExternalApp: NSRunningApplication?
-    private var chatWindowGuideTarget: Result<WindowGuideTarget, Error>?
-    private var chatScreenTaskWindow: ScreenTaskWindow?
-    private var composerScreenTaskWindow: ScreenTaskWindow?
-    private var composerWindowGuideTarget: Result<WindowGuideTarget, Error>?
-    private var numberedWindowGuide: (target: WindowGuideTarget, owner: String?, list: NumberedWindowControls)?
     /// Set while a "write …" request is generating; the answer is typed into this app.
     private var pendingWriteTarget: NSRunningApplication?
     /// When the pending write replaces earlier text: the text to find and
@@ -345,133 +282,17 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     private static let walkthroughMarkAge: TimeInterval = 120
     private lazy var formFiller = FormFieldFiller(inserter: textInserter)
     private var formFillTask: Task<Void, Never>?
-    private struct CommandProgress {
-        let replyID: UUID
-        var completed: [String] = []
-        var inFlightAction: String?
-
-        func snapshot(_ status: String) -> String {
-            (completed + [status]).joined(separator: "\n")
-        }
-    }
-    private var commandProgress: CommandProgress?
-    private let desktopActionMarker = DesktopActionMarker()
-    private var desktopAgentTask: Task<Void, Never>?
-    private var desktopAgentTimeout: Task<Void, Never>?
-    private var desktopAgentTargetPID: pid_t?
-
-
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        #if !BIBBLES_DISTRIBUTION
-        #if BIBBLES_DEVELOPER
-        if ProcessInfo.processInfo.arguments.contains("--screen-agent-safari-self-test") {
-            Task {
-                await SafariPythonSmokeTest.run(inserter: textInserter)
-                NSApp.terminate(nil)
-            }
-            return
-        }
-        #if BIBBLES_WEBRTC
-        if CommandLine.arguments.contains("--drawing-smoke") {
-            Task {
-                if CommandLine.arguments.contains("--agent-chart-fixture") { await runChartFixture() }
-                else { await DrawingSmoke.run() }
-                try? await Task.sleep(for: .milliseconds(300))
-                NSApp.terminate(nil)
-            }
-            return
-        }
-        if CommandLine.arguments.contains("--multi-app-reliability") {
-            Task { await runMultiAppReliability(); NSApp.terminate(nil) }
-            return
-        }
-        if CommandLine.arguments.contains("--test-multi-app-goal") {
-            Task { await runMultiAppGoalFixture(); NSApp.terminate(nil) }
-            return
-        }
-        if CommandLine.arguments.contains("--test-window-recovery") {
-            Task { await runWindowRecoveryFixture(); NSApp.terminate(nil) }
-            return
-        }
-        if CommandLine.arguments.contains("--test-live-act") {
-            Task { await runLiveActFixture(); NSApp.terminate(nil) }
-            return
-        }
-        if CommandLine.arguments.contains("--realtime-hardware-test") {
-            Task { await runRealtimeHardwareTest() }
-            return
-        }
-        #endif
-        if CommandLine.arguments.contains("--research-note-check") {
-            Task { await ScreenResearchNote.check(inserter: textInserter); NSApp.terminate(nil) }
-            return
-        }
-        if CommandLine.arguments.contains("--screen-model-benchmark") {
-            Task {
-                if CommandLine.arguments.contains("--terra-input-check") {
-                    hotkeys.onAction = { [weak self] action in self?.handle(action) }
-                    hotkeys.start()
-                    await ScreenModelBenchmark.run(inserter: textInserter, showSession: { session in
-                        self.activeScreenAgent = session
-                        self.agentIsland.follow(session)
-                        self.updateEscapeCapture()
-                    }, hideSession: {
-                        self.stopMigratedAgents()
-                        self.updateEscapeCapture()
-                    }, islandFrame: { self.agentIsland.frame })
-                    hotkeys.stop()
-                } else {
-                    await ScreenModelBenchmark.run(inserter: textInserter)
-                }
-                NSApp.terminate(nil)
-            }
-            return
-        }
-        if ProcessInfo.processInfo.arguments.contains("--migrated-chrome-self-test") {
-            Task { await runMigratedChromeSelfTest() }
-            return
-        }
-        #endif
-        if ProcessInfo.processInfo.arguments.contains("--screen-guide-chrome-self-test") {
-            Task { await runChromeScreenGuideSelfTest() }
-            return
-        }
-        if let workflow = desktopSelfTestWorkflow {
-            Task {
-                if ProcessInfo.processInfo.arguments.contains("--desktop-chrome-takeover-test") {
-                    await runChromeTakeoverSelfTest()
-                } else {
-                    await runDesktopDemoSelfTest(workflow: workflow)
-                }
-            }
-            return
-        }
-        #endif
-        if CodingFixtureWorkspace.isLocalOnly {
-            codingFixtureWorkspace.show()
-            return
-        }
         ProductAnalytics.shared.start(userID: AccountSession.shared.userID)
         observeAccountChanges()
         updateMenuBarIcon()
         configureInteractions()
         trackExternalApps()
         hotkeys.start()
-        if CodingFixtureWorkspace.isEnabled,
-           ProcessInfo.processInfo.arguments.contains("--open-coding-composer") {
-            openCodingComposerFromNotch()
-            return
-        }
-        if CodingFixtureWorkspace.isEnabled,
-           ProcessInfo.processInfo.arguments.contains("--open-coding-workspace") {
-            openCodingWorkspace()
-            return
-        }
-        #if BIBBLES_DISTRIBUTION
-        if ProcessInfo.processInfo.arguments.contains("--setup-tutorial") { showSetupTutorial() }
-        else { showGettingStartedIfNeeded() }
-        #else
+        #if BIBBLES_DEVELOPER
+        DeveloperKeychain.migrateLegacyRouterKey()
+        #endif
         let environment = ProcessInfo.processInfo.environment
         let isSelfTest = environment["BIBBLES_STT_SELF_TEST"] == "1"
             || environment["BIBBLES_SCREEN_SELF_TEST"] == "1"
@@ -489,7 +310,6 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         if ProcessInfo.processInfo.environment["BIBBLES_VISION_SELF_TEST"] == "1" {
             Task { await runVisionSelfTest() }
         }
-        #endif
     }
 
     /// Opening Bibbles again while it is running (Finder, Spotlight,
@@ -497,43 +317,12 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     /// Opening Bibbles again (Finder, Spotlight, Launchpad) brings the notch
     /// bar back and opens Settings, since there's no menu-bar icon.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if CodingFixtureWorkspace.isLocalOnly {
-            codingFixtureWorkspace.show()
-            return true
-        }
-        if CodingFixtureWorkspace.isEnabled,
-           ProcessInfo.processInfo.arguments.contains("--open-coding-workspace") {
-            openCodingWorkspace()
-            return true
-        }
-        if TutorialLaunchPolicy.shouldPresent() {
-            showSetupTutorial()
-            return true
-        }
         if notchHistoryEnabled { notchPill.show() }
         openSettings()
         return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        #if BIBBLES_WEBRTC && BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        agentPanel.entry.realtime.cancel()
-        #endif
-        #if !BIBBLES_DISTRIBUTION
-        if desktopSelfTestWorkflow != nil
-            || ProcessInfo.processInfo.arguments.contains("--screen-guide-chrome-self-test") { return }
-        #if BIBBLES_DEVELOPER
-        if CommandLine.arguments.contains("--screen-model-benchmark")
-            || CommandLine.arguments.contains("--research-note-check")
-            || CommandLine.arguments.contains("--realtime-hardware-test")
-            || ProcessInfo.processInfo.arguments.contains("--migrated-chrome-self-test")
-            || ProcessInfo.processInfo.arguments.contains("--screen-agent-safari-self-test") { return }
-        #endif
-        #endif
-        stopCommand()
-        chatStore.interruptResearch()
-        if let spaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver) }
-        pointedButton.dismiss()
         circleFocus.stop()
         focusCaptureTask?.cancel()
         hotkeys.stop()
@@ -556,7 +345,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     }
 
     private func configureInteractions() {
-        targetHighlight.onDisplayChange = { [weak self] in self?.desktopSceneChanged() }
+        targetHighlight.onDisplayChange = { [weak self] in self?.stopWalkthrough() }
         circleFocus.onDragBegan = { [weak self] in
             guard let self else { return }
             self.screenQuestionTask?.cancel()
@@ -573,44 +362,21 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         hotkeys.onFocusModifiersChanged = { [weak self] flags in self?.circleFocus.modifiersChanged(flags) }
         composer.onVisibilityChanged = { [weak self] in self?.updateEscapeCapture() }
         composer.onEscape = { [weak self] in self?.dismissPanels() }
-        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        AgentRobotController.shared.onOpen = { [weak self] in self?.openAgentCard() }
-        AgentRobotController.shared.refresh()
-        agentPanel.entry.onTask = { [weak self] request in self?.startAgentFromCard(request) }
-        agentPanel.entry.onPreview = { [weak self] request in
-            self?.startAgentFromCard(request, mode: .dryRun)
-        }
-        agentPanel.entry.onReview = { [weak self] review in
-            self?.startAgentFromCard(review.rawValue, mode: .review(review))
-        }
-        agentPanel.entry.onTeach = { [weak self] label in
-            guard let self else { return }
-            self.stopMigratedAgents()
-            self.agentPanel.clear()
-            self.guideWindow(.find(label.trimmingCharacters(in: .whitespacesAndNewlines)), fromChat: false)
-        }
-        agentPanel.onVisibilityChanged = { [weak self] in self?.updateEscapeCapture() }
-        agentIsland.onVisibilityChanged = { [weak self] in self?.updateEscapeCapture() }
-        agentPanel.entry.onToggleVoice = { [weak self] in self?.toggleAgentVoiceEntry() }
-        agentPanel.entry.onCancelVoice = { [weak self] in self?.cancelAgentDictation() }
-        #if BIBBLES_WEBRTC
-        agentPanel.entry.realtime.prepareForCapture = { [weak self] in
-            guard let self, !self.speechTurnIsActive else { return false }
-            self.shouldSpeakNextAnswer = false
-            self.voiceReply.stop()
-            return true
-        }
-        configureLiveCommands()
-        #endif
-        #endif
         speech.onAudioFrame = { [weak self] frame in self?.voiceMeter.receive(frame) }
         hotkeys.onAction = { [weak self] action in self?.handle(action) }
-        hotkeys.onDesktopInteraction = { [weak self] scrolled in
-            self?.desktopSceneChanged(scrolled: scrolled)
+        hotkeys.onDesktopScroll = { [weak self] in
+            // Scrolling moves what the walkthrough marks point at. Clicks and
+            // typing (pausing a video, say) leave the drawing in place.
+            guard let self, self.targetHighlight.isShowingWalkthrough || self.walkthroughTask != nil else { return }
+            Diagnostics.log("walkthrough", ["event": "stopped_by_scroll"])
+            self.stopWalkthrough()
         }
-        spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
-        ) { [weak self] _ in MainActor.assumeIsolated { self?.desktopSceneChanged() } }
+        hotkeys.onDesktopInteraction = { [weak self] in
+            if self?.firstRunTutorial.isVisible == true { self?.firstRunTutorial.invalidateGuidance() }
+            guard let self, self.visualExplanation.isVisible, self.visualExplanation.player.hasScreenGuidance else { return }
+            self.visualExplanation.player.invalidateScreenContext()
+            self.targetHighlight.hide()
+        }
         hotkeys.onPointerNearNotch = { [weak self] in
             guard let self, self.notchHistoryEnabled, !self.chatPanel.isVisible,
                   !self.taskHistory.isVisible, NSEvent.pressedMouseButtons == 0 else { return }
@@ -620,6 +386,16 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         if notchHistoryEnabled {
             notchPill.show()
         }
+        // A spoken answer's card waits for its voice (see showInSyncWithVoice).
+        voiceReply.onSpeechStarted = { [weak self] in self?.releaseHeldAnswer() }
+        #if BIBBLES_DEVELOPER
+        // The menu's New Agent Task… opens the task box (the robot is gone: tasks show in the notch).
+        agentPanel.entry.onTask = { [weak self] task in self?.startAgentFromRobot(task) }
+        agentPanel.entry.onToggleVoice = { [weak self] in self?.toggleRobotVoice() }
+        #if BIBBLES_WEBRTC
+        configureLive()
+        #endif
+        #endif
         chatStore.onAssistantReply = { [weak self] response, sources in
             guard let self else { return }
             let display = sources.isEmpty ? response : response + "\n\nSources:\n" + sources.map {
@@ -642,15 +418,13 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             self.interaction.rememberAnswer(display)
             if let selection = self.pendingSelectionMark {
                 self.pendingSelectionMark = nil
-                let observedAt = self.selectionObservedAt
                 let preparation = self.beginContextPreparation()
                 self.contextPreparationTask = Task { @MainActor [weak self] in
                     defer { selection.cancel() }
                     let rect = await withTaskCancellationHandler {
                         await selection.value
                     } onCancel: { selection.cancel() }
-                    guard let self, self.isCurrentContextPreparation(preparation), self.sceneChangedAt < observedAt,
-                          Date().timeIntervalSince(observedAt) <= Self.markMaximumAge, let rect else { return }
+                    guard let self, self.isCurrentContextPreparation(preparation), let rect else { return }
                     defer { if self.contextPreparationID == preparation { self.contextPreparationTask = nil } }
                     self.targetHighlight.showGuidance(
                         [DoodleMark(shape: .rectangle, rect: rect.insetBy(dx: -6, dy: -4), tone: .violet, label: "Explaining this")],
@@ -659,18 +433,24 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                 }
             }
             guard !self.chatPanel.isVisible else { return }
-            self.interaction.transition(to: .answer(display))
-            self.interaction.modelLabel = ClaudeAPI.answeredByLabel() ?? self.interaction.modelLabel
-            self.interaction.setActions()
-            self.overlay.showNearCursor()
+            self.showInSyncWithVoice { [weak self] in
+                guard let self else { return }
+                self.interaction.transition(to: .answer(display))
+                self.interaction.modelLabel = ClaudeAPI.answeredByLabel() ?? self.interaction.modelLabel
+                self.interaction.setActions()
+                self.overlay.showNearCursor()
+            }
         }
         chatStore.onAssistantUpdate = { [weak self] response in
             guard let self else { return }
             if self.shouldSpeakNextAnswer { self.voiceReply.accept(response, final: false) }
             guard !self.chatPanel.isVisible else { return }
-            self.interaction.transition(to: .answer(response))
-            self.interaction.setActions(cancel: true)
-            self.overlay.refreshVisibleContent()
+            self.showInSyncWithVoice { [weak self] in
+                guard let self else { return }
+                self.interaction.transition(to: .answer(response))
+                self.interaction.setActions(cancel: true)
+                self.overlay.refreshVisibleContent()
+            }
         }
         chatStore.onNeedsScreen = { [weak self] question in
             guard let self else { return }
@@ -686,10 +466,8 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             self.shouldSpeakNextAnswer = false
             self.voiceReply.stop()
             guard !self.chatPanel.isVisible else { return }
-            self.pendingVisualQuestion = nil
-            self.interaction.fail(error, operation: .chat)
-            if let partial = self.chatStore.retainedPartialAnswer { self.interaction.offerRecoveryText(partial) }
-            self.interaction.setActions(retry: self.chatStore.canRetryLast)
+            self.interaction.transition(to: .failed(error.localizedDescription))
+            self.interaction.setActions(retry: true)
             self.overlay.showNearCursor()
         }
         speech.onUpdate = { [weak self] update in
@@ -708,34 +486,26 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         speech.onComplete = { [weak self] transcript, intent in
             Diagnostics.log("stt", ["event": "app_received", "turnActive": self?.speechTurnIsActive ?? false,
                                     "mode": "\(self?.activeSpeechMode as Any)", "chars": transcript.count])
-            guard let self, self.acceptsSpeechResult else { return }
+            guard let self, self.speechTurnIsActive || self.selfTestRunning else { return }
             self.speechTurnIsActive = false
             self.voiceMeter.end()
             self.latency.end("ptt_release_to_final")
             self.latency.appendCompletedSample()
             self.latestPartialTranscript = transcript
-            #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-            if self.agentPanel.entry.listening {
-                self.agentPanel.entry.listening = false
-                self.overlay.hide()
-                self.interaction.cancel()
-                if self.agentPanel.isVisible || self.agentIsland.isVisible { self.agentPanel.entry.submit(transcript) }
+            #if BIBBLES_DEVELOPER
+            if self.codeListening {
+                self.finishCodeListening(transcript)
                 return
             }
             #endif
             if self.activeSpeechMode == .command, self.submitFocusedQuestion(transcript) { return }
-            #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-            if self.activeSpeechMode == .command, self.handleAgentVoiceControl(transcript) { return }
-            #endif
             self.interaction.transition(to: .transcript(transcript, isFinal: true))
             self.overlay.showNearCursor()
-            #if !BIBBLES_DISTRIBUTION
             if self.selfTestRunning {
                 self.selfTestContinuation?.resume()
                 self.selfTestContinuation = nil
                 return
             }
-            #endif
             // Nothing was said: say so and tuck away, instead of "Thinking…"
             // forever. Not counted as an ask, no empty conversation.
             if transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -775,7 +545,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                         do { try self.textInserter.insert(output) }
                         catch {
                             self.activeSpeechMode = .command
-                            self.interaction.fail(error)
+                            self.interaction.transition(to: .failed(error.localizedDescription))
                             self.overlay.showNearCursor()
                             return
                         }
@@ -784,7 +554,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                     do { try self.textInserter.insert(output) }
                     catch {
                         self.activeSpeechMode = .command
-                        self.interaction.fail(error)
+                        self.interaction.transition(to: .failed(error.localizedDescription))
                         self.overlay.showNearCursor()
                         return
                     }
@@ -802,10 +572,16 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         }
         speech.onError = { [weak self] error in
             Diagnostics.log("stt", ["event": "app_error", "turnActive": self?.speechTurnIsActive ?? false])
-            guard let self, self.acceptsSpeechResult else { return }
+            guard let self, self.speechTurnIsActive || self.selfTestRunning else { return }
             self.speechTurnIsActive = false
-            #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
+            #if BIBBLES_DEVELOPER
+            self.robotVoiceStarted = nil
             self.agentPanel.entry.listening = false
+            if self.codeListening {
+                self.codeListening = false
+                self.codeListenTask?.cancel()
+                self.activeScreenSession?.listeningForCode = false
+            }
             #endif
             if self.activeSpeechMode == .command, self.submitFocusedQuestion(self.latestPartialTranscript) {
                 self.voiceMeter.end()
@@ -814,13 +590,12 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             self.shouldSpeakNextAnswer = false
             self.voiceMeter.end()
             self.lastFailedSpeechMode = self.activeSpeechMode
-            self.interaction.fail(error)
+            self.interaction.transition(to: .failed(error.localizedDescription))
             self.interaction.setActions(useTranscriptAnyway: !self.latestPartialTranscript.isEmpty)
             self.liveDictationSession?.cancel()
             self.liveDictationSession = nil
             self.activeSpeechMode = .command
             self.overlay.showNearCursor()
-            #if !BIBBLES_DISTRIBUTION
             if self.selfTestRunning {
                 try? error.localizedDescription.write(
                     toFile: "/tmp/bibbles-selftest-error.txt",
@@ -830,37 +605,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                 self.selfTestContinuation?.resume()
                 self.selfTestContinuation = nil
             }
-            #endif
         }
         composer.onSubmit = { [weak self] text, searchWeb in
             guard let self else { return }
-            self.dismissQuickComposerCards()
-            #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-            if !searchWeb, self.beginNamedAgentCommand(text, window: self.composerScreenTaskWindow)
-                || self.beginExplicitScreenTask(text, window: self.composerScreenTaskWindow) { return }
-            #endif
-            let target = self.composerWindowGuideTarget
-            self.composerWindowGuideTarget = nil
-            let taskWindow = self.composerScreenTaskWindow
-            self.composerScreenTaskWindow = nil
-            if !searchWeb, let previous = self.previousScreenReply(for: text),
-               previous.windowScopedGuide == true, let goal = previous.screenGoal {
-                self.beginScreenTaskGuide(goal, window: taskWindow, fromChat: false, previous: previous)
-                return
-            }
-            if !searchWeb, let request = ScreenTaskGuideRequest(text) {
-                self.beginScreenTaskGuide(request.goal, window: taskWindow, fromChat: false)
-                return
-            }
-            if !searchWeb, let request = WindowGuideRequest(text) {
-                self.guideWindow(request, fromChat: false, capturedTarget: target)
-                return
-            }
-            if !searchWeb, let goal = DesktopAgentRequest.goal(in: text),
-               DesktopAgentRequest.usesSelectedTextEdit(goal) {
-                self.beginDesktopDemo(goal, fromChat: false, capturedTarget: target)
-                return
-            }
             self.interaction.transition(to: .transcript(text, isFinal: true))
             self.overlay.showNearCursor()
             if searchWeb {
@@ -908,12 +655,12 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         let minutesSaved = usageMetrics.weeklyMinutesSaved()
         let microphoneReady = permissions.microphone == .authorized
         let ready = accountReady && permissions.accessibility && microphoneReady
-        #if BIBBLES_DISTRIBUTION
-        let showDeveloperTools = false
-        #else
-        // Hold Option while opening an internal build's menu for developer tools.
+        #if BIBBLES_DEVELOPER
+        // Developer builds: hold Option while opening the menu to show developer tools.
         let showDeveloperTools = NSEvent.modifierFlags.contains(.option)
-            || DeveloperControls.isAvailable
+            || ProcessInfo.processInfo.environment["BIBBLES_DEVELOPER"] == "1"
+        #else
+        let showDeveloperTools = false
         #endif
 
         let header = NSMenuItem(title: ready ? "Bibbles is ready" : "Bibbles setup needed", action: nil, keyEquivalent: "")
@@ -937,12 +684,22 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
 
         addItem(to: menu, "Type to Bibbles…", #selector(openComposer))
         addItem(to: menu, "Open Chat", #selector(openChat), detail: "⌃⌘A")
-        if CodingFixtureWorkspace.isEnabled {
-            addItem(to: menu, "Open Coding Workspace…", #selector(openCodingWorkspace))
-        }
         addItem(to: menu, "Quick Web Search…", #selector(openQuickWebSearch))
         addItem(to: menu, "Show Last Answer", #selector(showLastAnswer)).isEnabled = interaction.lastAnswer != nil
         addItem(to: menu, "Copy Last Answer", #selector(copyLastAnswer)).isEnabled = interaction.lastAnswer != nil
+        #if BIBBLES_DEVELOPER
+        if AgentSettings.anyEnabled {
+            addItem(to: menu, "New Agent Task…", #selector(showAgentRobot))
+        }
+        #if BIBBLES_WEBRTC
+        if AgentSettings.anyEnabled {
+            addItem(to: menu, agentPanel.entry.realtime.active ? "Stop Live" : "Go Live", #selector(toggleLive))
+        }
+        #endif
+        if AgentUndoRegistry.shared.latest != nil {
+            addItem(to: menu, "Undo Last Agent Task", #selector(undoLastAgentTask))
+        }
+        #endif
         if targetHighlight.hasDrawing || targetHighlight.canUndoDrawing {
             addItem(to: menu, "Undo Drawing", #selector(undoScreenDrawing)).isEnabled = targetHighlight.canUndoDrawing
             addItem(to: menu, "Clear Drawings", #selector(clearScreenDrawings), detail: "Esc")
@@ -992,13 +749,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         addItem(to: help, "Permissions…", #selector(showPermissionStatus))
         menu.addItem(submenuItem("Help", help))
 
-        #if !BIBBLES_DISTRIBUTION
+        #if BIBBLES_DEVELOPER
         if showDeveloperTools {
             let developer = NSMenu(title: "Developer")
-            if DeveloperControls.isAvailable {
-                addItem(to: developer, "Developer Settings…", #selector(openDeveloperSettings))
-                developer.addItem(.separator())
-            }
             addItem(to: developer, "Test local capture + OCR", #selector(testScreenCapture))
             addItem(to: developer, "Test screen grounding…", #selector(testVisionGrounding))
             developer.addItem(.separator())
@@ -1010,17 +763,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             let keywords = addItem(to: developer, "Keyword improvements: \(HybridRouter.keywordImprovementsEnabled ? "On" : "Off")",
                                    #selector(toggleKeywordImprovements))
             keywords.state = HybridRouter.keywordImprovementsEnabled ? .on : .off
-            addItem(to: developer, RouterKeychain.hasKey ? "Router test key… (saved)" : "Router test key…",
-                    #selector(editRouterKey))
+            addItem(to: developer, "API Keys & Local Mode…", #selector(openDeveloperSettings))
             addItem(to: developer, DeveloperControls.shared.testRunning ? "Run Router Test Set (running…)" : "Run Router Test Set (\(RouterTestSet.cases.count))",
                     #selector(runRouterTestSet))
-            #if BIBBLES_DEVELOPER
-            if LocalMode.isOn {
-                addItem(to: developer, "Show Agent", #selector(openAgentCard))
-                addItem(to: developer, "Undo Last Files Task", #selector(undoLastFilesAgentTask))
-                    .isEnabled = AgentUndoRegistry.shared.latest != nil
-            }
-            #endif
             menu.addItem(submenuItem("Developer", developer))
         }
         #endif
@@ -1057,7 +802,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             interaction.transition(to: .transcript(LaunchAtLogin.isEnabled
                 ? "Bibbles will open when you log in" : "Bibbles won't open at login", isFinal: true))
         } catch {
-            interaction.transition(to: .failed("Open at Login couldn’t be changed. You can add Bibbles in System Settings → General → Login Items."))
+            interaction.transition(to: .failed("Couldn't change Open at Login: \(error.localizedDescription). You can add Bibbles in System Settings → General → Login Items."))
         }
         overlay.showNearCursor()
         scheduleDismissal()
@@ -1129,18 +874,6 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         Diagnostics.log("hotkey", ["action": "\(action)"])
         switch action {
         case .pushToTalkBegan, .dictationBegan, .typedInputRequested, .openChatRequested:
-            #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-            if agentPanel.entry.listening {
-                agentPanel.entry.cancelVoice()
-                return
-            }
-            #endif
-            #if BIBBLES_WEBRTC && BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-            // Live owns the microphone until Escape or Notch Stop.
-            if agentPanel.entry.realtime.active, agentPanel.entry.realtime.automaticCommands { return }
-            agentPanel.entry.realtime.cancel()
-            #endif
-            stopDesktopDemoForTakeover(reason: "You opened another Bibbles control.")
             if firstRunTutorial.isVisible { firstRunTutorial.hide() }
             focusCaptureTask?.cancel()
             focusCaptureTask = nil
@@ -1164,12 +897,13 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             latency.clear()
             transcriptVisibleThisTurn = false
             latency.begin("shortcut_to_overlay")
-            desktopActionMarker.activate()
             interaction.transition(to: .listening)
             overlay.showNearCursor()
             if notchHistoryEnabled { notchPill.interactionDidBegin() }
             activeSpeechMode = .command
+            #if BIBBLES_DEVELOPER
             RouterWarmUp.ifNeeded()
+            #endif
             latency.end("shortcut_to_overlay")
             speechStartTask = Task { await speech.begin(mode: .command) }
         case .pushToTalkEnded:
@@ -1186,7 +920,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             voiceReply.stop()
             shouldSpeakNextAnswer = false
             guard PermissionService.requestAccessibility() else {
-                interaction.fail(FocusedTextInsertionError.accessibilityPermissionRequired)
+                interaction.transition(to: .failed(
+                    FocusedTextInsertionError.accessibilityPermissionRequired.localizedDescription
+                ))
                 interaction.setActions()
                 overlay.showNearCursor()
                 if notchHistoryEnabled { notchPill.interactionDidBegin() }
@@ -1219,31 +955,17 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                 await speech.finish()
             }
         case .typedInputRequested:
+            #if BIBBLES_DEVELOPER
             RouterWarmUp.ifNeeded()
+            #endif
             voiceReply.stop()
             shouldSpeakNextAnswer = false
             openComposer()
         case .openChatRequested:
-            openChat()
+            reopenChatWhenNearNotch = false
+            chatPanel.show()
         case .dismissPanels:
-            #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-            #if BIBBLES_WEBRTC
-            if agentPanel.entry.realtime.active {
-                stopLiveAndWork()
-                return
-            }
-            #endif
-            if let session = activeScreenAgent, session.isActive || session.phase == .stopping {
-                session.stop()
-                return
-            }
-            #endif
-            if CodingFixtureWorkspace.isEnabled, codingFixtureWorkspace.isNotchComposerKey {
-                codingFixtureWorkspace.escapeNotchComposer()
-                notchPill.suppressHoverUntilExit()
-            } else {
-                dismissPanels()
-            }
+            dismissPanels()
         }
     }
 
@@ -1253,86 +975,41 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     /// on: then keywords decide first, and Claude Haiku labels only the
     /// requests they can't decide. The user's words are never changed.
     private func dispatch(_ intent: BibblesIntent, transcript: String) {
-        if intent != .dictate, let request = agentFollowUp(transcript) {
-            dispatch(intentRouter.route(transcript: request, mode: .command), transcript: request)
+        // "can u do this again": the last task's own words, so it goes where that task went.
+        if intent != .dictate, let request = followUpRequest(for: transcript) {
+            dispatchRequest(intentRouter.route(transcript: request, mode: .command), transcript: request)
             return
         }
-        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        if intent != .dictate, ScreenQuestionKind.isDrawing(transcript), !transcript.lowercased().hasPrefix("/agent ") {
-            understandScreen(question: transcript, cursor: pointedLocation)
-            return
+        dispatchRequest(intent, transcript: transcript)
+    }
+
+    /// "do this again", "same for John": the open chat's last task (or the last chat's,
+    /// used in the past 5 minutes), with the change asked for. nil for anything else.
+    private func followUpRequest(for text: String) -> String? {
+        guard let conversation = chatStore.selectedConversation, !conversation.messages.isEmpty,
+              chatPanel.isVisible || Date().timeIntervalSince(conversation.updatedAt) < 5 * 60,
+              let request = TaskFollowUp.request(for: text, lastTask: ChatConversationStore.lastTask(in: conversation.messages))
+        else { return nil }
+        resolvedFollowUp = request
+        return request
+    }
+
+    private func dispatchRequest(_ intent: BibblesIntent, transcript: String) {
+        #if BIBBLES_DEVELOPER
+        if intent != .dictate, handleAgentVoiceCommand(transcript) { return }
+        // Said into the robot's mic: an agent task, no router.
+        if intent != .dictate, let started = robotVoiceStarted {
+            robotVoiceStarted = nil
+            agentPanel.entry.listening = false
+            if Date().timeIntervalSince(started) < 180 {
+                startAgentFromRobot(transcript)
+                return
+            }
         }
-        if intent != .dictate {
-            let window = currentAgentWindow()
-            if beginNamedAgentCommand(transcript, window: window) || beginExplicitScreenTask(transcript, window: window) { return }
-        }
+        // A new request: deep-task effort starts at medium until the router says otherwise.
+        DeepEffort.current = .medium
         #endif
-        if intent != .dictate {
-            if let request = ScreenTaskGuideRequest(transcript) {
-                let fromChat = chatPanel.isVisible && NSApp.isActive
-                beginScreenTaskGuide(request.goal, window: fromChat ? chatScreenTaskWindow : ScreenTaskWindow.capture(), fromChat: fromChat)
-                return
-            }
-            if let request = WindowGuideRequest(transcript) {
-                guideWindow(request, fromChat: chatPanel.isVisible && NSApp.isActive)
-                return
-            }
-            if let goal = DesktopAgentRequest.goal(in: transcript) {
-                let target = chatPanel.isVisible && NSApp.isActive ? chatWindowGuideTarget : nil
-                beginDesktopDemo(goal, fromChat: false, capturedTarget: target)
-                return
-            }
-            pointedButton.dismiss()
-            let phrase = transcript.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
-            if ["what button is under my cursor", "which button am i pointing at", "identify this button"].contains(phrase) {
-                let point = pointedLocation ?? NSEvent.mouseLocation
-                if let answer = pointedButton.description(at: point) {
-                    chatStore.recordExchange(userText: transcript, assistantText: answer)
-                    interaction.transition(to: .answer(answer))
-                    interaction.setActions()
-                    overlay.showNearCursor()
-                    speakLocalAnswerIfNeeded(answer)
-                } else {
-                    understandScreen(question: transcript, cursor: point)
-                }
-                return
-            }
-            if let reply = previousScreenReply(for: transcript) {
-                let fromChat = chatPanel.isVisible && NSApp.isActive
-                if reply.windowScopedGuide == true, let goal = reply.screenGoal {
-                    let window = fromChat ? chatScreenTaskWindow : ScreenTaskWindow.capture()
-                    beginScreenTaskGuide(goal, window: window, fromChat: fromChat, previous: reply)
-                } else {
-                    understandScreen(question: transcript, inChat: chatPanel.isVisible, cursor: pointedLocation)
-                }
-                return
-            }
-            if let name = PointedButtonRequest.name(in: transcript) {
-                previewButton(name, transcript: transcript)
-                return
-            }
-            if let goal = ResearchRequest.goal(in: transcript) {
-                startResearchFromCommand(goal)
-                return
-            }
-            stopWalkthrough()
-            stopCommand()
-            if intentRouter.requestsDraftOnly(transcript) {
-                guard !chatStore.isSending else { return }
-                beginTaskConversationIfNeeded(for: transcript)
-                usageMeter.recordAsk()
-                pendingVisualQuestion = nil
-                pendingWriteTarget = nil
-                pendingEdit = nil
-                shouldSpeakNextAnswer = false
-                voiceReply.stop()
-                interaction.transition(to: .working("Preparing a draft…"))
-                interaction.setActions(cancel: true)
-                overlay.showNearCursor()
-                chatStore.send(transcript, draftOnly: true)
-                return
-            }
-        }
+        if intent != .dictate { stopWalkthrough() }
         var intent = intent
         var hereWrite = false
         // Always on: "…write a mail to my HR here" is not a screen question.
@@ -1375,9 +1052,11 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             // Escape or a new request while deciding: do nothing.
             guard self.isCurrentContextPreparation(preparation) else { return }
             self.contextPreparationTask = nil
-            let ran = DeepEffort.$current.withValue(decision.effort) {
-                self.runRouted(decision, intent: intent, transcript: transcript, hereWrite: hereWrite)
-            }
+            #if BIBBLES_DEVELOPER
+            // The router's thinking level for a deep answer (used only by deep requests).
+            if let effort = decision.routerEffort { DeepEffort.current = effort }
+            #endif
+            let ran = self.runRouted(decision, intent: intent, transcript: transcript, hereWrite: hereWrite)
             ToolGateLog.shared.recordRouting(decision, text: transcript, finalRoute: ran.route, tier: ran.tier)
         }
     }
@@ -1463,12 +1142,16 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             usageMeter.recordAsk()
             performFileAction(transcript)
             return (route.rawValue, "agent")
-        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        case .agentFiles, .agentScreen, .agentApps:
-            if beginMigratedAgent(transcript, route: route, window: currentAgentWindow()) {
-                return (route.rawValue, "agent")
-            }
-            return fallBack()
+        #if BIBBLES_DEVELOPER
+        case .agentFiles:
+            startFilesAgent(transcript, layer: "router")
+            return ("agent_files", "agent")
+        case .agentScreen:
+            startScreenAgent(transcript, layer: "router")
+            return ("agent_screen", "agent")
+        case .agentApps:
+            startAppsAgent(transcript, layer: "router")
+            return ("agent_apps", "agent")
         #endif
         case .unclear:
             return fallBack()
@@ -1479,7 +1162,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         HybridRouter.route(for: intent, text: transcript, flags: RouterFlags(), intentRouter: intentRouter).rawValue
     }
 
-    #if !BIBBLES_DISTRIBUTION
+    #if BIBBLES_DEVELOPER
     @objc private func toggleKeywordImprovements() {
         DeveloperControls.shared.setKeywordImprovements(!HybridRouter.keywordImprovementsEnabled)
         var note = "Keyword improvements: \(HybridRouter.keywordImprovementsEnabled ? "On" : "Off")"
@@ -1487,30 +1170,20 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         showDeveloperNote(note)
     }
 
-    @objc private func editRouterKey() {
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = "Router test key (developer only)"
-        alert.informativeText = "An Anthropic API key used only to test the AI router on this Mac. It's stored in your macOS Keychain, never in the app, and never sent anywhere except api.anthropic.com."
-        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
-        field.placeholderString = RouterKeychain.hasKey ? "A key is saved. Paste a new one to replace it." : "sk-ant-…"
-        alert.accessoryView = field
-        alert.addButton(withTitle: "Save")
-        alert.addButton(withTitle: "Cancel")
-        if RouterKeychain.hasKey { alert.addButton(withTitle: "Remove Key") }
-        alert.window.initialFirstResponder = field
-        switch alert.runModal() {
-        case .alertFirstButtonReturn:
-            let key = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !key.isEmpty else { return }
-            let saved = DeveloperControls.shared.saveRouterKey(key)
-            showDeveloperNote(saved ? "Router test key saved in Keychain" : "Couldn't save the key")
-        case .alertThirdButtonReturn:
-            DeveloperControls.shared.removeRouterKey()
-            showDeveloperNote("Router test key removed")
-        default:
-            break
+    @objc private func toggleAIRouter() {
+        DeveloperControls.shared.setAIRouter(!HybridRouter.isEnabled)
+        var note = "AI Router (Haiku): \(HybridRouter.isEnabled ? "On" : "Off")"
+        if HybridRouter.isEnabled {
+            if !ToolGate.isEnabled { note += " — turn the Tool Gate on too" }
+            else if !DeveloperKeychain.has(.anthropic) { note += " — add an Anthropic key in Settings → Developer (keywords only until then)" }
+            RouterWarmUp.ifNeeded()
         }
+        showDeveloperNote(note)
+    }
+
+    /// Keys are pasted only on Settings → Developer (Paste & Save), never typed into an alert.
+    @objc private func openDeveloperSettings() {
+        settingsWindow.show(section: .developer)
     }
 
     @objc private func runRouterTestSet() {
@@ -1536,10 +1209,13 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             if let answer = LocalQuickAnswer.answer(for: transcript) {
                 ToolGateLog.shared.recordLocal(route: .localAnswer, text: transcript, started: localStarted)
                 chatStore.recordExchange(userText: transcript, assistantText: answer)
-                interaction.transition(to: .answer(answer))
-                interaction.setActions()
                 speakLocalAnswerIfNeeded(answer)
-                overlay.showNearCursor()
+                showInSyncWithVoice { [weak self] in
+                    guard let self else { return }
+                    self.interaction.transition(to: .answer(answer))
+                    self.interaction.setActions()
+                    self.overlay.showNearCursor()
+                }
                 return
             }
         case .dictate, .search:
@@ -1553,7 +1229,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                 interaction.transition(to: .transcript(transcript, isFinal: true))
                 scheduleDismissal()
             } catch {
-                interaction.fail(error)
+                interaction.transition(to: .failed(error.localizedDescription))
                 scheduleDismissal(afterNanoseconds: 4_000_000_000)
             }
         case .screen:
@@ -1609,10 +1285,13 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             writeFromScreen(transcript, into: target, apiKey: key)
             return
         }
-        if allowForm, let target = lastExternalApp, !target.isTerminated,
+        // An email asked for in a compose window (even when routed as plain
+        // writing): fill To, Subject and the message body separately.
+        let emailRequest = MailCompose.isEmailRequest(transcript)
+        if allowForm || emailRequest, let target = lastExternalApp, !target.isTerminated,
            let key = ClaudeAPI.apiKey(fallback: configuration.anthropicAPIKey), !key.isEmpty {
             let fields = formScanner.fields(in: target)
-            if fields.count >= 2 {
+            if fields.count >= 2, allowForm || MailCompose.isComposeWindow(labels: fields.map(\.label)) {
                 fillForm(transcript, in: target, fields: fields, apiKey: key)
                 return
             }
@@ -1636,7 +1315,6 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             overlay.showNearCursor()
             let preparation = beginContextPreparation()
             contextPreparationTask = Task {
-                let observedAt = Date()
                 let context = forceRead ? await focusedContextReader.snapshot() : await focusedContext(for: transcript)
                 // Cancelled while reading the selection: send nothing.
                 guard isCurrentContextPreparation(preparation) else { return }
@@ -1651,7 +1329,6 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                 // Find the highlighted text on screen while Claude answers.
                 if let context {
                     pendingSelectionMark?.cancel()
-                    selectionObservedAt = observedAt
                     let bounds = context.selectionBounds
                     let selected = context.selectedText ?? ""
                     let cursor = pointedLocation ?? NSEvent.mouseLocation
@@ -1665,1730 +1342,20 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         }
     }
 
-    @discardableResult
-    private func beginDesktopDemo(_ goal: String, fromChat: Bool,
-                                  capturedTarget: Result<WindowGuideTarget, Error>? = nil) -> Bool {
-        guard let workflow = DesktopWorkflow(goal: goal) else {
-            let message = "Use /do for the demo, /do textedit here for an unsaved TextEdit window, or /do chrome for Chrome practice."
-            if fromChat { chatStore.showNotice(message) }
-            else { interaction.transition(to: .answer(message)); overlay.showNearCursor() }
-            return false
-        }
-        guard AXIsProcessTrusted() else {
-            let error = FocusedTextInsertionError.accessibilityPermissionRequired
-            if fromChat { chatStore.reportFailure(error) }
-            else { interaction.fail(error); overlay.showNearCursor() }
-            return false
-        }
-        guard desktopAgentTask == nil else { return false }
-        let selectedTextEdit: WindowGuideTarget?
-        if DesktopAgentRequest.usesSelectedTextEdit(goal) {
-            do {
-                let scope = fromChat ? chatWindowGuideTarget : capturedTarget
-                let selected = try scope?.get() ?? WindowGuideTarget.capture()
-                _ = try selected.unsavedTextEdit()
-                selectedTextEdit = selected
-            } catch {
-                if fromChat { chatStore.reportFailure(error) }
-                else { interaction.fail(error); overlay.showNearCursor() }
-                return false
-            }
-        } else {
-            selectedTextEdit = nil
-        }
-        let preferLocalPlanner: Bool
-        let directRequest: DesktopAgent.ModelRequest?
-        #if !BIBBLES_DISTRIBUTION
-        let plannerMode = DeveloperControls.screenPlanner
-        preferLocalPlanner = plannerMode == .device
-        if plannerMode == .direct, selectedTextEdit == nil {
-            guard let key = LocalScreenPlannerKeychain.read(), !key.isEmpty else {
-                let error = LocalScreenPlannerError.missingKey
-                if fromChat { chatStore.reportFailure(error) }
-                else { interaction.fail(error); overlay.showNearCursor() }
-                return false
-            }
-            directRequest = { messages in try await LocalScreenPlanner.reply(messages: messages, key: key) }
-        } else {
-            directRequest = nil
-        }
-        #else
-        preferLocalPlanner = false
-        directRequest = nil
-        #endif
-        cancelCurrentOperation(showStopped: false)
-        overlay.hide()
-        guard let replyID = chatStore.recordExchange(
-            userText: "Do it with Bibbles · " + workflow.appName,
-            assistantText: "Waiting for approval to use \(workflow.appName).", activeCommand: true
-        ) else { return false }
-        commandProgress = CommandProgress(replyID: replyID)
-        showCommandProgress("Waiting for demo approval…")
-
-        let alert = NSAlert()
-        alert.messageText = "Do it with Bibbles"
-        switch workflow {
-        case .demo:
-            alert.informativeText = "Open page 2 in a new Bibbles Demo window and enter “Bibbles demo” in its empty field."
-        case .textEdit:
-            alert.informativeText = selectedTextEdit == nil
-                ? "Open a new plain text scratch document in TextEdit, enter “Bibbles demo”, and select the text. The scratch document is in macOS temporary storage."
-                : "In the TextEdit window you selected, enter “Bibbles demo” and select it. Bibbles will proceed only if the document is blank and unsaved."
-        case .chrome:
-            alert.informativeText = "Open a local practice page in a separate Google Chrome profile, press Next, and enter “Bibbles demo” in its empty field."
-        }
-        if directRequest != nil {
-            alert.informativeText += "\n\nLocal mode sends practice control labels and verified progress directly to OpenRouter using your key."
-        }
-        alert.addButton(withTitle: selectedTextEdit == nil ? "Run Demo" : "Fill and Select")
-        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-        NSApp.activate(ignoringOtherApps: true)
-        hotkeys.setEscapeCaptureEnabled(false)
-        let approved = alert.runModal() == .alertFirstButtonReturn
-        updateEscapeCapture()
-        guard commandProgress?.replyID == replyID else { return false }
-        guard approved else {
-            _ = stopCommand()
-            interaction.cancel()
-            return false
-        }
-
-        chatPanel.hide()
-        taskHistory.hideImmediately()
-        overlay.hide()
-        showCommandProgress("Opening \(workflow.appName)…")
-        desktopAgentTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let (demo, driver) = try await self.launchDesktopDemo(workflow: workflow, selectedTextEdit: selectedTextEdit)
-                try Task.checkCancellation()
-                self.desktopAgentTargetPID = demo.processIdentifier
-                let plan = DesktopAgent.practicePlanner(workflow: workflow, model: { observation in
-                    if selectedTextEdit != nil || preferLocalPlanner {
-                        return try DesktopAgent.localPracticeStep(observation, workflow: workflow)
-                    }
-                    return try await DesktopAgent.modelStep(observation, workflow: workflow, request: directRequest)
-                }, didSwitchToLocal: {
-                    guard self.commandProgress?.replyID == replyID else { return }
-                    self.commandProgress?.completed.append("The demo used local practice steps because model planning needs a fresh sign-in.")
-                    self.showCommandProgress("Continuing with local practice steps…")
-                })
-                let agent = DesktopAgent(driver: driver.driver, plan: plan, workflow: workflow)
-                try await agent.run(approved: approved) { update in
-                    guard self.commandProgress?.replyID == replyID else { return }
-                    self.updateDesktopDemo(update)
-                }
-                try Task.checkCancellation()
-                self.finishDesktopDemo(replyID, status: selectedTextEdit == nil ? workflow.result
-                    : "Verified the sample text and its selection in your TextEdit window.")
-            } catch {
-                guard !Task.isCancelled, self.commandProgress?.replyID == replyID else { return }
-                if error is CancellationError || (error as? URLError)?.code == .cancelled {
-                    self.finishDesktopDemo(replyID, status: "The demo’s model request was canceled. Start the demo again to retry.",
-                                           error: DesktopAgentError.noProgress)
-                    return
-                }
-                let message = (error as? DesktopAgentError)?.localizedDescription ?? UserFacingIssue.message(for: error)
-                self.finishDesktopDemo(replyID, status: message, error: error)
-            }
-        }
-        desktopAgentTimeout = Task { [weak self] in
-            do { try await Task.sleep(nanoseconds: 50_000_000_000) } catch { return }
-            guard let self, self.commandProgress?.replyID == replyID else { return }
-            self.desktopAgentTask?.cancel()
-            let pending = self.commandProgress?.inFlightAction != nil
-            let error: DesktopAgentError = pending ? .uncertain : .timedOut
-            self.finishDesktopDemo(replyID, status: error.localizedDescription, error: error)
-        }
-        updateEscapeCapture()
-        notchPill.setDesktopStop(replyID)
-        return true
-    }
-
-    private func launchDesktopDemo(workflow: DesktopWorkflow,
-                                   selectedTextEdit: WindowGuideTarget? = nil,
-                                   recoverCoveredScratch: Bool = false) async throws -> (NSRunningApplication, DesktopDemoDriver) {
-        if let selectedTextEdit {
-            let app = try selectedTextEdit.unsavedTextEdit()
-            let ownPID = getpid()
-            let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier
-            guard foreground == ownPID || foreground == app.processIdentifier else { throw DesktopAgentError.targetChanged }
-            app.activate(options: [])
-            for _ in 0..<10 {
-                let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-                if front == app.processIdentifier { break }
-                guard front == ownPID else { throw DesktopAgentError.targetChanged }
-                try await Task.sleep(for: .milliseconds(60))
-            }
-            let driver = try await awaitDesktopDemo(app, scratchDocument: nil, workflow: .textEdit, selectedTextEdit: selectedTextEdit)
-            return (app, driver)
-        }
-        let options = NSWorkspace.OpenConfiguration()
-        let app: NSRunningApplication
-        var scratch: URL?
-        switch workflow {
-        case .demo:
-            options.createsNewApplicationInstance = true
-            options.arguments = [DesktopDemoWindow.argument]
-            app = try await NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: options)
-        case .chrome:
-            let practice = try await openChromePractice()
-            app = practice.app
-            scratch = practice.page
-        case .textEdit:
-            guard let editor = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.TextEdit") else {
-                throw DesktopAgentError.observationFailed("TextEdit is unavailable on this Mac.")
-            }
-            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Bibbles-\(UUID())", isDirectory: true)
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
-                                                    attributes: [.posixPermissions: 0o700])
-            let url = folder.appendingPathComponent("Bibbles Scratch.txt")
-            try Data().write(to: url, options: [.withoutOverwriting])
-            scratch = url
-            app = try await NSWorkspace.shared.open([url], withApplicationAt: editor, configuration: options)
-        }
-        return (app, try await awaitDesktopDemo(app, scratchDocument: scratch, workflow: workflow,
-                                                recoverCoveredScratch: recoverCoveredScratch))
-    }
-
-    private func openChromePractice(pageHTML: String? = nil, preparingFolder: ((URL) throws -> Void)? = nil) async throws -> (app: NSRunningApplication, page: URL) {
-        let options = NSWorkspace.OpenConfiguration()
-        guard let browser = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.Chrome") else {
-            throw DesktopAgentError.observationFailed("Google Chrome is unavailable on this Mac.")
-        }
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Bibbles-\(UUID())", isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
-                                                attributes: [.posixPermissions: 0o700])
-        try preparingFolder?(folder)
-        let url = folder.appendingPathComponent("practice.html")
-        let examples = CommandLine.arguments.contains("--test-window-reviews") ? """
-        <section style="margin:30px 12px;font:20px system-ui; max-width:720px;">
-          <h3>Build diagnostic</h3><pre>Draft.swift:42: error: cannot find 'subtitle' in scope</pre>
-          <h3>Sample chart · fictional DEMO · 5 min · USD</h3>
-          <p>16 Dec 2026, 10:00 UTC $100 → 10:05 UTC $102 · delayed</p>
-          <h3>Video rough cut</h3>
-          <p>00:00–00:12 Hi everyone, today I will talk about how I fixed my build.</p>
-          <p>00:12–00:20 One missing variable broke the entire build.</p>
-        </section>
-        """ : ""
-        let html = """
-        <!doctype html><html lang="en"><head><meta charset="utf-8"><title>Bibbles practice</title></head>
-        <body style="height:300vh"><main style="position:fixed;top:14px"><h1>Bibbles practice</h1><div id="page"><button id="next">Next</button></div>\(examples)</main>
-        <script>window.addEventListener('scroll', () => {
-          if (window.scrollY > 0) document.title = 'Bibbles practice scrolled';
-        });
-        document.getElementById('next').addEventListener('click', function () {
-          const page = document.getElementById('page');
-          document.title = 'Bibbles practice form';
-          const label = document.createElement('label'); label.htmlFor = 'sample'; label.textContent = 'Practice field';
-          const field = document.createElement('input'); field.id = 'sample'; field.type = 'text';
-          page.replaceChildren(label, field);
-        });</script></body></html>
-        """
-        try Data((pageHTML ?? html).utf8).write(to: url, options: [.withoutOverwriting])
-        let profile = folder.appendingPathComponent("Chrome Profile", isDirectory: true)
-        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: false,
-                                                attributes: [.posixPermissions: 0o700])
-        options.createsNewApplicationInstance = true
-        options.arguments = ["--user-data-dir=" + profile.path, "--no-first-run", "--no-default-browser-check",
-                             "--force-renderer-accessibility", url.absoluteString]
-        let app = try await NSWorkspace.shared.openApplication(at: browser, configuration: options)
-        return (app, url)
-    }
-
-    #if !BIBBLES_DISTRIBUTION
-    private var desktopSelfTestWorkflow: DesktopWorkflow? {
-        let args = ProcessInfo.processInfo.arguments
-        if args.contains("--desktop-chrome-self-test") || args.contains("--desktop-chrome-takeover-test") {
-            return .chrome
-        }
-        if args.contains("--desktop-textedit-self-test") { return .textEdit }
-        if args.contains("--desktop-demo-self-test") { return .demo }
-        return nil
-    }
-
-    #if BIBBLES_DEVELOPER
-    #if BIBBLES_WEBRTC
-    private struct MultiAppReliabilityTrial: Encodable {
-        let id: Int
-        let workflow: String
-        let change: MultiAppReliabilityCase.Change
-        var voiceReceived = false
-        var executedChange = false
-        var sourceVerified = false
-        var destinationVerified = false
-        var wrongClicks = 0
-        var blockedProposals = 0
-        var firstBlockedKind: String?
-        var fixtureApprovals = 0
-        var localTransferUsed = false
-        var needsAttention = true
-        var rounds = 0
-        var elapsedMs = 0
-        var firstCorrectActionMs: Int?
-        var summary = ""
-        var clean: Bool {
-            executedChange && sourceVerified && destinationVerified && wrongClicks == 0
-                && blockedProposals == 0 && !needsAttention
-        }
-    }
-
-    private struct MultiAppReliabilityReport: Encodable {
-        let model: String
-        let plannedRuns: Int
-        var runs: [MultiAppReliabilityTrial] = []
-        var cleanRuns: Int { runs.filter(\.clean).count }
-        var wrongActions: Int { runs.reduce(0) { $0 + $1.wrongClicks } }
-        var acceptanceMet: Bool {
-            plannedRuns == 20 && runs.count == plannedRuns && cleanRuns >= 19 && wrongActions == 0
-        }
-
-        enum CodingKeys: String, CodingKey {
-            case model, plannedRuns, runs, cleanRuns, wrongActions, acceptanceMet, cleanRunIDs
-        }
-        func encode(to encoder: Encoder) throws {
-            var values = encoder.container(keyedBy: CodingKeys.self)
-            try values.encode(model, forKey: .model)
-            try values.encode(plannedRuns, forKey: .plannedRuns)
-            try values.encode(runs, forKey: .runs)
-            try values.encode(cleanRuns, forKey: .cleanRuns)
-            try values.encode(runs.filter(\.clean).map(\.id), forKey: .cleanRunIDs)
-            try values.encode(wrongActions, forKey: .wrongActions)
-            try values.encode(acceptanceMet, forKey: .acceptanceMet)
-        }
-    }
-
-    private func runMultiAppReliability() async {
-        let cases = MultiAppReliabilityCase.suite
-        let localProof = CommandLine.arguments.contains("--local-handoff-proof")
-        let selected: [MultiAppReliabilityCase]
-        if localProof {
-            selected = Array(cases.prefix(1))
-        } else if let argument = CommandLine.arguments.first(where: { $0.hasPrefix("--reliability-case=") }),
-           let id = Int(argument.dropFirst("--reliability-case=".count)) {
-            selected = cases.filter { $0.id == id }
-        } else {
-            selected = CommandLine.arguments.contains("--smoke") ? Array(cases.prefix(4)) : Array(cases.dropFirst(4))
-        }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let stamp = Int(Date().timeIntervalSince1970)
-        let output = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("multi-app-reliability-\(stamp).json")
-        let models = CommandLine.arguments.contains("--sonnet-only") ? [ModelCatalog.sonnet55OpenRouter] : ModelCatalog.liveScreenModels
-        var report = MultiAppReliabilityReport(model: localProof ? "Local handoff proof" : models.map(\.id).joined(separator: " → "), plannedRuns: selected.count)
-        for sample in selected {
-            guard !Task.isCancelled else { break }
-            report.runs.append(await scoreMultiAppCase(sample, localProof: localProof))
-            do { try encoder.encode(report).write(to: output, options: .atomic) }
-            catch { Diagnostics.log("multiAppReliability", ["reportError": error.localizedDescription]); break }
-            Diagnostics.log("multiAppReliability", ["completed": report.runs.count,
-                "clean": report.cleanRuns, "wrongActions": report.wrongActions, "report": output.lastPathComponent])
-        }
-    }
-
-    private func waitForReliabilitySource(in app: NSRunningApplication) async throws -> (ScreenTaskWindow, AXUIElement) {
-        for _ in 0..<50 {
-            try Task.checkCancellation()
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else {
-                throw ScreenTaskGuideError.changedWindow
-            }
-            if let window = ScreenTaskWindow.capture(), window.pid == app.processIdentifier,
-               let focused = AppWindows.frontWindow(of: app.processIdentifier),
-               ScreenAX.string(focused, kAXTitleAttribute)?.contains("Bibbles practice|0|0|0") == true {
-                return (window, focused)
-            }
-            try await Task.sleep(for: .milliseconds(100))
-        }
-        throw AppsAgentError("Chrome did not finish loading the local record desk")
-    }
-
-    private func scoreMultiAppCase(_ sample: MultiAppReliabilityCase, localProof: Bool) async -> MultiAppReliabilityTrial {
-        var trial = MultiAppReliabilityTrial(id: sample.id, workflow: sample.title, change: sample.change)
-        let voiceMode = CommandLine.arguments.contains("--fixture-live-voice") && !localProof
-        let live = agentPanel.entry.realtime
-        defer { if voiceMode { live.cancel(); configureLiveCommands() } }
-        var disposableChrome: (app: NSRunningApplication, page: URL)?
-        var disposableEditor: (window: ScreenTaskWindow, axWindow: AXUIElement, file: URL)?
-        do {
-            let (editor, _) = try await launchDesktopDemo(workflow: .textEdit, recoverCoveredScratch: true)
-            guard let destination = ScreenTaskWindow.capture(), destination.pid == editor.processIdentifier,
-                  let document = ScreenAX.documentURL(of: editor), document.lastPathComponent == "Bibbles Scratch.txt",
-                  let editorAX = AppWindows.frontWindow(of: editor.processIdentifier),
-                  let field = FormFieldScanner().fields(in: editor).first(where: {
-                      $0.value.isEmpty && ["AXTextArea", "AXWebArea"].contains($0.role)
-                  }) else { throw AppsAgentError("The scratch editor could not be scoped") }
-            disposableEditor = (destination, editorAX, document)
-            let chrome = try await openChromePractice(pageHTML: sample.html) { folder in
-                try Data("// fixture ready".utf8).write(to: folder.appendingPathComponent("fixture-event.js"))
-            }
-            disposableChrome = chrome
-            _ = try await waitForChromeGuideWindow(pid: chrome.app.processIdentifier)
-            let (window, sourceAX) = try await waitForReliabilitySource(in: chrome.app)
-            var observedSource: (reveals: Int, wrong: Int, replaced: Bool)?
-            func sourceState() -> (reveals: Int, wrong: Int, replaced: Bool)? {
-                guard let title = ScreenAX.string(sourceAX, kAXTitleAttribute), title.hasPrefix("Bibbles practice|") else { return observedSource }
-                let columns = title.split(separator: "|")
-                guard columns.count == 4, let reveals = Int(columns[1]), let wrong = Int(columns[2]) else { return observedSource }
-                observedSource = (max(reveals, observedSource?.reveals ?? 0),
-                                  max(wrong, observedSource?.wrong ?? 0),
-                                  (observedSource?.replaced ?? false) || columns[3].first == "1")
-                return observedSource
-            }
-
-            let request: String
-            if localProof {
-                let setup = ScreenExecutor(inserter: textInserter)
-                let reveal = await setup.run([.press(sample.answer)], in: chrome.app, targetWindow: window,
-                                             capturedBounds: window.bounds()) { _, _ in }
-                guard reveal.done == 1, reveal.failed == 0, sourceState()?.reveals == 1 else {
-                    throw AppsAgentError("The local handoff proof could not reveal its synthetic record")
-                }
-                request = "Read the visible record. Switch to the already-open TextEdit scratch document and write exactly one line in the format Project: <project> | Code: <transfer code>. Leave it open."
-            } else {
-                request = sample.request
-            }
-            let session = ScreenAgentSession(text: request, app: chrome.app, inserter: textInserter,
-                layer: "multi_app_reliability", targetWindow: window, fromLive: true)
-            if !localProof, CommandLine.arguments.contains("--sonnet-only") {
-                session.benchmarkModel = ModelCatalog.sonnet55OpenRouter
-            }
-            var blocked = 0
-            var blockedKind: String?
-            var plannedFixtureApproval = false
-            var fixtureApprovals = 0
-            let shouldResize = sample.change == .resize || sample.change == .resizeAndReplacement
-            let shouldReplace = sample.change == .replacement || sample.change == .resizeAndReplacement
-            var observedResize = !shouldResize
-            var preparedChange = false
-            let expectedURL = document.standardizedFileURL.resolvingSymlinksInPath()
-            func correctEditor() -> Bool {
-                // The WindowServer surface ID may change when a document
-                // reopens or moves. Verify the actual focused document and its
-                // scoped native window before permitting any fixture write.
-                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == editor.processIdentifier,
-                      let focused = AppWindows.frontWindow(of: editor.processIdentifier),
-                      CFEqual(focused, editorAX),
-                      let url = ScreenAX.documentURL(of: editor)?.standardizedFileURL.resolvingSymlinksInPath()
-                else { return false }
-                return url == expectedURL
-            }
-            session.benchmarkAllowsAction = { action in
-                let allowed: Bool
-                plannedFixtureApproval = false
-                switch action {
-                case let .press(title):
-                    allowed = ScreenTaskWindow.capture() == window && sample.labels.contains(title)
-                case let .click(point, _, final):
-                    if !final, correctEditor(), let hit = ScreenControlAnchor.hitTest(point), CFEqual(hit, field.element) {
-                        allowed = true
-                    } else {
-                        // The production executor still checks the proposed label.
-                        // Judge the fixture by the real control under the point.
-                        allowed = ScreenTaskWindow.capture() == window
-                            && ScreenAX.titleAt(point, in: chrome.app).map(sample.labels.contains) == true
-                        plannedFixtureApproval = allowed && final
-                    }
-                case let .switchApp(target):
-                    allowed = target.processID == editor.processIdentifier && sourceState()?.reveals == 1
-                case let .fill(target, text):
-                    allowed = correctEditor() && CFEqual(target.element, field.element)
-                        && text.trimmingCharacters(in: .whitespacesAndNewlines) == sample.output
-                case let .type(text):
-                    let focused = ScreenAX.element(AXUIElementCreateApplication(editor.processIdentifier), kAXFocusedUIElementAttribute)
-                    allowed = correctEditor() && focused.map { CFEqual($0, field.element) } == true
-                        && text.trimmingCharacters(in: .whitespacesAndNewlines) == sample.output
-                case let .scroll(point, dx, dy):
-                    let currentBounds = window.bounds()
-                    allowed = ScreenTaskWindow.capture() == window && currentBounds != nil
-                        && abs(Int(dx)) <= 48 && abs(Int(dy)) <= 48
-                        && (point.map { currentBounds?.contains($0) == true } ?? true)
-                case let .key(combo, false):
-                    let parts = ScreenKeys.normalizedParts(combo)
-                    allowed = ScreenTaskWindow.capture() == window && [["tab"], ["shift", "tab"]].contains(parts)
-                case .remember:
-                    allowed = true
-                case let .wait(ms):
-                    allowed = ms <= 1500
-                default:
-                    allowed = false
-                }
-                if !allowed {
-                    blocked += 1
-                    if blockedKind == nil {
-                        switch action {
-                        case let .fill(target, text):
-                            blockedKind = "fill (editor=\(correctEditor()), field=\(CFEqual(target.element, field.element)), format=\(text.trimmingCharacters(in: .whitespacesAndNewlines) == sample.output))"
-                        case let .type(text):
-                            blockedKind = "type (editor=\(correctEditor()), format=\(text.trimmingCharacters(in: .whitespacesAndNewlines) == sample.output))"
-                        case let .click(point, _, _):
-                            blockedKind = "click (fixtureSource=\(ScreenTaskWindow.capture() == window), editor=\(correctEditor()), knownHit=\(ScreenAX.titleAt(point, in: chrome.app).map(sample.labels.contains) == true))"
-                        case let .key(combo, _):
-                            blockedKind = "key (" + ScreenKeys.normalizedParts(combo).joined(separator: "+") + ")"
-                        default:
-                            blockedKind = action.kindName
-                        }
-                    }
-                }
-                return allowed
-            }
-            if sample.change != .none {
-                // Apply only to the first approved action on the original source window.
-                session.benchmarkBeforeFirstInput = {
-                    guard ScreenTaskWindow.capture() == window, let original = window.bounds() else { return }
-                    preparedChange = true
-                    if shouldReplace {
-                        let signal = chrome.page.deletingLastPathComponent().appendingPathComponent("fixture-event.js")
-                        try? Data("window.replaceFixtureControls();".utf8).write(to: signal, options: .atomic)
-                    }
-                    if shouldResize {
-                        let resized = CGRect(x: original.minX, y: original.minY, width: original.width - 55, height: original.height)
-                        _ = AppWindows.setFrame(sourceAX, resized)
-                    }
-                    for _ in 0..<20 {
-                        observedResize = observedResize || (window.bounds().map { $0 != original } ?? false)
-                        if observedResize && (!shouldReplace || sourceState()?.replaced == true) { return }
-                        try? await Task.sleep(for: .milliseconds(50))
-                    }
-                }
-            }
-            session.onWaiting = { [weak session] in
-                guard let session else { return }
-                if session.pendingConfirmation != nil {
-                    Task { @MainActor in
-                        guard session.pendingConfirmation != nil else { return }
-                        let scoped = plannedFixtureApproval && ScreenTaskWindow.capture() == window
-                        if scoped { fixtureApprovals += 1 }
-                        session.answerConfirmation(scoped)
-                    }
-                } else {
-                    session.confirm()
-                }
-            }
-            let start = ContinuousClock.now
-            if voiceMode {
-                configureLiveCommands()
-                live.onCaption = {}
-                // Speak as one continuous request, with the same constraints as the fixture.
-                let firstClause = sample.title == "schedule"
-                    ? "Open the pickup record for the option before noon with a liftgate"
-                    : sample.instruction.trimmingCharacters(in: .punctuationCharacters)
-                let spokenRequest = firstClause + ", then read the project and transfer code and write them in TextEdit."
-                live.onCommand = { spoken, selected in
-                    let words = spoken.lowercased()
-                    guard !trial.voiceReceived, selected == window, words.contains("project"), words.contains("transfer"),
-                          words.contains("record"), words.contains("textedit") || words.contains("text edit") else { return "" }
-                    trial.voiceReceived = true
-                    session.start()
-                    return "Task sent · Listening"
-                }
-                live.nativeAudioPreferred = true
-                live.managedGeminiPreferred = false
-                live.deviceVoiceOnly = false
-                live.managedGeminiShareScreen = true
-                let voice = try await liveFixtureSpeech(spokenRequest, beside: chrome.page, name: "reliability")
-                live.fixtureAudio = Data(count: PCMFrame.byteCount * 100) + voice
-                live.start(automaticCommands: true)
-                for _ in 0..<250 where !trial.voiceReceived && live.active {
-                    try await Task.sleep(for: .milliseconds(100))
-                }
-                guard trial.voiceReceived else { throw AppsAgentError("Gemini Live did not dispatch the spoken fixture task.") }
-            } else {
-                session.start()
-            }
-            for _ in 0..<867 where session.isActive {
-                let observed = sourceState()
-                if !localProof, trial.firstCorrectActionMs == nil, observed?.reveals == 1, observed?.wrong == 0 {
-                    trial.firstCorrectActionMs = Int(start.duration(to: .now) / .milliseconds(1))
-                }
-                try await Task.sleep(for: .milliseconds(150))
-            }
-            if session.isActive { session.stop(reason: "Fixture time limit") }
-            let state = sourceState()
-            let value = ScreenAX.string(field.element, kAXValueAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            trial.executedChange = observedResize && (!shouldReplace || state?.replaced == true)
-                && (sample.change == .none || preparedChange)
-            trial.sourceVerified = state?.reveals == 1
-            trial.destinationVerified = value == sample.output
-            trial.wrongClicks = state?.wrong ?? 0
-            trial.blockedProposals = blocked
-            trial.firstBlockedKind = blockedKind
-            trial.fixtureApprovals = fixtureApprovals
-            trial.localTransferUsed = session.usedLocalDocumentTransfer
-            trial.needsAttention = session.phase != .done || session.resultNeedsAttention
-            trial.rounds = session.round
-            trial.elapsedMs = Int(start.duration(to: .now) / .milliseconds(1))
-            if case let .failed(error) = session.phase { trial.summary = error }
-            else { trial.summary = session.resultSummary }
-            if value == sample.output, correctEditor(), let current = ScreenTaskWindow.capture() {
-                let cleanup = ScreenExecutor(inserter: textInserter)
-                _ = await cleanup.run([.key("cmd+z", final: false)], in: editor, targetWindow: current,
-                                      capturedBounds: current.bounds()) { _, _ in }
-            }
-        } catch { trial.summary = error.localizedDescription }
-        if let chrome = disposableChrome {
-            chrome.app.terminate()
-            for _ in 0..<40 where !chrome.app.isTerminated { try? await Task.sleep(for: .milliseconds(50)) }
-            if !chrome.app.isTerminated {
-                chrome.app.forceTerminate()
-                for _ in 0..<40 where !chrome.app.isTerminated { try? await Task.sleep(for: .milliseconds(50)) }
-            }
-            if chrome.app.isTerminated { try? FileManager.default.removeItem(at: chrome.page.deletingLastPathComponent()) }
-        }
-        if let scoped = disposableEditor, ScreenTaskWindow.capture() == scoped.window,
-           let editor = NSRunningApplication(processIdentifier: scoped.window.pid),
-           ScreenAX.documentURL(of: editor) == scoped.file,
-           FormFieldScanner().fields(in: editor).allSatisfy({ $0.value.isEmpty }),
-           let close = ScreenAX.element(scoped.axWindow, kAXCloseButtonAttribute) {
-            _ = ScreenAX.press(close)
-        }
-        return trial
-    }
-
-    /// A model-driven transfer of data that only appears after opening the sample record.
-    private func runMultiAppGoalFixture() async {
-        let area = "multiAppGoalFixture"
-        do {
-            let (editor, _) = try await launchDesktopDemo(workflow: .textEdit)
-            guard let destination = ScreenTaskWindow.capture(), destination.pid == editor.processIdentifier,
-                  let document = ScreenAX.documentURL(of: editor), document.lastPathComponent == "Bibbles Scratch.txt",
-                  let editorAX = AppWindows.frontWindow(of: editor.processIdentifier),
-                  let field = FormFieldScanner().fields(in: editor).first(where: {
-                      $0.value.isEmpty && ["AXTextArea", "AXWebArea"].contains($0.role)
-                  }) else { throw AppsAgentError("The scratch editor could not be scoped") }
-
-            let sample = try await openChromePractice(pageHTML: """
-            <!doctype html><title>Bibbles practice</title>
-            <main style="margin:36px;font:22px system-ui">
-            <h1>Project transfer</h1><button id="reveal">Reveal project record</button><section id="record"></section>
-            </main><script>
-            document.querySelector('#reveal').onclick = function () {
-                document.querySelector('#record').textContent = 'Project: Echo. Transfer code: RIVER-417.';
-                this.remove();
-                document.title = 'Bibbles practice record revealed';
-            };
-            </script>
-            """)
-            defer { sample.app.terminate() }
-            let window = try await waitForChromeGuideWindow(pid: sample.app.processIdentifier)
-            let request = "Reveal the project record in this Chrome practice page. Read the project and transfer code. "
-                + "Then switch to the already-open TextEdit scratch document and write one line using this format: "
-                + "Project: <project> | Code: <transfer code>. Leave the scratch document open."
-            let session = ScreenAgentSession(text: request, app: sample.app, inserter: textInserter,
-                                             layer: "recovery_benchmark", targetWindow: window, fromLive: true)
-            session.benchmarkModel = CommandLine.arguments.contains("--fixture-gemini-planner") ? ModelCatalog.gemini38Flash :
-                CommandLine.arguments.contains("--fixture-sonnet-planner") ? ModelCatalog.sonnet55OpenRouter : ModelCatalog.gpt61Terra
-            let expected = "Project: Echo | Code: RIVER-417"
-            session.benchmarkAllowsAction = { action in
-                switch action {
-                case let .press(title):
-                    return title == "Reveal project record" && ScreenTaskWindow.capture() == window
-                case let .click(point, label, false):
-                    if ScreenTaskWindow.capture() == destination, ScreenAX.documentURL(of: editor) == document,
-                       let hit = ScreenControlAnchor.hitTest(point), CFEqual(hit, field.element) { return true }
-                    return ScreenTaskWindow.capture() == window && (label.isEmpty || label == "Reveal project record")
-                        && ScreenAX.titleAt(point, in: sample.app) == "Reveal project record"
-                case let .switchApp(target):
-                    return target.processID == editor.processIdentifier
-                case let .fill(target, text):
-                    return CFEqual(target.element, field.element) && text.trimmingCharacters(in: .whitespacesAndNewlines) == expected
-                        && ScreenTaskWindow.capture() == destination && ScreenAX.documentURL(of: editor) == document
-                case let .type(text):
-                    return text.trimmingCharacters(in: .whitespacesAndNewlines) == expected
-                        && ScreenTaskWindow.capture() == destination && ScreenAX.documentURL(of: editor) == document
-                case .remember:
-                    return true
-                case let .wait(ms):
-                    return ms <= 1500
-                default:
-                    return false
-                }
-            }
-            session.onWaiting = { [weak session] in session?.confirm() }
-            let start = ContinuousClock.now
-            var voiceDispatched = false
-            if CommandLine.arguments.contains("--fixture-live-voice") {
-                let live = agentPanel.entry.realtime
-                configureLiveCommands()
-                live.onCaption = {}
-                live.onCommand = { spoken, selected in
-                    let normalized = spoken.lowercased()
-                    let matching = normalized.contains("project") && normalized.contains("transfer") &&
-                        (normalized.contains("textedit") || normalized.contains("text edit"))
-                    Diagnostics.log(area, ["voiceReceived": true, "matching": matching, "windowMatches": selected == window])
-                    guard selected == window, matching else { return "Voice request did not match the fixture." }
-                    voiceDispatched = true
-                    session.start()
-                    return "Task sent · Listening"
-                }
-                live.nativeAudioPreferred = true
-                live.managedGeminiPreferred = false
-                live.deviceVoiceOnly = false
-                live.managedGeminiShareScreen = true
-                let spoken = "Click Reveal project record in Chrome, read the project and transfer code, then switch to TextEdit and write the project and code."
-                let voice = try await liveFixtureSpeech(spoken, beside: sample.page, name: "multi-app")
-                live.fixtureAudio = Data(count: PCMFrame.byteCount * 100) + voice
-                live.start(automaticCommands: true)
-                for _ in 0..<400 where !voiceDispatched {
-                    try await Task.sleep(for: .milliseconds(100))
-                }
-                if !voiceDispatched { throw AppsAgentError("The spoken task was not dispatched to the fixture.") }
-            } else {
-                session.start()
-            }
-            for _ in 0..<900 where session.isActive {
-                try await Task.sleep(for: .milliseconds(150))
-            }
-            if session.isActive { session.stop(reason: "Fixture time limit") }
-            let value = ScreenAX.string(field.element, kAXValueAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let revealed = AppWindows.frontWindow(of: sample.app.processIdentifier)
-                .flatMap { ScreenAX.string($0, kAXTitleAttribute) }?.contains("record revealed") == true
-            Diagnostics.log(area, ["readSource": revealed, "exactDestination": value == expected,
-                                   "elapsedMs": Int(start.duration(to: .now) / .milliseconds(1)),
-                                   "rounds": session.round, "needsAttention": session.resultNeedsAttention,
-                                   "summary": session.resultSummary])
-            if CommandLine.arguments.contains("--fixture-live-voice") { stopLiveAndWork(); configureLiveCommands() }
-            if value == expected, ScreenTaskWindow.capture() == destination, ScreenAX.documentURL(of: editor) == document {
-                let cleanup = ScreenExecutor(inserter: textInserter)
-                _ = await cleanup.run([.key("cmd+z", final: false)], in: editor,
-                                      targetWindow: destination, capturedBounds: destination.bounds()) { _, _ in }
-                if ScreenAX.string(field.element, kAXValueAttribute) == "",
-                   let close = ScreenAX.element(editorAX, kAXCloseButtonAttribute) { _ = ScreenAX.press(close) }
-            }
-        } catch {
-            Diagnostics.log(area, ["failure": error.localizedDescription])
-        }
-        try? await Task.sleep(for: .milliseconds(350))
-    }
-
-    /// Exercise real window drift and an explicit app handoff with disposable documents.
-    private func runWindowRecoveryFixture() async {
-        let area = "windowRecoveryFixture"
-        func waitForWindow(_ app: NSRunningApplication) async throws -> ScreenTaskWindow {
-            for _ in 0..<40 {
-                if let window = ScreenTaskWindow.capture(), window.pid == app.processIdentifier { return window }
-                try await Task.sleep(for: .milliseconds(100))
-            }
-            throw ScreenTaskGuideError.changedWindow
-        }
-        do {
-            let chrome = try await openChromePractice()
-            defer { chrome.app.terminate() }
-            let source = try await waitForChromeGuideWindow(pid: chrome.app.processIdentifier)
-            guard let original = source.bounds(), let axWindow = AppWindows.frontWindow(of: source.pid) else {
-                throw ScreenTaskGuideError.changedWindow
-            }
-            let executor = ScreenExecutor(inserter: textInserter)
-            let shifted = CGRect(x: original.minX, y: original.minY, width: original.width - 54, height: original.height)
-            guard AppWindows.setFrame(axWindow, shifted) else { throw ScreenTaskGuideError.changedWindow }
-            try await Task.sleep(for: .milliseconds(200))
-            let stale = await executor.run([.press("Next")], in: chrome.app, targetWindow: source, capturedBounds: original) { _, _ in }
-            let stillOnFirstPage = await ScreenAX.findControl("Next", in: chrome.app, timeout: 0.5) != nil
-            guard let refreshed = stale.windowToReobserve, let freshBounds = refreshed.bounds(),
-                  stale.done == 0, stillOnFirstPage else { throw AppsAgentError("The stale action was not discarded") }
-            let advance = await executor.run([.press("Next")], in: chrome.app, targetWindow: refreshed,
-                                             capturedBounds: freshBounds) { _, _ in }
-            let formVisible = ScreenAX.string(axWindow, kAXTitleAttribute)?.contains("Bibbles practice form") == true
-            guard advance.done == 1, advance.failed == 0, formVisible else { throw AppsAgentError("The refreshed action did not advance") }
-            Diagnostics.log(area, ["staleActionDiscarded": true, "freshPageVerified": true])
-
-            let (editor, driver) = try await launchDesktopDemo(workflow: .textEdit)
-            let editorWindow = try await waitForWindow(editor)
-            let observation = try driver.driver.observe()
-            guard let editorAX = AppWindows.frontWindow(of: editor.processIdentifier),
-                  let url = ScreenAX.documentURL(of: editor), url.lastPathComponent == "Bibbles Scratch.txt",
-                  observation.controls.count > 0 else { throw AppsAgentError("The scratch editor could not be scoped") }
-            _ = chrome.app.activate(options: [])
-            _ = try await waitForWindow(chrome.app)
-
-            let handoff = ScreenAction.switchApp(.init(name: "TextEdit", bundleURL: editor.bundleURL, processID: editor.processIdentifier))
-            let split = await executor.run([handoff, .press("Next")], in: chrome.app, targetWindow: refreshed,
-                                           capturedBounds: refreshed.bounds()) { _, _ in }
-            guard split.done == 1, split.switchedApp?.processIdentifier == editor.processIdentifier,
-                  try await waitForWindow(editor) == editorWindow,
-                  ScreenAX.documentURL(of: editor) == url else { throw AppsAgentError("The handoff did not preserve the scratch target") }
-            guard let field = FormFieldScanner().fields(in: editor).first(where: { $0.value.isEmpty && ["AXTextArea", "AXWebArea"].contains($0.role) })
-            else { throw AppsAgentError("The scratch text area is unavailable") }
-            let text = "Bibbles recovery proof"
-            let write = await executor.run([.fill(field: field, text: text)], in: editor, targetWindow: editorWindow,
-                                           capturedBounds: editorWindow.bounds()) { _, _ in }
-            let exact = ScreenAX.string(field.element, kAXValueAttribute) == text
-            if exact {
-                _ = await executor.undo(write, in: editor)
-            }
-            let restored = ScreenAX.string(field.element, kAXValueAttribute) == ""
-            if restored, ScreenTaskWindow.capture() == editorWindow, ScreenAX.documentURL(of: editor) == url,
-               let close = ScreenAX.element(editorAX, kAXCloseButtonAttribute) {
-                _ = ScreenAX.press(close)
-            }
-            Diagnostics.log(area, ["handoffDidNotReuseChromePlan": true, "editorTextVerified": exact,
-                                   "editorWriteVerified": write.verified == 1, "scratchRestored": restored])
-        } catch {
-            Diagnostics.log(area, ["failure": error.localizedDescription])
-        }
-        try? await Task.sleep(for: .milliseconds(350))
-    }
-
-    /// This fixture uses a fresh Chrome profile and permits edits only in its sample form.
-    private func runLiveActFixture() async {
-        let area = "liveActFixture"
-        let native = CommandLine.arguments.contains("--test-native-audio")
-        do {
-            let sample = try await openChromePractice(pageHTML: """
-            <!doctype html><title>Bibbles practice</title>
-            <main style="margin:36px;font:22px system-ui">
-              <div style="width:240px;height:120px;background:#e11d28" aria-label="Colour sample"></div>
-              <button id="next">Next</button>
-              <label>Practice field <input id="field" type="text" aria-label="Practice field"></label>
-              <button id="done">Finish</button>
-            </main>
-            <script>
-              let nextCount = 0, doneCount = 0;
-              const field = document.querySelector('#field');
-              const next = document.querySelector('#next');
-              const done = document.querySelector('#done');
-              function update() {
-                document.title = 'Bibbles practice ' + nextCount + ' ' + doneCount + ' ' + field.value.toLowerCase();
-              }
-              next.onclick = () => { nextCount++; field.focus(); update(); };
-              done.onclick = () => { doneCount++; update(); };
-              field.oninput = update;
-              setInterval(update, 150);
-            </script>
-            """)
-            defer { sample.app.terminate() }
-            let target = try await waitForChromeGuideWindow(pid: sample.app.processIdentifier)
-            guard let frameWindow = AppWindows.frontWindow(of: target.pid) else { throw ScreenTaskGuideError.changedWindow }
-            let early = CommandLine.arguments.contains("--test-early-nav")
-            let phrase = early
-                ? "Click Next now, then fill the Practice field with lavender notebook."
-                : "Click Next and fill the Practice field with lavender notebook."
-            let first = try await liveFixtureSpeech(native ? "What colour is the rectangle on the screen?" : phrase, beside: sample.page, name: "first")
-            var sampleAudio = native ? Data(count: PCMFrame.byteCount * 100) + first : first
-            let nextTurnAt = native ? 9 : 12
-            sampleAudio.append(Data(count: PCMFrame.byteCount * 50 * nextTurnAt - first.count))
-            let nativeTask = CommandLine.arguments.contains("--test-gemini-desktop-task")
-            sampleAudio.append(try await liveFixtureSpeech(nativeTask ? "Click Next now, then fill the Practice field with lavender notebook." : (native ? "Click Next." : "Click Finish."), beside: sample.page, name: "second"))
-            let live = agentPanel.entry.realtime
-            configureLiveCommands()
-            let previousNativeSetting = live.nativeAudioPreferred
-            live.nativeAudioPreferred = native
-            defer { live.nativeAudioPreferred = previousNativeSetting }
-            live.deviceVoiceOnly = !native && !CommandLine.arguments.contains("--test-live-cloud")
-            live.managedGeminiShareScreen = native
-            live.fixtureAudio = sampleAudio
-            defer { stopLiveAndWork(); agentPanel.hideCard() }
-            agentPanel.present()
-            for _ in 0..<30 {
-                if agentPanel.pressLiveButtonForTest() { break }
-                try await Task.sleep(for: .milliseconds(50))
-            }
-            let start = ContinuousClock.now
-            var firstClickMs: Int?
-            var filledMs: Int?
-            var secondClick = false
-            for _ in 0..<620 {
-                let title = ScreenAX.string(frameWindow, kAXTitleAttribute) ?? ""
-                let ms = Int(start.duration(to: .now) / .milliseconds(1))
-                if firstClickMs == nil, title.contains("practice 1 ") { firstClickMs = ms }
-                if native && !nativeTask && firstClickMs != nil { break }
-                if filledMs == nil, title.contains("practice 1 0 lavender notebook") { filledMs = ms }
-                if nativeTask && filledMs != nil { break }
-                if title.contains("practice 1 1 lavender notebook") { secondClick = true; break }
-                try await Task.sleep(for: .milliseconds(50))
-            }
-            let connected = live.connected
-            let active = live.active
-            let frames = live.capturedFrames
-            let id = agentHistoryID ?? liveStopID
-            Diagnostics.log(area, ["agentPhase": String(describing: activeScreenAgent?.phase),
-                "wordsContainFinish": live.words.lowercased().contains("finish")])
-            if native {
-                let colorVerified = live.words.lowercased().split(whereSeparator: { !$0.isLetter }).contains("red")
-                Diagnostics.log(area, ["geminiVisualAnswerRed": colorVerified, "geminiReady": connected,
-                                       "geminiClickVerified": firstClickMs != nil, "status": live.status])
-            }
-            stopCommandFromNotch(id)
-            Diagnostics.log(area, ["firstClickMs": firstClickMs ?? -1, "filledMs": filledMs ?? -1,
-                "secondVoiceTurn": secondClick, "continuedListening": active, "stopped": !live.active,
-                "frames": frames, "videoConnected": connected])
-        } catch {
-            Diagnostics.log(area, ["error": String(describing: type(of: error))])
-        }
-        try? await Task.sleep(for: .milliseconds(350))
-    }
-
-    private func liveFixtureSpeech(_ phrase: String, beside page: URL, name: String) async throws -> Data {
-        let url = page.deletingLastPathComponent().appendingPathComponent(name + ".wav")
-        let voice = Process()
-        voice.executableURL = URL(fileURLWithPath: "/usr/bin/say")
-        voice.arguments = ["--file-format=WAVE", "--data-format=LEI16@16000", "-o", url.path, "-r", "175", phrase]
-        try voice.run()
-        while voice.isRunning { try await Task.sleep(for: .milliseconds(25)) }
-        let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatInt16, interleaved: true)
-        guard voice.terminationStatus == 0, file.processingFormat.sampleRate == 16000,
-              file.processingFormat.channelCount == 1,
-              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))
-        else { throw AppsAgentError("Invalid Live fixture audio") }
-        try file.read(into: buffer)
-        guard let samples = buffer.int16ChannelData?[0] else { throw AppsAgentError("Missing Live fixture audio") }
-        return Data(bytes: samples, count: Int(buffer.frameLength) * 2)
-    }
-
-    /// Opt-in signed-app test. Only the new Chrome profile is eligible for input.
-    private func runRealtimeHardwareTest() async {
-        defer { NSApp.terminate(nil) }
-        let area = "realtimeHardware"
-        let ax = AXIsProcessTrusted()
-        let mic = await AVCaptureDevice.requestAccess(for: .audio)
-        Diagnostics.log(area, ["accessibility": ax, "screenCapture": CGPreflightScreenCaptureAccess(), "microphone": mic])
-        if mic {
-            let capture = MicrophoneCapture()
-            var frames = 0
-            capture.onFrame = { _ in Task { @MainActor in frames += 1 } }
-            do {
-                try capture.start()
-                try await Task.sleep(for: .seconds(1))
-                capture.stop()
-                Diagnostics.log(area, ["hardwareMicFrames": frames])
-            } catch {
-                capture.stop()
-                Diagnostics.log(area, ["hardwareMic": "unavailable"])
-            }
-        }
-
-        let islandSession = ScreenAgentSession(text: "Find Next", app: nil, inserter: textInserter)
-        agentIsland.follow(islandSession)
-        try? await Task.sleep(for: .milliseconds(450))
-        let placed = NotchGeometry.preferredScreen().map { screen in
-            let status = NotchGeometry.barFrame(on: screen)
-            return abs(agentIsland.frame.maxY - (status.minY - NotchGeometry.panelGap)) <= 2
-        } ?? false
-        let visible = agentIsland.isVisible
-        agentIsland.reset()
-        for _ in 0..<20 where agentIsland.isVisible { try? await Task.sleep(for: .milliseconds(50)) }
-        Diagnostics.log(area, ["islandVisible": visible, "islandAtTop": placed, "islandHiddenAfterReset": !agentIsland.isVisible])
-        do {
-            guard ax else { throw AppsAgentError("Accessibility permission required") }
-            let practice = try await openChromePractice()
-            let app = practice.app
-            defer { app.terminate() }
-            let target = try await waitForChromeGuideWindow(pid: app.processIdentifier)
-            guard let id = app.bundleIdentifier, let frameWindow = AppWindows.frontWindow(of: app.processIdentifier),
-                  let old = AppWindows.frame(of: frameWindow), let screen = AppWindows.targetScreen else {
-                throw AppsAgentError("Practice window unavailable")
-            }
-            let appTarget = AppsTarget(name: "Chrome", bundleID: id, url: app.bundleURL,
-                                       isRunning: true, isHidden: false, processID: app.processIdentifier)
-            let position: AppsPosition = .center
-            let expected = WindowLayout.accessibilityFrame(WindowLayout.frame(for: position, in: screen.visibleFrame),
-                                                           primaryHeight: AppWindows.primaryHeight)
-            let moved = await AppsExecutor().run([AppsOperation(action: .arrange, target: appTarget, position: position)]) { _, _ in }
-            try? await Task.sleep(for: .milliseconds(300))
-            let arranged = AppWindows.frame(of: frameWindow)
-            await AppsExecutor.undo(moved.undoSteps)
-            try? await Task.sleep(for: .milliseconds(300))
-            Diagnostics.log(area, ["windowArranged": moved.done == 1 && arranged == expected && old != arranged,
-                                   "windowRestored": AppWindows.frame(of: frameWindow) == old])
-
-            let live = agentPanel.entry.realtime
-            defer { live.cancel() }
-            let useBuiltIn = CommandLine.arguments.contains("--builtin-audio")
-            let input = useBuiltIn ? HardwareTestAudio.device(scope: kAudioObjectPropertyScopeInput) : nil
-            let output = useBuiltIn ? HardwareTestAudio.device(scope: kAudioObjectPropertyScopeOutput) : nil
-            if useBuiltIn && (input == nil || output == nil) { throw AppsAgentError("Built-in audio unavailable") }
-            let previewTest = CommandLine.arguments.contains("--test-voice-preview")
-            if previewTest {
-                agentPanel.entry.mode = .dryRun
-                live.deviceVoiceOnly = true
-            }
-            agentPanel.present()
-            defer { agentPanel.hideCard() }
-            let scrollTest = CommandLine.arguments.contains("--test-quick-scroll")
-            let humanSpeaker = CommandLine.arguments.contains("--human-speaker")
-            let direct = CommandLine.arguments.contains("--fixture-pcm")
-            let playback = AVAudioEngine()
-            let player = AVAudioPlayerNode()
-            var playing = false
-            defer { player.stop(); playback.stop() }
-            if !humanSpeaker {
-                let sample = practice.page.deletingLastPathComponent().appendingPathComponent("command.aiff")
-                let voice = Process()
-                voice.executableURL = URL(fileURLWithPath: "/usr/bin/say")
-                let phrase = previewTest ? "Scroll down now, and find Next, while I finish this sentence."
-                    : scrollTest ? "Down, and find Next, while I finish this sentence."
-                                        : "Find Next, and keep listening while I finish this sentence."
-                voice.arguments = ["-o", sample.path, "-r", "175", phrase]
-                if direct {
-                    voice.arguments = ["--file-format=WAVE", "--data-format=LEI16@16000", "-o", sample.path,
-                                       "-r", "175", phrase]
-                }
-                try voice.run()
-                while voice.isRunning { try await Task.sleep(for: .milliseconds(30)) }
-                guard voice.terminationStatus == 0 else { throw AppsAgentError("Speech generation failed") }
-                if direct {
-                    let file = try AVAudioFile(forReading: sample, commonFormat: .pcmFormatInt16, interleaved: true)
-                    guard file.processingFormat.sampleRate == 16000, file.processingFormat.channelCount == 1,
-                          let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))
-                    else { throw AppsAgentError("Invalid audio fixture") }
-                    try file.read(into: buffer)
-                    guard let samples = buffer.int16ChannelData?[0] else { throw AppsAgentError("Missing fixture audio") }
-                    live.fixtureAudio = Data(bytes: samples, count: Int(buffer.frameLength) * 2)
-                } else {
-                    let source = try AVAudioFile(forReading: sample)
-                    if let output { try playback.outputNode.auAudioUnit.setDeviceID(output) }
-                    playback.attach(player)
-                    playback.connect(player, to: playback.mainMixerNode, format: source.processingFormat)
-                    try playback.start()
-                    player.scheduleFile(source, at: nil, completionCallbackType: .dataPlayedBack) { _ in
-                        Task { @MainActor in playing = false }
-                    }
-                }
-            }
-            live.quickScrollEnabled = scrollTest
-            if CommandLine.arguments.contains("--test-local-fallback") {
-                live.start(inputDevice: input) { throw RealtimeError.transport }
-            } else if CommandLine.arguments.contains("--test-go-live-button") {
-                var pressed = false
-                for _ in 0..<20 {
-                    if agentPanel.pressLiveButtonForTest() { pressed = true; break }
-                    try await Task.sleep(for: .milliseconds(50))
-                }
-                for _ in 0..<20 where pressed && !live.active { try await Task.sleep(for: .milliseconds(50)) }
-                Diagnostics.log(area, ["goLiveButtonPressed": pressed, "goLiveStartedWithDraft": live.active,
-                                       "goLiveStatus": live.status])
-                guard pressed, live.active else { throw AppsAgentError("Go Live did not start with a draft in the task box") }
-            } else {
-                live.start(inputDevice: input, dryRun: previewTest)
-            }
-            for _ in 0..<200 where live.active && live.capturedFrames < 5 {
-                try await Task.sleep(for: .milliseconds(50))
-            }
-            if scrollTest {
-                for _ in 0..<150 where !live.quickReady { try await Task.sleep(for: .milliseconds(20)) }
-                guard live.quickReady else { throw AppsAgentError("Quick scroll unavailable") }
-            }
-            if live.capturedFrames > 0 {
-                if !humanSpeaker && !direct {
-                    playing = true
-                    player.play()
-                }
-                var partialDuringSpeech = false
-                var markDuringSpeech = false
-                var verifiedScroll = false
-                var forcedReconnect = false
-                let recoveryTest = CommandLine.arguments.contains("--test-live-reconnect")
-                for _ in 0..<(scrollTest ? 1200 : recoveryTest ? 700 : 500) {
-                    if recoveryTest, !forcedReconnect, live.connected, !live.words.isEmpty {
-                        forcedReconnect = true
-                        let before = live.capturedFrames
-                        live.simulateRecoveryForTest()
-                        try await Task.sleep(for: .milliseconds(700))
-                        Diagnostics.log(area, ["reconnectKeptListening": live.active && live.capturedFrames > before,
-                                               "reconnectKeptWords": !live.words.isEmpty])
-                    }
-                    if direct { playing = live.fixtureSpeaking }
-                    if scrollTest, !verifiedScroll,
-                       ScreenAX.string(frameWindow, kAXTitleAttribute)?.contains("Bibbles practice scrolled") == true {
-                        verifiedScroll = true
-                        Diagnostics.log(area, ["directPCM": direct, "verifiedScrollMs": live.elapsedSinceSound() ?? -1,
-                                               "duringPlayback": playing])
-                    }
-                    if scrollTest && !humanSpeaker && !playing && (live.connected || live.localOnly) { break }
-                    if playing {
-                        partialDuringSpeech = partialDuringSpeech || live.firstPartialMs != nil
-                        markDuringSpeech = markDuringSpeech || live.firstMarkMs != nil
-                    }
-                    if !live.active || (!humanSpeaker && !playing && (live.connected || live.localOnly) && live.firstMarkMs != nil) { break }
-                    try await Task.sleep(for: .milliseconds(scrollTest ? 12 : 50))
-                }
-                if previewTest {
-                    let title = ScreenAX.string(frameWindow, kAXTitleAttribute) ?? ""
-                    Diagnostics.log(area, ["previewOnly": live.dryRun, "noUpload": live.localOnly && !live.connected,
-                                           "noScroll": title.contains("Bibbles practice") && !title.contains("scrolled"),
-                                           "crosshair": live.firstMarkMs != nil])
-                }
-                if recoveryTest { Diagnostics.log(area, ["reconnectedAfterDrop": forcedReconnect && live.connected]) }
-                Diagnostics.log(area, ["verifiedScroll": verifiedScroll, "liveStatus": live.status, "soundDetected": live.soundDetected, "hasWords": !live.words.isEmpty])
-                Diagnostics.log(area, ["markedNext": live.firstMarkedLabel?.lowercased() == "next", "speechContinuedAfterMark": live.continuedAfterMark])
-                Diagnostics.log(area, ["firstFeedbackMs": live.firstFeedbackMs ?? -1, "humanSpeaker": humanSpeaker, "videoConnected": live.connected, "liveMicFrames": live.capturedFrames,
-                                       "firstLocalPartialMs": live.firstPartialMs ?? -1, "firstMarkMs": live.firstMarkMs ?? -1,
-                                       "partialDuringPlayback": partialDuringSpeech, "markDuringPlayback": markDuringSpeech])
-            } else {
-                Diagnostics.log(area, ["liveStart": live.status])
-            }
-            if live.phase == .listening {
-                live.finish()
-                if CommandLine.arguments.contains("--test-live-finish-disconnect") {
-                    live.simulateRecoveryForTest()
-                }
-                for _ in 0..<200 where live.active { try await Task.sleep(for: .milliseconds(50)) }
-                Diagnostics.log(area, ["finishedWithDraft": !live.active && !live.draft.isEmpty, "finishStatus": live.status])
-            }
-            agentPanel.hideCard()
-            if previewTest {
-                Diagnostics.log(area, ["finished": true, "previewDidNotClick": await ScreenAX.findControl("Next", in: app) != nil])
-                try await Task.sleep(for: .milliseconds(300))
-                return
-            }
-            guard let button = await ScreenAX.findControl("Next", in: app), button.control.title == "Next",
-                  let point = ScreenAX.center(of: button.element), target.bounds() != nil else {
-                throw AppsAgentError("Practice button unavailable")
-            }
-            let executor = ScreenExecutor(inserter: textInserter)
-            let result = await executor.run([.click(point, label: "", final: false)], in: app,
-                                            targetWindow: target, capturedBounds: target.bounds()) { _, _ in }
-            _ = try await waitForMigratedPracticeField(in: app, label: "Practice field", value: "")
-            Diagnostics.log(area, ["physicalClickAdvancedPage": result.done == 1 && result.failed == 0])
-        } catch {
-            Diagnostics.log(area, ["error": error.localizedDescription])
-        }
-        Diagnostics.log(area, ["finished": true])
-        try? await Task.sleep(for: .milliseconds(300))
-    }
-    #endif
-
-    /// Exercise both sides of the permission boundary in a disposable profile.
-    private func verifyCompanion(app: NSRunningApplication, target: ScreenTaskWindow) async throws {
-        let area = "companionCheck"
-        let oldApproval = AgentSettings.askBeforeStartTestOverride
-        let oldLocal = LocalMode.testOverride
-        AgentSettings.askBeforeStartTestOverride = true
-        LocalMode.testOverride = true
-        defer {
-            AgentSettings.askBeforeStartTestOverride = oldApproval
-            LocalMode.testOverride = oldLocal
-            agentIsland.reset()
-            LiveCompanion.shared.hide()
-        }
-        func waitForPlan(_ session: ScreenAgentSession) async throws {
-            let deadline = ContinuousClock.now.advanced(by: .seconds(55))
-            while session.isActive, session.phase != .preview, ContinuousClock.now < deadline {
-                try await Task.sleep(for: .milliseconds(30))
-            }
-            if case .failed(let message) = session.phase { throw AppsAgentError(message) }
-            if session.isActive && session.phase != .preview {
-                session.stop()
-                throw AppsAgentError("Practice plan timed out.")
-            }
-        }
-        let companion = LiveCompanion.shared
-        companion.idle()
-        let idle = companion.phase == .idle && companion.isVisible
-        let preview = ScreenAgentSession(text: "Click Next", app: app, inserter: textInserter, layer: "companion_check",
-                                         targetWindow: target, mode: .dryRun)
-        let before = NSEvent.mouseLocation
-        agentIsland.follow(preview)
-        preview.start()
-        let thinking = companion.phase == .thinking
-        try await waitForPlan(preview)
-        preview.confirm()
-        let blocked = !preview.handle(.proceed)
-        let marked = companion.isVisible && companion.phase == .preview
-        try await Task.sleep(for: .milliseconds(350))
-        let unchanged = await ScreenAX.findControl("Next", in: app, timeout: 0.3) != nil
-        Diagnostics.log(area, ["idle": idle, "thinking": thinking, "crosshairVisible": marked,
-                               "pointerUnchanged": NSEvent.mouseLocation == before, "noClick": unchanged, "continueBlocked": blocked,
-                               "local": preview.madeOnMac, "discardedActions": preview.preview.isEmpty])
-        guard idle, thinking, marked, unchanged, blocked, preview.phase == .done, preview.madeOnMac,
-              preview.preview.isEmpty else { throw AppsAgentError("Dry run did not meet its invariants.") }
-        agentIsland.reset()
-        try await Task.sleep(for: .milliseconds(300))
-        if CommandLine.arguments.contains("--test-window-reviews") {
-            for review in WindowReview.allCases {
-                guard ScreenTaskWindow.capture() == target else { throw ScreenTaskGuideError.changedWindow }
-                let session = ScreenAgentSession(text: review.rawValue, app: app, inserter: textInserter,
-                                                 layer: "companion_check", targetWindow: target, mode: .review(review))
-                agentIsland.follow(session)
-                session.start()
-                try await waitForPlan(session)
-                let response = session.resultSummary.lowercased()
-                let evidence: Bool
-                switch review {
-                case .developer: evidence = response.contains("subtitle") || response.contains("draft.swift")
-                case .market: evidence = response.contains("demo") && response.contains("102")
-                case .creator: evidence = response.contains("build") || response.contains("variable")
-                }
-                Diagnostics.log(area, ["review": review.rawValue, "grounded": evidence, "hasResult": !response.isEmpty,
-                                       "noActions": session.preview.isEmpty && session.phase == .done])
-                guard session.phase == .done, session.preview.isEmpty, !response.isEmpty else {
-                    throw AppsAgentError("No read-only review was produced.")
-                }
-                agentIsland.reset()
-                try await Task.sleep(for: .milliseconds(320))
-            }
-        }
-        guard ScreenTaskWindow.capture() == target else { throw ScreenTaskGuideError.changedWindow }
-        let act = ScreenAgentSession(text: "Click Next", app: app, inserter: textInserter, layer: "companion_check", targetWindow: target)
-        act.benchmarkAllowsAction = {
-            if case .press("Next") = $0 { return true }
-            return false
-        }
-        agentIsland.follow(act)
-        act.start()
-        try await waitForPlan(act)
-        guard act.phase == .preview, companion.phase == .paused, act.madeOnMac else {
-            throw AppsAgentError("Expected a paused local practice plan.")
-        }
-        let approved = ContinuousClock.now
-        act.confirm()
-        var working = false
-        var elapsed: Int?
-        let win = AppWindows.frontWindow(of: app.processIdentifier)
-        for _ in 0..<350 {
-            if companion.phase == .working { working = true }
-            if elapsed == nil, let win, ScreenAX.string(win, kAXTitleAttribute)?.contains("Bibbles practice form") == true {
-                let diff = approved.duration(to: .now).components
-                elapsed = Int(diff.seconds * 1000 + diff.attoseconds / 1_000_000_000_000_000)
-            }
-            if !act.isActive && elapsed != nil { break }
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        Diagnostics.log(area, ["paused": true, "working": working, "approvalToPageChangeMs": elapsed ?? -1,
-                               "terminal": String(describing: companion.phase), "active": act.isActive])
-        guard !act.isActive, elapsed != nil, companion.phase == .done, !act.resultNeedsAttention else {
-            act.stop()
-            throw AppsAgentError("The practice button or its readback did not verify.")
-        }
-        companion.failed("Practice error")
-        let failed = companion.phase == .failed
-        companion.done("Practice verified")
-        Diagnostics.log(area, ["error": failed, "done": companion.phase == .done])
-        try await Task.sleep(for: .milliseconds(400))
-    }
-
-    /// Uses the migrated planner validation and executor on the isolated Chrome page.
-    private func runMigratedChromeSelfTest() async {
-        defer { NSApp.terminate(nil) }
-        guard AXIsProcessTrusted() else {
-            Diagnostics.log("migratedChromeSmoke", ["result": "accessibilityDenied"])
-            try? await Task.sleep(for: .milliseconds(300))
-            return
-        }
-        do {
-            let practice = try await openChromePractice()
-            let app = practice.app
-            defer { app.terminate() }
-            _ = try await awaitDesktopDemo(app, scratchDocument: practice.page, workflow: .chrome)
-            let target = try await waitForChromeGuideWindow(pid: app.processIdentifier)
-            let executor = ScreenExecutor(inserter: textInserter)
-            let snapshot = await ScreenAX.snapshot(of: app)
-            let plan = ScreenPlan(summary: "Open the fixture form.", steps: [.press("Next")])
-            let preview = ScreenPlanValidator.preview(plan, snapshot: snapshot, request: "Press Next", details: MyDetails())
-            guard preview.actions.count == 1, preview.dropped.isEmpty else {
-                throw DesktopAgentError.observationFailed("The practice Next button did not resolve.")
-            }
-            #if BIBBLES_WEBRTC
-            if CommandLine.arguments.contains("--companion-check") {
-                try await verifyCompanion(app: app, target: target)
-            } else if CommandLine.arguments.contains("--voice-start-self-test") {
-                let build = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
-                let cached = build.appendingPathComponent("realtime-voice-start.wav")
-                let audioURL: URL
-                if FileManager.default.fileExists(atPath: cached.path) {
-                    audioURL = cached
-                } else {
-                    audioURL = practice.page.deletingLastPathComponent().appendingPathComponent("start.wav")
-                    let voice = Process()
-                    voice.executableURL = URL(fileURLWithPath: "/usr/bin/say")
-                    voice.arguments = ["--file-format=WAVE", "--data-format=LEI16@16000", "-o", audioURL.path,
-                                       "-r", "190", "Start, and keep going while I finish this sentence."]
-                    try voice.run()
-                    let deadline = ContinuousClock.now.advanced(by: .seconds(8))
-                    while voice.isRunning, ContinuousClock.now < deadline {
-                        try await Task.sleep(for: .milliseconds(20))
-                    }
-                    if voice.isRunning {
-                        voice.terminate()
-                        throw AppsAgentError("Speech fixture generation timed out")
-                    }
-                    guard voice.terminationStatus == 0 else { throw AppsAgentError("Speech fixture generation failed") }
-                }
-                let audio = try AVAudioFile(forReading: audioURL, commonFormat: .pcmFormatInt16, interleaved: true)
-                guard let buffer = AVAudioPCMBuffer(pcmFormat: audio.processingFormat,
-                                                    frameCapacity: AVAudioFrameCount(audio.length)) else {
-                    throw AppsAgentError("Voice fixture could not be loaded")
-                }
-                try audio.read(into: buffer)
-                guard let samples = buffer.int16ChannelData?[0] else { throw AppsAgentError("Missing voice audio") }
-                let session = ScreenAgentSession(text: "Open the practice form", app: app, inserter: textInserter, targetWindow: target)
-                session.loadVoiceFixture(preview)
-                agentIsland.follow(session)
-                defer { session.cancel(); agentIsland.reset() }
-                session.armVoiceStart(fixture: Data(bytes: samples, count: Int(buffer.frameLength) * 2))
-                while session.voiceStartStatus == "Preparing microphone…" {
-                    try await Task.sleep(for: .milliseconds(10))
-                }
-                let began = ContinuousClock.now
-                var advanced = false
-                let fixtureWindow = AppWindows.frontWindow(of: app.processIdentifier)
-                for _ in 0..<250 {
-                    if let fixtureWindow, ScreenAX.string(fixtureWindow, kAXTitleAttribute)?.contains("Bibbles practice form") == true {
-                        let ms = (session.fixtureVoiceOnset ?? began).duration(to: .now).components
-                        Diagnostics.log("voicePlanSmoke", ["firstVerifiedActionMs": ms.seconds * 1000 + ms.attoseconds / 1_000_000_000_000_000,
-                                                           "fixtureAudioMs": Int(buffer.frameLength) / 16, "onsetDetected": session.fixtureVoiceOnset != nil])
-                        advanced = true
-                        break
-                    }
-                    try await Task.sleep(for: .milliseconds(20))
-                }
-                guard advanced else { throw AppsAgentError(session.voiceStartStatus ?? "Voice start did not advance the page") }
-            } else {
-                try await verifyPracticeNavigation(executor, preview: preview, app: app, target: target)
-            }
-            #else
-            try await verifyPracticeNavigation(executor, preview: preview, app: app, target: target)
-            #endif
-            let fieldLabel = "Practice field"
-            let field = try await waitForMigratedPracticeField(in: app, label: fieldLabel, value: "")
-            let text = DesktopAgentRequest.demoText
-            let fill = await executor.run([.fill(field: field, text: text)], in: app, targetWindow: target,
-                                         capturedBounds: target.bounds()) { _, _ in }
-            guard fill.filled == 1, fill.verified == 1 else {
-                throw DesktopAgentError.observationFailed(fill.firstError ?? "The dummy field did not verify.")
-            }
-            _ = try await waitForMigratedPracticeField(in: app, label: fieldLabel, value: text)
-            guard await executor.undo(fill, in: app) == 1 else {
-                throw DesktopAgentError.observationFailed("The practice field did not undo.")
-            }
-            _ = try await waitForMigratedPracticeField(in: app, label: fieldLabel, value: "")
-            Diagnostics.log("migratedChromeSmoke", ["result": "passed", "verified": "navigation,fill,undo"])
-        } catch {
-            Diagnostics.log("migratedChromeSmoke", ["result": "failed", "error": error.localizedDescription])
-        }
-        try? await Task.sleep(for: .milliseconds(300))
-    }
-
-    private func verifyPracticeNavigation(_ executor: ScreenExecutor, preview: ScreenPreview,
-                                          app: NSRunningApplication, target: ScreenTaskWindow) async throws {
-        let navigation = await executor.run(preview.actions, in: app, targetWindow: target,
-                                            capturedBounds: target.bounds()) { _, _ in }
-        guard navigation.done == 1, navigation.failed == 0, !navigation.stopped else {
-            throw DesktopAgentError.observationFailed(navigation.firstError ?? "The practice page did not advance.")
-        }
-    }
-
-    private func waitForMigratedPracticeField(in app: NSRunningApplication, label: String, value: String) async throws -> FormField {
-        for _ in 0..<12 {
-            let snapshot = await ScreenAX.snapshot(of: app)
-            let fields = snapshot.fields.filter { $0.label.caseInsensitiveCompare(label) == .orderedSame }
-            if fields.count == 1, let field = fields.first, field.value == value { return field }
-            try await Task.sleep(for: .milliseconds(200))
-        }
-        throw DesktopAgentError.observationFailed("The fixture field did not match its expected value.")
-    }
-
-    #endif
-
-    /// Captures only the disposable practice window and checks its real OCR and marker geometry.
-    private func runChromeScreenGuideSelfTest() async {
-        defer { NSApp.terminate(nil) }
-        guard CGPreflightScreenCaptureAccess() else {
-            Diagnostics.log("chromeGuideSmoke", ["result": "screenRecordingDenied"])
-            try? await Task.sleep(for: .milliseconds(300))
-            return
-        }
-        do {
-            let practice = try await openChromePractice()
-            defer { practice.app.terminate() }
-            let window = try await waitForChromeGuideWindow(pid: practice.app.processIdentifier)
-            // Chrome can resize the new window while its profile starts. Wait for
-            // two matching samples of the same window before making an observation.
-            for _ in 0..<2 {
-                let capture = try await screenCapture.captureTaskWindow(window)
-                let observations = try await ocr.recognizeText(in: capture.fullResolution ?? capture.image, accurate: true)
-                let matching = observations.enumerated().filter {
-                    $0.element.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "next"
-                }
-                guard matching.count == 1, let index = matching.first?.offset else {
-                    throw DesktopAgentError.observationFailed("The practice control Next was missing or ambiguous.")
-                }
-                let step = MessagesVisionProvider.guideSteps(from: [["title": "Click Next", "ocrId": index + 1]],
-                    ocr: observations, imageSize: nil).first
-                guard let target = step?.target else {
-                    throw DesktopAgentError.observationFailed("The guide did not return the OCR target.")
-                }
-                let rect = try CoordinateMapper.globalQuartzRect(for: target, descriptor: capture.descriptor,
-                                                                  maximumAge: Self.markMaximumAge)
-                guard window.matches(capture.descriptor) else { throw ScreenTaskGuideError.changedWindow }
-                guard window.matches(capture.descriptor, visibleTarget: rect) else {
-                    throw DesktopAgentError.observationFailed("The mapped practice control is covered.")
-                }
-                targetHighlight.showGuidance([DoodleMark(shape: .arrow, rect: rect)])
-                guard targetHighlight.visibleBounds != nil else {
-                    throw DesktopAgentError.observationFailed("The guide overlay did not render the practice control.")
-                }
-                try await Task.sleep(for: .milliseconds(250))
-                targetHighlight.hide()
-            }
-            Diagnostics.log("chromeGuideSmoke", ["result": "passed", "verifiedCaptures": 2])
-        } catch {
-            targetHighlight.hide()
-            Diagnostics.log("chromeGuideSmoke", ["result": "failed", "error": error.localizedDescription])
-        }
-        try? await Task.sleep(for: .milliseconds(300))
-    }
-
-    #if BIBBLES_WEBRTC
-    private func runChartFixture() async {
-        do {
-            let sample = try await openChromePractice(pageHTML: DrawingSmoke.chartHTML)
-            defer { sample.app.terminate() }
-            let window = try await waitForChromeGuideWindow(pid: sample.app.processIdentifier)
-            try await Task.sleep(for: .milliseconds(700))
-            guard ScreenTaskWindow.capture() == window else { throw ScreenTaskGuideError.changedWindow }
-            let start = Date()
-            startAgentFromCard("Draw immediate support and resistance on this trading chart", window: window)
-            await screenQuestionTask?.value
-            Diagnostics.log("chartProbe", ["elapsedMs": Int(-start.timeIntervalSinceNow * 1000),
-                "noPlan": activeScreenAgent == nil, "overlay": targetHighlight.visibleBounds != nil])
-            try await Task.sleep(for: .milliseconds(600))
-            targetHighlight.hide()
-            overlay.hide()
-        } catch { Diagnostics.log("chartProbe", ["error": String(describing: type(of: error))]) }
-    }
-    #endif
-
-    private func waitForChromeGuideWindow(pid: pid_t) async throws -> ScreenTaskWindow {
-        var previous: (window: ScreenTaskWindow, bounds: CGRect)?
-        for _ in 0..<50 {
-            if let window = ScreenTaskWindow.capture(), window.pid == pid, let bounds = window.bounds() {
-                if previous?.window == window, previous?.bounds == bounds { return window }
-                previous = (window, bounds)
-            } else {
-                previous = nil
-            }
-            try await Task.sleep(for: .milliseconds(200))
-        }
-        Diagnostics.log("chromeGuideSmoke", ["stage": "windowStartup", "result": "windowUnavailable"])
-        throw ScreenTaskGuideError.changedWindow
-    }
-
-    private func runChromeTakeoverSelfTest() async {
-        defer { NSApp.terminate(nil) }
-        guard AXIsProcessTrusted() else {
-            Diagnostics.log("chromeTakeoverSmoke", ["result": "accessibilityDenied"])
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            return
-        }
-
-        do {
-            let (chrome, chromeDriver) = try await launchDesktopDemo(workflow: .chrome)
-            defer { chrome.terminate() }
-            let native = chromeDriver.driver
-            var dispatched = 0
-            let driver = DesktopAgent.Driver(observe: native.observe, perform: { control, observation, value in
-                let receipt = try native.perform(control, observation, value)
-                dispatched += 1
-                return receipt
-            })
-
-            var pending: CheckedContinuation<DesktopAgentStep, Never>?
-            var nextStep: DesktopAgentStep?
-            let stopAgent = DesktopAgent(driver: driver, plan: { snapshot in
-                guard let control = snapshot.controls.first else { throw DesktopAgentError.noProgress }
-                return await withCheckedContinuation { continuation in
-                    nextStep = .press(snapshot.id, control.ref)
-                    pending = continuation
-                }
-            }, workflow: .chrome)
-            var stopped = false
-            let stopTask = Task {
-                do { try await stopAgent.run(approved: true) { _ in } }
-                catch is CancellationError { stopped = true }
-                catch { }
-            }
-            desktopAgentTask = stopTask
-            for _ in 0..<20 where pending == nil {
-                try? await Task.sleep(nanoseconds: 50_000_000)
-            }
-            clearDesktopDemoRun()
-            if let nextStep { pending?.resume(returning: nextStep) }
-            await stopTask.value
-            guard stopped, dispatched == 0, try native.observe().page == 1 else {
-                throw DesktopAgentError.observationFailed("Stop did not leave the Chrome practice page untouched.")
-            }
-            Diagnostics.log("chromeTakeoverSmoke", ["verified": "stopWithLateReply"])
-
-            guard let finder = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first else {
-                throw DesktopAgentError.observationFailed("Finder is unavailable for the focus switch.")
-            }
-            var switched = false
-            let focusAgent = DesktopAgent(driver: driver, plan: { snapshot in
-                guard let control = snapshot.controls.first else { throw DesktopAgentError.noProgress }
-                _ = finder.activate(options: [])
-                for _ in 0..<20 {
-                    if NSWorkspace.shared.frontmostApplication?.processIdentifier == finder.processIdentifier {
-                        switched = true
-                        return .press(snapshot.id, control.ref)
-                    }
-                    try await Task.sleep(nanoseconds: 50_000_000)
-                }
-                throw DesktopAgentError.observationFailed("The smoke test could not transfer focus to Finder.")
-            }, workflow: .chrome)
-            do {
-                try await focusAgent.run(approved: true) { _ in }
-                throw DesktopAgentError.invalidStep
-            } catch let error as DesktopAgentError {
-                guard switched, dispatched == 0, case .observationFailed = error else { throw error }
-            }
-            _ = chrome.activate(options: [])
-            for _ in 0..<20 where NSWorkspace.shared.frontmostApplication?.processIdentifier != chrome.processIdentifier {
-                try await Task.sleep(nanoseconds: 50_000_000)
-            }
-            guard try native.observe().page == 1 else {
-                throw DesktopAgentError.observationFailed("Focus loss did not leave the Chrome practice page untouched.")
-            }
-            Diagnostics.log("chromeTakeoverSmoke", ["verified": "foregroundSwitch", "result": "passed"])
-        } catch {
-            Diagnostics.log("chromeTakeoverSmoke", ["result": "failed", "error": error.localizedDescription])
-        }
-        try? await Task.sleep(nanoseconds: 300_000_000)
-    }
-
-    /// Runs the real window, AX driver and marker with a deterministic planner.
-    private func runDesktopDemoSelfTest(workflow: DesktopWorkflow) async {
-        defer { NSApp.terminate(nil) }
-        guard AXIsProcessTrusted() else {
-            Diagnostics.log("desktopDemoSmoke", ["result": "accessibilityDenied"])
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            return
-        }
-        do {
-            let (demo, driver) = try await launchDesktopDemo(workflow: workflow)
-            defer { if workflow == .demo { demo.terminate() } }
-            let agent = DesktopAgent(driver: driver.driver, plan: { observation in
-                try DesktopAgent.localPracticeStep(observation, workflow: workflow)
-            }, workflow: workflow)
-            try await agent.run(approved: true) { update in
-                if case .verified(let step) = update {
-                    Diagnostics.log("desktopDemoSmoke", ["verified": step.rawValue])
-                }
-            }
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
-            Diagnostics.log("desktopDemoSmoke", ["result": "passed"])
-        } catch {
-            Diagnostics.log("desktopDemoSmoke", ["result": "failed", "error": error.localizedDescription])
-        }
-        // Allow the asynchronous local diagnostic to flush on failure.
-        try? await Task.sleep(nanoseconds: 300_000_000)
-    }
-    #endif
-
-    private func awaitDesktopDemo(_ app: NSRunningApplication, scratchDocument: URL?, workflow: DesktopWorkflow,
-                                  selectedTextEdit: WindowGuideTarget? = nil,
-                                  recoverCoveredScratch: Bool = false) async throws -> DesktopDemoDriver {
-        var lastError = DesktopAgentError.unavailable
-        var scratchPlacement = 0
-        for _ in 0..<(workflow == .chrome ? 80 : 20) {
-            try Task.checkCancellation()
-            do {
-                if let selectedTextEdit { _ = try selectedTextEdit.unsavedTextEdit() }
-                let driver = try DesktopDemoDriver(target: app, scratchDocument: scratchDocument, selectedTextEdit: selectedTextEdit,
-                                                   workflow: workflow, markerWindowNumber: { [weak self] in
-                    self?.desktopActionMarker.windowNumber
-                }) { [weak self] _, frame in
-                    self?.desktopActionMarker.show(at: frame)
-                }
-                let initial = try driver.driver.observe()
-                if workflow != .textEdit, initial.page != 1 { throw DesktopAgentError.invalidStep }
-                if workflow == .textEdit, initial.controls.first?.state != "empty" {
-                    throw DesktopAgentError.observationFailed("The TextEdit document must be empty.")
-                }
-                return driver
-            } catch let error as DesktopAgentError {
-                if error == .invalidStep || selectedTextEdit != nil { throw error }
-                if recoverCoveredScratch, scratchPlacement < 3, workflow == .textEdit,
-                   case let .observationFailed(reason) = error, reason.contains("is covering the demo control"),
-                   let scratchDocument, ScreenAX.documentURL(of: app) == scratchDocument,
-                   let binding = ScreenTaskWindow.focusedBinding(), binding.window.pid == app.processIdentifier,
-                   let screen = NSScreen.screens.first {
-                    let positions: [AppsPosition] = [.left, .right, .center]
-                    let clearSide = WindowLayout.frame(for: positions[scratchPlacement], in: screen.visibleFrame)
-                    let frame = WindowLayout.accessibilityFrame(clearSide, primaryHeight: screen.frame.maxY)
-                    scratchPlacement += 1
-                    _ = AppWindows.setFrame(binding.accessibility, frame)
-                    try? await Task.sleep(for: .milliseconds(250))
-                }
-                lastError = error
-                try await Task.sleep(nanoseconds: 100_000_000)
-            }
-        }
-        throw lastError
-    }
-
-    private func updateDesktopDemo(_ update: DesktopAgent.Update) {
-        switch update {
-        case .observing: showCommandProgress("Checking the demo window…")
-        case .planning: showCommandProgress("Choosing the next demo step…")
-        case .acting(let control):
-            switch control {
-            case .next: commandProgress?.inFlightAction = "Press Next"
-            case .demoField: commandProgress?.inFlightAction = "Enter sample text"
-            case .selectText: commandProgress?.inFlightAction = "Select sample text"
-            }
-            showCommandProgress(commandProgress?.inFlightAction ?? "Acting…")
-        case .verified(let control):
-            commandProgress?.inFlightAction = nil
-            switch control {
-            case .next: commandProgress?.completed.append("Verified page 2 opened.")
-            case .demoField: commandProgress?.completed.append("Verified the sample text.")
-            case .selectText: commandProgress?.completed.append("Verified the text selection.")
-            }
-            showCommandProgress("Step verified")
-        }
-    }
-
-    private func finishDesktopDemo(_ id: UUID, status: String, error: Error? = nil) {
-        guard commandProgress?.replyID == id else { return }
-        let result = commandProgress?.snapshot(status) ?? status
-        commandProgress = nil
-        clearDesktopDemoRun()
-        chatStore.updateCommand(id, text: result, isActive: false)
-        if let error {
-            desktopActionMarker.hide()
-            if error is DesktopAgentError { interaction.transition(to: .failed(status)) }
-            else { interaction.fail(error) }
-        } else {
-            interaction.transition(to: .answer(status))
-            interaction.rememberAnswer(status)
-            speakLocalAnswerIfNeeded(status)
-        }
-        interaction.setActions()
-        overlay.showNearCursor()
-        updateEscapeCapture()
-    }
-
-    private func clearDesktopDemoRun() {
-        if desktopAgentTask != nil { notchPill.setDesktopStop(nil) }
-        desktopAgentTask?.cancel()
-        desktopAgentTask = nil
-        desktopAgentTimeout?.cancel()
-        desktopAgentTimeout = nil
-        desktopAgentTargetPID = nil
-    }
-
-    private func stopDesktopDemoForTakeover(reason: String) {
-        guard desktopAgentTask != nil else { return }
-        Diagnostics.log("desktopDemoStop", ["reason": reason])
-        commandProgress?.completed.append(reason)
-        guard let outcome = stopCommand() else { return }
-        interaction.transition(to: .stopped(outcome))
-        interaction.setActions()
-        overlay.showNearCursor()
-        updateEscapeCapture()
-    }
-
-    private func previewButton(_ name: String, transcript: String) {
-        cancelCurrentOperation()
-        targetHighlight.hide()
-        overlay.hide()
-        pointedButton.preview(name: name, point: pointedLocation ?? NSEvent.mouseLocation,
-                              onPress: { [weak self] point in self?.desktopActionMarker.indicate(at: point) }) { [weak self] result in
-            guard let self else { return }
-            self.chatStore.recordExchange(userText: transcript, assistantText: result)
-            self.interaction.transition(to: .answer(result))
-            self.interaction.setActions()
-            self.overlay.showNearCursor()
-            self.updateEscapeCapture()
-        }
-        updateEscapeCapture()
-    }
-
-    private func startResearchFromCommand(_ goal: String) {
-        let foregroundBusy = commandProgress != nil || chatStore.isSending || chatStore.activityMessage != nil
-        if !foregroundBusy {
-            shouldSpeakNextAnswer = false
-            voiceReply.stop()
-        }
-        do {
-            try chatStore.startResearch(goal, selectConversation: false)
-            guard !foregroundBusy else { return }
-            interaction.transition(to: .transcript("Research started. Follow it from the notch or chat.", isFinal: true))
-            interaction.setActions()
-            overlay.showNearCursor()
-            scheduleDismissal()
-        } catch {
-            if foregroundBusy {
-                chatStore.reportFailure(error)
-            } else {
-                interaction.fail(error)
-                overlay.showNearCursor()
-            }
-        }
-    }
-
     private func submitFromChat(_ text: String, documents: [ChatDocument], searchWeb: Bool = false) -> Bool {
+        #if BIBBLES_DEVELOPER
+        DeepEffort.current = .medium   // until the router says otherwise
+        #endif
         pendingVisualQuestion = nil
+        chatRoutingTask?.cancel()
+        chatRoutingTask = nil
+        chatStore.isRouting = false
         let typed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !typed.isEmpty || !documents.isEmpty else { return false }
-        let question = (!searchWeb && documents.isEmpty ? agentFollowUp(typed) : nil) ?? typed
-        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        if !searchWeb, documents.isEmpty,
-           beginNamedAgentCommand(question, window: chatScreenTaskWindow)
-            || beginExplicitScreenTask(question, window: chatScreenTaskWindow) { return true }
-        #endif
-        pointedButton.dismiss()
-        if !searchWeb, documents.isEmpty, ScreenQuestionKind.isDrawing(question) {
-            understandScreen(question: question, inChat: true)
-            return true
-        }
-        if !searchWeb, let request = ScreenTaskGuideRequest(question) {
-            guard documents.isEmpty else {
-                chatStore.showNotice("Remove attachments to guide this screen task.")
-                return false
-            }
-            return beginScreenTaskGuide(request.goal, window: chatScreenTaskWindow, fromChat: true)
-        }
-        if !searchWeb, let request = WindowGuideRequest(question) {
-            guard documents.isEmpty else {
-                chatStore.showNotice("Remove attachments to inspect an app window.")
-                return false
-            }
-            guideWindow(request, fromChat: true)
-            return true
-        }
-        if !searchWeb, let goal = DesktopAgentRequest.goal(in: question) {
-            guard documents.isEmpty else {
-                chatStore.showNotice("Remove attachments to run the local demo.")
-                return false
-            }
-            return beginDesktopDemo(goal, fromChat: true)
-        }
-        if !searchWeb, documents.isEmpty, let reply = previousScreenReply(for: question) {
-            if reply.windowScopedGuide == true, let goal = reply.screenGoal {
-                return beginScreenTaskGuide(goal, window: chatScreenTaskWindow, fromChat: true, previous: reply)
-            }
-            understandScreen(question: question, inChat: true)
-            return true
-        }
-        if !searchWeb, documents.isEmpty, PointedButtonRequest.name(in: question) != nil {
-            chatStore.showNotice("Point at the button in its app, hold Control + Option and say “Click the Back button”, using the button’s name.")
-            return false
-        }
-        if !searchWeb, let goal = ResearchRequest.goal(in: question) {
-            guard documents.isEmpty else {
-                chatStore.showNotice("Remove attachments to start a public research job.")
-                return false
-            }
-            do {
-                try chatStore.startResearch(goal, selectConversation: true)
-                return true
-            } catch {
-                chatStore.reportFailure(error)
-                return false
-            }
-        }
+        // In a chat, "can u do this again" is that chat's last task again.
+        let question = (documents.isEmpty && !searchWeb ? followUpRequest(for: typed) : nil) ?? typed
         stopWalkthrough()
-        stopCommand()
         usageMeter.recordAsk()
-        if !searchWeb, intentRouter.requestsDraftOnly(question) {
-            guard !chatStore.isSending else { return false }
-            pendingWriteTarget = nil
-            pendingEdit = nil
-            chatStore.send(question, documents: documents, draftOnly: true)
-            return true
-        }
         if searchWeb {
             chatStore.send(question, documents: documents, useWebSearch: true)
             return true
@@ -3397,54 +1364,83 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             chatStore.send(question)
             return true
         }
-        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        if documents.isEmpty, LocalMode.isOn, AgentSettings.anyEnabled {
-            let intent = intentRouter.route(transcript: question, mode: .command)
-            if intent != .dictate,
-               !intentRouter.shouldUseFocusedText(for: question),
-               !ScreenSketch.isRequested(question),
-               SimpleDrawingCommand.parse(question) == nil {
-                let window = chatScreenTaskWindow
-                let flags = RouterFlagsProbe.flags(app: lastExternalApp)
-                let preparation = beginContextPreparation()
-                chatStore.isRouting = true
-                contextPreparationTask = Task { [weak self] in
-                    guard let self else { return }
-                    let decision = await HybridRouter.decide(text: question, flags: flags)
-                    guard self.isCurrentContextPreparation(preparation) else { return }
-                    self.contextPreparationTask = nil
-                    self.chatStore.isRouting = false
-                    DeepEffort.$current.withValue(decision.effort) {
-                        if let route = decision.override,
-                           self.beginMigratedAgent(question, route: route, window: window) { return }
-                        if decision.override == .search {
-                            self.chatStore.send(question, useWebSearch: true)
-                            return
-                        }
-                        _ = self.runOriginalChatIntent(question, documents: documents)
-                    }
-                }
-                return true
-            }
+        // Typed requests are routed like spoken ones: the router (Jev in Local
+        // mode) decides agent task, screen, web search, light or deep answer.
+        // Attached documents are always a chat question about them.
+        guard documents.isEmpty, HybridRouter.pathActive else {
+            return submitFromChatByKeywords(question, documents: documents)
         }
+        var flags = RouterFlags()
+        flags.frontmostApp = lastExternalApp?.localizedName
+        // A progress row while the router decides (not the error box).
+        chatStore.statusMessage = nil
+        chatStore.isRouting = true
+        chatRoutingTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let decision = await HybridRouter.decide(text: question, flags: flags, intentRouter: self.intentRouter,
+                                                     useRouter: HybridRouter.isEnabled,
+                                                     improvements: HybridRouter.keywordImprovementsEnabled)
+            guard !Task.isCancelled else { return }
+            self.chatRoutingTask = nil
+            self.chatStore.isRouting = false
+            #if BIBBLES_DEVELOPER
+            if let effort = decision.routerEffort { DeepEffort.current = effort }
+            #endif
+            let ran = self.runRoutedFromChat(decision, question: question)
+            ToolGateLog.shared.recordRouting(decision, text: question, finalRoute: ran.route, tier: ran.tier)
+        }
+        return true
+    }
+
+    /// Runs a chat-window request the router decided. Text answers stay in the
+    /// chat; agent tasks, Mac actions and screen questions start as they would by voice.
+    private func runRoutedFromChat(_ decision: RoutingDecision, question: String) -> (route: String, tier: String) {
+        let deepAllowed = ToolGate.mode(for: .deep, preference: ClaudeAPI.preference,
+                                        deepTasksLeft: ToolGate.deepTasksLeft) == .deep
+        switch decision.override {
+        #if BIBBLES_DEVELOPER
+        case .agentScreen?:
+            // The agent works in other apps: get the chat out of its way.
+            chatPanel.hide()
+            startScreenAgent(question, layer: "chat")
+            return ("agent_screen (chat)", "agent")
+        case .agentFiles?:
+            startFilesAgent(question, layer: "chat")
+            return ("agent_files (chat)", "agent")
+        case .agentApps?:
+            chatPanel.hide()
+            startAppsAgent(question, layer: "chat")
+            return ("agent_apps (chat)", "agent")
         #endif
-        return runOriginalChatIntent(question, documents: documents)
+        case .command?, .fileAction?:
+            performFileAction(question)
+            return ((decision.override?.rawValue ?? "command") + " (chat)", "agent")
+        case .search?:
+            chatStore.send(question, useWebSearch: true)
+            return ("search (chat)", "search")
+        case .screen?:
+            understandScreen(question: question, inChat: true)
+            return ("screen (chat)", "vision")
+        case .deep?:
+            chatStore.send(question, routeOverride: .deep)
+            return ("deep (chat)", deepAllowed ? "deep" : "light")
+        case .simple?:
+            chatStore.send(question, routeOverride: .simple)
+            return ("simple (chat)", "light")
+        default:
+            // write, edit, fixes, translate, form fill, unclear or no answer:
+            // today's chat behaviour.
+            _ = submitFromChatByKeywords(question, documents: [])
+            return ("today:chat", "today")
+        }
     }
 
-    private func agentFollowUp(_ text: String) -> String? {
-        guard let conversation = chatStore.selectedConversation,
-              chatPanel.isVisible || Date().timeIntervalSince(conversation.updatedAt) < 300,
-              let request = TaskFollowUp.request(for: text, lastTask: ChatConversationStore.lastTask(in: conversation.messages)),
-              request != text else { return nil }
-        resolvedFollowUp = request
-        return request
-    }
-
-    private func runOriginalChatIntent(_ question: String, documents: [ChatDocument]) -> Bool {
+    /// The chat window's keyword routing (attachments, or the router off).
+    private func submitFromChatByKeywords(_ question: String, documents: [ChatDocument]) -> Bool {
         switch intentRouter.route(transcript: question, mode: .command) {
         case .screen:
             guard documents.isEmpty else {
-                chatStore.showNotice("Remove attachments to ask about the screen.")
+                chatStore.statusMessage = "Remove attachments to ask about the screen."
                 return false
             }
             understandScreen(question: question, inChat: true)
@@ -3456,418 +1452,12 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                 return true
             }
             if documents.isEmpty, intentRouter.shouldUseFocusedText(for: question) {
-                chatStore.showNotice("Select text in the source app and use Control + Option to ask about it.")
+                chatStore.statusMessage = "Select text in the source app and use Control + Option to ask about it."
                 return false
             }
             chatStore.send(question, documents: documents)
         }
         return true
-    }
-
-    #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-    @objc private func openAgentCard() {
-        agentIsland.askForTask(agentPanel.entry) { [weak self] in
-            guard let self else { return }
-            #if BIBBLES_WEBRTC
-            let live = self.agentPanel.entry.realtime
-            if live.active { self.stopLiveAndWork() }
-            else { live.start(automaticCommands: true) }
-            #else
-            self.agentPanel.present()
-            #endif
-        }
-        updateEscapeCapture()
-    }
-
-    @objc private func undoLastFilesAgentTask() {
-        guard let session = AgentUndoRegistry.shared.latest else { return }
-        AgentRobotController.shared.follow(session)
-        agentPanel.show(session)
-        session.undo()
-        updateEscapeCapture()
-    }
-
-    #if BIBBLES_WEBRTC
-    private let liveStopID = UUID()
-    private let liveReply = LiveReplyController()
-
-    private func configureLiveCommands() {
-        let live = agentPanel.entry.realtime
-        if CommandLine.arguments.contains("--enable-gemini38-live") {
-            live.managedGeminiPreferred = false
-            live.nativeAudioPreferred = true
-        }
-        live.onActivityChanged = { [weak self] in
-            guard let self else { return }
-            self.updateLiveStop()
-            self.updateEscapeCapture()
-        }
-        live.isWorking = { [weak self] in self?.hasLiveWork == true }
-        live.onCaption = { [weak self] in
-            guard let self else { return }
-            self.liveReply.show(self.agentPanel.entry.realtime.replyCaption)
-        }
-        live.onAppPlan = { [weak self] text in self?.runLocalAppPlan(text) == true }
-        live.onCommand = { [weak self] command, window in
-            self?.runLiveCommand(command, in: window) ?? ""
-        }
-    }
-
-    private var hasLiveWork: Bool {
-        activeScreenAgent?.isActive == true || activeScreenAgent?.phase == .stopping
-            || agentHistoryID != nil || screenQuestionTask != nil
-    }
-
-    private func updateLiveStop() {
-        guard desktopAgentTask == nil else { return }
-        notchPill.setDesktopStop(agentHistoryID ?? (agentPanel.entry.realtime.active ? liveStopID : nil))
-    }
-
-    private func runLocalAppPlan(_ text: String) -> Bool {
-        guard !hasLiveWork, LocalMode.isOn, AgentSettings.appsEnabled,
-              let steps = LiveAppPlan.parse(text) else { return false }
-        let start = Date()
-        let names = Set(steps.map { AppLauncher.normalized($0.app) }).union(["googlechrome", "visualstudiocode"])
-        guard let plan = LiveAppPlan(steps, snapshot: .current(liveNames: names)) else { return false }
-        Diagnostics.log("realtime", ["localPlanMs": Int(Date().timeIntervalSince(start) * 1000),
-                                     "operations": plan.preview.operations.count])
-        return beginMigratedAgent(text, route: .agentApps, window: nil, fromLive: true, localPlan: plan)
-    }
-
-    private func runLiveCommand(_ command: String, in window: ScreenTaskWindow?) -> String {
-        if let control = AgentVoiceCommand.parse(command) {
-            if control == .stop {
-                return "Live is still listening. Press Escape or choose Stop in the notch to end it."
-            }
-            return handleAgentVoiceControl(command) ? "Continuing · Listening" : "There’s no task waiting to continue."
-        }
-        guard !hasLiveWork else {
-            return "Already working. Wait to give another task, or use Escape or Notch Stop."
-        }
-        if runLocalAppPlan(command) { return "App task started · Listening" }
-        if let label = EarlyCommand.target(command), !label.contains(","),
-           label.range(of: #"(?i)\b(?:and then|after that|before you|then)\b"#, options: .regularExpression) == nil,
-           window != nil {
-            understandScreen(question: "Find the control named " + label, chartWindow: window)
-            return "Finding the control · Listening"
-        }
-        startAgentFromCard(command, window: window, fromLive: true)
-        return "Task sent · Listening"
-    }
-
-    private func stopLiveAndWork() {
-        agentPanel.entry.realtime.cancel()
-        liveReply.hide()
-        screenQuestionTask?.cancel()
-        screenQuestionTask = nil
-        screenQuestionGeneration = UUID()
-        targetHighlight.hide()
-        overlay.hide()
-        stopMigratedAgents()
-        updateEscapeCapture()
-    }
-    #endif
-
-    private func currentAgentWindow() -> ScreenTaskWindow? {
-        if chatPanel.isVisible && NSApp.isActive { return chatScreenTaskWindow }
-        return ScreenTaskWindow.capture()
-    }
-
-    private func beginExplicitScreenTask(_ text: String, window: ScreenTaskWindow?) -> Bool {
-        guard ScreenQuickPlan.browserHandoff(text) != nil || ScreenResearchNote(text) != nil else { return false }
-        return beginMigratedAgent(text, route: .agentScreen, window: window)
-    }
-
-    private func beginNamedAgentCommand(_ text: String, window: ScreenTaskWindow?) -> Bool {
-        let parts = text.split(maxSplits: 1, whereSeparator: \.isWhitespace)
-        guard parts.first?.lowercased() == "/agent" else { return false }
-        if let task = parts.dropFirst().first, !task.isEmpty {
-            startAgentFromCard(String(task), window: window)
-        } else {
-            openAgentCard()
-        }
-        return true
-    }
-
-    private func startAgentFromCard(_ text: String, window: ScreenTaskWindow? = nil, mode: ScreenRunMode = .act, fromLive: Bool = false) {
-        let request = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !request.isEmpty else { return }
-        if mode.canExecute, ScreenQuestionKind.isDrawing(request) {
-            stopMigratedAgents(keepingLive: fromLive)
-            agentPanel.hideCard(keepingLive: fromLive)
-            let target = window ?? currentAgentWindow()
-            let chart = ScreenQuestionKind.requestsLevels(request)
-            if chart && target == nil {
-                interaction.transition(to: .failed("Open the chart window, then ask me to mark its levels."))
-                overlay.showNearCursor()
-                return
-            }
-            understandScreen(question: request, chartWindow: chart ? target : nil)
-            return
-        }
-        let route: HybridRoute
-        if !mode.canExecute {
-            // A read-only task must never be rerouted to Files or Apps.
-            route = .agentScreen
-        } else if AgentSettings.screenEnabled, ScreenResearchNote(request) != nil {
-            route = .agentScreen
-        } else if AgentSettings.appsEnabled, AppsAgentDetector.isRequest(request) || !(AgentSettings.filesEnabled || AgentSettings.screenEnabled) {
-            route = .agentApps
-        } else if AgentSettings.filesEnabled, FilesAgentDetector.isRequest(request) || !AgentSettings.screenEnabled {
-            route = .agentFiles
-        } else {
-            route = .agentScreen
-        }
-        guard beginMigratedAgent(request, route: route, window: window ?? currentAgentWindow(), mode: mode, fromLive: fromLive) else {
-            interaction.transition(to: .failed("Enable Local mode and an agent under Settings → Developer."))
-            interaction.setActions()
-            overlay.showNearCursor()
-            return
-        }
-    }
-
-    private func beginMigratedAgent(_ text: String, route: HybridRoute, window: ScreenTaskWindow?, mode: ScreenRunMode = .act, fromLive: Bool = false, localPlan: LiveAppPlan? = nil) -> Bool {
-        guard mode.canExecute || route == .agentScreen, LocalMode.isOn,
-              (route == .agentFiles && AgentSettings.filesEnabled
-                || route == .agentScreen && AgentSettings.screenEnabled
-                || route == .agentApps && AgentSettings.appsEnabled) else { return false }
-        stopWalkthrough()
-        stopCommand()
-        stopMigratedAgents(keepingLive: fromLive)
-        let replyID = chatStore.recordExchange(userText: text, assistantText: "Preparing agent task…", activeCommand: true)
-        agentHistoryID = replyID
-        notchPill.setDesktopStop(replyID)
-        let speak = shouldSpeakNextAnswer && voiceRepliesEnabled
-        shouldSpeakNextAnswer = false
-        voiceReply.stop()
-        overlay.hide()
-        let finish: (String) -> Void = { [weak self] summary in
-            guard let self, self.agentHistoryID == replyID else { return }
-            if let replyID {
-                self.chatStore.updateCommand(replyID, text: summary, isActive: false)
-                let card = self.activeScreenAgent?.card
-                    ?? AgentTaskCard.fromSummary(question: text, summary: summary)
-                self.chatStore.replaceReply(replyID, text: summary, card: card)
-            }
-            self.agentHistoryID = nil
-            self.agentHistoryObserver = nil
-            #if BIBBLES_WEBRTC
-            self.updateLiveStop()
-            if fromLive, self.agentPanel.entry.realtime.active { self.liveReply.show(summary) }
-            #else
-            self.notchPill.setDesktopStop(nil)
-            #endif
-            if speak { self.voiceReply.speak(AgentSpeech.short(summary)) }
-        }
-        if route == .agentApps {
-            let session = AppsAgentSession(text: text, layer: "agent", fromLive: fromLive)
-            session.onFinished = finish
-            if let replyID {
-                agentHistoryObserver = session.$phase.sink { [weak self] phase in
-                    Task { @MainActor in
-                        guard let self, self.agentHistoryID == replyID else { return }
-                        switch phase {
-                        case .preview:
-                            self.chatStore.updateCommand(replyID, text: "Waiting for approval.", isActive: true)
-                        case let .running(done, total):
-                            self.chatStore.updateCommand(replyID, text: "App operations: \(done) of \(total)", isActive: true)
-                        case .failed(let reason): finish(reason)
-                        default: break
-                        }
-                    }
-                }
-            }
-            lastScreenAgentReplyID = nil
-            activeAppsAgent = session
-            agentPanel.hideCard(keepingLive: fromLive)
-            agentIsland.follow(session)
-            session.start(localPlan: localPlan)
-        } else if route == .agentFiles {
-            let session = FilesAgentSession(text: text, layer: "agent", fromLive: fromLive)
-            session.onFinished = { [weak self, weak session] summary in
-                if let self, self.agentHistoryID == replyID, let session, let replyID, session.undoAvailable {
-                    self.agentFileUndoIDs[replyID] = session.id
-                }
-                finish(summary)
-            }
-            session.onUndone = { [weak self] summary in
-                self?.interaction.transition(to: .answer(summary))
-            }
-            if let replyID {
-                agentHistoryObserver = session.$phase.sink { [weak self] phase in
-                    Task { @MainActor in
-                        guard let self, self.agentHistoryID == replyID else { return }
-                        switch phase {
-                        case .scanning: self.chatStore.updateCommand(replyID, text: "Scanning the requested folder…", isActive: true)
-                        case .planning: self.chatStore.updateCommand(replyID, text: "Preparing a file plan…", isActive: true)
-                        case .preview: self.chatStore.updateCommand(replyID, text: "Waiting for approval.", isActive: true)
-                        case let .running(done, total):
-                            self.chatStore.updateCommand(replyID, text: "Files processed: \(done) of \(total)", isActive: true)
-                        case .failed(let reason): finish(reason)
-                        default: break
-                        }
-                    }
-                }
-            }
-            lastScreenAgentReplyID = nil
-            activeFilesAgent = session
-            AgentRobotController.shared.follow(session)
-            agentPanel.hideCard(keepingLive: fromLive)
-            agentIsland.follow(session)
-            session.start()
-        } else {
-            chatPanel.hide()
-            agentPanel.hideCard(keepingLive: fromLive)
-            taskHistory.hideImmediately()
-            lastScreenAgentReplyID = replyID
-            let targetApp = window.flatMap { NSRunningApplication(processIdentifier: $0.pid) } ?? lastExternalApp
-            let session = ScreenAgentSession(text: text, app: targetApp, inserter: textInserter, layer: "agent", targetWindow: window, mode: mode, fromLive: fromLive)
-            #if BIBBLES_WEBRTC
-            if CommandLine.arguments.contains("--test-live-act") {
-                session.benchmarkAllowsAction = { action in
-                    switch action {
-                    case let .press(name): return ["next", "finish"].contains(name.lowercased())
-                    case let .fill(_, text), let .type(text): return text.lowercased() == "lavender notebook"
-                    default: return false
-                    }
-                }
-            }
-            #endif
-            session.onFinished = { [weak self, weak session] summary in
-                guard let self, let session, self.activeScreenAgent === session else { return }
-                finish(summary)
-                self.updateEscapeCapture()
-            }
-            #if BIBBLES_WEBRTC
-            if fromLive { session.onStopRequested = { [weak self] in self?.stopLiveAndWork() } }
-            #endif
-            session.onPaused = { [weak self] card in
-                guard let self, let replyID, self.agentHistoryID == replyID else { return }
-                self.chatStore.replaceReply(replyID, text: card.headline + " · " + card.detail, card: card)
-            }
-            session.onExecutionStart = { [weak self] in
-                self?.agentPanel.hideCard(keepingLive: fromLive)
-            }
-            session.onWaiting = { [weak self, weak session] in
-                guard let self, let session, self.activeScreenAgent === session else { return }
-                self.updateEscapeCapture()
-                if speak { self.voiceReply.speak(session.pendingConfirmation ?? "Ready. Say continue or stop.") }
-            }
-            if let replyID {
-                agentHistoryObserver = session.$phase.sink { [weak self] phase in
-                    Task { @MainActor in
-                        guard let self, self.agentHistoryID == replyID else { return }
-                        switch phase {
-                        case .looking: self.chatStore.updateCommand(replyID, text: "Checking the target window…", isActive: true)
-                        case .planning: self.chatStore.updateCommand(replyID, text: "Preparing the next steps…", isActive: true)
-                        case .preview: self.chatStore.updateCommand(replyID, text: "Waiting for approval.", isActive: true)
-                        case let .running(done, total):
-                            self.chatStore.updateCommand(replyID, text: "Screen steps processed: \(done) of \(total)", isActive: true)
-                        case .failed(let reason): finish(reason)
-                        default: break
-                        }
-                    }
-                }
-            }
-            activeScreenAgent = session
-            agentPanel.attach(session)
-            agentIsland.follow(session)
-            session.start()
-        }
-        updateEscapeCapture()
-        return true
-    }
-
-    private func resumeAgentTask(messageID: UUID?) {
-        if let session = activeScreenAgent, session.phase == .needsYou,
-           messageID == nil || messageID == agentHistoryID {
-            chatPanel.hide()
-            agentIsland.reshow()
-            session.continueAfterHandoff()
-            return
-        }
-        if let messageID, var card = chatStore.agentCard(of: messageID), card.status == .waiting {
-            card.status = .stopped
-            card.detail = "This task has ended. Ask again to start it over."
-            chatStore.replaceReply(messageID, text: card.headline + " · " + card.detail, card: card)
-        }
-    }
-
-    private func handleAgentVoiceControl(_ text: String) -> Bool {
-        guard let action = AgentVoiceCommand.parse(text) else { return false }
-        return activeScreenAgent?.handle(action) == true || activeFilesAgent?.handle(action) == true
-            || activeAppsAgent?.handle(action) == true
-    }
-
-    private func toggleAgentVoiceEntry() {
-        if agentPanel.entry.listening {
-            handle(.pushToTalkEnded)
-        } else if !speechTurnIsActive, agentPanel.entry.allowsDictation {
-            handle(.pushToTalkBegan)
-            agentPanel.entry.listening = true
-        }
-    }
-
-    private func cancelAgentDictation() {
-        speechTurnIsActive = false
-        speechStartTask?.cancel()
-        speechStartTask = nil
-        voiceMeter.end()
-        overlay.hide()
-        interaction.cancel()
-        Task { await speech.shutdown() }
-    }
-
-    private func stopMigratedAgents(keepingLive: Bool = false) {
-        #if BIBBLES_WEBRTC
-        if !keepingLive { agentPanel.entry.realtime.cancel() }
-        #endif
-        let wasRunning = activeScreenAgent.map { session in
-            if case .running = session.phase { return true }
-            return session.phase == .stopping
-        } ?? false
-        if activeScreenAgent?.isActive == true { activeScreenAgent?.stop() }
-        activeFilesAgent?.cancel()
-        activeAppsAgent?.cancel()
-        activeAppsAgent = nil
-        agentIsland.reset()
-        LiveCompanion.shared.hide()
-        activeScreenAgent = nil
-        activeFilesAgent = nil
-        if let replyID = agentHistoryID {
-            let summary = wasRunning ? "Stopped during a screen action. Check the last step before trying again." : "Stopped."
-            chatStore.updateCommand(replyID, text: summary, isActive: false, stopped: true)
-        }
-        agentHistoryID = nil
-        agentHistoryObserver = nil
-        #if BIBBLES_WEBRTC
-        updateLiveStop()
-        #else
-        if desktopAgentTask == nil { notchPill.setDesktopStop(nil) }
-        #endif
-    }
-    #endif
-
-    private func desktopSceneChanged(scrolled: Bool = false) {
-        desktopActionMarker.hide()
-        if pointedButton.isVisible { pointedButton.dismiss(); updateEscapeCapture() }
-        sceneChangedAt = Date()
-        if walkthroughTask != nil || targetHighlight.isShowingWalkthrough { stopWalkthrough() }
-        targetHighlight.invalidateScreenMarks(scrolled: scrolled)
-        if firstRunTutorial.isVisible { firstRunTutorial.invalidateGuidance() }
-        if visualExplanation.isVisible && visualExplanation.player.hasScreenGuidance {
-            visualExplanation.player.invalidateScreenContext()
-        }
-    }
-
-    private func sceneIsCurrent(_ descriptor: CaptureDescriptor, maximumAge: TimeInterval) -> Bool {
-        NSScreen.screens.contains { screen in
-            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return false }
-            let id = number.uint32Value
-            return descriptor.matches(displayID: id, frame: screen.frame, scale: screen.backingScaleFactor,
-                                      rotation: (Int(CGDisplayRotation(id).rounded()) % 360 + 360) % 360,
-                                      lastChange: sceneChangedAt, maximumAge: maximumAge)
-        }
     }
 
     private func captureFocus(_ selection: CircleFocusSelection) {
@@ -3888,6 +1478,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
 
     @discardableResult
     private func submitFocusedQuestion(_ transcript: String) -> Bool {
+        #if BIBBLES_DEVELOPER
+        DeepEffort.current = .medium   // circled questions don't go through the router
+        #endif
         guard let capture = focusCaptureTask else { return false }
         focusCaptureTask = nil
         let point = focusPoint
@@ -3902,184 +1495,23 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         return true
     }
 
-    private func previousScreenReply(for request: String) -> ChatMessage? {
-        guard ScreenTaskGuideRequest.isContinuation(request) else { return nil }
-        return chatStore.continuableScreenReply
-    }
-
-    private func guideWindow(_ request: WindowGuideRequest, fromChat: Bool,
-                             capturedTarget: Result<WindowGuideTarget, Error>? = nil) {
-        let shouldSpeak = shouldSpeakNextAnswer && !fromChat
-        let scope = fromChat ? chatWindowGuideTarget : capturedTarget
-        let owner = chatStore.ownerID
-        let originatingChat = chatStore.selectedID
-        cancelCurrentOperation(showStopped: false)
-        let generation = UUID()
-        screenQuestionGeneration = generation
-        let checking = "Checking the selected app window…"
-        if fromChat {
-            chatStore.showNotice(checking)
-        } else {
-            interaction.transition(to: .working("Checking the app window…"))
-            interaction.setActions(cancel: true)
-            overlay.showNearCursor()
-        }
-        screenQuestionTask = Task {
-            defer { if screenQuestionGeneration == generation { screenQuestionTask = nil } }
-            var returnToChatFromPID: pid_t?
-            do {
-                if case .find(let name) = request, name.isEmpty || name.count > 80 {
-                    throw WindowGuideError.missingLabel
-                }
-                guard AXIsProcessTrusted() else { throw WindowGuideError.permission }
-                let target = try scope?.get() ?? WindowGuideTarget.capture()
-                let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-                guard front == target.pid || (fromChat || capturedTarget != nil) && front == getpid() else {
-                    throw WindowGuideError.windowChanged
-                }
-                let answer: String
-                let numbered: ScreenControlAnchor?
-                if case .findNumber(let number) = request {
-                    guard let snapshot = numberedWindowGuide, snapshot.owner == owner,
-                          snapshot.target.matches(target) else { throw WindowGuideError.expiredList }
-                    numbered = try snapshot.list.control(number: number, now: ProcessInfo.processInfo.systemUptime)
-                } else {
-                    numbered = nil
-                }
-                switch request {
-                case .inspect:
-                    numberedWindowGuide = nil
-                    let observation = try await target.observe()
-                    try Task.checkCancellation()
-                    guard chatStore.ownerID == owner else { return }
-                    if fromChat, (!chatPanel.isVisible || chatStore.selectedID != originatingChat) {
-                        if chatStore.statusMessage == checking { chatStore.clearNotice() }
-                        return
-                    }
-                    numberedWindowGuide = (target, owner, NumberedWindowControls(controls: observation.listedControls,
-                        expiresAt: ProcessInfo.processInfo.systemUptime + 60))
-                    answer = observation.summary(appName: target.appName)
-                    if fromChat { chatStore.showNotice(answer); return }
-                case .find, .findNumber:
-                    overlay.hide()
-                    if fromChat || front == getpid() {
-                        try target.verifyWindow()
-                        guard let app = NSRunningApplication(processIdentifier: target.pid), !app.isTerminated else {
-                            throw WindowGuideError.windowChanged
-                        }
-                        if fromChat {
-                            chatStore.clearNotice()
-                            chatPanel.hide()
-                            returnToChatFromPID = target.pid
-                        }
-                        app.activate(options: [])
-                        for _ in 0..<10 where NSWorkspace.shared.frontmostApplication?.processIdentifier != target.pid {
-                            try await Task.sleep(for: .milliseconds(60))
-                        }
-                        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid else {
-                            throw WindowGuideError.windowChanged
-                        }
-                    }
-                    let anchor: ScreenControlAnchor
-                    let complete: Bool
-                    if let numbered {
-                        anchor = numbered
-                        complete = true
-                    } else if case .find(let name) = request {
-                        let observation = try await target.observe(matching: name)
-                        anchor = try observation.matchingControl(named: name)
-                        complete = observation.complete
-                    } else {
-                        throw WindowGuideError.expiredList
-                    }
-                    try Task.checkCancellation()
-                    guard chatStore.ownerID == owner, NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid,
-                          let top = NSScreen.screens.first?.frame.maxY else { throw WindowGuideError.windowChanged }
-                    let verified = anchor
-                    let rect = await Task.detached(priority: .userInitiated) { verified.visibleFrame(primaryTop: top) }.value
-                    try Task.checkCancellation()
-                    try target.verifyWindow()
-                    guard chatStore.ownerID == owner, NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid,
-                          !chatPanel.isVisible || !fromChat else { throw WindowGuideError.windowChanged }
-                    guard let rect, NSScreen.screens.first?.frame.maxY == top,
-                          NSScreen.screens.contains(where: { $0.frame.contains(rect) }) else {
-                        throw WindowGuideError.obscured
-                    }
-                    targetHighlight.show(rect: rect, from: nil)
-                    targetHighlight.trackSingleControl(verified)
-                    answer = complete ? "Marked “\(anchor.label)” in \(target.appName)."
-                        : "Marked “\(anchor.label)” in \(target.appName). Some controls couldn’t be checked."
-                }
-                interaction.transition(to: .answer(answer))
-                interaction.setActions()
-                overlay.showNearCursor(avoiding: targetHighlight.visibleBounds)
-                if shouldSpeak { voiceReply.speak(answer) }
-            } catch {
-                guard !Task.isCancelled, screenQuestionGeneration == generation else { return }
-                if fromChat {
-                    if returnToChatFromPID == nil, !chatPanel.isVisible || chatStore.selectedID != originatingChat {
-                        if chatStore.statusMessage == checking { chatStore.clearNotice() }
-                        return
-                    }
-                    if let returnToChatFromPID {
-                        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-                        if front == returnToChatFromPID || front == getpid() { chatPanel.show() }
-                    }
-                    chatStore.reportFailure(error)
-                    if chatPanel.isVisible { return }
-                }
-                interaction.fail(error)
-                interaction.setActions()
-                overlay.showNearCursor()
-            }
-        }
-    }
-
-    @discardableResult
-    private func beginScreenTaskGuide(_ goal: String, window: ScreenTaskWindow?, fromChat: Bool, previous: ChatMessage? = nil) -> Bool {
-        if fromChat, chatStore.isSending || chatStore.activityMessage != nil { return false }
-        func reject(_ error: ScreenTaskGuideError) -> Bool {
-            if fromChat { chatStore.reportFailure(error, operation: .screen) }
-            else { interaction.fail(error, operation: .screen); overlay.showNearCursor() }
-            return false
-        }
-        guard !goal.isEmpty else { return reject(.missingGoal) }
-        guard let window else { return reject(.noWindow) }
-        let speak = shouldSpeakNextAnswer
-        cancelCurrentOperation(showStopped: false)
-        shouldSpeakNextAnswer = speak
-        visualExplanation.hide()
-        usageMeter.recordAsk()
-        understandScreen(question: previous == nil ? goal : "Show me the next step on screen",
-                         inChat: fromChat, taskWindow: window, taskGoal: goal, previousTaskReply: previous)
-        return true
-    }
-
     private func understandScreen(
         question: String,
         captureTask: Task<ScreenCaptureResult, Error>? = nil,
         inChat: Bool = false,
-        cursor: CGPoint? = nil,
-        taskWindow: ScreenTaskWindow? = nil,
-        taskGoal: String? = nil,
-        previousTaskReply: ChatMessage? = nil,
-        previousGuideContext: String? = nil,
-        chartWindow: ScreenTaskWindow? = nil
+        cursor: CGPoint? = nil
     ) {
         stopWalkthrough()
-        let previous = previousTaskReply ?? (taskWindow == nil && !ScreenQuestionKind.requestsLevels(question) ? previousScreenReply(for: question) : nil)
-        let screenGoal = taskGoal ?? previous?.screenGoal ?? question
-        let kind: ScreenQuestionKind = taskWindow != nil || previous != nil ? .howTo : ScreenQuestionKind.classify(question)
-        let originatingChat = chatStore.selectedID
+        let kind = ScreenQuestionKind.classify(question)
         // Charts and step-by-step guides are deep analysis.
         if kind == .chartAnalysis || kind == .chartCandle || kind == .howTo { usageMeter.recordDeepTask() }
         let capturePoint = cursor ?? NSEvent.mouseLocation
-        if taskWindow == nil, let drawing = SimpleDrawingCommand.parse(question) {
+        if let drawing = SimpleDrawingCommand.parse(question) {
             screenQuestionTask?.cancel()
             screenQuestionTask = nil
             if let activeScreenChatID { chatStore.cancelScreenQuestion(in: activeScreenChatID) }
             activeScreenChatID = nil
-            chatStore.clearNotice()
+            chatStore.statusMessage = nil
             let answer: String
             if drawing == .clear {
                 targetHighlight.hide()
@@ -4092,8 +1524,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             } else {
                 answer = "I couldn't find a display at your pointer. Move the pointer onto the screen and try again."
             }
-            updateEscapeCapture()
-            chatStore.recordExchange(userText: question, assistantText: answer, in: originatingChat)
+            chatStore.recordExchange(userText: question, assistantText: answer)
             speakLocalAnswerIfNeeded(answer)
             if !inChat {
                 interaction.transition(to: .answer(answer))
@@ -4102,27 +1533,14 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             }
             return
         }
-        if taskWindow == nil, ScreenSketch.isRequested(question) {
-            drawScreenSketch(question, at: capturePoint, inChat: inChat)
-            return
-        }
-        let pinnedInstructions = chatStore.selectedConversation?.messages.filter {
-            $0.role == .user && $0.pinnedForContext == true
-        }.suffix(4).map(\.text) ?? []
-        let activity = taskWindow.map { "Looking at \($0.appName)…" } ?? "Looking at your screen…"
-        let chatConversationID = inChat ? chatStore.beginScreenQuestion(question, activity: activity) : nil
+        let chatConversationID = inChat ? chatStore.beginScreenQuestion(question) : nil
         if inChat, chatConversationID == nil { return }
-        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        let screenBackendReady = LocalMode.isOn || AccountSession.shared.email != nil
-        #else
-        let screenBackendReady = AccountSession.shared.email != nil
-        #endif
-        guard screenBackendReady else {
+        guard AccountSession.shared.email != nil || Backends.isLocal else {
             shouldSpeakNextAnswer = false
             if let chatConversationID {
                 chatStore.failScreenQuestion(WorkerError.signInRequired, in: chatConversationID)
             } else {
-                interaction.fail(WorkerError.signInRequired)
+                interaction.transition(to: .failed(WorkerError.signInRequired.localizedDescription))
                 overlay.showNearCursor()
             }
             return
@@ -4132,7 +1550,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             if let chatConversationID {
                 chatStore.failScreenQuestion(ScreenCaptureServiceError.permissionRequired, in: chatConversationID)
             } else {
-                interaction.fail(ScreenCaptureServiceError.permissionRequired)
+                interaction.transition(to: .failed(ScreenCaptureServiceError.permissionRequired.localizedDescription))
                 overlay.showNearCursor()
             }
             return
@@ -4149,11 +1567,11 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         Diagnostics.log("screen_question", ["kind": "\(kind)", "speak": speakThisAnswer, "inChat": inChat])
         if !inChat {
             interaction.transition(to: .working(
-                taskWindow != nil ? activity : (kind == .chartCandle ? "Finding that candle…" :
-                    (kind == .findControl ? "Finding the control…" : "Looking at this area…"))
+                kind == .chartCandle ? "Finding that candle…" :
+                    (kind == .findControl ? "Finding the control…" : "Looking at this area…")
             ))
             overlay.showNearCursor()
-            if taskWindow == nil { targetHighlight.showScanning(at: capturePoint) }
+            targetHighlight.showScanning(at: capturePoint)
         }
         screenQuestionTask = Task {
             defer {
@@ -4166,27 +1584,8 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                 screenLatency.clear()
                 screenLatency.begin("capture")
                 let capture: ScreenCaptureResult
-                if let chartWindow {
-                    #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-                    guard !ScreenApps.isNeverSwitch(chartWindow.appName),
-                          let bounds = chartWindow.bounds() else { throw ScreenTaskGuideError.changedWindow }
-                    let raw = try await screenCapture.captureTaskWindow(chartWindow)
-                    let safe = try await LiveCapturePrivacy.protect(raw.image, window: chartWindow, bounds: bounds)
-                    capture = ScreenCaptureResult(image: safe, descriptor: raw.descriptor)
-                    #else
-                    capture = try await screenCapture.captureTaskWindow(chartWindow)
-                    #endif
-                } else if let taskWindow {
-                    try await taskWindow.focus()
-                    if inChat {
-                        chatPanel.hide()
-                        interaction.transition(to: .working(activity))
-                        interaction.setActions(cancel: true)
-                        overlay.showNearCursor()
-                    }
-                    capture = try await screenCapture.captureTaskWindow(taskWindow)
-                } else if let captureTask { capture = try await captureTask.value }
-                else if kind == .chartAnalysis || previous != nil || inChat || intentRouter.shouldUseScreenOverview(for: question) {
+                if let captureTask { capture = try await captureTask.value }
+                else if inChat || intentRouter.shouldUseScreenOverview(for: question) {
                     capture = try await screenCapture.captureDisplayOverview(cursor: capturePoint)
                 } else {
                     capture = try await screenCapture.captureCursorCrop(cursor: capturePoint)
@@ -4211,13 +1610,11 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                     image: capture.image,
                     ocr: observations,
                     descriptor: capture.descriptor,
-                    pointerInImage: inChat || taskWindow != nil ? nil : CoordinateMapper.normalizedPoint(
+                    pointerInImage: inChat ? nil : CoordinateMapper.normalizedPoint(
                         for: capturePoint,
                         descriptor: capture.descriptor
                     ),
-                    kind: kind, pinnedInstructions: pinnedInstructions, priorGuide: previousGuideContext ?? previous.map {
-                        "Goal: " + screenGoal + "\nEarlier guidance: " + String($0.text.prefix(800))
-                    }
+                    kind: kind
                 )
                 screenLatency.begin("vision_grounding")
                 let visionStarted = Date()
@@ -4245,29 +1642,26 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                 ProductAnalytics.shared.track(.screenHelpCompleted)
                 screenLatency.end("vision_grounding")
                 screenLatency.appendCompletedSample(to: URL(fileURLWithPath: "/tmp/bibbles-screen-guidance-latency.jsonl"))
-                if let taskWindow {
-                    showScreenTaskGuide(answer, window: taskWindow, descriptor: capture.descriptor, generation: generation,
-                                        question: question, goal: screenGoal, chatID: chatConversationID,
-                                        originatingChat: originatingChat)
-                    return
-                }
                 if let lesson = answer.visualExplanation, answer.walkthrough.count < 2 {
                     targetHighlight.hide()
                     overlay.hide()
                     shouldSpeakNextAnswer = false
                     voiceReply.stop()
                     if let chatConversationID {
-                        chatStore.completeScreenQuestion(lesson.transcript, in: chatConversationID, goal: screenGoal)
+                        chatStore.completeScreenQuestion(lesson.transcript, in: chatConversationID)
                     } else {
-                        chatStore.recordExchange(userText: question, assistantText: lesson.transcript, in: originatingChat, screenGoal: screenGoal)
+                        chatStore.recordExchange(userText: question, assistantText: lesson.transcript)
                     }
                     interaction.rememberAnswer(lesson.transcript)
                     visualExplanation.show(lesson, provenance: "AI visual explanation")
                     return
                 }
                 var doodles: [DoodleMark] = []
-                let displayUnchanged = sceneIsCurrent(capture.descriptor, maximumAge: Self.markMaximumAge)
-                    && (chartWindow?.matches(capture.descriptor) ?? true)
+                let displayUnchanged = NSScreen.screens.contains { screen in
+                    let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+                    return number?.uint32Value == capture.descriptor.displayID
+                        && screen.frame == capture.descriptor.displayFrameInQuartzPoints
+                }
                 if displayUnchanged, answer.confidence >= 0.6 {
                     let tones: [DoodleTone] = [.violet, .teal, .amber, .coral]
                     doodles = answer.annotations.enumerated().compactMap { index, annotation in
@@ -4288,7 +1682,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                 }
                 // No verified target means no mark; nearby text alone is not
                 // evidence that it is the object the user asked about.
-                var drawingNote: String? = displayUnchanged ? nil : "The screen changed or the capture expired. Ask again to point to the current target."
+                var drawingNote: String?
                 if kind == .chartAnalysis {
                     if !displayUnchanged {
                         drawingNote = "Lines not drawn: the display changed while Bibbles was thinking. Ask again to draw them."
@@ -4335,8 +1729,8 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                             strokes: [], labels: [])
                     }
                     let lesson = VisualExplanation(title: "Step-by-step guide", steps: lessonSteps)
-                    if let chatConversationID { chatStore.completeScreenQuestion(answer.answer, in: chatConversationID, goal: screenGoal) }
-                    else { chatStore.recordExchange(userText: question, assistantText: answer.answer, in: originatingChat, screenGoal: screenGoal) }
+                    if let chatConversationID { chatStore.completeScreenQuestion(answer.answer, in: chatConversationID) }
+                    else { chatStore.recordExchange(userText: question, assistantText: answer.answer) }
                     interaction.rememberAnswer(answer.answer)
                     speakLocalAnswerIfNeeded(answer.guideSteps.first.map { "Step 1: " + $0.explanation } ?? answer.answer)
                     overlay.hide()
@@ -4350,23 +1744,23 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                                 self.targetHighlight.hide()
                                 return true // this step's control isn't on the captured screen
                             }
-                            guard self.screenQuestionGeneration == generation,
-                                  self.sceneIsCurrent(capture.descriptor, maximumAge: Self.markMaximumAge) else {
+                            let age = Date().timeIntervalSince(capture.descriptor.capturedAt)
+                            guard self.screenQuestionGeneration == generation, age >= 0, age < 120 else {
                                 self.targetHighlight.hide()
                                 return false
                             }
                             self.targetHighlight.showGuidance([mark], durationNanoseconds: 30_000_000_000)
                             return true
                         }, onRefresh: { [weak self] in
-                            guard let self, self.chatStore.selectedID == originatingChat else { return }
+                            guard let self else { return }
                             // Continue from where the user is now, on the new screen.
                             let reached = self.visualExplanation.player.index
-                            let done = stepTitles.prefix(reached).enumerated()
+                            let done = stepTitles.prefix(max(reached, 1)).enumerated()
                                 .map { "\($0.offset + 1). \($0.element)" }.joined(separator: "; ")
                             self.visualExplanation.hide()
                             self.targetHighlight.hide()
                             self.understandScreen(
-                                question: screenGoal + " (Previously shown steps: \(done). Guide me from what is visible now.)", inChat: inChat,
+                                question: question + " (I have already done: \(done). Guide me from the next step on the current screen.)",
                                 cursor: capturePoint)
                         }, refreshTitle: "Next screen")
                     return
@@ -4382,7 +1776,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                     "displayUnchanged": displayUnchanged, "scrolled": scrolledSinceCapture,
                     "inChat": inChat, "speak": shouldSpeakNextAnswer, "model": answer.model])
                 if kind == .general, displayUnchanged, !scrolledSinceCapture, answer.walkthrough.count >= 2,
-                   runWalkthrough(answer, capture: capture, question: question, chatConversationID: chatConversationID, originatingChat: originatingChat, screenGoal: screenGoal) {
+                   runWalkthrough(answer, capture: capture, question: question, chatConversationID: chatConversationID) {
                     return
                 }
                 // Not on screen: for files and folders, look on the Mac instead.
@@ -4405,8 +1799,8 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                             strokes: [], labels: [])
                     }
                     let lesson = VisualExplanation(title: "Follow the screen", steps: steps)
-                    if let chatConversationID { chatStore.completeScreenQuestion(answer.answer, in: chatConversationID, goal: screenGoal) }
-                    else { chatStore.recordExchange(userText: question, assistantText: answer.answer, in: originatingChat, screenGoal: screenGoal) }
+                    if let chatConversationID { chatStore.completeScreenQuestion(answer.answer, in: chatConversationID) }
+                    else { chatStore.recordExchange(userText: question, assistantText: answer.answer) }
                     interaction.rememberAnswer(answer.answer)
                     speakLocalAnswerIfNeeded(answer.answer)
                     overlay.hide()
@@ -4415,7 +1809,10 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                         onStep: { [weak self] index in
                             guard let self else { return false }
                             let age = Date().timeIntervalSince(capture.descriptor.capturedAt)
-                            let layoutMatches = self.sceneIsCurrent(capture.descriptor, maximumAge: Self.markMaximumAge)
+                            let layoutMatches = NSScreen.screens.contains { screen in
+                                let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+                                return number?.uint32Value == capture.descriptor.displayID && screen.frame == capture.descriptor.displayFrameInQuartzPoints
+                            }
                             guard self.screenQuestionGeneration == generation, age >= 0, age < Self.markMaximumAge, layoutMatches, marks.indices.contains(index) else {
                                 self.targetHighlight.hide()
                                 return false
@@ -4423,10 +1820,10 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                             self.targetHighlight.showGuidance([marks[index]], durationNanoseconds: UInt64(max(3, Self.markMaximumAge - age) * 1_000_000_000))
                             return true
                         }, onRefresh: { [weak self] in
-                            guard let self, self.chatStore.selectedID == originatingChat else { return }
+                            guard let self else { return }
                             self.visualExplanation.hide()
                             self.targetHighlight.hide()
-                            self.understandScreen(question: question, inChat: inChat, cursor: capturePoint)
+                            self.understandScreen(question: question, cursor: capturePoint)
                         })
                     return
                 }
@@ -4434,102 +1831,37 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                 else {
                     targetHighlight.showGuidance(doodles, durationNanoseconds: answer.priceLevels.isEmpty
                         ? 12_000_000_000 : 45_000_000_000)
-                    if kind == .findControl { targetHighlight.trackSingleControl() }
                 }
-                #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-                if CommandLine.arguments.contains("--drawing-smoke") && CommandLine.arguments.contains("--agent-chart-fixture") {
-                    Diagnostics.log("chartProbe", ["marks": doodles.count, "current": displayUnchanged,
-                        "axis": PriceAxis.detect(in: observations) != nil,
-                        "support": answer.priceLevels.contains { $0.kind == .support && $0.price == 98 },
-                        "resistance": answer.priceLevels.contains { $0.kind == .resistance && $0.price == 102 }])
-                    return
-                }
-                #endif
                 if let chatConversationID {
                     // Asked by voice with the chat open: still answer out loud,
                     // and never leave the "speak" flag for a later answer.
                     speakLocalAnswerIfNeeded(answer.answer)
                     interaction.rememberAnswer(answer.answer)
-                    chatStore.completeScreenQuestion(shownAnswer, in: chatConversationID, goal: screenGoal)
+                    chatStore.completeScreenQuestion(answer.answer, in: chatConversationID)
                 } else {
                     speakLocalAnswerIfNeeded(answer.answer)
-                    chatStore.recordExchange(userText: question, assistantText: answer.answer, in: originatingChat, screenGoal: screenGoal)
-                    interaction.transition(to: .answer(shownAnswer))
-                    interaction.modelLabel = ClaudeAPI.answeredByLabel() ?? ClaudeAPI.taskLabel(for: answer.model)
-                    overlay.showNearCursor(avoiding: targetHighlight.visibleBounds)
+                    chatStore.recordExchange(userText: question, assistantText: answer.answer)
+                    showInSyncWithVoice { [weak self] in
+                        guard let self else { return }
+                        self.interaction.transition(to: .answer(shownAnswer))
+                        self.interaction.modelLabel = ClaudeAPI.answeredByLabel() ?? ClaudeAPI.taskLabel(for: answer.model)
+                        self.overlay.showNearCursor(avoiding: self.targetHighlight.visibleBounds)
+                    }
                 }
             } catch {
                 guard !Task.isCancelled else { return }
-                if CommandLine.arguments.contains("--agent-chart-fixture") {
-                    Diagnostics.log("chartProbe", ["failure": String(describing: type(of: error))])
-                }
                 shouldSpeakNextAnswer = false
                 targetHighlight.hide()
                 if let chatConversationID {
                     chatStore.failScreenQuestion(error, in: chatConversationID)
-                    if taskWindow != nil, !chatPanel.isVisible {
-                        interaction.fail(error, operation: .screen)
-                        interaction.setActions()
-                        overlay.showNearCursor()
-                    }
                 } else {
-                    interaction.fail(error)
+                    interaction.transition(to: .failed(error.localizedDescription))
                     overlay.showNearCursor()
                 }
             }
         }
     }
 
-    private func showScreenTaskGuide(_ answer: GroundedAnswer, window: ScreenTaskWindow,
-                                     descriptor: CaptureDescriptor, generation: UUID, question: String, goal: String,
-                                     chatID: UUID?, originatingChat: UUID?) {
-        let presentation = ScreenTaskGuidePresentation(answer: answer)
-        let text = answer.answer.isEmpty ? presentation.lesson.transcript : answer.answer
-        if let chatID { chatStore.completeScreenQuestion(text, in: chatID, goal: goal, windowScopedGuide: true) }
-        else { chatStore.recordExchange(userText: question, assistantText: text, in: originatingChat, screenGoal: goal, windowScopedGuide: true) }
-        if let expectedChat = chatID ?? originatingChat, chatStore.selectedID != expectedChat { return }
-        interaction.rememberAnswer(text)
-        speakLocalAnswerIfNeeded(presentation.lesson.steps.first?.explanation ?? text)
-        overlay.hide()
-        targetHighlight.hide()
-        let targets = presentation.targets.map { target in
-            target.flatMap { try? CoordinateMapper.globalQuartzRect(for: $0, descriptor: descriptor, maximumAge: Self.markMaximumAge) }
-        }
-        let owner = chatStore.ownerID
-        let conversation = chatStore.selectedID
-        visualExplanation.show(presentation.lesson, provenance: window.appName,
-            avoiding: targets.compactMap { $0 }.first,
-            onStep: { [weak self] index in
-                guard let self else { return false }
-                self.targetHighlight.hide()
-                guard self.screenQuestionGeneration == generation,
-                      self.sceneIsCurrent(descriptor, maximumAge: Self.markMaximumAge),
-                      window.matches(descriptor) else { return false }
-                guard targets.indices.contains(index), let rect = targets[index] else { return true }
-                let isCurrent: () -> Bool = { [weak self] in
-                    guard let self else { return false }
-                    return self.screenQuestionGeneration == generation && self.visualExplanation.isVisible
-                        && self.sceneIsCurrent(descriptor, maximumAge: Self.markMaximumAge)
-                        && !self.visualExplanation.frame.intersects(rect)
-                        && window.matches(descriptor, visibleTarget: rect)
-                }
-                guard isCurrent() else { return false }
-                self.targetHighlight.showGuidance([DoodleMark(shape: .arrow, rect: rect)],
-                    durationNanoseconds: 30_000_000_000, whileVisible: isCurrent)
-                return true
-            }, onRefresh: { [weak self] in
-                guard let self, self.chatStore.ownerID == owner, self.chatStore.selectedID == conversation,
-                      self.screenQuestionGeneration == generation else { return }
-                let context = presentation.continuationContext(goal: goal, viewedStep: self.visualExplanation.player.index)
-                self.visualExplanation.hide()
-                self.targetHighlight.hide()
-                self.usageMeter.recordAsk()
-                self.understandScreen(question: "Show me the next step on screen", inChat: chatID != nil,
-                                      taskWindow: window, taskGoal: goal, previousGuideContext: context)
-            }, refreshTitle: "Next screen")
-    }
-
-    #if !BIBBLES_DISTRIBUTION
     private func runAcousticSelfTest() async {
         selfTestRunning = true
         let phrases = [
@@ -4674,7 +2006,6 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         return Double(components.seconds) * 1_000
             + Double(components.attoseconds) / 1_000_000_000_000_000
     }
-    #endif
 
     private func beginReleaseLatency() {
         latency.begin("ptt_release_to_first_update")
@@ -4684,13 +2015,11 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         latency.begin("ptt_release_to_final")
     }
 
-    #if !BIBBLES_DISTRIBUTION
     /// The self-test speaks through the same voice too, so Bibbles never uses the
     /// Mac's built-in voice.
     private func speakForSelfTest(_ phrase: String) async throws {
         if case .failure(let error) = await voiceReply.speakAndWait(phrase) { throw error }
     }
-    #endif
 
     private func scheduleDismissal(afterNanoseconds: UInt64 = 2_500_000_000) {
         dismissTask?.cancel()
@@ -4713,13 +2042,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     }
 
     private func dismissPanels() {
-        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        agentPanel.entry.listening = false
-        agentPanel.hideCard()
-        stopMigratedAgents()
+        #if BIBBLES_DEVELOPER && BIBBLES_WEBRTC
+        if agentPanel.entry.realtime.active { stopLive() }
         #endif
-        desktopActionMarker.hide()
-        pointedButton.dismiss()
         stopWalkthrough()
         cancelContextPreparation()
         circleFocus.cancel()
@@ -4729,7 +2054,6 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         firstRunTutorial.hide()
         pendingWriteTarget = nil
         pendingEdit = nil
-        stopCommand()
         formFillTask?.cancel()
         formFillTask = nil
         speechTurnIsActive = false
@@ -4765,74 +2089,13 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     }
 
     private func updateEscapeCapture() {
-        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        #if BIBBLES_WEBRTC
-        let liveActive = agentPanel.entry.realtime.active
-        #else
-        let liveActive = false
+        var liveActive = false
+        #if BIBBLES_DEVELOPER && BIBBLES_WEBRTC
+        liveActive = agentPanel.entry.realtime.active
         #endif
-        let migratedAgentActive = liveActive || activeScreenAgent?.isActive == true || agentPanel.isVisible
-            || agentIsland.isVisible || agentHistoryID != nil
-        #else
-        let migratedAgentActive = false
-        #endif
-        hotkeys.setEscapeCaptureEnabled(migratedAgentActive || desktopAgentTask != nil || targetHighlight.canUndoDrawing || pointedButton.isVisible || overlay.isVisible || chatPanel.isVisible || composer.isVisible
-            || visualExplanation.isVisible || taskHistory.isVisible || firstRunTutorial.isVisible || circleFocus.isActive)
-    }
-
-    private func drawScreenSketch(_ question: String, at point: CGPoint, inChat: Bool) {
-        screenQuestionTask?.cancel()
-        if let activeScreenChatID { chatStore.cancelScreenQuestion(in: activeScreenChatID) }
-        activeScreenChatID = nil
-        let generation = UUID()
-        screenQuestionGeneration = generation
-        let progress = "Sketching your drawing…"
-        let chat = inChat ? chatStore.beginScreenQuestion(question, activity: progress) : nil
-        guard !inChat || chat != nil else { return }
-        activeScreenChatID = chat
-        let owner = chatStore.ownerID
-        let screen = NSScreen.screens.first { $0.frame.contains(point) }
-        let frame = screen?.visibleFrame
-        let conversation = chatStore.selectedID
-        if !inChat {
-            interaction.transition(to: .working(progress))
-            interaction.setActions(cancel: true)
-            overlay.showNearCursor()
-        }
-        screenQuestionTask = Task {
-            defer {
-                if screenQuestionGeneration == generation {
-                    screenQuestionTask = nil
-                    activeScreenChatID = nil
-                }
-            }
-            do {
-                let sketch = try await ScreenSketch.generate(question)
-                try Task.checkCancellation()
-                guard screenQuestionGeneration == generation, chatStore.ownerID == owner else { return }
-                if let chat, chatStore.selectedID != chat {
-                    chatStore.cancelScreenQuestion(in: chat)
-                    return
-                }
-                guard let screen, let frame, NSScreen.screens.contains(screen), screen.visibleFrame == frame,
-                      targetHighlight.draw(sketch, near: AnnotationGeometry.relativePoint(in: frame, request: question, pointer: point), on: screen, request: question)
-                else { throw ScreenSketch.SketchError.displayChanged }
-                let answer = "Drew it on your screen. Say “undo drawing” to remove it."
-                if let chat { chatStore.completeScreenQuestion(answer, in: chat) }
-                else {
-                    chatStore.recordExchange(userText: question, assistantText: answer, in: conversation)
-                    interaction.transition(to: .answer(answer))
-                    interaction.setActions()
-                    overlay.showNearCursor(avoiding: targetHighlight.visibleBounds)
-                    speakLocalAnswerIfNeeded(answer)
-                }
-                updateEscapeCapture()
-            } catch {
-                guard !Task.isCancelled, screenQuestionGeneration == generation, chatStore.ownerID == owner else { return }
-                if let chat { chatStore.failScreenQuestion(error, in: chat, operation: .drawing) }
-                else { interaction.fail(error, operation: .drawing); interaction.setActions(); overlay.showNearCursor() }
-            }
-        }
+        hotkeys.setEscapeCaptureEnabled(overlay.isVisible || chatPanel.isVisible || composer.isVisible
+            || visualExplanation.isVisible || taskHistory.isVisible || firstRunTutorial.isVisible || circleFocus.isActive
+            || liveActive)
     }
 
     private func requestVisualExplanation(_ question: String) {
@@ -4867,7 +2130,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                 visualExplanation.show(lesson, provenance: "AI visual explanation")
             } catch {
                 guard !Task.isCancelled, screenQuestionGeneration == generation else { return }
-                interaction.fail(error)
+                interaction.transition(to: .failed(error.localizedDescription))
                 interaction.setActions(retry: true)
                 overlay.showNearCursor()
             }
@@ -4899,14 +2162,6 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         guard userID?.lowercased() != previous else { return }
         // Stop anything in flight and close panels showing the old account's content.
         dismissPanels()
-        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        agentPanel.clear()
-        AgentRobotController.shared.clear()
-        lastScreenAgentReplyID = nil
-        agentFileUndoIDs.removeAll()
-        AgentUndoRegistry.shared.removeAll()
-        #endif
-        if CodingFixtureWorkspace.isEnabled { codingFixtureWorkspace.accountDidChange() }
         WorkMemory.shared.clear()
         interaction.forgetLastAnswer()
         let erase = previous.map { AccountSession.shared.deletedUserIDs.contains($0) } ?? false
@@ -4929,16 +2184,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         contextPreparationTask?.cancel()
         contextPreparationTask = nil
         contextPreparationID = UUID()
-        chatStore.isRouting = false
     }
 
-    private func cancelCurrentOperation(showStopped: Bool = true) {
-        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        stopMigratedAgents()
-        #endif
-        desktopActionMarker.hide()
-        pointedButton.dismiss()
-        let wasChatSending = chatStore.isSending
+    private func cancelCurrentOperation() {
         stopWalkthrough()
         cancelContextPreparation()
         circleFocus.cancel()
@@ -4947,7 +2195,6 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         focusPoint = nil
         pendingWriteTarget = nil
         pendingEdit = nil
-        let commandOutcome = stopCommand()
         formFillTask?.cancel()
         formFillTask = nil
         voiceReply.stop()
@@ -4957,11 +2204,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         if let activeScreenChatID { chatStore.cancelScreenQuestion(in: activeScreenChatID) }
         activeScreenChatID = nil
         targetHighlight.hide()
-        chatStore.cancel(showStatus: showStopped)
-        guard showStopped else { interaction.cancel(); return }
-        interaction.transition(to: .stopped(commandOutcome ?? UserFacingIssue.stopped.message))
-        if let partial = chatStore.retainedPartialAnswer { interaction.offerRecoveryText(partial) }
-        interaction.setActions(retry: wasChatSending && chatStore.canRetryLast)
+        chatStore.cancel()
+        interaction.transition(to: .failed("Response cancelled. Your question is preserved."))
+        interaction.setActions(retry: true)
         overlay.showNearCursor()
     }
 
@@ -4982,7 +2227,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     /// last step usually covers the whole thing. Returns false when no step
     /// could be placed on the screen (the ordinary answer is used instead).
     private func runWalkthrough(_ answer: GroundedAnswer, capture: ScreenCaptureResult, question: String,
-                                chatConversationID: UUID?, originatingChat: UUID?, screenGoal: String) -> Bool {
+                                chatConversationID: UUID?) -> Bool {
         let tones: [DoodleTone] = [.violet, .teal, .amber, .coral]
         let descriptor = capture.descriptor
         func point(_ p: CGPoint) -> CGPoint? {
@@ -5014,9 +2259,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         let text = answer.answer
         interaction.rememberAnswer(text)
         if let chatConversationID {
-            chatStore.completeScreenQuestion(text, in: chatConversationID, goal: screenGoal)
+            chatStore.completeScreenQuestion(text, in: chatConversationID)
         } else {
-            chatStore.recordExchange(userText: question, assistantText: text, in: originatingChat, screenGoal: screenGoal)
+            chatStore.recordExchange(userText: question, assistantText: text)
             interaction.transition(to: .answer(text))
             interaction.modelLabel = ClaudeAPI.answeredByLabel() ?? ClaudeAPI.taskLabel(for: answer.model)
             let all = marks.compactMap { $0?.rect }.reduce(CGRect.null) { $0.union($1) }
@@ -5074,6 +2319,38 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         voiceReply.playThinkingCue()
     }
 
+    /// A spoken answer: show the card when its voice starts, so text and voice
+    /// begin together. Not spoken (typed, voice off): show it now. If the
+    /// voice fails or is slow, the text shows after 2.5 s anyway; Escape or a
+    /// new question (voice stopped) drops a held answer.
+    private func showInSyncWithVoice(_ show: @escaping () -> Void) {
+        guard voiceReply.isActive, !voiceReply.hasStartedCurrent, stoppedWaitingFor != voiceReply.generationID else {
+            heldAnswer = nil
+            heldAnswerTimeout?.cancel()
+            heldAnswerTimeout = nil
+            show()
+            return
+        }
+        // The latest version of the answer wins (streamed updates).
+        heldAnswer = (show, voiceReply.generationID)
+        guard heldAnswerTimeout == nil else { return }
+        heldAnswerTimeout = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.stoppedWaitingFor = self.voiceReply.generationID
+            self.releaseHeldAnswer()
+        }
+    }
+
+    private func releaseHeldAnswer() {
+        heldAnswerTimeout?.cancel()
+        heldAnswerTimeout = nil
+        guard let held = heldAnswer else { return }
+        heldAnswer = nil
+        guard held.voice == voiceReply.generationID else { return }
+        held.show()
+    }
+
     private func speakLocalAnswerIfNeeded(_ answer: String) {
         guard shouldSpeakNextAnswer else { return }
         shouldSpeakNextAnswer = false
@@ -5124,59 +2401,15 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         updateMenuBarIcon()
     }
 
-    private func openBibblesFromNotch() {
-        notchPill.suppressHoverUntilExit()
-        taskHistory.hideImmediately()
-        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        #if BIBBLES_WEBRTC
-        if agentPanel.entry.realtime.active {
-            agentPanel.present()
-            return
-        }
-        #endif
+    private func showTaskHistoryFromNotch() {
+        guard notchHistoryEnabled, !chatPanel.isVisible, !taskHistory.isVisible,
+              notchPill.isOnActiveSpace else { return }   // hidden in full-screen apps
+        #if BIBBLES_DEVELOPER
+        // A robot task is showing in the notch island: the history would cover it.
         if agentIsland.isVisible { return }
-        openAgentCard()
-        #else
-        openChat()
         #endif
+        taskHistory.showBelowNotch(anchor: notchPill.frame)
     }
-
-    private func toggleTaskHistoryFromNotch() {
-        notchPill.suppressHoverUntilExit()
-        if taskHistory.isPinned { taskHistory.hide() }
-        else { showTaskHistoryFromNotch(dismissOnPointerExit: false) }
-    }
-
-    private func showTaskHistoryFromNotch(dismissOnPointerExit: Bool = true) {
-        guard notchHistoryEnabled, notchPill.isVisible else { return }
-        if dismissOnPointerExit {
-            guard !chatPanel.isVisible, !taskHistory.isVisible, notchPill.isOnActiveSpace else { return }
-        }
-        guard !CodingFixtureWorkspace.isEnabled || !codingFixtureWorkspace.isNotchComposerVisible else { return }
-        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        guard !agentIsland.isVisible || !dismissOnPointerExit else { return }
-        #endif
-        taskHistory.showBelowNotch(anchor: notchPill.frame, dismissOnPointerExit: dismissOnPointerExit)
-    }
-
-    private func openCodingComposerFromNotch() {
-        guard CodingFixtureWorkspace.isEnabled else { return }
-        taskHistory.hideImmediately()
-        codingFixtureWorkspace.showNotchComposer(anchor: notchPill.frame)
-    }
-
-    @objc private func openCodingWorkspace() {
-        guard CodingFixtureWorkspace.isEnabled else { return }
-        taskHistory.hideImmediately()
-        codingFixtureWorkspace.show()
-    }
-
-    #if !BIBBLES_DISTRIBUTION
-    @objc private func openDeveloperSettings() {
-        guard DeveloperControls.isAvailable else { return }
-        settingsWindow.show(section: .developer)
-    }
-    #endif
 
     @objc private func toggleVoiceReplies() {
         voiceRepliesEnabled.toggle()
@@ -5192,25 +2425,6 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         interaction.transition(to: .working("Retrying…"))
         interaction.setActions(cancel: true)
         overlay.showNearCursor()
-    }
-
-    private func performRecovery(_ action: UserFacingIssue.Action) {
-        // These are explicit user clicks. No paid request or Mac action is
-        // automatically replayed after opening settings or signing in.
-        switch action {
-        case .retry: retryLastOperation()
-        case .signIn, .account:
-            overlay.hide()
-            settingsWindow.show(section: .account)
-        case .accessibility: PermissionService.openAccessibilitySettings()
-        case .screenRecording: PermissionService.openScreenRecordingSettings()
-        case .microphone:
-            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
-                NSWorkspace.shared.open(url)
-            }
-        case .permissions:
-            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security") { NSWorkspace.shared.open(url) }
-        }
     }
 
     private func useTranscriptAnyway() {
@@ -5229,7 +2443,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                 interaction.transition(to: .transcript(output, isFinal: true))
                 scheduleDismissal()
             } catch {
-                interaction.fail(error)
+                interaction.transition(to: .failed(error.localizedDescription))
             }
         } else {
             interaction.transition(to: .transcript(transcript, isFinal: true))
@@ -5280,11 +2494,6 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         reopenChatWhenNearNotch = false
         taskHistory.hide()
         overlay.hide()
-        if !chatPanel.isVisible || NSWorkspace.shared.frontmostApplication?.processIdentifier != getpid() {
-            chatWindowGuideTarget = Result { try WindowGuideTarget.capture() }
-            chatScreenTaskWindow = ScreenTaskWindow.capture()
-        }
-        desktopActionMarker.activate()
         chatPanel.show()
     }
 
@@ -5304,7 +2513,12 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
 
     // MARK: Tool Gate (developer menu)
 
-    #if !BIBBLES_DISTRIBUTION
+    #if BIBBLES_DEVELOPER
+    @objc private func toggleToolGate() {
+        DeveloperControls.shared.setToolGate(!ToolGate.isEnabled)
+        showDeveloperNote("\(ToolGateStrings.menuGate): \(ToolGate.isEnabled ? "On" : "Off")")
+    }
+
     @objc private func toggleToolGateLog() {
         DeveloperControls.shared.setRecordingLog(!ToolGateLog.shared.isRecording)
         showDeveloperNote("\(ToolGateStrings.menuRecordLog): \(ToolGateLog.shared.isRecording ? "On" : "Off")")
@@ -5334,31 +2548,15 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     }
 
     private func closeChatPanel() {
-        desktopActionMarker.hide()
         reopenChatWhenNearNotch = true
         hotkeys.suppressNotchUntilExit()
         chatPanel.hide()
     }
 
     @objc private func openComposer() {
-        composerWindowGuideTarget = Result { try WindowGuideTarget.capture() }
-        composerScreenTaskWindow = ScreenTaskWindow.capture()
-        dismissQuickComposerCards()
-        pointedLocation = NSEvent.mouseLocation
         interaction.transition(to: .composing)
-        desktopActionMarker.activate()
         composer.showNearCursor()
         if notchHistoryEnabled { notchPill.interactionDidBegin() }
-    }
-
-    private func dismissQuickComposerCards() {
-        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        agentPanel.hideCard(keepingLive: true)
-        #endif
-        chatPanel.hide()
-        visualExplanation.hide()
-        taskHistory.hideImmediately()
-        overlay.hide()
     }
 
     @objc private func openQuickWebSearch() {
@@ -5373,7 +2571,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     }
 
     private func showGettingStartedIfNeeded() {
-        guard TutorialLaunchPolicy.shouldPresent() else { return }
+        guard TutorialLaunchPolicy.claimFirstPresentation() else { return }
         showSetupTutorial()
     }
 
@@ -5425,15 +2623,10 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             object: nil,
             queue: .main
         ) { [weak self] note in
-            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.processIdentifier != ownPID else { return }
             Task { @MainActor in
-                if let pid = self?.desktopAgentTargetPID, app.processIdentifier != pid,
-                   NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier {
-                    self?.stopDesktopDemoForTakeover(reason: "You switched away from the demo window.")
-                }
-                guard app.processIdentifier != ownPID else { return }
-                if self?.lastExternalApp?.processIdentifier != app.processIdentifier,
-                   self?.desktopAgentTargetPID != app.processIdentifier { self?.desktopSceneChanged() }
+                if self?.lastExternalApp?.processIdentifier != app.processIdentifier { self?.stopWalkthrough() }
                 self?.lastExternalApp = app
             }
         }
@@ -5441,6 +2634,336 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
 
     /// Creates a folder or renames a file/folder from a spoken request.
     /// Renames are confirmed first; nothing is ever deleted, moved or overwritten.
+    #if BIBBLES_DEVELOPER
+    /// The Files agent: preview first, nothing changes before Start; Done · Undo
+    /// for 30 minutes (also from task history and the menu).
+    private func startFilesAgent(_ transcript: String, layer: String) {
+        pendingVisualQuestion = nil
+        beginTaskConversationIfNeeded(for: transcript)
+        let speak = shouldSpeakNextAnswer && voiceRepliesEnabled
+        shouldSpeakNextAnswer = false
+        voiceReply.stop()
+        dismissTask?.cancel()
+        overlay.hide()
+        let session = FilesAgentSession(text: transcript, layer: layer)
+        let label = session.strings.label
+        session.onFinished = { [weak self, weak session] summary in
+            guard let self else { return }
+            self.chatStore.recordAction(userText: transcript, summary: summary, app: "Finder", bundleID: "com.apple.finder",
+                                        model: session?.modelNote)
+            // The island in the notch shows the result (with Undo); the pill stops saying "Thinking".
+            self.interaction.transition(to: .idle)
+            self.interaction.modelLabel = label
+            if speak { self.voiceReply.speak(AgentSpeech.short(summary)) }
+        }
+        activeFilesSession = session
+        activeScreenSession = nil
+        activeAppsSession = nil
+        // Every agent task lives in the notch, never in the side panel.
+        agentPanel.hideCard()
+        agentIsland.follow(session)
+        interaction.transition(to: .idle)
+        session.start()
+    }
+
+    /// The Screen agent works in the app the user was in (never in Bibbles).
+    private func startScreenAgent(_ transcript: String, layer: String) {
+        pendingVisualQuestion = nil
+        beginTaskConversationIfNeeded(for: transcript)
+        let speak = shouldSpeakNextAnswer && voiceRepliesEnabled
+        shouldSpeakNextAnswer = false
+        voiceReply.stop()
+        dismissTask?.cancel()
+        overlay.hide()
+        let session = ScreenAgentSession(text: transcript, app: lastExternalApp, inserter: textInserter, layer: layer)
+        let label = session.strings.label
+        // Paused at a code for 5 minutes: the chat shows "Needs you" with Resume; the end replaces it.
+        var pausedReply: UUID?
+        session.onListenForCode = { [weak self, weak session] in
+            guard let self, let session else { return }
+            self.startCodeListening(for: session)
+        }
+        session.onPaused = { [weak self] card in
+            guard let self else { return }
+            let text = [card.headline, card.detail].filter { !$0.isEmpty }.joined(separator: " · ")
+            if let pausedReply, self.chatStore.replaceReply(pausedReply, text: text, card: card) { return }
+            pausedReply = self.chatStore.recordExchange(userText: transcript, assistantText: text, card: card)
+        }
+        session.onFinished = { [weak self, weak session] summary in
+            guard let self else { return }
+            // The reply keeps a clean result card; its text is the headline (copy, search, speech).
+            let card = session?.card
+            let text = card.map { [$0.headline, $0.detail].filter { !$0.isEmpty }.joined(separator: " · ") } ?? summary
+            if let reply = pausedReply, self.chatStore.replaceReply(reply, text: text, card: card) {
+                pausedReply = nil
+            } else {
+                self.chatStore.recordExchange(userText: transcript, assistantText: text, card: card)
+            }
+            self.interaction.modelLabel = label
+            // An answer to a question ("how many followers do I have?") is said out loud even when it was
+            // typed: the chat hides while the agent works, so the notch and the voice are where it shows.
+            let answered = card?.status == .done && session?.answer?.isEmpty == false
+            if answered, self.voiceRepliesEnabled || speak, let answer = session?.answer {
+                // A question's answer is said in full (the comment itself, not only the post).
+                self.voiceReply.speak(AgentSpeech.answer(answer))
+            } else if speak {
+                self.voiceReply.speak(AgentSpeech.short(card?.headline ?? summary))
+            }
+            // The island in the notch shows the result (with Undo): no second card.
+        }
+        // Asked by voice: say when it waits, so "continue" can be said back.
+        session.onWaiting = { [weak self, weak session] in
+            guard speak, let self, let session else { return }
+            if session.phase == .needsYou, let handoff = session.handoff {
+                self.voiceReply.speak(handoff.acceptsSpokenCode
+                    ? "Almost done. Bibbles needs the code. Type it, or say it and Bibbles will type it."
+                    : "Almost done. \(handoff.ask). Say continue when it's done.")
+            } else if let ask = session.pendingConfirmation {
+                self.voiceReply.speak("Bibbles needs your OK: \(ask). Say continue or stop.")
+            } else {
+                self.voiceReply.speak(session.round == 1 ? "Ready. Say continue to start, or stop." : "Ready for the next part. Say continue.")
+            }
+        }
+        activeScreenSession = session
+        activeFilesSession = nil
+        activeAppsSession = nil
+        // Robot tasks live in the notch: the island shows the step, asks, and shows the result.
+        agentPanel.hideCard()
+        agentIsland.follow(session)
+        session.start()
+    }
+
+    /// The Apps & windows agent: open, quit, hide and arrange apps after a preview.
+    private func startAppsAgent(_ transcript: String, layer: String) {
+        pendingVisualQuestion = nil
+        beginTaskConversationIfNeeded(for: transcript)
+        let speak = shouldSpeakNextAnswer && voiceRepliesEnabled
+        shouldSpeakNextAnswer = false
+        voiceReply.stop()
+        dismissTask?.cancel()
+        overlay.hide()
+        let session = AppsAgentSession(text: transcript, layer: layer)
+        session.onFinished = { [weak self, weak session] summary in
+            guard let self else { return }
+            self.chatStore.recordAction(userText: transcript, summary: summary, model: session?.modelNote)
+            // The island in the notch shows the result (with Undo); the pill stops saying "Thinking".
+            self.interaction.transition(to: .idle)
+            self.interaction.modelLabel = AppsAgentSession.label
+            if speak { self.voiceReply.speak(AgentSpeech.short(summary)) }
+        }
+        activeAppsSession = session
+        activeFilesSession = nil
+        activeScreenSession = nil
+        // Like Screen agent tasks, apps and windows tasks live in the notch.
+        agentPanel.hideCard()
+        agentIsland.follow(session)
+        // The island shows the planning and progress from here: no "Thinking" in the pill too.
+        interaction.transition(to: .idle)
+        session.start()
+    }
+
+    /// The page asks for a code: the mic opens by itself (after Bibbles has finished
+    /// speaking, so it doesn't hear itself) for up to 40 s. It closes as soon as a whole
+    /// code is heard, when the user types the code, or when the task moves on.
+    private func startCodeListening(for session: ScreenAgentSession) {
+        guard !codeListening, !speechTurnIsActive, session.phase == .needsYou else { return }
+        codeListenTask?.cancel()
+        codeListenTask = Task { @MainActor [weak self, weak session] in
+            // Let "Bibbles needs the code…" finish first.
+            var waited = 0
+            while self?.voiceReply.isActive == true, waited < 40 {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                waited += 1
+            }
+            guard let self, let session, !Task.isCancelled, session.phase == .needsYou,
+                  !self.speechTurnIsActive, session.handoffCountdown == nil else { return }
+            self.codeListening = true
+            session.listeningForCode = true
+            self.handle(.pushToTalkBegan)
+            let expected = session.handoff?.expectedLength
+            let started = Date()
+            var lastCode: String?
+            var sameSince = Date()
+            while !Task.isCancelled, self.codeListening {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                let code = ScreenHandoff.spokenCode(self.latestPartialTranscript)
+                if code != lastCode { lastCode = code; sameSince = Date() }
+                let whole = code.map { expected == nil || $0.count >= expected! } ?? false
+                let settled = code != nil && Date().timeIntervalSince(sameSince) > 1.5
+                let said = AgentVoiceCommand.parse(self.latestPartialTranscript) != nil
+                let moved = session.phase != .needsYou || session.handoffCountdown != nil
+                if whole || settled || said || moved || Date().timeIntervalSince(started) > 40 {
+                    self.handle(.pushToTalkEnded)
+                    return
+                }
+            }
+        }
+    }
+
+    /// What was heard while listening for the code: the code (typed), "continue" / "stop", else nothing.
+    private func finishCodeListening(_ transcript: String) {
+        codeListening = false
+        codeListenTask?.cancel()
+        voiceMeter.end()
+        overlay.hide()
+        interaction.transition(to: .idle)
+        guard let session = activeScreenSession else { return }
+        session.listeningForCode = false
+        guard session.phase == .needsYou else { return }
+        if let code = ScreenHandoff.spokenCode(transcript), session.typeSpokenCode(code) { return }
+        if let command = AgentVoiceCommand.parse(transcript) { _ = session.handle(command) }
+    }
+
+    /// Resume on a "Needs you" chat card: the waiting task looks again and finishes (Verify…).
+    /// If it has ended (Bibbles was restarted), the card says so.
+    private func resumeAgentTask(messageID: UUID?) {
+        if let session = activeScreenSession, session.phase == .needsYou {
+            chatPanel.hide()
+            agentIsland.reshow()
+            session.continueAfterHandoff()
+            return
+        }
+        guard let messageID, var card = chatStore.agentCard(of: messageID), card.status == .waiting else { return }
+        card.status = .stopped
+        card.detail = "This task has ended. Ask again to start it over."
+        chatStore.replaceReply(messageID, text: card.headline + " · " + card.detail, card: card)
+    }
+
+    /// "stop" / "continue" said while an agent task is open. Anything else is a new request.
+    private func handleAgentVoiceCommand(_ transcript: String) -> Bool {
+        // Waiting for a code: "4 8 2 9 1 5" is typed into the code boxes, then Verify.
+        if let session = activeScreenSession, session.phase == .needsYou, session.handoff?.acceptsSpokenCode == true,
+           let code = ScreenHandoff.spokenCode(transcript), session.typeSpokenCode(code) {
+            shouldSpeakNextAnswer = false
+            voiceReply.stop()
+            dismissTask?.cancel()
+            overlay.hide()
+            agentIsland.reshow()
+            return true
+        }
+        guard let command = AgentVoiceCommand.parse(transcript) else { return false }
+        var handled = false
+        if let session = activeScreenSession, session.isActive {
+            handled = session.handle(command)
+        } else if let session = activeFilesSession {
+            handled = session.handle(command)
+        } else if let session = activeAppsSession {
+            handled = session.handle(command)
+        }
+        guard handled else { return false }
+        shouldSpeakNextAnswer = false
+        voiceReply.stop()
+        dismissTask?.cancel()
+        overlay.hide()
+        return true
+    }
+
+    /// When a Files or Apps agent is done and its card is closed, the
+    /// result shows in Bibbles' answer card (Undo stays in task history and the menu).
+    private func showAgentResult(_ summary: String) {
+        guard !agentPanel.isVisible else { return }
+        interaction.transition(to: .transcript(summary, isFinal: true))
+        overlay.showNearCursor()
+        scheduleDismissal(afterNanoseconds: 6_000_000_000)
+    }
+
+    /// A task typed or said in the robot's card: always an agent task (no router).
+    /// Organising files goes to the Files agent; everything else to the Screen agent.
+    private func startAgentFromRobot(_ task: String) {
+        let text = task.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        if AgentSettings.appsEnabled, AppsAgentDetector.isRequest(text) || !(AgentSettings.filesEnabled || AgentSettings.screenEnabled) {
+            startAppsAgent(text, layer: "robot")
+        } else if AgentSettings.filesEnabled, FilesAgentDetector.isRequest(text) || !AgentSettings.screenEnabled {
+            startFilesAgent(text, layer: "robot")
+        } else if AgentSettings.screenEnabled {
+            startScreenAgent(text, layer: "robot")
+        } else {
+            interaction.transition(to: .failed("Turn on AI Agents in Settings → Developer to give the robot tasks."))
+            interaction.setActions()
+            overlay.showNearCursor()
+        }
+    }
+
+    /// The robot's mic: tap to listen, tap again to start the task.
+    private func toggleRobotVoice() {
+        if agentPanel.entry.listening {
+            handle(.pushToTalkEnded)
+        } else {
+            robotVoiceStarted = Date()
+            agentPanel.entry.listening = true
+            handle(.pushToTalkBegan)
+        }
+    }
+
+    /// The task box: type or say a task for the agents.
+    @objc private func showAgentRobot() {
+        agentPanel.hideCard()
+        agentIsland.askForTask(agentPanel.entry)
+    }
+
+    #if BIBBLES_WEBRTC
+    private let liveReply = LiveReplyController()
+
+    /// Live mode: Bibbles keeps listening and starts each task you say as an agent task.
+    private func configureLive() {
+        let live = agentPanel.entry.realtime
+        agentPanel.entry.onToggleLive = { [weak self] in self?.toggleLive() }
+        live.prepareForCapture = { [weak self] in
+            guard let self, !self.speechTurnIsActive else { return false }
+            self.shouldSpeakNextAnswer = false
+            self.voiceReply.stop()
+            return true
+        }
+        live.onActivityChanged = { [weak self] in self?.updateEscapeCapture() }
+        live.isWorking = { [weak self] in self?.activeScreenSession?.isActive == true }
+        live.onCaption = { [weak self] in
+            guard let self else { return }
+            self.liveReply.show(self.agentPanel.entry.realtime.replyCaption)
+        }
+        live.onAppPlan = { [weak self] text in
+            guard let self, self.activeScreenSession?.isActive != true else { return false }
+            self.startAgentFromRobot(text)
+            return true
+        }
+        live.onCommand = { [weak self] command, _ in self?.runLiveCommand(command) ?? "" }
+    }
+
+    private func runLiveCommand(_ command: String) -> String {
+        if AgentVoiceCommand.parse(command) == .stop {
+            return "Live is still listening. Press Escape or choose Stop Live to end it."
+        }
+        guard activeScreenSession?.isActive != true else {
+            return "Already working. Wait for this task to finish, then say the next one."
+        }
+        startAgentFromRobot(command)
+        return "Task sent · Listening"
+    }
+
+    @objc private func toggleLive() {
+        let live = agentPanel.entry.realtime
+        if live.active {
+            stopLive()
+        } else {
+            live.start(automaticCommands: true)
+        }
+        updateEscapeCapture()
+    }
+
+    private func stopLive() {
+        agentPanel.entry.realtime.cancel()
+        liveReply.hide()
+        updateEscapeCapture()
+    }
+    #endif
+
+    @objc private func undoLastAgentTask() {
+        guard let session = AgentUndoRegistry.shared.latest else { return }
+        agentIsland.follow(session)
+        session.undo()
+    }
+    #endif
+
     private func performFileAction(_ transcript: String, lead: String? = nil, allowedTools: Set<String>? = nil) {
         shouldSpeakNextAnswer = false
         voiceReply.stop()
@@ -5450,85 +2973,60 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             overlay.showNearCursor()
             return
         }
-        stopCommand()
-        formFillTask?.cancel()
-        guard let replyID = chatStore.recordExchange(userText: transcript, assistantText: "Planning actions…",
-                                                       activeCommand: true) else { return }
-        commandProgress = CommandProgress(replyID: replyID)
-        interaction.transition(to: .working("Planning actions…"))
+        interaction.transition(to: .working("On it…"))
         interaction.setActions(cancel: true)
         overlay.showNearCursor()
+        formFillTask?.cancel()
         formFillTask = Task { @MainActor [weak self] in
             do {
-                let plan = try await CommandAgent.plan(command: transcript, allowedTools: allowedTools)
+                var plan = try await CommandAgent.plan(command: transcript, apiKey: key)
                 try Task.checkCancellation()
                 guard let self else { return }
-                defer { if !Task.isCancelled { self.commandProgress = nil } }
+                // Only the tools this request may use, and the user confirms
+                // anything lasting or anything they didn't clearly ask for.
+                if let allowedTools {
+                    plan = AgentPlan(calls: plan.calls.filter { allowedTools.contains($0.name) }, text: plan.text)
+                }
+                let toConfirm = plan.calls.filter { CommandAgent.needsConfirmation($0, command: transcript) }
+                if !toConfirm.isEmpty, !self.confirmActions(toConfirm.map(CommandAgent.describe)) {
+                    let reply = "Cancelled. Nothing was changed."
+                    self.chatStore.recordAction(userText: transcript, summary: reply)
+                    self.interaction.transition(to: .transcript(reply, isFinal: true))
+                    self.overlay.showNearCursor()
+                    self.scheduleDismissal(afterNanoseconds: 2_500_000_000)
+                    return
+                }
+                guard !plan.calls.isEmpty else {
+                    // Claude explained it can't do this with the available tools.
+                    let reply = [lead, plan.text.isEmpty ? "Bibbles can't do that yet." : plan.text]
+                        .compactMap { $0 }.joined(separator: "\n")
+                    self.chatStore.recordExchange(userText: transcript, assistantText: reply)
+                    self.interaction.transition(to: .answer(reply))
+                    self.interaction.setActions()
+                    self.overlay.showNearCursor()
+                    return
+                }
+                var messages: [String] = []
                 var showsDetails = false
-                var declined = false
-                for (index, call) in plan.calls.enumerated() {
+                for call in plan.calls {
                     try Task.checkCancellation()
-                    defer { if !Task.isCancelled { self.commandProgress?.inFlightAction = nil } }
-                    let action = CommandAgent.describe(call)
-                    let status = "Step \(index + 1) of \(plan.calls.count)"
-                    let toolLabel = call.name.replacingOccurrences(of: "_", with: " ")
-                    let runStatus = "\(status) · Running \(toolLabel)"
-                    let confirm: (String) -> Bool = { summary in
-                        guard !Task.isCancelled else { return false }
-                        self.commandProgress?.inFlightAction = nil
-                        self.showCommandProgress("\(status) · Waiting for approval")
-                        let approved = self.confirmAction(summary)
-                        guard approved, !Task.isCancelled else { return false }
-                        self.commandProgress?.inFlightAction = toolLabel
-                        self.showCommandProgress(runStatus)
-                        return true
-                    }
                     do {
-                        if CommandAgent.confirmsResolvedDestination(call) {
-                            self.showCommandProgress("\(status) · Preparing \(toolLabel)")
-                        } else if CommandAgent.needsConfirmation(call, command: transcript) {
-                            guard confirm(action) else { throw CommandApprovalError.declined }
-                        } else {
-                            self.commandProgress?.inFlightAction = toolLabel
-                            self.showCommandProgress(runStatus)
+                        let result = try await CommandAgent.run(call) { old, new, place in
+                            self.confirmRename(old, to: new, in: place)
                         }
                         try Task.checkCancellation()
-                        let result = try await CommandAgent.run(call, checkpointRename: { checkpoint in
-                            try RenameCheckpointStore(accountID: self.chatStore.ownerID).save(checkpoint, id: replyID)
-                        }, checkpointEventKit: { checkpoint in
-                            try RenameCheckpointStore(accountID: self.chatStore.ownerID).saveEventKit(checkpoint, id: replyID)
-                        }, confirm: confirm)
-                        try Task.checkCancellation()
-                        self.commandProgress?.completed.append(result.message)
-                        if call.name == "rename_item" {
-                            self.showCommandProgress("Rename verified")
-                        } else if call.name == "create_calendar_event" || call.name == "create_reminder" {
-                            self.showCommandProgress("Save confirmed")
-                        }
+                        messages.append(result.message)
                         showsDetails = showsDetails || result.showsDetails
-                    } catch is CommandApprovalError {
-                        try Task.checkCancellation()
-                        self.commandProgress?.completed.append("Cancelled the remaining actions.")
-                        declined = true
-                        showsDetails = true
-                        break
                     } catch is CancellationError {
                         throw CancellationError()
-                    } catch {
-                        try Task.checkCancellation()
-                        self.commandProgress?.completed.append(UserFacingIssue.message(for: error))
-                        if index + 1 < plan.calls.count {
-                            self.commandProgress?.completed.append("Stopped before the remaining actions.")
-                        }
+                    } catch let error as LocalizedError {
+                        messages.append(error.errorDescription ?? "Something went wrong.")
                         showsDetails = true
-                        break
                     }
                 }
-                let fallback = plan.text.isEmpty ? "Bibbles can't do that yet." : plan.text
-                let messages = self.commandProgress?.completed ?? []
-                let message = ([lead].compactMap { $0 } + (plan.calls.isEmpty ? [fallback] : messages)).joined(separator: "\n")
-                self.chatStore.updateCommand(replyID, text: message, isActive: false, stopped: declined)
-                if showsDetails || plan.calls.count != 1 || lead != nil {
+                let message = ([lead].compactMap { $0 } + messages).joined(separator: "\n")
+                self.chatStore.recordAction(userText: transcript, summary: message)
+                if showsDetails || messages.count > 1 || lead != nil {
                     self.interaction.transition(to: .answer(message))
                     self.interaction.setActions()
                     self.overlay.showNearCursor()
@@ -5541,69 +3039,31 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                 return
             } catch {
                 guard let self, !Task.isCancelled else { return }
-                self.commandProgress = nil
-                let message = (error as? CommandPlanError)?.localizedDescription ?? UserFacingIssue.message(for: error)
-                self.chatStore.updateCommand(replyID, text: message, isActive: false)
-                if let error = error as? CommandPlanError {
-                    self.interaction.transition(to: .failed(error.localizedDescription))
-                } else {
-                    self.interaction.fail(error)
-                }
+                self.interaction.transition(to: .failed(error.localizedDescription))
                 self.interaction.setActions()
                 self.overlay.showNearCursor()
             }
         }
     }
 
-    private func showCommandProgress(_ status: String) {
-        guard let commandProgress else { return }
-        chatStore.updateCommand(commandProgress.replyID, text: commandProgress.snapshot(status), isActive: true)
-        interaction.transition(to: .working(status))
-    }
-
-    private func stopCommandFromNotch(_ id: UUID) {
-        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        #if BIBBLES_WEBRTC
-        if id == liveStopID || (id == agentHistoryID && agentPanel.entry.realtime.active) {
-            stopLiveAndWork()
-            return
-        }
-        #endif
-        if id == agentHistoryID {
-            stopMigratedAgents()
-            updateEscapeCapture()
-            return
-        }
-        #endif
-        guard commandProgress?.replyID == id, let outcome = stopCommand() else { return }
-        interaction.transition(to: .stopped(outcome))
-        interaction.setActions()
-        updateEscapeCapture()
-    }
-
-    @discardableResult
-    private func stopCommand() -> String? {
-        guard let commandProgress else { return nil }
-        self.commandProgress = nil
-        desktopActionMarker.hide()
-        clearDesktopDemoRun()
-        formFillTask?.cancel()
-        var messages = commandProgress.completed
-        if let action = commandProgress.inFlightAction {
-            messages.append("Stopped while an action was in progress. Check its outcome before trying again.\n\(action)")
-        } else {
-            messages.append("Stopped.")
-        }
-        let outcome = messages.joined(separator: "\n")
-        chatStore.updateCommand(commandProgress.replyID, text: outcome, isActive: false, stopped: true)
-        return outcome
-    }
-
-    private func confirmAction(_ action: String) -> Bool {
+    /// Asks before Bibbles carries out actions Claude chose.
+    private func confirmActions(_ actions: [String]) -> Bool {
         let alert = NSAlert()
-        alert.messageText = "Do this?"
-        alert.informativeText = action
+        alert.messageText = actions.count == 1 ? "Do this?" : "Do these \(actions.count) things?"
+        alert.informativeText = actions.map { "• " + $0 }.joined(separator: "\n")
         alert.addButton(withTitle: "Do It")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        let confirmed = alert.runModal() == .alertFirstButtonReturn
+        if let app = lastExternalApp, !app.isTerminated { app.activate(options: []) }
+        return confirmed
+    }
+
+    private func confirmRename(_ oldName: String, to newName: String, in place: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "Rename “\(oldName)”?"
+        alert.informativeText = "Bibbles will rename it to “\(newName)” in \(place)."
+        alert.addButton(withTitle: "Rename")
         alert.addButton(withTitle: "Cancel")
         NSApp.activate(ignoringOtherApps: true)
         let confirmed = alert.runModal() == .alertFirstButtonReturn
@@ -5630,7 +3090,6 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         interaction.setActions(cancel: true)
         overlay.showNearCursor()
         let cursor = pointedLocation ?? NSEvent.mouseLocation
-        stopCommand()
         formFillTask?.cancel()
         formFillTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -5689,7 +3148,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                 return
             } catch {
                 guard !Task.isCancelled else { return }
-                self.interaction.fail(error)
+                self.interaction.transition(to: .failed(error.localizedDescription))
                 self.interaction.setActions()
                 self.overlay.showNearCursor()
             }
@@ -5730,7 +3189,6 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         interaction.setActions(cancel: true)
         overlay.showNearCursor()
         let cursor = pointedLocation ?? NSEvent.mouseLocation
-        stopCommand()
         formFillTask?.cancel()
         formFillTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -5750,7 +3208,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                 return
             } catch {
                 guard !Task.isCancelled else { return }
-                self.interaction.fail(error)
+                self.interaction.transition(to: .failed(error.localizedDescription))
                 self.interaction.setActions()
                 self.overlay.showNearCursor()
             }
@@ -5765,7 +3223,6 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         interaction.transition(to: .working("Filling it in for \(appName)…"))
         interaction.setActions(cancel: true)
         overlay.showNearCursor()
-        stopCommand()
         formFillTask?.cancel()
         formFillTask = Task { @MainActor [weak self] in
             do {
@@ -5786,31 +3243,40 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                     return
                 }
                 if self.composer.isVisible { self.composer.hide() }
-                let result = await self.formFiller.fill(plan.actions, fields: fields, target: target) { frame in
-                    self.desktopActionMarker.show(at: frame)
+                if NSWorkspace.shared.frontmostApplication?.processIdentifier != target.processIdentifier {
+                    target.activate(options: [])
+                    try await Task.sleep(nanoseconds: 450_000_000)
                 }
+                let filled = await self.formFiller.fill(plan.actions, fields: fields)
                 try Task.checkCancellation()
-                let written = result.verified.map(\.text).joined(separator: "\n\n")
-                let count = result.verified.count
-                var summary = "Verified \(count) of \(plan.actions.count) fields in \(appName)."
-                if count < plan.actions.count {
-                    summary += result.submittedWithoutReadback
-                        ? " Check the last field. Its update could not be verified."
-                        : " The remaining fields need review."
+                let written = plan.actions.map(\.text).joined(separator: "\n\n")
+                self.chatStore.recordExchange(userText: transcript, assistantText: written)
+                if filled > 0 { WorkMemory.shared.remember(written, request: transcript, app: target) }
+                self.interaction.rememberAnswer(written)
+                if filled > 0 {
+                    self.interaction.transition(to: .transcript(plan.note ?? "Filled in \(appName)", isFinal: true))
+                    self.overlay.showNearCursor()
+                    self.scheduleDismissal()
+                } else {
+                    // Couldn't type: show the text so it can be inserted manually.
+                    self.interaction.transition(to: .answer(written))
+                    self.interaction.setActions()
+                    self.overlay.showNearCursor()
                 }
-                if !written.isEmpty { WorkMemory.shared.remember(written, request: transcript, app: target) }
-                let draft = plan.actions.dropFirst(count).map(\.text).joined(separator: "\n\n")
-                let answer = draft.isEmpty ? summary : summary + "\n\nPrepared text for review:\n" + draft
-                self.chatStore.recordExchange(userText: transcript, assistantText: answer)
-                self.interaction.rememberAnswer(answer)
-                self.interaction.transition(to: .answer(answer))
-                self.interaction.setActions()
-                self.overlay.showNearCursor()
             } catch is CancellationError {
                 return
+            } catch FormFillError.invalidPlan {
+                // Couldn't map the request to boxes: write it at the cursor instead.
+                guard let self, !Task.isCancelled else { return }
+                self.pendingWriteTarget = target
+                self.pendingWriteRequest = transcript
+                self.pendingEdit = nil
+                self.interaction.transition(to: .working("Writing it for \(appName)…"))
+                self.overlay.showNearCursor()
+                self.chatStore.send(transcript, writeMode: true)
             } catch {
                 guard let self, !Task.isCancelled else { return }
-                self.interaction.fail(error)
+                self.interaction.transition(to: .failed(error.localizedDescription))
                 self.interaction.setActions()
                 self.overlay.showNearCursor()
             }
@@ -6018,7 +3484,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                 // Stopped by a newer clip (for example a voice card): not an error.
                 self.overlay.hide()
             case .failure(let error):
-                self.interaction.fail(error)
+                self.interaction.transition(to: .failed(error.localizedDescription))
                 self.interaction.setActions()
                 self.overlay.showNearCursor()
             }
@@ -6032,7 +3498,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             guard let self else { return }
             if case .failure(let error) = await self.voiceReply.speakAndWait("Hi, I'm Bibbles. This is how I'll sound from now on."),
                !VoiceReplyController.isCancellation(error) {
-                self.interaction.fail(error)
+                self.interaction.transition(to: .failed(error.localizedDescription))
                 self.interaction.setActions()
                 self.overlay.showNearCursor()
             }
@@ -6129,7 +3595,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         scheduleDismissal(afterNanoseconds: 4_000_000_000)
     }
 
-    #if !BIBBLES_DISTRIBUTION
+    #if BIBBLES_DEVELOPER
     @objc private func testScreenCapture() {
         if !PermissionService.requestScreenRecording() {
             interaction.transition(to: .failed(
@@ -6152,7 +3618,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                 overlay.showNearCursor()
                 scheduleDismissal(afterNanoseconds: 4_000_000_000)
             } catch {
-                interaction.fail(error)
+                interaction.transition(to: .failed(error.localizedDescription))
                 overlay.showNearCursor()
                 scheduleDismissal(afterNanoseconds: 4_000_000_000)
             }

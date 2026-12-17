@@ -60,13 +60,3 @@ drop policy if exists "read own plan periods" on public.billing_plan_periods;
 create policy "read own plan periods" on public.billing_plan_periods
   for select to authenticated using (auth.uid() = user_id);
 -- billing_checkouts and billing_webhook_events: no policies = service role only.
-
--- Minimal tombstone survives account deletion so late checkout webhooks can
--- cancel renewal instead of recreating an entitlement for a deleted account.
-create table if not exists public.account_deletions (
-  user_id uuid primary key,
-  requested_at timestamptz not null default now()
-);
-alter table public.account_deletions enable row level security;
-revoke all on public.account_deletions from public,anon,authenticated;
-grant all on public.account_deletions to service_role;

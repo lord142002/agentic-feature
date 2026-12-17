@@ -3,18 +3,6 @@ import XCTest
 @testable import BibblesApp
 
 final class CoordinateMapperTests: XCTestCase {
-    func testMapsAXFrameOnDisplayAboveAndLeftOfPrimary() throws {
-        let bounds = CGRect(x: -1440, y: -900, width: 1440, height: 900)
-        let screen = CGRect(x: -1440, y: 982, width: 1440, height: 900)
-        let target = CGRect(x: -1350, y: -820, width: 80, height: 24)
-        XCTAssertEqual(CoordinateMapper.appKitRect(forAXFrame: target, displayBounds: bounds, screenFrame: screen),
-                       CGRect(x: -1350, y: 1778, width: 80, height: 24))
-        XCTAssertNil(CoordinateMapper.appKitRect(forAXFrame: target.offsetBy(dx: 1320, dy: 0),
-                                                  displayBounds: bounds, screenFrame: screen))
-        XCTAssertNil(CoordinateMapper.appKitRect(forAXFrame: target,
-                                                  displayBounds: bounds, screenFrame: screen.insetBy(dx: 1, dy: 1)))
-    }
-
     func testPointerUsesCapturedCropOnNegativeOriginDisplay() throws {
         let descriptor = makeDescriptor(
             display: CGRect(x: -1440, y: 120, width: 1440, height: 900),

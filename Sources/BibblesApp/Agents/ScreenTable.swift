@@ -69,20 +69,15 @@ enum ScreenTable {
     }
 
     static func appleScriptList(_ rows: [[String]]) -> String {
-        "{" + rows.map { row in "{" + row.map { "\"" + ScreenExecutor.appleScriptString(literalCell($0)) + "\"" }.joined(separator: ", ") + "}" }
+        "{" + rows.map { row in "{" + row.map { "\"" + ScreenExecutor.appleScriptString($0) + "\"" }.joined(separator: ", ") + "}" }
             .joined(separator: ", ") + "}"
     }
 
     // MARK: Apps
 
-    enum Target: Equatable { case notes, excel, numbers, csv }
-
-    static func isNotes(_ preferred: String?) -> Bool {
-        ["notes", "apple notes", "notes app"].contains(ToolGateText.fold(preferred ?? ""))
-    }
+    enum Target: Equatable { case excel, numbers, csv }
 
     static func target(preferred: String?, hasExcel: Bool, hasNumbers: Bool) -> Target {
-        if isNotes(preferred) { return .notes }
         let wanted = ToolGateText.fold(preferred ?? "")
         if wanted.contains("numbers"), hasNumbers { return .numbers }
         if hasExcel { return .excel }
@@ -91,7 +86,6 @@ enum ScreenTable {
 
     static func appName(preferred: String?) -> String {
         switch target(preferred: preferred, hasExcel: installed(excelID), hasNumbers: installed(numbersID)) {
-        case .notes: return "Apple Notes"
         case .excel: return "Excel"
         case .numbers: return "Numbers"
         case .csv: return "a CSV file"
@@ -190,7 +184,7 @@ enum ScreenTable {
         let last = columnLetters(layout.width)
         let h = layout.header, end = layout.lastData
         func range(_ address: String) -> String { "range \"\(address)\" of theSheet" }
-        func text(_ value: String) -> String { "\"" + ScreenExecutor.appleScriptString(literalCell(value)) + "\"" }
+        func text(_ value: String) -> String { "\"" + ScreenExecutor.appleScriptString(value) + "\"" }
         var styled: [String] = []
         func style(_ line: String) { styled.append("try\n" + line + "\nend try") }
 
@@ -315,82 +309,34 @@ enum ScreenTable {
         ]
         for (r, row) in rows.enumerated() {
             for (c, value) in row.enumerated() where !value.isEmpty {
-                lines.append("        set value of cell \(c + 1) of row \(r + 1) to \"\(ScreenExecutor.appleScriptString(literalCell(value)))\"")
+                lines.append("        set value of cell \(c + 1) of row \(r + 1) to \"\(ScreenExecutor.appleScriptString(value))\"")
             }
         }
         lines += ["    end tell", "end tell"]
         return lines.joined(separator: "\n")
     }
 
-    private static func literalCell(_ value: String) -> String {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let first = trimmed.first, "=+-@".contains(first), !isNumber(trimmed) else { return value }
-        return "'" + value
-    }
-
     static func csv(_ rows: [[String]]) -> String {
         rows.map { row in
-            row.map { cell in
-                let value = literalCell(cell)
-                return value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r")
+            row.map { value in
+                value.contains(",") || value.contains("\"") || value.contains("\n")
                     ? "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\"" : value
             }.joined(separator: ",")
         }.joined(separator: "\n") + "\n"
-    }
-
-    static func notesHTML(_ spec: ScreenTableSpec) -> String {
-        func escape(_ text: String) -> String {
-            text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
-                .replacingOccurrences(of: ">", with: "&gt;").replacingOccurrences(of: "\"", with: "&quot;")
-        }
-        var html = "<div><b>\(escape(spec.title))</b></div>"
-        if let subtitle = spec.subtitle { html += "<div>\(escape(subtitle))</div>" }
-        html += "<div><br></div><table border=\"1\"><tbody>"
-        for (index, row) in spec.rows.enumerated() {
-            html += "<tr>"
-            for cell in row {
-                let text = cell.isEmpty ? "&nbsp;" : escape(cell)
-                html += index == 0 ? "<td><b>\(text)</b></td>" : "<td>\(text)</td>"
-            }
-            html += "</tr>"
-        }
-        html += "</tbody></table><div><br></div>"
-        if let note = spec.note { html += "<div>\(escape(note))</div>" }
-        if !spec.sources.isEmpty { html += "<div><b>Sources</b></div>" }
-        for source in spec.sources {
-            let label = escape(source)
-            if let url = URL(string: source), url.scheme?.lowercased() == "https", url.host != nil,
-               url.user == nil, url.password == nil {
-                html += "<div><a href=\"\(label)\">\(label)</a></div>"
-            } else {
-                html += "<div>\(label)</div>"
-            }
-        }
-        return html
-    }
-
-    static func matchesNotesTable(_ html: String, rows: Int) -> Bool {
-        guard html.range(of: #"<table(?:\s|>)"#, options: [.regularExpression, .caseInsensitive]) != nil,
-              let pattern = try? NSRegularExpression(pattern: #"<tr(?:\s|>)"#, options: .caseInsensitive) else { return false }
-        return pattern.numberOfMatches(in: html, range: NSRange(html.startIndex..., in: html)) == rows
     }
 
     /// Makes the sheet and shows it. nil when it worked; otherwise what went wrong.
     @MainActor
     static func make(_ spec: ScreenTableSpec) async -> String? {
         switch target(preferred: spec.app, hasExcel: installed(excelID), hasNumbers: installed(numbersID)) {
-        case .notes:
-            guard !Task.isCancelled else { return "stopped before writing the note" }
-            return ScreenExecutor.createNoteHTML(notesHTML(spec), tableRows: spec.rows.count)
         case .excel: return await run(excelScript(spec), app: "Excel")
         case .numbers: return await run(numbersScript(spec), app: "Numbers")
         case .csv:
             let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
                 ?? FileManager.default.homeDirectoryForCurrentUser
             let safe = spec.title.components(separatedBy: CharacterSet(charactersIn: "/:\\?%*|\"<>")).joined(separator: "-")
-            let name = ScreenFileTools.fileName(safe + ".csv", defaultExtension: "csv") ?? "Table.csv"
-            let url = ScreenFileTools.freeURL(folder.appendingPathComponent(name))
-            do { try Data(csv(spec.rows).utf8).write(to: url, options: [.withoutOverwriting]) } catch { return "couldn't save the table" }
+            let url = folder.appendingPathComponent((safe.isEmpty ? "Table" : safe) + ".csv")
+            do { try csv(spec.rows).write(to: url, atomically: true, encoding: .utf8) } catch { return "couldn't save the table" }
             NSWorkspace.shared.open(url)
             return nil
         }

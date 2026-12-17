@@ -1,3 +1,4 @@
+#if BIBBLES_DEVELOPER
 import AppKit
 import ApplicationServices
 
@@ -129,7 +130,7 @@ struct WindowGuideTarget {
 
     @MainActor
     func unsavedTextEdit() throws -> NSRunningApplication {
-        let error = DesktopAgentError.observationFailed("Focus a blank, unsaved TextEdit document and try again.")
+        let error = WindowGuideError.windowChanged
         guard let application = NSRunningApplication(processIdentifier: pid), !application.isTerminated,
               application.bundleIdentifier == "com.apple.TextEdit" else { throw error }
         try verifyWindow()
@@ -199,3 +200,4 @@ struct WindowGuideTarget {
         return WindowGuideObservation(controls: controls, complete: complete)
     }
 }
+#endif

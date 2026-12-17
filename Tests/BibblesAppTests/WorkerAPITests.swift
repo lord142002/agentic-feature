@@ -9,7 +9,6 @@ final class WorkerAPITests: XCTestCase {
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer supabase-test-token")
         XCTAssertNil(request.value(forHTTPHeaderField: "x-api-key"))
         XCTAssertEqual(request.httpMethod, "POST")
-        XCTAssertNotNil(request.value(forHTTPHeaderField: "X-Bibbles-Version"))
     }
 
     func testChatResponseShapes() throws {
@@ -44,9 +43,6 @@ final class WorkerAPITests: XCTestCase {
         XCTAssertEqual(WorkerError.from(status: 413, data: Data(#"{"error":"payload_too_large"}"#.utf8)), .payloadTooLarge)
         XCTAssertEqual(WorkerError.from(status: 503, data: Data(#"{"error":"mode_disabled"}"#.utf8)), .temporarilyUnavailable)
         XCTAssertEqual(WorkerError.from(status: 500, data: Data(#"{"error":"server_error"}"#.utf8)), .server)
-        XCTAssertEqual(WorkerError.from(status: 426, data: Data(#"{"error":"update_required"}"#.utf8)), .updateRequired)
-        XCTAssertEqual(WorkerError.from(status: 503, data: Data(#"{"error":"account_delete_unavailable"}"#.utf8)), .accountDeletionUnavailable)
-        XCTAssertEqual(WorkerError.from(status: 409, data: Data(#"{"error":"request_in_progress"}"#.utf8)), .rateLimited(retryAfter: nil))
     }
 
     func testUsageComputesRemainingFromServerValues() throws {
@@ -107,10 +103,10 @@ final class WorkerAPITests: XCTestCase {
         XCTAssertNotNil(PlanEntitlement(row: ["plan_expiry": "2026-12-01"]))
     }
 
-    func testWorkerActionPlanRejectsUnregisteredToolsBeforeAnyCallRuns() {
-        XCTAssertThrowsError(try CommandAgent.parseWorkerPlan(
-            #"{"calls":[{"name":"open_app","input":{"name":"Safari"}},{"name":"unknown","input":{}}],"text":""}"#
-        ))
+    func testWorkerActionPlanRejectsUnregisteredTools() throws {
+        let plan = try CommandAgent.parseWorkerPlan(#"{"calls":[{"name":"open_app","input":{"name":"Safari"}},{"name":"run_shell","input":{"command":"rm"}}],"text":""}"#)
+        XCTAssertEqual(plan.calls.map(\.name), ["open_app"])
+        XCTAssertEqual(plan.calls.first?.string("name"), "Safari")
     }
 
     func testVisionPayloadUsesTierAndStripsProviderModel() throws {

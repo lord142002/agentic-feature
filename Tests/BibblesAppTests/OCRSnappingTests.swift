@@ -83,7 +83,7 @@ final class OCRSnappingTests: XCTestCase {
         let steps = MessagesVisionProvider.guideSteps(
             from: [["title": "Open the Microsoft folder", "explanation": "It's on the desktop.",
                     "target": ["x": 0.89, "y": 0.37, "width": 0.07, "height": 0.1]]],
-            ocr: desktop, imageSize: nil)
+            ocr: desktop, imageSize: nil, question: "where is microsoft folder")
         XCTAssertEqual(steps.first?.target, MessagesVisionProvider.padded(desktop[0].normalizedRect))
     }
 

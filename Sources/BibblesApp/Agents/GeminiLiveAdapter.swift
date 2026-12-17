@@ -126,14 +126,10 @@ final class GeminiLiveAdapter {
                     request = URLRequest(url: url)
                     request.setValue(directKey, forHTTPHeaderField: "x-goog-api-key")
                 } else {
-                    guard let user = AccountSession.shared.userID else { throw WorkerError.signInRequired }
-                    let token = try await AccountSession.shared.workerAccessToken(expectedUserID: user)
-                    guard let url = Self.relayURL(screen: share) else {
-                        fail("The Gemini Live relay URL is invalid.")
-                        return
-                    }
-                    request = URLRequest(url: url)
-                    request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+                    // The Bibbles relay comes with the public launch. Until then
+                    // Gemini Live needs the developer Google key.
+                    fail("Add a Google key in Settings → Developer to use Gemini Live.")
+                    return
                 }
                 try Task.checkCancellation()
                 let session = URLSession(configuration: .ephemeral, delegate: redirectDelegate, delegateQueue: nil)

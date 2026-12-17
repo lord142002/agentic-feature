@@ -2,15 +2,6 @@ import XCTest
 @testable import BibblesApp
 
 final class IntentRouterTests: XCTestCase {
-    func testDraftRequestsStayInBibblesUnlessInsertionWasRequested() {
-        let router = IntentRouter()
-        XCTAssertTrue(router.requestsDraftOnly("Draft a reply to my manager"))
-        XCTAssertTrue(router.requestsDraftOnly("Hey Bibbles, can you draft a follow-up?"))
-        XCTAssertFalse(router.requestsDraftOnly("Draft a reply here"))
-        XCTAssertFalse(router.requestsDraftOnly("Draft a reply and paste it into this field"))
-        XCTAssertFalse(router.requestsDraftOnly("How do I draft a letter?"))
-    }
-
     func testSimpleTriangleDrawingRoutesLocallyWithoutHijackingChartPatternRequests() {
         let router = IntentRouter()
         let local = "Draw a triangle on my screen"

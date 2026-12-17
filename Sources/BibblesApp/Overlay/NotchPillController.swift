@@ -8,7 +8,7 @@ final class NotchHostingView<Content: View>: NSHostingView<Content> {
 
 /// Where the Bibbles bar sits at the top of a screen. On a Mac with a notch
 /// it wraps the notch with a "wing" on each side; elsewhere it is a small
-/// tab attached to the top edge of the primary display.
+/// bar at the top centre of the menu bar.
 enum NotchGeometry {
     /// Just wide enough for the logo and the badge, so menu-bar items next
     /// to the notch stay clickable.
@@ -16,16 +16,14 @@ enum NotchGeometry {
     /// While Bibbles is working the bar widens to show what it's doing
     /// ("Listening", "Thinking"…), like HeyClicky.
     static let activeWing: CGFloat = 120
-    static let activityHeaderHeight: CGFloat = 30
-    static let panelGap: CGFloat = 4
     /// The bar hangs a little below the menu bar, like a tab under the notch.
     static let drop: CGFloat = 4
     /// Roundness of the bar's bottom corners.
     static let cornerRadius: CGFloat = 13
     /// Above the menu bar when the visibility policy permits the notch.
     static let overlayLevel = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 3)
-    /// Keep the status and task history accessible in every Space.
-    static let everySpace: NSWindow.CollectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+    /// Base behavior. Full-screen auxiliary is added only for Bibbles' own key window.
+    static let everySpace: NSWindow.CollectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
 
     /// The camera notch, in screen coordinates, or nil when there is none.
     static func notchRect(on screen: NSScreen) -> CGRect? {
@@ -39,19 +37,15 @@ enum NotchGeometry {
     }
 
     static func barFrame(on screen: NSScreen, wing: CGFloat = NotchGeometry.wing) -> CGRect {
-        barFrame(display: screen.frame, hardwareNotch: notchRect(on: screen),
-                 menuBarHeight: NSStatusBar.system.thickness, wing: wing)
-    }
-
-    static func barFrame(display: CGRect, hardwareNotch: CGRect?, menuBarHeight: CGFloat,
-                         wing: CGFloat = NotchGeometry.wing) -> CGRect {
-        if let notch = hardwareNotch {
-            return CGRect(x: notch.minX - wing, y: notch.minY - drop,
-                          width: notch.width + 2 * wing, height: notch.height + drop)
+        if let notch = notchRect(on: screen) {
+            var frame = notch.insetBy(dx: -wing, dy: 0)
+            frame.origin.y -= drop
+            frame.size.height += drop
+            return frame
         }
-        let height = menuBarHeight + drop
+        let height = NSStatusBar.system.thickness + drop
         let width: CGFloat = wing > NotchGeometry.wing ? 330 : 220
-        return CGRect(x: (display.midX - width / 2).rounded(), y: display.maxY - height,
+        return CGRect(x: (screen.frame.midX - width / 2).rounded(), y: screen.frame.maxY - height,
                       width: width, height: height)
     }
 
@@ -76,9 +70,9 @@ enum FullScreenDetector {
     private static let everyLibrary = UnsafeMutableRawPointer(bitPattern: -2)
 
     /// Takes only value snapshots so window-server work can run off the main thread.
-    static func snapshot(displayID: CGDirectDisplayID, frontmostPID: pid_t?) -> SpaceState {
+    static func snapshot(displayID: CGDirectDisplayID, frame: CGRect, frontmostPID: pid_t?) -> SpaceState {
         if let managed = managedSpace(displayID: displayID) { return managed }
-        return SpaceState(fullScreen: frontWindowFillsScreen(frame: CGDisplayBounds(displayID), frontmostPID: frontmostPID), identifier: nil)
+        return SpaceState(fullScreen: frontWindowFillsScreen(frame: frame, frontmostPID: frontmostPID), identifier: nil)
     }
 
     /// Asks the window server what kind of Space is showing on the screen
@@ -115,10 +109,6 @@ enum FullScreenDetector {
         return string as String
     }
 
-    static func coversDisplay(window: CGRect, display: CGRect) -> Bool {
-        window.contains(display.insetBy(dx: 1, dy: 1))
-    }
-
     /// Fallback: the front app has a window covering the whole screen.
     private static func frontWindowFillsScreen(frame: CGRect, frontmostPID: pid_t?) -> Bool {
         guard let pid = frontmostPID,
@@ -128,16 +118,16 @@ enum FullScreenDetector {
             guard (window[kCGWindowOwnerPID as String] as? Int32) == pid,
                   (window[kCGWindowLayer as String] as? Int) == 0,
                   let bounds = window[kCGWindowBounds as String] as? [String: CGFloat] else { return false }
-            guard let x = bounds["X"], let y = bounds["Y"], let width = bounds["Width"], let height = bounds["Height"] else { return false }
-            return coversDisplay(window: CGRect(x: x, y: y, width: width, height: height), display: frame)
+            return (bounds["Width"] ?? 0) >= frame.width - 1 && (bounds["Height"] ?? 0) >= frame.height - 1
         }
     }
 }
 
 /// Separate from AppKit so all space and key-window transitions share one rule.
 enum NotchVisibilityPolicy {
-    static func shouldShow(enabled: Bool, checkingSpace: Bool, interactionActive: Bool) -> Bool {
-        enabled && (interactionActive || !checkingSpace)
+    static func shouldShow(enabled: Bool, checkingSpace: Bool, fullScreen: Bool,
+                           appHasKeyWindow: Bool, interactionActive: Bool) -> Bool {
+        enabled && (interactionActive || (!checkingSpace && (appHasKeyWindow || !fullScreen)))
     }
 }
 
@@ -146,11 +136,10 @@ enum NotchVisibilityPolicy {
 final class NotchPillState: ObservableObject {
     @Published var wing: CGFloat = NotchGeometry.wing
     @Published var status: String?
-    @Published var desktopStopID: UUID?
-    @Published var hasHardwareNotch = false
 }
 
-/// The notch keeps the same display anchor as desktop Spaces change.
+/// The Bibbles bar follows desktop Spaces, and stays out of other apps'
+/// full-screen Spaces. Window-server checks never run on the UI thread.
 @MainActor
 final class NotchPillController {
     private let panel: NSPanel
@@ -158,13 +147,14 @@ final class NotchPillController {
     private let onHidden: () -> Void
     private let activity: () -> String?
     private let interactionActive: () -> Bool
-    private let history: TaskHistorySnapshot
     private let state = NotchPillState()
+    private let detectionQueue = DispatchQueue(label: "in.bibbles.notch.space", qos: .utility)
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var spaceGeneration = 0
     private var checkingSpace = true
     private var timer: Timer?
     private var pointerWasInside = false
+    private var fullScreen = false
     private var lastInteractionActive = false
     private var lastPresentationAttempt = Date.distantPast
     private var hoverTask: Task<Void, Never>?
@@ -176,11 +166,8 @@ final class NotchPillController {
     init(store: ChatConversationStore,
          activity: @escaping () -> String?, interactionActive: @escaping () -> Bool,
          onHover: @escaping () -> Void,
-         onHidden: @escaping () -> Void, onOpenBibbles: @escaping () -> Void,
-         onHistory: @escaping () -> Void,
-         onStopDesktop: @escaping (UUID) -> Void) {
+         onHidden: @escaping () -> Void, onClick: @escaping () -> Void) {
         self.onHover = onHover
-        self.history = store.taskHistory
         self.activity = activity
         self.interactionActive = interactionActive
         self.onHidden = onHidden
@@ -191,7 +178,6 @@ final class NotchPillController {
             defer: false
         )
         panel.isOpaque = false
-        panel.title = "Bibbles Notch Island"
         panel.backgroundColor = .clear
         panel.hasShadow = false
         // Above the menu bar, so the bar sits beside the notch.
@@ -202,27 +188,27 @@ final class NotchPillController {
         panel.appearance = NSAppearance(named: .darkAqua)
         panel.collectionBehavior = NotchGeometry.everySpace
         panel.contentView = NotchHostingView(rootView: NotchPillView(
-            history: store.taskHistory, state: state, onOpenBibbles: onOpenBibbles, onHistory: onHistory, onStopDesktop: onStopDesktop,
+            history: store.taskHistory, state: state, onClick: onClick,
             onPointerChanged: { [weak self] inside in self?.pointerChanged(inside) }
         ))
-    }
-
-    func setDesktopStop(_ id: UUID?) {
-        guard state.desktopStopID != id else { return }
-        state.desktopStopID = id
-        if id != nil { interactionDidBegin() }
     }
 
     var isVisible: Bool { panel.isVisible }
     var isOnActiveSpace: Bool {
         panel.isVisible && panel.isOnActiveSpace &&
             NotchVisibilityPolicy.shouldShow(enabled: timer != nil, checkingSpace: checkingSpace,
+                                             fullScreen: fullScreen, appHasKeyWindow: appHasKeyWindow,
                                              interactionActive: interactionActive())
     }
     var frame: CGRect { panel.isVisible ? panel.frame : targetFrame }
 
     private var targetFrame: CGRect {
         NotchGeometry.preferredScreen().map { NotchGeometry.barFrame(on: $0, wing: state.wing) } ?? panel.frame
+    }
+
+    private var appHasKeyWindow: Bool {
+        guard NSApp.isActive, let keyWindow = NSApp.keyWindow, keyWindow !== panel else { return false }
+        return keyWindow.isOnActiveSpace
     }
 
     /// Turns the bar on and begins event-driven Space observation.
@@ -300,7 +286,7 @@ final class NotchPillController {
 
     private func tick() {
         // Widen and show the status while Bibbles is working.
-        let status = activity() ?? (history.items.contains { $0.kind == .research && $0.isActive } ? "Researching" : nil)
+        let status = activity()
         let isInteracting = interactionActive()
         let visibilityChanged = lastInteractionActive != isInteracting
         lastInteractionActive = isInteracting
@@ -309,7 +295,7 @@ final class NotchPillController {
             lastPresentationAttempt = .distantPast
             updateVisibility()
         }
-        let wing = status != nil || state.desktopStopID != nil ? NotchGeometry.activeWing : NotchGeometry.wing
+        let wing = status != nil ? NotchGeometry.activeWing : NotchGeometry.wing
         if state.wing != wing {
             state.wing = wing
             if panel.isVisible {
@@ -320,14 +306,14 @@ final class NotchPillController {
             }
         }
         if !isOnActiveSpace {
-            requestHover()
             pointerWasInside = false
             // AppKit can report a window as visible even when it remained on
             // the previous Space. Retry at most once per second, only while
             // our visibility rule says the notch should be present.
             if !checkingSpace, !panel.isOnActiveSpace,
                NotchVisibilityPolicy.shouldShow(enabled: true, checkingSpace: false,
-                                                   interactionActive: isInteracting) {
+                                                fullScreen: fullScreen, appHasKeyWindow: appHasKeyWindow,
+                                                interactionActive: isInteracting) {
                 updateVisibility()
             }
             return
@@ -339,7 +325,9 @@ final class NotchPillController {
         let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.timer != nil else { return }
-                if name == NSApplication.didChangeScreenParametersNotification { self.reposition() }
+                if name == NSApplication.didChangeScreenParametersNotification {
+                    self.reposition()
+                }
                 if refreshSpace { self.refreshSpace() }
                 else { self.updateVisibility() }
             }
@@ -354,24 +342,43 @@ final class NotchPillController {
         checkingSpace = true
         if interactionActive() { updateVisibility() }
         else { conceal() } // No idle overlay during a Space switch.
-        // Space notifications can precede the window server transition.
+        guard let screen = NotchGeometry.preferredScreen(),
+              let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+            checkingSpace = false
+            fullScreen = false
+            updateVisibility()
+            return
+        }
+        let displayID = CGDirectDisplayID(number.uint32Value)
+        let frame = screen.frame
+        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        // The notification can arrive before the window server finishes the
+        // transition. Wait briefly on the utility queue for the new Space ID.
         let work = DispatchWorkItem { [weak self] in
+            let result = FullScreenDetector.snapshot(displayID: displayID, frame: frame,
+                                                     frontmostPID: frontmostPID)
             Task { @MainActor [weak self] in
                 guard let self, self.timer != nil, generation == self.spaceGeneration else { return }
+                self.fullScreen = result.fullScreen
                 self.checkingSpace = false
                 self.lastPresentationAttempt = .distantPast
                 self.updateVisibility()
             }
         }
         pendingSpaceCheck = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(60), execute: work)
+        detectionQueue.asyncAfter(deadline: .now() + .milliseconds(60), execute: work)
     }
 
     private func updateVisibility() {
+        let hasKeyWindow = appHasKeyWindow
         let isInteracting = interactionActive()
         let shouldShow = NotchVisibilityPolicy.shouldShow(enabled: timer != nil, checkingSpace: checkingSpace,
+                                                          fullScreen: fullScreen, appHasKeyWindow: hasKeyWindow,
                                                           interactionActive: isInteracting)
         if !shouldShow { conceal(); return }
+        let behavior = isInteracting || (fullScreen && hasKeyWindow)
+            ? NotchGeometry.everySpace.union(.fullScreenAuxiliary) : NotchGeometry.everySpace
+        if panel.collectionBehavior != behavior { panel.collectionBehavior = behavior }
         if panel.isVisible && panel.isOnActiveSpace { return }
         guard Date().timeIntervalSince(lastPresentationAttempt) >= 0.8 else { return }
         lastPresentationAttempt = Date()
@@ -399,8 +406,6 @@ final class NotchPillController {
     }
 
     private func reposition() {
-        let hasHardwareNotch = NotchGeometry.preferredScreen().flatMap(NotchGeometry.notchRect(on:)) != nil
-        if state.hasHardwareNotch != hasHardwareNotch { state.hasHardwareNotch = hasHardwareNotch }
         let frame = targetFrame
         if panel.frame != frame { panel.setFrame(frame, display: panel.isVisible) }
     }
@@ -409,9 +414,7 @@ final class NotchPillController {
 private struct NotchPillView: View {
     @ObservedObject var history: TaskHistorySnapshot
     @ObservedObject var state: NotchPillState
-    let onOpenBibbles: () -> Void
-    let onHistory: () -> Void
-    let onStopDesktop: (UUID) -> Void
+    let onClick: () -> Void
     let onPointerChanged: (Bool) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
@@ -419,74 +422,48 @@ private struct NotchPillView: View {
     private static let tallBars: [CGFloat] = [9, 14, 11, 7]
     private static let shortBars: [CGFloat] = [5, 8, 6, 4]
 
-    private var isResearching: Bool {
-        history.items.contains { $0.isActive && $0.kind == .research }
-    }
-
     private var tasksToday: Int {
-        history.items.filter { !$0.isActive && Calendar.current.isDateInToday($0.date) }.count
+        history.items.filter { Calendar.current.isDateInToday($0.date) }.count
     }
 
     var body: some View {
         GeometryReader { proxy in
-            let shape = NotchShape(radius: min(NotchGeometry.cornerRadius, proxy.size.height * 0.42))
-            HStack(spacing: 0) {
-                Button(action: onOpenBibbles) {
-                    leftWing.frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Open Bibbles")
-                .accessibilityLabel("Open Bibbles")
-                .accessibilityValue(state.status ?? "Idle")
-                .frame(width: state.wing)
-
-                if state.hasHardwareNotch {
+            ZStack {
+                NotchShape(radius: min(NotchGeometry.cornerRadius, proxy.size.height * 0.42))
+                    .fill(Color.black)
+                HStack(spacing: 0) {
+                    leftWing
+                        .frame(width: state.wing)
                     Spacer(minLength: 0)
-                } else {
-                    Text("Bibbles")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.70))
-                        .opacity(state.status == nil ? 1 : 0)
-                        .frame(maxWidth: .infinity)
-                        .accessibilityHidden(true)
+                    rightWing
+                        .frame(width: state.wing)
                 }
-
-                if let id = state.desktopStopID {
-                    Button { onStopDesktop(id) } label: {
-                        Label("Stop", systemImage: "stop.fill")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Color(red: 1, green: 0.80, blue: 0.82))
-                            .padding(.horizontal, 9)
-                            .frame(minHeight: 19)
-                            .background(Color(red: 0.44, green: 0.17, blue: 0.24).opacity(0.70), in: Capsule())
+                // Keep the icons level with the menu bar, above the extra drop.
+                .padding(.bottom, NotchGeometry.drop)
+                #if BIBBLES_DEVELOPER
+                if LocalMode.isOn {
+                    // Developer builds: requests go straight to the providers.
+                    VStack {
+                        Spacer(minLength: 0)
+                        Text("LOCAL MODE")
+                            .font(.system(size: 7, weight: .heavy, design: .rounded))
+                            .tracking(0.8)
+                            .foregroundStyle(Color.orange)
+                            .padding(.bottom, 1)
                     }
-                    .buttonStyle(.plain)
-                    .frame(width: state.wing)
-                    .help("Stop desktop action")
-                    .accessibilityLabel("Stop desktop action")
-                    .id(id)
-                } else {
-                    Button(action: onHistory) {
-                        rightWing.frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .frame(width: state.wing)
-                    .help("Task history")
-                    .accessibilityLabel("Task history")
-                    .accessibilityValue("\(tasksToday) completed today")
-                }
-            }
-            .padding(.bottom, NotchGeometry.drop)
-            .background {
-                shape.fill(LinearGradient(colors: [.black, Color(red: 0.08, green: 0.065, blue: 0.12)],
-                                          startPoint: .top, endPoint: .bottom))
-            }
-            .overlay {
-                shape.stroke(BibblesStyle.accent.opacity(hovering ? 0.52 : 0.24), lineWidth: 1)
                     .allowsHitTesting(false)
+                }
+                #endif
             }
         }
+        .contentShape(Rectangle())
         .onHover { inside in hovering = inside; onPointerChanged(inside) }
+        .onTapGesture(perform: onClick)
+        .help("Bibbles · task history")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Bibbles task history")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { onClick() }
     }
 
     private var leftWing: some View {
@@ -496,18 +473,20 @@ private struct NotchPillView: View {
                 .resizable()
                 .aspectRatio(contentMode: .fit)
                 .frame(height: 15)
-                .foregroundStyle(hovering ? BibblesStyle.accent : Color.white.opacity(0.92))
+                .foregroundStyle(hovering ? BibblesStyle.accentDeep : Color.white.opacity(0.92))
+                .shadow(color: BibblesStyle.accent.opacity(hovering ? 0.8 : 0.35), radius: hovering ? 6 : 3)
             if let status = state.status {
                 Text(status)
                     .font(.system(size: 12, weight: .semibold, design: .rounded))
                     .foregroundStyle(.white)
                     .lineLimit(1)
+                    .fixedSize()
                     .transition(.opacity)
             }
         }
         .padding(.horizontal, state.status == nil ? 0 : 10)
         .frame(maxWidth: .infinity, alignment: state.status == nil ? .center : .leading)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: state.status)
+        .animation(.easeOut(duration: 0.18), value: state.status)
     }
 
     @ViewBuilder private var rightWing: some View {
@@ -523,26 +502,26 @@ private struct NotchPillView: View {
             .onAppear { pulse = !reduceMotion }
             .onChange(of: reduceMotion) { pulse = !$0 }
             .onDisappear { pulse = false }
-        } else if isResearching {
-            Image(systemName: "doc.text.magnifyingglass")
-                .foregroundStyle(BibblesStyle.accent)
-        } else if state.status != nil && reduceMotion {
-            Circle().fill(BibblesStyle.accent).frame(width: 7, height: 7)
         } else if state.status != nil {
             ProgressView()
                 .controlSize(.mini)
                 .tint(BibblesStyle.accent)
         } else if tasksToday > 0 {
-            Text(tasksToday > 99 ? "99+" : "\(tasksToday)")
-                .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                .foregroundStyle(BibblesStyle.accent)
-                .padding(.horizontal, 5)
-                .frame(minWidth: 18, minHeight: 17)
-                .background(BibblesStyle.accent.opacity(0.14), in: Capsule())
+            Text("\(min(tasksToday, 99))")
+                .font(.system(size: 11, weight: .bold, design: .rounded))
+                .foregroundStyle(.white)
+                .frame(minWidth: 18, minHeight: 18)
+                .background(
+                    LinearGradient(colors: [BibblesStyle.accent, BibblesStyle.accentSecondary],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: Circle()
+                )
+                .help("\(tasksToday) task\(tasksToday == 1 ? "" : "s") today")
         } else {
-            Image(systemName: "clock.arrow.circlepath")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(BibblesStyle.accent)
+            Circle()
+                .fill(BibblesStyle.accent)
+                .frame(width: 6, height: 6)
+                .shadow(color: BibblesStyle.accent, radius: 4)
         }
     }
 }

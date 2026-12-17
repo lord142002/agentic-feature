@@ -15,16 +15,18 @@ enum WorkerError: LocalizedError, Equatable {
     case badRequest
     /// The answer stream stopped before the AI said it was finished.
     case incompleteResponse
-    case accountDeletionUnavailable
-    case updateRequired
+    /// Another free account already used this Mac's free credits.
+    case deviceLimit
+    /// The question (text or images) is over the Worker's size cap.
+    case inputTooLarge
+    /// Account deletion stopped because the paid subscription couldn't be cancelled first.
+    case subscriptionCancelFailed
 
     var errorDescription: String? {
         switch self {
         case .signInRequired: return "Please sign in to Bibbles to continue."
         case .limitReached(let counter):
-            let name = ["screen_help": "screen help", "deep_tasks": "deep task", "dictation_seconds": "dictation",
-                        "speech_characters": "spoken answer", "tts_chars": "spoken answer", "asks": "question",
-                        "searches": "web search", "route_calls": "assistant routing", "chat": "chat", "search": "web search"][counter] ?? "usage"
+            let name = counter.replacingOccurrences(of: "_", with: " ")
             return "Your monthly \(name) limit has been reached. Check Account for remaining usage."
         case .rateLimited(let seconds):
             if let seconds, (1...120).contains(seconds) {
@@ -38,8 +40,11 @@ enum WorkerError: LocalizedError, Equatable {
         case .invalidResponse: return "Bibbles received an unreadable response. Please retry."
         case .badRequest: return "Bibbles couldn't process that request. Please try again."
         case .incompleteResponse: return "The answer was cut off before it finished. Please retry."
-        case .accountDeletionUnavailable: return "We couldn’t safely finish deleting your account. Your account has been kept. Please try again or contact support."
-        case .updateRequired: return "A newer version of Bibbles is needed. Download the latest version from bibbles.in to continue."
+        case .deviceLimit:
+            return "The free plan on this Mac is already used by another Bibbles account. Sign in with that account or upgrade in Settings → Account."
+        case .inputTooLarge: return "This request is too long. Shorten it or attach less text, then try again."
+        case .subscriptionCancelFailed:
+            return "Your account was not deleted because your subscription couldn't be cancelled. Try again in a minute, or cancel your plan in Manage billing first."
         }
     }
 
@@ -51,16 +56,15 @@ enum WorkerError: LocalizedError, Equatable {
         let wait = retryAfter.flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
             ?? (object?["retry_after"] as? NSNumber)?.intValue
         switch (status, code) {
+        case (_, "device_limit"): return .deviceLimit
+        case (_, "input_too_large"): return .inputTooLarge
+        case (_, "subscription_cancel_failed"): return .subscriptionCancelFailed
         case (401, _), (_, "unauthorized"): return .signInRequired
-        case (_, "account_delete_unavailable"): return .accountDeletionUnavailable
-        case (426, _), (_, "update_required"): return .updateRequired
         // Only an explicit quota answer means the monthly allowance is gone.
         case (_, "limit_reached"), (_, "quota_exceeded"), (_, "monthly_limit_reached"):
             return .limitReached(counter ?? "usage")
         case (_, "rate_limited"), (_, "too_many_requests"):
             return .rateLimited(retryAfter: wait)
-        case (409, "request_in_progress"):
-            return .rateLimited(retryAfter: nil)
         case (429, _):
             // A 429 that names a usage counter is a quota; any other 429 is a short rate limit.
             if let counter { return .limitReached(counter) }
@@ -73,12 +77,14 @@ enum WorkerError: LocalizedError, Equatable {
     }
 }
 
-/// Sole transport for metered AI operations. The app contains no provider
-/// credential and never retries an authenticated request anonymously.
+/// Entry point for metered AI operations. Every call goes through
+/// `Backends.current`: the Bibbles Worker for customers (the app contains no
+/// provider credential and never retries an authenticated request
+/// anonymously); developer builds can switch to Local mode.
 enum WorkerAPI {
     static let baseURL = URL(string: "https://bibbles-api.bibbles.workers.dev")!
 
-    enum Mode: String { case ask, nemotron, search, deep, coding }
+    enum Mode: String { case ask, nemotron, search, deep }
 
     /// Token counts of the latest streamed chat reply, when the stream
     /// reports them (developer Tool Gate log only).
@@ -116,22 +122,30 @@ enum WorkerAPI {
         request.httpMethod = method
         request.timeoutInterval = 120
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.setValue(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0",
-                         forHTTPHeaderField: "X-Bibbles-Version")
         if let contentType { request.setValue(contentType, forHTTPHeaderField: "Content-Type") }
         if method != "GET" { request.setValue(idempotencyKey, forHTTPHeaderField: "Idempotency-Key") }
+        if let device = DeviceIdentity.hashedID { request.setValue(device, forHTTPHeaderField: DeviceIdentity.headerName) }
         request.httpBody = body
         return request
+    }
+
+    #if BIBBLES_DEVELOPER
+    /// Tests only: a stand-in sign-in token, so Worker requests can be checked without an account.
+    static var testAccessToken: String?
+    #endif
+
+    /// The signed-in user's token for Worker requests.
+    static func accessToken() async throws -> String {
+        #if BIBBLES_DEVELOPER
+        if let testAccessToken { return testAccessToken }
+        #endif
+        return try await AccountSession.shared.workerAccessToken()
     }
 
     static func send(path: String, method: String, contentType: String? = nil,
                      body: Data? = nil, session: URLSession = .shared,
                      query: [URLQueryItem]? = nil) async throws -> Data {
-        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        if LocalMode.isOn { throw LocalBackendError.serverOff }
-        #endif
-        let token = try await AccountSession.shared.workerAccessToken()
-        try Task.checkCancellation()
+        let token = try await accessToken()
         return try await perform(request(path: path, method: method, contentType: contentType,
                                          body: body, token: token, query: query), session: session)
     }
@@ -141,9 +155,6 @@ enum WorkerAPI {
     /// automatic retry could charge the user twice for one question. Errors
     /// go to the user, who can choose to try again.
     static func perform(_ request: URLRequest, session: URLSession = .shared) async throws -> Data {
-        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        if LocalMode.isOn { throw LocalBackendError.serverOff }
-        #endif
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw WorkerError.invalidResponse }
         guard (200..<300).contains(http.statusCode) else {
@@ -155,15 +166,7 @@ enum WorkerAPI {
 
     static func chat(mode: Mode, messages: [[String: String]], maxTokens: Int? = nil,
                      session: URLSession = .shared) async throws -> String {
-        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        if LocalMode.isOn {
-            return try await LocalBackend().chat(mode: mode, messages: messages, maxTokens: maxTokens, session: session)
-        }
-        #endif
-        let body = chatBody(mode: mode, messages: messages, maxTokens: maxTokens, stream: false)
-        let data = try await send(path: "v1/chat", method: "POST", contentType: "application/json",
-                                  body: JSONSerialization.data(withJSONObject: body), session: session)
-        return try parseChat(data, mode: mode)
+        try await Backends.current.chat(mode: mode, messages: messages, maxTokens: maxTokens, session: session)
     }
 
     static func chatBody(mode: Mode, messages: [[String: String]], maxTokens: Int?, stream: Bool) -> [String: Any] {
@@ -180,73 +183,28 @@ enum WorkerAPI {
 
     static func chatStream(mode: Mode, messages: [[String: String]], maxTokens: Int? = nil,
                            session: URLSession = .shared,
-                           expectedUserID: String? = nil, recordUsage: Bool = true,
                            onUpdate: @MainActor (String) -> Void) async throws -> ChatStreamResult {
-        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        if LocalMode.isOn {
-            if let expectedUserID, await AccountSession.shared.userID != expectedUserID { throw CancellationError() }
-            try Task.checkCancellation()
-            let result = try await LocalBackend().chatStream(mode: mode, messages: messages, maxTokens: maxTokens,
-                                                             session: session, recordUsage: recordUsage) { text in
-                guard !Task.isCancelled, expectedUserID == nil || AccountSession.shared.userID == expectedUserID else { return }
-                onUpdate(text)
-            }
-            try Task.checkCancellation()
-            if let expectedUserID, await AccountSession.shared.userID != expectedUserID { throw CancellationError() }
-            return result
-        }
-        #endif
-        let token = try await AccountSession.shared.workerAccessToken(expectedUserID: expectedUserID)
-        try Task.checkCancellation()
-        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        if LocalMode.isOn { throw LocalBackendError.serverOff }
-        #endif
-        let body = chatBody(mode: mode, messages: messages, maxTokens: maxTokens, stream: true)
-        let request = request(path: "v1/chat", method: "POST", contentType: "application/json",
-                              body: try JSONSerialization.data(withJSONObject: body), token: token)
-        let (bytes, response) = try await session.bytes(for: request)
-        guard let http = response as? HTTPURLResponse else { throw WorkerError.invalidResponse }
-        guard (200..<300).contains(http.statusCode) else {
-            var data = Data()
-            for try await byte in bytes {
-                if data.count >= 4_096 { break }
-                data.append(byte)
-            }
-            throw WorkerError.from(status: http.statusCode, data: data,
-                                   retryAfter: http.value(forHTTPHeaderField: "Retry-After"))
-        }
-        let collected = try await collectStream(bytes.lines, requireSearchCompletion: mode == .search,
-                                                onUsage: recordUsage ? { usage in
-            lastUsage = (input: usage.input ?? lastUsage?.input, output: usage.output ?? lastUsage?.output)
-        } : nil, onUpdate: onUpdate)
-        return collected.answer
+        try await Backends.current.chatStream(mode: mode, messages: messages, maxTokens: maxTokens,
+                                              session: session, onUpdate: onUpdate)
     }
 
-    struct CollectedStream {
-        let answer: ChatStreamResult
-        let usage: (input: Int?, output: Int?)
-    }
-
-    static func collectStream<Lines: AsyncSequence>(
-        _ lines: Lines, requireSearchCompletion: Bool,
-        onUsage: (((input: Int?, output: Int?)) -> Void)? = nil,
-        onUpdate: @MainActor (String) -> Void
-    ) async throws -> CollectedStream where Lines.Element == String {
+    /// Reads server-sent events (Anthropic or chat-completion chunks) into one answer.
+    static func collectStream<Lines: AsyncSequence>(_ lines: Lines,
+                                                    onUpdate: @MainActor (String) -> Void) async throws -> ChatStreamResult
+        where Lines.Element == String {
         var collector = ChatStreamCollector()
-        var usage: (input: Int?, output: Int?) = (nil, nil)
         for try await line in lines {
             try Task.checkCancellation()
             guard line.hasPrefix("data:") else { continue }
             let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
-            if let update = ChatStreamParser.usage(from: payload) {
-                usage = (input: update.input ?? usage.input, output: update.output ?? usage.output)
-                onUsage?(update)
+            if let usage = ChatStreamParser.usage(from: payload) {
+                lastUsage = (input: usage.input ?? lastUsage?.input, output: usage.output ?? lastUsage?.output)
             }
             if try collector.consume(payload) { await onUpdate(collector.text) }
             if collector.sawDone { break }
         }
         try Task.checkCancellation()
-        return CollectedStream(answer: try collector.result(requireSearchCompletion: requireSearchCompletion), usage: usage)
+        return try collector.result()
     }
 
     static func parseChat(_ data: Data, mode: Mode) throws -> String {
@@ -265,33 +223,9 @@ enum WorkerAPI {
     }
 
     /// `language`: an ISO-639-1 code from Settings → Dictation → I speak;
-    /// nil lets the service detect it (sent exactly as before). If a request
-    /// with a language comes back without a readable transcript, it is sent
-    /// once more without the language, the way Bibbles always sent it.
-    static func transcribe(wav: Data, language: String? = nil, session: URLSession = .shared,
-                           expectedLocalMode: Bool? = nil) async throws -> String {
-        if let expectedLocalMode, Backends.isLocal != expectedLocalMode { throw CancellationError() }
-        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        if LocalMode.isOn { return try await LocalBackend().transcribe(wav: wav, language: language, session: session) }
-        #endif
-        if let language {
-            do {
-                let data = try await send(path: "v1/transcribe", method: "POST", contentType: "audio/wav",
-                                          body: wav, session: session,
-                                          query: [URLQueryItem(name: "language", value: language)])
-                guard let text = transcript(from: data) else { throw WorkerError.invalidResponse }
-                return text
-            } catch WorkerError.badRequest {
-                // Only when the Worker refused the language setting itself
-                // (nothing was transcribed or charged) is the recording sent
-                // again without it. Any other failure is reported, so one
-                // recording is never paid for twice.
-            }
-        }
-        let data = try await send(path: "v1/transcribe", method: "POST", contentType: "audio/wav",
-                                  body: wav, session: session)
-        guard let text = transcript(from: data) else { throw WorkerError.invalidResponse }
-        return text
+    /// nil lets the service detect it.
+    static func transcribe(wav: Data, language: String? = nil, session: URLSession = .shared) async throws -> String {
+        try await Backends.current.transcribe(wav: wav, language: language, session: session)
     }
 
     /// The transcript in the Worker's reply: Deepgram JSON
@@ -319,28 +253,14 @@ enum WorkerAPI {
         return nil
     }
 
-    /// Worker returns raw 16-bit mono PCM at 24 kHz; this is not a WAV body.
-    static func speechPCM(text: String, voice: String, session: URLSession = .shared,
-                          expectedLocalMode: Bool? = nil) async throws -> Data {
-        if let expectedLocalMode, Backends.isLocal != expectedLocalMode { throw CancellationError() }
-        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        if LocalMode.isOn { return try await LocalBackend().speechPCM(text: text, voice: voice, session: session) }
-        #endif
-        let body = try JSONSerialization.data(withJSONObject: ["text": text, "voice": voice])
-        let data = try await send(path: "v1/tts", method: "POST", contentType: "application/json",
-                                  body: body, session: session)
-        guard data.count > 64 else { throw WorkerError.invalidResponse }
-        return data
+    /// Raw 16-bit mono PCM at 24 kHz; this is not a WAV body.
+    static func speechPCM(text: String, voice: String, session: URLSession = .shared) async throws -> Data {
+        try await Backends.current.speechPCM(text: text, voice: voice, session: session)
     }
 
     static func vision(body: [String: Any], tier: VisionTier,
                        session: URLSession = .shared) async throws -> Data {
-        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        if LocalMode.isOn { return try await LocalBackend().vision(body: body, tier: tier, session: session) }
-        #endif
-        let data = try visionPayload(body: body, tier: tier)
-        return try await send(path: "v1/vision", method: "POST", contentType: "application/json",
-                              body: data, session: session)
+        try await Backends.current.vision(body: body, tier: tier, session: session)
     }
 
     static func visionPayload(body: [String: Any], tier: VisionTier) throws -> Data {
@@ -353,26 +273,11 @@ enum WorkerAPI {
     }
 
     static func me(session: URLSession = .shared) async throws -> [String: Any] {
-        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        if LocalMode.isOn { return try await LocalBackend().me(session: session) }
-        let owner = await AccountSession.shared.userID
-        #endif
-        let data = try await send(path: "v1/me", method: "GET", session: session)
-        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            throw WorkerError.invalidResponse
-        }
-        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        if let owner, await AccountSession.shared.userID == owner {
-            LocalUsageCache.save(object, ownerID: owner)
-        }
-        #endif
-        return object
+        try await Backends.current.me(session: session)
     }
 
     static func deleteAccount(session: URLSession = .shared) async throws {
-        let data = try await send(path: "v1/account", method: "DELETE", session: session)
-        guard let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              payload["deleted"] as? Bool == true else { throw WorkerError.accountDeletionUnavailable }
+        try await Backends.current.deleteAccount(session: session)
     }
 }
 
@@ -575,6 +480,7 @@ struct ChatStreamCollector {
     /// Returns true when the visible text changed.
     mutating func consume(_ payload: String) throws -> Bool {
         if payload == "[DONE]" { sawDone = true; return false }
+        if payload.contains("\"message_stop\"") { sawDone = true }
         for source in ChatStreamParser.sources(from: payload)
         where sources.count < Self.maxSources && !sources.contains(where: { $0.url == source.url }) {
             sources.append(source)
@@ -582,20 +488,9 @@ struct ChatStreamCollector {
         switch ChatStreamParser.parse(payload) {
         case .text(let delta):
             text += delta
-            // Chat-completion providers can include a final text delta and its
-            // finish reason in the same event. The stream still needs its trailer.
-            if payload.contains("\"finish_reason\""),
-               let object = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any],
-               let choice = (object["choices"] as? [[String: Any]])?.first,
-               let reason = choice["finish_reason"] as? String {
-                stopReason = reason
-            }
             return true
         case .finished(let reason):
             stopReason = reason ?? "stop"
-            return false
-        case .messageStop:
-            sawDone = true
             return false
         case .error:
             throw WorkerError.server
@@ -604,12 +499,10 @@ struct ChatStreamCollector {
         }
     }
 
-    func result(requireSearchCompletion: Bool = false) throws -> ChatStreamResult {
+    func result() throws -> ChatStreamResult {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw WorkerError.invalidResponse }
         // No "finished" signal at all: the connection dropped mid-answer.
-        // Search evidence can be published only after the Worker's complete trailer.
-        let complete = requireSearchCompletion ? stopReason != nil && sawDone : stopReason != nil || sawDone
-        guard complete else { throw WorkerError.incompleteResponse }
+        guard stopReason != nil || sawDone else { throw WorkerError.incompleteResponse }
         let shown = stopReason == "length" ? text + "\n\n" + Self.lengthNotice : text
         return ChatStreamResult(text: shown, sources: sources, stopReason: stopReason)
     }

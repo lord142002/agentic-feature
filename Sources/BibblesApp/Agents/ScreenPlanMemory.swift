@@ -1,4 +1,4 @@
-#if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
+#if BIBBLES_DEVELOPER
 import CryptoKit
 import Foundation
 
@@ -22,32 +22,32 @@ enum ScreenPlanMemory {
         let saved: Date
     }
 
-    static func key(app bundleID: String?, request: String, accountID: String? = nil) -> String? {
+    static func key(app bundleID: String?, request: String) -> String? {
         guard let bundleID, !bundleID.isEmpty else { return nil }
         let words = ToolGateText.fold(request).split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard !words.isEmpty else { return nil }
-        let digest = SHA256.hash(data: Data(((accountID ?? "signed-out") + "|" + bundleID + "|" + words).utf8))
+        let digest = SHA256.hash(data: Data((bundleID + "|" + words).utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
-    static func recall(app bundleID: String?, request: String, accountID: String? = nil) -> ScreenPlan? {
-        guard let key = key(app: bundleID, request: request, accountID: accountID),
+    static func recall(app bundleID: String?, request: String) -> ScreenPlan? {
+        guard let key = key(app: bundleID, request: request),
               let entry = entries().first(where: { $0.key == key }) else { return nil }
         return ScreenPlanParser.parse(entry.plan).plan
     }
 
     /// Returns true when the plan could be kept.
     @discardableResult
-    static func remember(_ plan: ScreenPlan, app bundleID: String?, request: String, accountID: String? = nil) -> Bool {
-        guard let key = key(app: bundleID, request: request, accountID: accountID), let text = encode(plan, request: request) else { return false }
+    static func remember(_ plan: ScreenPlan, app bundleID: String?, request: String) -> Bool {
+        guard let key = key(app: bundleID, request: request), let text = encode(plan, request: request) else { return false }
         var list = entries().filter { $0.key != key }
         list.insert(Entry(key: key, plan: text, saved: Date()), at: 0)
         store(Array(list.prefix(limit)))
         return true
     }
 
-    static func forget(app bundleID: String?, request: String, accountID: String? = nil) {
-        guard let key = key(app: bundleID, request: request, accountID: accountID) else { return }
+    static func forget(app bundleID: String?, request: String) {
+        guard let key = key(app: bundleID, request: request) else { return }
         store(entries().filter { $0.key != key })
     }
 
@@ -73,7 +73,7 @@ enum ScreenPlanMemory {
             guard let object = encode(step, request: requestFolded) else { return nil }
             steps.append(object)
         }
-        let object: [String: Any] = ["summary": "Remembered steps", "done": true, "steps": steps]
+        let object: [String: Any] = ["summary": String(plan.summary.prefix(120)), "done": true, "steps": steps]
         guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return nil }
         return String(data: data, encoding: .utf8)
     }
@@ -94,12 +94,10 @@ enum ScreenPlanMemory {
         case .fill(let field, let value):
             return isOnlyPlaceholders(value) ? ["action": "fill", "field": field, "value": value] : nil
         case .save(let folder, let name):
-            guard name == nil else { return nil }
-            if let folder {
-                guard ["desktop", "documents", "downloads"].contains(ToolGateText.fold(folder)) else { return nil }
-                return ["action": "save", "folder": folder]
-            }
-            return ["action": "save"]
+            var object: [String: Any] = ["action": "save"]
+            if let folder { object["folder"] = folder }
+            if let name { object["name"] = name }
+            return object
         case .key(let keys, let final):
             return final ? nil : ["action": "key", "keys": keys]
         case .wait(let ms):
@@ -116,7 +114,7 @@ enum ScreenPlanMemory {
                 }
             }
             return ["action": "mac", "tool": call.name, "input": input]
-        case .click, .clickItem, .doubleClick, .type, .play, .drag, .scroll, .switchApp, .remember, .attach, .openFile, .composeEmail, .newNote, .copyToNote, .lookUp, .makeTable, .file, .findAppAction, .appAction, .saveScreenshot:
+        case .click, .clickItem, .type, .play, .drag, .scroll, .switchApp, .remember, .attach, .openFile, .composeEmail, .newNote, .copyToNote, .lookUp, .makeTable, .file, .findAppAction, .appAction, .saveScreenshot:
             return nil
         }
     }

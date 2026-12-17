@@ -19,8 +19,7 @@ enum ScreenCaptureServiceError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .permissionRequired:
-            let appPath = Bundle.main.bundleURL.path
-            return "macOS denied Screen Recording for this Bibbles app (\(appPath)). Enable it in Privacy & Security → Screen & System Audio Recording, then quit and reopen Bibbles."
+            return "macOS denied screen capture for this Bibbles build. If Bibbles is already enabled in Screen & System Audio Recording, remove its old entry, add this exact Bibbles.app again, enable it, then quit and reopen Bibbles. Development builds signed ad-hoc can lose approval after a rebuild."
         case .displayUnavailable: return "The display under the cursor is unavailable."
         case .invalidFrame: return "ScreenCaptureKit returned an invalid frame."
         case .cropFailed: return "Bibbles could not crop the captured screen image."
@@ -29,10 +28,8 @@ enum ScreenCaptureServiceError: LocalizedError {
 }
 
 final class ScreenCaptureService {
-    fileprivate static let imageContext = CIContext(options: [.cacheIntermediates: false])
     @MainActor
     func captureFocusRegion(_ selection: CircleFocusSelection) async throws -> ScreenCaptureResult {
-        let captureStarted = Date()
         guard CGPreflightScreenCaptureAccess() else { throw ScreenCaptureServiceError.permissionRequired }
         func matchingScreen() -> NSScreen? {
             NSScreen.screens.first {
@@ -61,114 +58,20 @@ final class ScreenCaptureService {
         let output: CGImage
         if scale < 1 {
             let resized = CIImage(cgImage: image).transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-            guard let result = Self.imageContext.createCGImage(resized, from: resized.extent) else { throw ScreenCaptureServiceError.invalidFrame }
+            guard let result = CIContext().createCGImage(resized, from: resized.extent) else { throw ScreenCaptureServiceError.invalidFrame }
             output = result
         } else { output = image }
         return ScreenCaptureResult(image: output, descriptor: CaptureDescriptor(displayID: display.displayID,
             displayFrameInQuartzPoints: selection.displayFrame, capturePixelSize: geometry.pixelSize,
             cropRectInCapturePixels: crop.rectInCapturePixels, cropRectInQuartzPoints: crop.rectInQuartzPoints,
-            backingScaleFactor: selection.scale, rotationDegrees: selection.rotation, capturedAt: captureStarted),
+            backingScaleFactor: selection.scale, rotationDegrees: selection.rotation, capturedAt: Date()),
             fullResolution: image)
-    }
-
-    @MainActor
-    func captureTaskWindow(_ target: ScreenTaskWindow) async throws -> ScreenCaptureResult {
-        guard CGPreflightScreenCaptureAccess() else { throw ScreenCaptureServiceError.permissionRequired }
-        for attempt in 0..<3 {
-            if attempt > 0 { try await Task.sleep(for: .milliseconds(300)) }
-            if let capture = try await captureStableTaskWindow(target) { return capture }
-        }
-        throw taskWindowChanged(at: "geometryDidNotSettle")
-    }
-
-    /// A changed frame may be recaptured only while the same window stays selected.
-    @MainActor
-    private func captureStableTaskWindow(_ target: ScreenTaskWindow) async throws -> ScreenCaptureResult? {
-        try Task.checkCancellation()
-        let capturedAt = Date()
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid else {
-            throw taskWindowChanged(at: "focusAtCaptureStart")
-        }
-        guard let bounds = target.bounds(), let primaryTop = NSScreen.screens.first?.frame.maxY else {
-            throw taskWindowChanged(at: "initialBounds")
-        }
-        let rect = ScreenTaskWindow.flipped(bounds, primaryTop: primaryTop)
-        func overlap(_ screen: NSScreen) -> CGFloat {
-            let visible = screen.frame.intersection(rect)
-            return visible.isNull ? 0 : visible.width * visible.height
-        }
-        guard let display = NSScreen.screens.max(by: { overlap($0) < overlap($1) }),
-              overlap(display) > 0,
-              let id = (display.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value else {
-            throw taskWindowChanged(at: "displayLookup")
-        }
-        let displayFrame = display.frame
-        let backingScale = display.backingScaleFactor
-        let rotation = normalizedRotation(CGDisplayRotation(id))
-        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
-        try Task.checkCancellation()
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid else {
-            throw taskWindowChanged(at: "focusBeforeCapture")
-        }
-        guard let window = content.windows.first(where: {
-            $0.windowID == target.id && $0.owningApplication?.processID == target.pid
-        }) else { throw taskWindowChanged(at: "windowLookup") }
-        guard let currentBounds = target.bounds() else { throw taskWindowChanged(at: "windowBeforeCapture") }
-        guard window.frame == bounds, currentBounds == bounds else {
-            Diagnostics.log("screenTaskCapture", ["stage": "geometryBeforeCapture", "result": "discarded"])
-            return nil
-        }
-
-        let filter = SCContentFilter(desktopIndependentWindow: window)
-        let configuration = SCStreamConfiguration()
-        if #available(macOS 14.2, *) {
-            configuration.ignoreShadowsSingleWindow = true
-            configuration.ignoreGlobalClipSingleWindow = true
-        }
-        let scale = min(backingScale, 2000 / max(rect.width, rect.height))
-        configuration.width = max(1, Int((rect.width * scale).rounded()))
-        configuration.height = max(1, Int((rect.height * scale).rounded()))
-        configuration.showsCursor = false
-        let image: CGImage
-        if #available(macOS 14.0, *) {
-            image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
-        } else {
-            image = try await OneShotDisplayCapture.capture(filter: filter, configuration: configuration)
-        }
-        try Task.checkCancellation()
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid else {
-            throw taskWindowChanged(at: "focusAfterCapture")
-        }
-        guard let currentBoundsAfterCapture = target.bounds() else { throw taskWindowChanged(at: "windowAfterCapture") }
-        guard currentBoundsAfterCapture == bounds else {
-            Diagnostics.log("screenTaskCapture", ["stage": "geometryAfterCapture", "result": "discarded"])
-            return nil
-        }
-        let screens = NSScreen.screens
-        // AppKit can return a new NSScreen instance for the same display.
-        guard screens.first?.frame.maxY == primaryTop,
-              normalizedRotation(CGDisplayRotation(id)) == rotation,
-              screens.contains(where: { screen in
-                  let currentID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
-                  return currentID == id && screen.frame == displayFrame && screen.backingScaleFactor == backingScale
-              }) else { throw taskWindowChanged(at: "displayAfterCapture") }
-        let pixels = CGRect(x: 0, y: 0, width: image.width, height: image.height)
-        return ScreenCaptureResult(image: image, descriptor: CaptureDescriptor(
-            displayID: id, displayFrameInQuartzPoints: displayFrame, capturePixelSize: pixels.size,
-            cropRectInCapturePixels: pixels, cropRectInQuartzPoints: rect, backingScaleFactor: backingScale,
-            rotationDegrees: rotation, capturedAt: capturedAt))
-    }
-
-    private func taskWindowChanged(at stage: String) -> ScreenTaskGuideError {
-        Diagnostics.log("screenTaskCapture", ["stage": stage, "result": "windowChanged"])
-        return .changedWindow
     }
 
     func captureCursorCrop(
         cursor: CGPoint = NSEvent.mouseLocation,
         maximumLongEdgePixels: CGFloat = 1_024
     ) async throws -> ScreenCaptureResult {
-        let captureStarted = Date()
         guard CGPreflightScreenCaptureAccess() else {
             throw ScreenCaptureServiceError.permissionRequired
         }
@@ -183,15 +86,10 @@ final class ScreenCaptureService {
             throw ScreenCaptureServiceError.displayUnavailable
         }
 
-        let excludedApps = content.applications.filter { $0.bundleIdentifier == Bundle.main.bundleIdentifier }
-        let fullImage = try await OneShotDisplayCapture.capture(
-            display: display,
-            excludingApplications: excludedApps
-        )
         let geometry = DisplayGeometry(
             displayID: display.displayID,
             frameInQuartzPoints: screen.frame,
-            pixelSize: CGSize(width: fullImage.width, height: fullImage.height),
+            pixelSize: CGSize(width: display.width, height: display.height),
             backingScaleFactor: screen.backingScaleFactor,
             rotationDegrees: normalizedRotation(CGDisplayRotation(display.displayID))
         )
@@ -199,6 +97,11 @@ final class ScreenCaptureService {
             cursor: cursor,
             display: geometry,
             maximumLongEdgePixels: maximumLongEdgePixels
+        )
+        let excludedApps = content.applications.filter { $0.bundleIdentifier == Bundle.main.bundleIdentifier }
+        let fullImage = try await OneShotDisplayCapture.capture(
+            display: display,
+            excludingApplications: excludedApps
         )
         guard let cropped = fullImage.cropping(to: crop.rectInCapturePixels) else {
             throw ScreenCaptureServiceError.cropFailed
@@ -214,7 +117,7 @@ final class ScreenCaptureService {
                 cropRectInQuartzPoints: crop.rectInQuartzPoints,
                 backingScaleFactor: screen.backingScaleFactor,
                 rotationDegrees: geometry.rotationDegrees,
-                capturedAt: captureStarted
+                capturedAt: Date()
             )
         )
     }
@@ -223,7 +126,6 @@ final class ScreenCaptureService {
         cursor: CGPoint = NSEvent.mouseLocation,
         maximumLongEdgePixels: CGFloat = 1_600
     ) async throws -> ScreenCaptureResult {
-        let captureStarted = Date()
         guard CGPreflightScreenCaptureAccess() else {
             throw ScreenCaptureServiceError.permissionRequired
         }
@@ -246,7 +148,7 @@ final class ScreenCaptureService {
         let image: CGImage
         if scale < 1 {
             let resized = CIImage(cgImage: fullImage).transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-            guard let rendered = Self.imageContext.createCGImage(resized, from: resized.extent) else {
+            guard let rendered = CIContext().createCGImage(resized, from: resized.extent) else {
                 throw ScreenCaptureServiceError.invalidFrame
             }
             image = rendered
@@ -264,7 +166,7 @@ final class ScreenCaptureService {
                 cropRectInQuartzPoints: screen.frame,
                 backingScaleFactor: screen.backingScaleFactor,
                 rotationDegrees: normalizedRotation(CGDisplayRotation(display.displayID)),
-                capturedAt: captureStarted
+                capturedAt: Date()
             ),
             fullResolution: fullImage
         )
@@ -277,6 +179,7 @@ final class ScreenCaptureService {
 }
 
 private final class OneShotDisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
+    private let context = CIContext(options: nil)
     private let queue = DispatchQueue(label: "com.bibbles.capture.oneshot", qos: .userInitiated)
     private let lock = NSLock()
     private var continuation: CheckedContinuation<CGImage, Error>?
@@ -285,33 +188,28 @@ private final class OneShotDisplayCapture: NSObject, SCStreamOutput, SCStreamDel
     private var timeoutTask: Task<Void, Never>?
 
     static func capture(display: SCDisplay, excludingApplications: [SCRunningApplication]) async throws -> CGImage {
-        let filter = SCContentFilter(
-            display: display, excludingApplications: excludingApplications, exceptingWindows: []
-        )
-        let configuration = SCStreamConfiguration()
-        configuration.width = display.width
-        configuration.height = display.height
-        if #available(macOS 14, *) {
-            configuration.width = Int((filter.contentRect.width * CGFloat(filter.pointPixelScale)).rounded())
-            configuration.height = Int((filter.contentRect.height * CGFloat(filter.pointPixelScale)).rounded())
-        }
-        return try await capture(filter: filter, configuration: configuration)
-    }
-
-    static func capture(filter: SCContentFilter, configuration: SCStreamConfiguration) async throws -> CGImage {
         let session = OneShotDisplayCapture()
         return try await withTaskCancellationHandler {
-            try await session.start(filter: filter, configuration: configuration)
+            try await session.start(display: display, excludingApplications: excludingApplications)
         } onCancel: {
             session.complete(.failure(CancellationError()))
         }
     }
 
-    private func start(filter: SCContentFilter, configuration: SCStreamConfiguration) async throws -> CGImage {
+    private func start(display: SCDisplay, excludingApplications: [SCRunningApplication]) async throws -> CGImage {
+        let configuration = SCStreamConfiguration()
+        configuration.width = display.width
+        configuration.height = display.height
         configuration.queueDepth = 1
         configuration.showsCursor = false
         configuration.capturesAudio = false
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+
+        let filter = SCContentFilter(
+            display: display,
+            excludingApplications: excludingApplications,
+            exceptingWindows: []
+        )
         let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
 
@@ -352,7 +250,7 @@ private final class OneShotDisplayCapture: NSObject, SCStreamOutput, SCStreamDel
               SCFrameStatus(rawValue: status) == .complete,
               let pixelBuffer = sampleBuffer.imageBuffer else { return }
         let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-        guard let image = ScreenCaptureService.imageContext.createCGImage(ciImage, from: ciImage.extent) else {
+        guard let image = context.createCGImage(ciImage, from: ciImage.extent) else {
             complete(.failure(ScreenCaptureServiceError.invalidFrame))
             return
         }

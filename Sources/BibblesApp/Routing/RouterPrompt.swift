@@ -8,7 +8,8 @@ enum RouterPrompt {
         "Flags: \(flags.json)\nRequest: <<<\(text)>>>"
     }
 
-    private static let base = """
+    /// The prompt every customer build sends.
+    static let base = """
     You are the request router of Bibbles, a voice and text assistant for Mac used worldwide. \
     Read ONE user request (often transcribed speech: long, rambling, with fillers, in any language or a mix of languages) \
     plus context flags, and decide which single task the user wants done NOW. The real request is often at the END, after background. \
@@ -101,17 +102,17 @@ enum RouterPrompt {
     """
 
     static var system: String {
-        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        let prompt = LocalMode.isOn && AgentSettings.filesEnabled ? withFilesAgent : base
-        let withScreen = LocalMode.isOn && AgentSettings.screenEnabled ? withScreenAgent(prompt) : prompt
-        let withAgents = LocalMode.isOn && AgentSettings.appsEnabled ? withAppsAgent(withScreen) : withScreen
+        #if BIBBLES_DEVELOPER
+        let prompt = AgentSettings.filesEnabled ? withFilesAgent : base
+        let withScreen = AgentSettings.screenEnabled ? withScreenAgent(prompt) : prompt
+        let withAgents = AgentSettings.appsEnabled ? withAppsAgent(withScreen) : withScreen
         return LocalMode.isOn ? withEffort(withAgents) : withAgents
         #else
         return base
         #endif
     }
 
-    #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
+    #if BIBBLES_DEVELOPER
     /// Local mode: the router also says how hard a deep answer should think.
     static func withEffort(_ prompt: String) -> String {
         prompt.replacingOccurrences(of: #"Reply with JSON only: {"route":"<route>","confidence":<0.0-1.0>}"#,

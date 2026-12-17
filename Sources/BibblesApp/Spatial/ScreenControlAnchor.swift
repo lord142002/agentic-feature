@@ -1,3 +1,4 @@
+#if BIBBLES_DEVELOPER
 import AppKit
 import ApplicationServices
 
@@ -130,3 +131,4 @@ struct ScreenControlAnchor {
         return result
     }
 }
+#endif

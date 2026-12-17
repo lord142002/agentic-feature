@@ -2,62 +2,20 @@ import XCTest
 @testable import BibblesApp
 
 final class FirstRunTutorialTests: XCTestCase {
-    func testPresentationDecisionDoesNotMarkSetupComplete() throws {
+    func testTutorialIsAutomaticallyPresentedOnlyOnce() throws {
         let suite = "BibblesTutorialTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        XCTAssertTrue(TutorialLaunchPolicy.shouldPresent(defaults: defaults))
-        XCTAssertTrue(TutorialLaunchPolicy.shouldPresent(defaults: defaults))
-        XCTAssertNil(defaults.object(forKey: TutorialLaunchPolicy.completedKey))
+        XCTAssertTrue(TutorialLaunchPolicy.claimFirstPresentation(defaults: defaults))
+        XCTAssertFalse(TutorialLaunchPolicy.claimFirstPresentation(defaults: defaults))
     }
 
-    func testLegacyShownFlagCannotSuppressUnfinishedSetup() throws {
+    func testExistingUsersDoNotRepeatOnboarding() throws {
         let suite = "BibblesTutorialTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(true, forKey: "didShowGettingStarted.v1")
-        XCTAssertTrue(TutorialLaunchPolicy.shouldPresent(defaults: defaults))
-    }
-
-    func testCompletedSetupDoesNotRepeatAndClearsResumeStep() throws {
-        let suite = "BibblesTutorialTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        defaults.set(TutorialStep.ready.rawValue, forKey: TutorialLaunchPolicy.pendingStepKey)
-        TutorialLaunchPolicy.complete(defaults: defaults)
-        XCTAssertTrue(defaults.bool(forKey: TutorialLaunchPolicy.completedKey))
-        XCTAssertNil(defaults.object(forKey: TutorialLaunchPolicy.pendingStepKey))
-        XCTAssertFalse(TutorialLaunchPolicy.shouldPresent(defaults: defaults))
-    }
-
-    func testEscapeOrClosePreservesUnfinishedProgress() throws {
-        let suite = "BibblesTutorialTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        defaults.set(TutorialStep.accessibility.rawValue, forKey: TutorialLaunchPolicy.pendingStepKey)
-        TutorialLaunchPolicy.suspend(defaults: defaults)
-        XCTAssertEqual(defaults.integer(forKey: TutorialLaunchPolicy.pendingStepKey), TutorialStep.accessibility.rawValue)
-        XCTAssertTrue(TutorialLaunchPolicy.shouldPresent(defaults: defaults))
-        XCTAssertFalse(defaults.bool(forKey: TutorialLaunchPolicy.completedKey))
-    }
-
-    func testCompletedUsersCanDismissAnOptionalReplay() throws {
-        let suite = "BibblesTutorialTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        TutorialLaunchPolicy.complete(defaults: defaults)
-        defaults.set(TutorialStep.screen.rawValue, forKey: TutorialLaunchPolicy.pendingStepKey)
-        XCTAssertTrue(TutorialLaunchPolicy.shouldPresent(defaults: defaults))
-        TutorialLaunchPolicy.suspend(defaults: defaults)
-        XCTAssertFalse(TutorialLaunchPolicy.shouldPresent(defaults: defaults))
-    }
-
-    func testInvalidResumeStepCannotSuppressIncompleteSetup() throws {
-        let suite = "BibblesTutorialTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        defaults.set(999, forKey: TutorialLaunchPolicy.pendingStepKey)
-        XCTAssertTrue(TutorialLaunchPolicy.shouldPresent(defaults: defaults))
+        XCTAssertFalse(TutorialLaunchPolicy.claimFirstPresentation(defaults: defaults))
     }
 
     func testPermissionStepsUseTheirOwnLiveStatus() {
@@ -96,9 +54,9 @@ final class FirstRunTutorialTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(true, forKey: "didShowGettingStarted.v1")
         defaults.set(TutorialStep.screen.rawValue, forKey: TutorialLaunchPolicy.pendingStepKey)
-        XCTAssertTrue(TutorialLaunchPolicy.shouldPresent(defaults: defaults))
+        XCTAssertTrue(TutorialLaunchPolicy.claimFirstPresentation(defaults: defaults))
         defaults.removeObject(forKey: TutorialLaunchPolicy.pendingStepKey)
-        XCTAssertTrue(TutorialLaunchPolicy.shouldPresent(defaults: defaults))
+        XCTAssertFalse(TutorialLaunchPolicy.claimFirstPresentation(defaults: defaults))
     }
 
     func testFloatingCardStaysWithinNegativeOriginDisplay() {

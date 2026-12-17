@@ -22,7 +22,6 @@ final class GlobalHotkeyMonitor {
     private var globalKeyMonitor: Any?
     private var localKeyMonitor: Any?
     private var mouseMonitor: Any?
-    private var lastPointerCheck: TimeInterval = 0
     private var desktopInteractionMonitor: Any?
     private var notchGate = NotchEntryGate()
     private var escapeHotKey: EventHotKeyRef?
@@ -34,7 +33,9 @@ final class GlobalHotkeyMonitor {
     private var pendingRelease: HotkeyAction?
     private var pendingReleaseTask: Task<Void, Never>?
     var onPointerNearNotch: (() -> Void)?
-    var onDesktopInteraction: ((_ scrolled: Bool) -> Void)?
+    var onDesktopInteraction: (() -> Void)?
+    /// Scrolling elsewhere on the desktop (content under any marks moved).
+    var onDesktopScroll: (() -> Void)?
     /// When the user last scrolled outside Bibbles.
     private(set) var lastScrollAt = Date.distantPast
     var onFocusModifiersChanged: ((NSEvent.ModifierFlags) -> Void)?
@@ -55,20 +56,17 @@ final class GlobalHotkeyMonitor {
             self?.handleKey(event)
             return event
         }
-        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
-            // AppKit delivers monitor callbacks on the main thread. Coalesce high-rate mice
-            // before looking up displays. The notch also checks its final hover position.
-            guard let self, event.timestamp - self.lastPointerCheck >= 1.0 / 30 else { return }
-            self.lastPointerCheck = event.timestamp
-            self.checkPointerNearNotch()
+        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
+            Task { @MainActor in self?.checkPointerNearNotch() }
         }
-        desktopInteractionMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel, .keyDown]) { [weak self] event in
+        desktopInteractionMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .scrollWheel, .keyDown]) { [weak self] event in
             let scrolled = event.type == .scrollWheel
             Task { @MainActor in
                 if scrolled {
                     self?.lastScrollAt = Date()
+                    self?.onDesktopScroll?()
                 }
-                self?.onDesktopInteraction?(scrolled)
+                self?.onDesktopInteraction?()
             }
         }
     }
@@ -203,8 +201,10 @@ final class GlobalHotkeyMonitor {
     }
 
     func isPointerNearNotch() -> Bool {
-        guard let screen = NotchGeometry.preferredScreen() else { return false }
-        return NotchGeometry.barFrame(on: screen).insetBy(dx: -14, dy: -14).contains(NSEvent.mouseLocation)
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) else { return false }
+        let cursor = NSEvent.mouseLocation
+        return abs(cursor.x - screen.frame.midX) <= 130
+            && cursor.y >= screen.frame.maxY - 54
     }
 
     deinit {

@@ -1,4 +1,4 @@
-#if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
+#if BIBBLES_DEVELOPER
 import Contacts
 import Foundation
 import Security
@@ -109,7 +109,7 @@ struct MyDetails: Codable, Equatable {
 
 /// Keychain storage for My details (one item, this device only).
 enum MyDetailsStore {
-    static let defaultService = (Bundle.main.bundleIdentifier ?? "com.bibbles.desktop") + ".agent-profile"
+    static let defaultService = "com.bibbles.dev.profile"
     static var service = defaultService
     static let account = "my-details"
     /// Tests only: when set, the Keychain is never touched.
@@ -130,20 +130,9 @@ enum MyDetailsStore {
             testOverride = .some(details)
             return true
         }
-        if details.isEmpty {
-            DeveloperKeychain.deleteItem(service: service, account: account)
-            return true
-        }
-        guard let data = try? JSONEncoder().encode(details) else { return false }
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        let update = [kSecValueData as String: data]
-        let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
-        if status == errSecSuccess { return true }
-        guard status == errSecItemNotFound, let text = String(data: data, encoding: .utf8) else { return false }
+        DeveloperKeychain.deleteItem(service: service, account: account)
+        guard !details.isEmpty else { return true }
+        guard let data = try? JSONEncoder().encode(details), let text = String(data: data, encoding: .utf8) else { return false }
         return DeveloperKeychain.addItem(text, service: service, account: account)
     }
 

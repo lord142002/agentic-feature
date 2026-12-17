@@ -2,22 +2,6 @@ import XCTest
 @testable import BibblesApp
 
 final class DoodleArtworkTests: XCTestCase {
-    func testDenseControlsRerouteArrowAndLabel() throws {
-        let screen = CGRect(x: -500, y: 0, width: 500, height: 300)
-        let target = CGRect(x: -140, y: 120, width: 80, height: 30)
-        let blocker = CGRect(x: -260, y: 100, width: 100, height: 80)
-        let start = CGPoint(x: -350, y: 135)
-        let routed = try XCTUnwrap(AnnotationGeometry.arrow(to: target, from: start, within: screen, avoiding: [blocker]))
-        XCTAssertNotEqual(routed.0, start)
-        let size = CGSize(width: 110, height: 28)
-        let origin = try XCTUnwrap(AnnotationGeometry.badgeOrigin(for: target, size: size, within: screen, avoiding: [blocker]))
-        let label = CGRect(origin: origin, size: size)
-        XCTAssertTrue(screen.contains(label))
-        XCTAssertFalse(label.intersects(blocker))
-        XCTAssertFalse(label.intersects(target))
-        XCTAssertNil(AnnotationGeometry.badgeOrigin(for: target, size: size, within: screen, avoiding: [screen]))
-    }
-
     func testRigidGeometryAndArrowEndpoints() throws {
         let circle = DoodleArtwork.path(for: .circle, in: CGRect(x: 20, y: 30, width: 150, height: 80)).boundingBoxOfPath
         XCTAssertEqual(circle.width, 80, accuracy: 0.001)

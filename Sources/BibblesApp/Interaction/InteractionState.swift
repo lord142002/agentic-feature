@@ -10,7 +10,6 @@ enum InteractionState: Equatable {
     case answer(String)
     case working(String)
     case failed(String)
-    case stopped(String)
 
     var label: String {
         switch self {
@@ -22,7 +21,6 @@ enum InteractionState: Equatable {
         case let .answer(text): return text
         case let .working(text): return text
         case let .failed(text): return text
-        case let .stopped(text): return text
         }
     }
 
@@ -36,7 +34,6 @@ enum InteractionState: Equatable {
         case .answer: return "Answer"
         case .working: return "Working on it"
         case .failed: return "Needs attention"
-        case .stopped: return "Stopped"
         }
     }
 
@@ -59,7 +56,6 @@ enum InteractionState: Equatable {
         case .answer: return "sparkles"
         case .working: return "ellipsis"
         case .failed: return "exclamationmark.triangle"
-        case .stopped: return "pause.circle"
         }
     }
 
@@ -87,10 +83,8 @@ enum InteractionState: Equatable {
     }
 
     var failureText: String? {
-        switch self {
-        case .failed(let text), .stopped(let text): return text
-        default: return nil
-        }
+        guard case let .failed(text) = self else { return nil }
+        return text
     }
 
     var usesInteractiveCard: Bool {
@@ -107,14 +101,12 @@ final class InteractionModel: ObservableObject {
     @Published private(set) var canRetry = false
     @Published private(set) var canUseTranscriptAnyway = false
     @Published private(set) var recoveryText: String?
-    @Published private(set) var issue: UserFacingIssue?
     /// Which AI model wrote the visible answer, e.g. "Sonnet".
     @Published var modelLabel: String?
 
     func transition(to next: InteractionState) {
         state = next
         recoveryText = nil
-        issue = nil
         if next.answerText == nil {
             modelLabel = nil
             ClaudeAPI.lastUsedModel = nil
@@ -123,15 +115,6 @@ final class InteractionModel: ObservableObject {
         }
         if let answer = next.answerText, !answer.isEmpty { lastAnswer = answer }
         lastTransition = .now
-    }
-
-    func fail(_ error: Error, operation: UserFacingIssue.Operation = .general) {
-        // Recovery capabilities belong to this operation, never the previous one.
-        setActions()
-        let presentation = UserFacingIssue.present(error, operation: operation)
-        Diagnostics.log("recovery", UserFacingIssue.diagnosticFields(error, operation: operation, issue: presentation))
-        transition(to: presentation.kind == .stopped ? .stopped(presentation.message) : .failed(presentation.message))
-        issue = presentation
     }
 
     /// Forgets the last answer (used when the signed-in account changes).

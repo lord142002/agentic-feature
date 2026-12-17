@@ -24,9 +24,9 @@
         </dict>
     </array>
     <key>NSSpeechRecognitionUsageDescription</key>
-    <string>Bibbles uses on-device speech recognition to respond to your words during live agent sessions.</string>
+    <string>Bibbles uses on-device speech recognition to hear your tasks in Live mode.</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Bibbles uses the microphone for voice commands, dictation and live agent sessions.</string>
+    <string>Bibbles uses the microphone while you hold the push-to-talk or dictation shortcut, and while Live mode is on.</string>
     <key>NSDesktopFolderUsageDescription</key>
     <string>Bibbles creates and renames folders on your Desktop when you ask it to.</string>
     <key>NSDocumentsFolderUsageDescription</key>
@@ -42,10 +42,10 @@
     <key>NSCalendarsWriteOnlyAccessUsageDescription</key>
     <string>Bibbles adds calendar events when you ask it to.</string>
     <key>NSAppleEventsUsageDescription</key>
-    <string>Bibbles controls Spotify and Music playback, switches dark mode through System Events, creates notes and spreadsheets, and can read the current browser page during a Screen Agent task.</string>
+    <string>Bibbles controls Spotify and Music playback, switches dark mode through System Events, creates notes in Notes, and reads the page in your browser during a task, only when you ask it to.</string>
     <key>NSAppleMusicUsageDescription</key>
     <string>Bibbles searches and plays Apple Music when you ask for a song or genre.</string>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>Bibbles captures screen regions for guidance and shares the selected window during live agent sessions.</string>
+    <string>Bibbles captures a selected screen region when you ask about visible content, and the front window while Live mode is on.</string>
 </dict>
 </plist>

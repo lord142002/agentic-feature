@@ -1,38 +1,30 @@
 import AppKit
 import QuartzCore
 
-enum DoodleTone: String, Decodable {
-    case teal, coral, violet, amber, green, cyan, blue, red, pink, yellow, orange, white, black
+enum DoodleTone: String {
+    case teal, coral, violet, amber
 
     var color: NSColor {
         switch self {
-        case .teal: return .systemTeal
-        case .coral: return NSColor(srgbRed: 1, green: 0.39, blue: 0.32, alpha: 1)
-        case .violet: return .systemPurple
-        case .amber: return NSColor(srgbRed: 0.95, green: 0.60, blue: 0.08, alpha: 1)
-        case .green: return .systemGreen
-        case .cyan: return .systemCyan
-        case .blue: return .systemBlue
-        case .red: return .systemRed
-        case .pink: return .systemPink
-        case .yellow: return NSColor(srgbRed: 1, green: 0.84, blue: 0.10, alpha: 1)
-        case .orange: return .systemOrange
-        case .white: return .white
-        case .black: return .black
+        case .teal: return .systemCyan
+        case .coral: return .systemRed
+        case .violet: return .systemBlue
+        case .amber: return .systemPink
         }
     }
 
     static func requested(in text: String) -> DoodleTone {
-        let words = text.lowercased().split(whereSeparator: { !$0.isLetter })
-        return words.reversed().lazy.compactMap { word in
-            word == "purple" ? .violet : DoodleTone(rawValue: String(word))
-        }.first ?? .violet
+        let words = Set(text.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init))
+        if !words.isDisjoint(with: ["coral", "red", "pink"]) { return .coral }
+        if !words.isDisjoint(with: ["violet", "purple"]) { return .violet }
+        if !words.isDisjoint(with: ["amber", "yellow", "orange"]) { return .amber }
+        return .violet
     }
 }
 
 struct DoodleMark {
     let shape: DoodleShape
-    var rect: CGRect
+    let rect: CGRect
     var from: CGPoint? = nil
     var tone: DoodleTone = .violet
     var label: String? = nil
@@ -41,9 +33,6 @@ struct DoodleMark {
     /// Walkthrough tracing: when set (2+ points, global screen points), the
     /// mark is drawn as a line through these points instead of `shape`.
     var points: [CGPoint]? = nil
-    var outline: CGPath? = nil
-    var ink: NSColor? = nil
-    var lineWidth: CGFloat = 3.5
 }
 
 /// Deterministic native geometry. Coordinates are logical screen points.
@@ -140,33 +129,27 @@ enum DoodleArtwork {
         return group
     }
 
-    static func stroke(_ path: CGPath, tone: DoodleTone, filled: Bool = false, animated: Bool, dotted: Bool = false,
-                       ink: NSColor? = nil, width: CGFloat = 3.5, startTime: CFTimeInterval? = nil,
-                       duration: CFTimeInterval = 0.38) -> CALayer {
+    static func stroke(_ path: CGPath, tone: DoodleTone, filled: Bool = false, animated: Bool, dotted: Bool = false) -> CALayer {
         let group = CALayer()
         group.shadowColor = NSColor.black.cgColor
         group.shadowOpacity = 0.3
         group.shadowRadius = 3
         group.shadowOffset = CGSize(width: 0, height: -1)
-        for (width, color) in [(width + (ink == nil ? 2.5 : 1.5), paper.withAlphaComponent(0.95)), (width, ink ?? tone.color)] {
+        for (width, color) in [(CGFloat(6), paper.withAlphaComponent(0.95)), (CGFloat(3.5), tone.color)] {
             let pen = CAShapeLayer()
             pen.path = path
             pen.strokeColor = color.cgColor
             pen.fillColor = nil
             pen.lineWidth = width
             pen.lineCap = .round
-            pen.lineJoin = ink == nil ? .miter : .round
+            pen.lineJoin = .miter
             if dotted { pen.lineDashPattern = [0, 9] }
             group.addSublayer(pen)
             if animated {
                 let draw = CABasicAnimation(keyPath: "strokeEnd")
                 draw.fromValue = 0
                 draw.toValue = 1
-                draw.duration = duration
-                if let startTime {
-                    draw.beginTime = startTime
-                    draw.fillMode = .backwards
-                }
+                draw.duration = 0.38
                 draw.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 pen.add(draw, forKey: "pen")
             }
@@ -230,14 +213,11 @@ enum DoodleArtwork {
         return body
     }
 
-    static func localRect(around point: CGPoint, within bounds: CGRect, shape: DoodleShape = .rectangle, requestedSize: CGFloat? = nil) -> CGRect {
+    static func localRect(around point: CGPoint, within bounds: CGRect, shape: DoodleShape = .rectangle) -> CGRect {
         let safe = bounds.insetBy(dx: 24, dy: 24)
         let preferredWidth: CGFloat = [.circle, .star].contains(shape) ? 120 : 150
         let preferredHeight: CGFloat = [.line, .underline].contains(shape) ? 16 : 120
-        let scale = min((requestedSize ?? preferredWidth) / preferredWidth,
-                        safe.width / preferredWidth, safe.height / preferredHeight)
-        let width = preferredWidth * scale
-        let height = preferredHeight * scale
+        let width = min(preferredWidth, safe.width), height = min(preferredHeight, safe.height)
         return CGRect(x: min(max(point.x - width / 2, safe.minX), safe.maxX - width),
                       y: min(max(point.y - height / 2, safe.minY), safe.maxY - height), width: width, height: height)
     }

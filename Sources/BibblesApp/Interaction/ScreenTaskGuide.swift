@@ -1,61 +1,5 @@
+#if BIBBLES_DEVELOPER
 import AppKit
-
-struct ScreenTaskGuideRequest: Equatable {
-    let goal: String
-
-    static func isContinuation(_ text: String) -> Bool {
-        let phrase = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
-        return ["continue on screen", "show me the next step on screen", "guide me from here"].contains(phrase)
-    }
-
-    init?(_ input: String) {
-        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let actionGoal = DesktopAgentRequest.goal(in: text) {
-            guard DesktopWorkflow(goal: actionGoal) == nil else { return nil }
-            goal = actionGoal
-            return
-        }
-        let phrase = text.lowercased().trimmingCharacters(in: .punctuationCharacters)
-        guard phrase != "guide me from here" else { return nil }
-        let prefix = #"^(?:/guide\b|(?:please\s+)?(?:guide me(?:\s+through)?|walk me through)\b)[\s.,:–—-]*"#
-        guard let range = text.range(of: prefix, options: [.regularExpression, .caseInsensitive]) else { return nil }
-        goal = String(text[range.upperBound...])
-    }
-}
-
-/// A selected-window answer always has a refreshable view, even if the model found no target.
-struct ScreenTaskGuidePresentation {
-    let lesson: VisualExplanation
-    let targets: [NormalizedRect?]
-
-    init(answer: GroundedAnswer) {
-        let steps = Array(answer.guideSteps.prefix(6))
-        if steps.isEmpty {
-            let explanation = answer.answer.trimmingCharacters(in: .whitespacesAndNewlines)
-            lesson = VisualExplanation(title: "Screen Guide", steps: [
-                VisualExplanationStep(title: "Current screen",
-                    explanation: explanation.isEmpty ? "Bibbles couldn’t find a next step on this screen." : String(explanation.prefix(800)),
-                    strokes: [], labels: [])
-            ])
-            targets = [nil]
-        } else {
-            lesson = VisualExplanation(title: "Screen Guide", steps: steps.map { step in
-                VisualExplanationStep(title: step.title, explanation: step.explanation.isEmpty ? step.title : step.explanation,
-                                      strokes: [], labels: [])
-            })
-            targets = steps.map { answer.confidence >= 0.6 && !answer.refusesScreenAccess ? $0.target : nil }
-        }
-    }
-
-    func continuationContext(goal: String, viewedStep: Int) -> String {
-        let titles = lesson.steps.map(\.title).joined(separator: "\n")
-        let viewed = lesson.steps.indices.contains(viewedStep) ? lesson.steps[viewedStep] : nil
-        let viewedText = viewed.map { $0.title + "\n" + String($0.explanation.prefix(400)) } ?? ""
-        return "Goal: " + goal + "\nEarlier guidance shown to the user:\n" + titles
-            + "\nLast step viewed: " + viewedText
-            + "\nViewing a step does not confirm it was done. Use the current window to determine progress."
-    }
-}
 
 enum ScreenTaskGuideError: LocalizedError {
     case missingGoal, noWindow, changedWindow
@@ -227,3 +171,4 @@ struct ScreenTaskWindow: Equatable {
         }
     }
 }
+#endif

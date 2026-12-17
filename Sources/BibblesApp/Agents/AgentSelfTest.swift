@@ -1,4 +1,4 @@
-#if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
+#if BIBBLES_DEVELOPER
 import Foundation
 
 /// Files agent checks for `--router-self-test` (Macs without XCTest). Uses a
@@ -63,7 +63,7 @@ enum AgentSelfTest {
             let preview = FilesPlanApplier.apply(plan, to: scan, allowed: [root])
             check("preview before anything changes", preview.moves == 3 && manager.fileExists(atPath: root.appendingPathComponent("a.pdf").path))
             let executor = AgentExecutor()
-            let run = executor.run(preview) { done, _, _ in if done == 2 { executor.stop() } }
+            let run = executor.run(preview.operations) { done, _, _ in if done == 2 { executor.stop() } }
             check("stop halts cleanly", run.stopped && run.moved == 2)
             check("never overwrite", manager.fileExists(atPath: root.appendingPathComponent("PDFs/a 2.pdf").path))
             let undone = AgentExecutor.undo(run.undo)

@@ -4,27 +4,15 @@ import SwiftUI
 
 enum TutorialLaunchPolicy {
     static let pendingStepKey = "bibbles.setup.pendingStep"
-    static let completedKey = "bibbles.setup.completed.v1"
 
-    static func shouldPresent(defaults: UserDefaults = .standard) -> Bool {
-        // A legacy "didShow" flag proves neither visibility nor completion.
-        // Deciding to present must not consume the user's only chance at setup.
+    static func claimFirstPresentation(defaults: UserDefaults = .standard) -> Bool {
+        // A screen-permission restart resumes setup without onboarding existing users again.
         if let value = defaults.object(forKey: pendingStepKey) as? Int,
            TutorialStep(rawValue: value) != nil { return true }
-        return !defaults.bool(forKey: completedKey)
-    }
-
-    static func complete(defaults: UserDefaults = .standard) {
-        defaults.set(true, forKey: completedKey)
-        defaults.removeObject(forKey: pendingStepKey)
-    }
-
-    static func suspend(defaults: UserDefaults = .standard) {
-        // Escape closes immediately but does not turn incomplete setup into
-        // completed setup. A completed user's optional replay may be dismissed.
-        if defaults.bool(forKey: completedKey) {
-            defaults.removeObject(forKey: pendingStepKey)
-        }
+        let key = "didShowGettingStarted.v1"
+        guard !defaults.bool(forKey: key) else { return false }
+        defaults.set(true, forKey: key)
+        return true
     }
 }
 
@@ -131,12 +119,7 @@ final class FirstRunTutorialController: NSObject, NSWindowDelegate {
     var isVisible: Bool { window?.isVisible == true }
 
     func show() {
-        if let window {
-            NSApp.activate(ignoringOtherApps: true)
-            window.makeKeyAndOrderFront(nil)
-            window.orderFrontRegardless()
-            return
-        }
+        if let window { window.makeKeyAndOrderFront(nil); return }
         generation = UUID()
         state.step = (UserDefaults.standard.object(forKey: TutorialLaunchPolicy.pendingStepKey) as? Int)
             .flatMap(TutorialStep.init(rawValue:)) ?? .welcome
@@ -148,6 +131,7 @@ final class FirstRunTutorialController: NSObject, NSWindowDelegate {
         state.guidedRow = false
         lastProbe = .distantPast
         settingsOpened = false
+        persistStep()
         let pointer = NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main else { return }
         let panel = TutorialPanel(contentRect: TutorialGeometry.frame(in: screen.visibleFrame, pointer: pointer,
@@ -170,11 +154,8 @@ final class FirstRunTutorialController: NSObject, NSWindowDelegate {
             onSignIn: { [weak self] in self?.handoff { self?.onSignIn() } },
             onTryTyping: { [weak self] in self?.handoff { self?.onTryTyping() } }))
         window = panel
-        persistStep()
         panel.alphaValue = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 1 : 0
-        NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
-        panel.orderFrontRegardless()
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.18
             panel.animator().alphaValue = 1
@@ -198,7 +179,7 @@ final class FirstRunTutorialController: NSObject, NSWindowDelegate {
         window?.orderOut(nil)
         window?.contentView = nil
         window = nil
-        TutorialLaunchPolicy.suspend()
+        UserDefaults.standard.removeObject(forKey: TutorialLaunchPolicy.pendingStepKey)
         onVisibilityChanged()
     }
 
@@ -374,7 +355,6 @@ final class FirstRunTutorialController: NSObject, NSWindowDelegate {
             if !reduceMotion { try? await Task.sleep(nanoseconds: 300_000_000) }
             guard !Task.isCancelled, let self else { return }
             self.handoffTask = nil
-            if self.state.step == .ready { TutorialLaunchPolicy.complete() }
             self.hide()
             completion()
         }

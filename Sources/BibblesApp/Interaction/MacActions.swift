@@ -18,11 +18,8 @@ enum MacActionError: LocalizedError {
     case calendarAccessDenied
     case remindersAccessDenied
     case automationDenied
-    case accessibilityDenied
-    case releaseShortcut
     case unsupported(String)
     case failed(String)
-    case saveOutcomeUncertain(String)
 
     var errorDescription: String? {
         switch self {
@@ -36,14 +33,9 @@ enum MacActionError: LocalizedError {
         case .remindersAccessDenied:
             return "Bibbles needs Reminders access. Allow it in System Settings → Privacy & Security → Reminders, then try again."
         case .automationDenied:
-            return "Allow Bibbles to control the requested app in System Settings → Privacy & Security → Automation."
-        case .accessibilityDenied:
-            return "Enable Bibbles in System Settings → Privacy & Security → Accessibility, then ask again."
-        case .releaseShortcut:
-            return "Release the shortcut keys before asking again."
+            return "Bibbles needs permission to change this setting. Allow Bibbles → System Events in System Settings → Privacy & Security → Automation."
         case .unsupported(let what): return what
-        case .saveOutcomeUncertain(let app): return "The save in \(app) may have completed. Check \(app) before trying again."
-        case .failed: return "Bibbles couldn’t complete that action. Check the app before asking again."
+        case .failed(let message): return "Bibbles couldn't do that: \(message)"
         }
     }
 }
@@ -144,7 +136,7 @@ enum AppLauncher {
 // MARK: - Finding files (Spotlight)
 
 enum FileFinder {
-    enum Kind: String, CaseIterable {
+    enum Kind: String {
         case anyKind = "any", pdf, image, video, audio, folder, word, spreadsheet, presentation, text
 
         var contentType: String? {
@@ -272,50 +264,12 @@ enum CalendarActions {
         if !granted { throw MacActionError.calendarAccessDenied }
     }
 
-    static func recoveryResult(for checkpoint: EventKitWriteCheckpoint) -> String {
-        checkpoint.resultText { proof in
-            let entity: EKEntityType = checkpoint.destination == .calendar ? .event : .reminder
-            let status = EKEventStore.authorizationStatus(for: entity)
-            if #available(macOS 14.0, *) {
-                guard status == .fullAccess else { return nil }
-            } else {
-                guard status == .authorized else { return nil }
-            }
-            let readStore = EKEventStore()
-            guard let item = readStore.calendarItem(withIdentifier: proof.itemID) else { return nil }
-            defer { withExtendedLifetime(readStore) {} }
-            return writeProof(for: item, destination: checkpoint.destination)
-        }
-    }
-
-    private static func writeProof(for item: EKCalendarItem, destination: EventKitWriteCheckpoint.Destination) -> EventKitWriteCheckpoint.Proof? {
-        guard let calendar = item.calendar else { return nil }
-        var fields = [item.title ?? "", item.notes ?? ""]
-        switch destination {
-        case .calendar:
-            guard let event = item as? EKEvent, let start = event.startDate, let end = event.endDate else { return nil }
-            fields += [String(start.timeIntervalSinceReferenceDate), String(end.timeIntervalSinceReferenceDate), event.location ?? ""]
-        case .reminders:
-            guard let reminder = item as? EKReminder else { return nil }
-            let due = reminder.dueDateComponents
-            fields += [due?.year, due?.month, due?.day, due?.hour, due?.minute].map { $0.map(String.init) ?? "" }
-            fields += (reminder.alarms ?? []).map { alarm in
-                alarm.absoluteDate.map { String($0.timeIntervalSinceReferenceDate) } ?? ""
-            }
-        }
-        return EventKitWriteCheckpoint.Proof(itemID: item.calendarItemIdentifier,
-                                             containerID: calendar.calendarIdentifier, fields: fields)
-    }
-
-    static func addReminder(title: String, due rawDue: String?, notes: String?,
-                            checkpoint: ((EventKitWriteCheckpoint) throws -> Void)? = nil,
-                            confirm: (String) -> Bool) async throws -> MacActionResult {
+    static func addReminder(title: String, due rawDue: String?, notes: String?) async throws -> MacActionResult {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTitle.isEmpty else { throw MacActionError.failed("the reminder needs a title") }
         let due = parseDate(rawDue)
         if rawDue?.isEmpty == false, due == nil { throw MacActionError.invalidDate(rawDue ?? "") }
         try await requestReminderAccess()
-        try Task.checkCancellation()
         guard let list = store.defaultCalendarForNewReminders() else {
             throw MacActionError.failed("no default Reminders list is set up")
         }
@@ -328,28 +282,18 @@ enum CalendarActions {
                 [.year, .month, .day, .hour, .minute], from: due)
             reminder.addAlarm(EKAlarm(absoluteDate: due))
         }
-        let summary = [
-            "Add “\(reminder.title ?? cleanTitle)” to Reminders → \(list.source.title) → \(list.title)",
-            due.map { "Due \(approvalDate($0))" },
-            reminder.notes.map { "Notes: \($0)" }
-        ].compactMap { $0 }.joined(separator: "\n")
-        guard confirm(summary) else { throw CommandApprovalError.declined }
-        try EventKitWriteCheckpoint.commit(to: .reminders, proof: writeProof(for: reminder, destination: .reminders), record: checkpoint) {
-            try store.save(reminder, commit: true)
-        }
+        do { try store.save(reminder, commit: true) } catch { throw MacActionError.failed(error.localizedDescription) }
         let when = due.map { " for \(formatted($0))" } ?? ""
-        return MacActionResult(message: "Reminder added: “\(reminder.title ?? cleanTitle)”\(when) in \(list.title)")
+        return MacActionResult(message: "Reminder added: “\(reminder.title ?? cleanTitle)”\(when)")
     }
 
     static func addEvent(title: String, start rawStart: String?, end rawEnd: String?,
-                         location: String?, notes: String?, checkpoint: ((EventKitWriteCheckpoint) throws -> Void)? = nil,
-                         confirm: (String) -> Bool) async throws -> MacActionResult {
+                         location: String?, notes: String?) async throws -> MacActionResult {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTitle.isEmpty else { throw MacActionError.failed("the event needs a title") }
         guard let start = parseDate(rawStart) else { throw MacActionError.invalidDate(rawStart ?? "no time given") }
         let end = parseDate(rawEnd).flatMap { $0 > start ? $0 : nil } ?? start.addingTimeInterval(3_600)
         try await requestEventAccess()
-        try Task.checkCancellation()
         guard let calendar = store.defaultCalendarForNewEvents else {
             throw MacActionError.failed("no default calendar is set up")
         }
@@ -360,26 +304,8 @@ enum CalendarActions {
         event.calendar = calendar
         if let location, !location.isEmpty { event.location = String(location.prefix(300)) }
         if let notes, !notes.isEmpty { event.notes = String(notes.prefix(2_000)) }
-        let summary = [
-            "Add “\(event.title ?? cleanTitle)” to Calendar → \(calendar.source.title) → \(calendar.title)",
-            "Starts \(approvalDate(start))",
-            "Ends \(approvalDate(end))",
-            event.location.map { "Location: \($0)" },
-            event.notes.map { "Notes: \($0)" }
-        ].compactMap { $0 }.joined(separator: "\n")
-        guard confirm(summary) else { throw CommandApprovalError.declined }
-        try EventKitWriteCheckpoint.commit(to: .calendar, proof: writeProof(for: event, destination: .calendar), record: checkpoint) {
-            try store.save(event, span: .thisEvent, commit: true)
-        }
-        return MacActionResult(message: "Added “\(event.title ?? cleanTitle)” to \(calendar.title), \(formatted(start))")
-    }
-
-    private static func approvalDate(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .long
-        return formatter.string(from: date)
-
+        do { try store.save(event, span: .thisEvent, commit: true) } catch { throw MacActionError.failed(error.localizedDescription) }
+        return MacActionResult(message: "Added “\(cleanTitle)” to your calendar, \(formatted(start))")
     }
 }
 

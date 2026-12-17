@@ -1,4 +1,4 @@
-#if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
+#if BIBBLES_DEVELOPER
 import AppKit
 import Foundation
 import Security
@@ -23,11 +23,11 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
     /// What Local mode uses this key for.
     var usage: String {
         switch self {
-        case .openrouter: return "Light tasks, web search, speech, planners, screen agents and OpenRouter realtime sessions."
-        case .anthropic: return "Direct screen planning for Live, deep tasks, AI router and agent backup."
+        case .openrouter: return "Light tasks, web search, speech to text, spoken answers, agent planner, screen agents."
+        case .anthropic: return "Deep tasks, light backup, AI router, agent backup."
         case .deepgram: return "Backup speech to text."
         case .openai: return "Optional, only to call OpenAI models directly."
-        case .google: return "Direct Gemini voice and screen planning when enabled in Live settings."
+        case .google: return "Optional, only to call Google models directly."
         case .composio: return "Lets agents use apps you connect below (Notion, Gmail, Calendar…) through their own API, off-screen."
         }
     }
@@ -49,12 +49,12 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
 /// UserDefaults, analytics or crash reports, and never sent to the Bibbles
 /// server. A saved key is never shown again: only its last 4 characters.
 enum DeveloperKeychain {
-    static let defaultService = Bundle.main.bundleIdentifier == "com.bibbles.desktop.agentic.dev"
-        ? "com.bibbles.desktop.agentic.dev.keys" : "com.bibbles.dev.keys"
+    static let defaultService = "com.bibbles.dev.keys"
     /// Tests use their own service name so real keys are never touched.
     static var service = defaultService
-    /// The original router credential stays available when Local mode is off.
-    static var legacyService = RouterKeychain.service
+    /// The old router-only key, moved into the `anthropic` slot. A var only
+    /// so tests can use their own name.
+    static var legacyService = "com.bibbles.dev.router"
     static let legacyAccount = "anthropic-router-test-key"
 
     /// Self-test only: when set, the Keychain is never touched.
@@ -86,17 +86,10 @@ enum DeveloperKeychain {
         }
         lock.lock()
         defer { lock.unlock() }
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: slot.rawValue
-        ]
-        let update = [kSecValueData as String: Data(trimmed.utf8)]
-        let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
-        let saved = status == errSecSuccess
-            || (status == errSecItemNotFound && addItem(trimmed, service: service, account: slot.rawValue))
-        if saved { cache[slot] = trimmed }
-        return saved
+        deleteItem(service: service, account: slot.rawValue)
+        let ok = addItem(trimmed, service: service, account: slot.rawValue)
+        cache[slot] = .some(ok ? trimmed : nil)
+        return ok
     }
 
     static func remove(_ slot: DeveloperKeySlot) {
@@ -122,17 +115,18 @@ enum DeveloperKeychain {
     static func pasteAndSave(_ slot: DeveloperKeySlot, pasteboard: NSPasteboard = .general) -> Bool {
         guard let pasted = pasteboard.string(forType: .string),
               !pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        let revision = pasteboard.changeCount
-        let saved = save(pasted, for: slot)
-        if saved, pasteboard.changeCount == revision { pasteboard.clearContents() }
-        return saved
+        let ok = save(pasted, for: slot)
+        pasteboard.clearContents()
+        return ok
     }
 
-    /// Import a router credential while keeping the original route available.
+    /// First launch of a developer build: moves the old router key into the
+    /// `anthropic` slot (unless one is already there), then deletes the old item.
     static func migrateLegacyRouterKey() {
-        guard testOverride == nil, !has(.anthropic),
+        guard testOverride == nil,
               let legacy = readItem(service: legacyService, account: legacyAccount) else { return }
-        save(legacy, for: .anthropic)
+        if !has(.anthropic) { save(legacy, for: .anthropic) }
+        if has(.anthropic) { deleteItem(service: legacyService, account: legacyAccount) }
     }
 
     /// Forgets cached values (tests switch services).
@@ -239,10 +233,9 @@ enum DeveloperKeyTester {
     }
 
     static func test(_ slot: DeveloperKeySlot, session: URLSession = .shared) async -> DeveloperKeyTestResult {
-        let transport = session === URLSession.shared ? LocalBackend.providerSession : session
         guard let key = DeveloperKeychain.read(slot), !key.isEmpty else { return .other("not set") }
         do {
-            let (data, response) = try await transport.data(for: request(for: slot, key: key))
+            let (data, response) = try await session.data(for: request(for: slot, key: key))
             return classify(slot: slot, status: (response as? HTTPURLResponse)?.statusCode ?? 0, body: data)
         } catch {
             return .network

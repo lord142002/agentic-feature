@@ -1,11 +1,9 @@
 #if BIBBLES_DEVELOPER
 import Foundation
 
-/// A closed grammar for reversible Live operations. Never execute a parsed prefix.
-struct LiveAppPlan {
-    let summary: String
-    let preview: AppsPreview
-
+/// A closed grammar for spoken app tasks (open, arrange). Recognition only:
+/// the task itself runs through the normal agent.
+enum LiveAppPlan {
     static func parse(_ text: String) -> [AppsStep]? {
         guard text.count <= 300 else { return nil }
         var phrase = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
@@ -41,27 +39,6 @@ struct LiveAppPlan {
             steps.append(AppsStep(action: position == nil ? .open : .arrange, app: clause, position: position))
         }
         return steps
-    }
-
-    init?(_ steps: [AppsStep], snapshot: AppsSnapshot) {
-        let apps = Dictionary(grouping: snapshot.running + snapshot.installed) { AppLauncher.normalized($0.name) }
-        let aliases = ["chrome": "googlechrome", "vscode": "visualstudiocode"]
-        var resolved = [AppsStep]()
-        var used = Set<String>()
-        for var step in steps {
-            let name = AppLauncher.normalized(step.app)
-            let key = apps[name] == nil ? aliases[name] ?? name : name
-            guard step.action == .open || step.action == .arrange,
-                  used.insert(key).inserted, let matches = apps[key], matches.count == 1,
-                  let app = matches.first else { return nil }
-            step.app = app.name
-            resolved.append(step)
-        }
-        summary = resolved.map { step in
-            step.position.map { step.app + " " + $0.phrase } ?? "Open " + step.app
-        }.joined(separator: ", ")
-        preview = AppsPlanApplier.apply(AppsPlan(summary: summary, steps: resolved), to: snapshot)
-        guard !preview.isEmpty, preview.dropped.isEmpty else { return nil }
     }
 }
 #endif

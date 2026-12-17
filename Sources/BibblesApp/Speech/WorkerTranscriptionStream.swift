@@ -11,7 +11,8 @@ enum SpeechToText {
     }
 }
 
-/// Buffers PCM while the hotkey is held and transcribes a WAV on release.
+/// Buffers PCM while the hotkey is held and sends one WAV upload on release.
+/// No provider credential or provider URL exists in this path.
 final class WorkerTranscriptionStream: TranscriptionStreaming {
     var onUpdate: ((TranscriptionUpdate) -> Void)?
     var onError: ((Error) -> Void)?
@@ -19,7 +20,7 @@ final class WorkerTranscriptionStream: TranscriptionStreaming {
 
     private let session: URLSession
     private var audio = Data()
-    private var localModeAtStart: Bool?
+    private var isOpen = false
     private var request: Task<Void, Never>?
 
     init(session: URLSession = .shared) { self.session = session }
@@ -28,34 +29,29 @@ final class WorkerTranscriptionStream: TranscriptionStreaming {
 
     func connect() async throws {
         await disconnect()
-        let localMode = Backends.isLocal
-        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        if localMode { try LocalBackend.ensureTranscriptionReady() }
-        #endif
         try await Backends.current.ensureReady()
-        guard Backends.isLocal == localMode else { throw CancellationError() }
-        localModeAtStart = localMode
+        audio = Data()
+        isOpen = true
     }
 
     func send(_ frame: PCMFrame) async throws {
-        guard localModeAtStart != nil else { throw TranscriptionStreamError.disconnected }
+        guard isOpen else { throw TranscriptionStreamError.disconnected }
         audio.append(frame.linearPCM16)
     }
 
     func finalizeUtterance() async throws {
-        guard let localMode = localModeAtStart else { throw TranscriptionStreamError.disconnected }
-        guard Backends.isLocal == localMode else { throw CancellationError() }
+        guard isOpen else { throw TranscriptionStreamError.disconnected }
         guard !audio.isEmpty else { throw TranscriptionStreamError.noAudio }
         let wav = OpenRouterSpeech.wav(fromPCM: audio, sampleRate: PCMFrame.sampleRate)
         audio = Data()
         request = Task { [weak self] in
             guard let self else { return }
             do {
-                let transcript = try await self.transcribe(wav: wav, localMode: localMode)
-                try Task.checkCancellation()
-                guard Backends.isLocal == localMode else { throw CancellationError() }
-                SpeechToText.lastUsed = transcript.provider
-                self.onUpdate?(TranscriptionUpdate(text: transcript.text, isFinal: true, completesUtterance: true))
+                let text = try await WorkerAPI.transcribe(wav: wav, language: SpeechLanguage.current.requestCode,
+                                                          session: self.session)
+                guard !Task.isCancelled else { return }
+                SpeechToText.lastUsed = SpeechToText.deepgramName
+                self.onUpdate?(TranscriptionUpdate(text: text, isFinal: true, completesUtterance: true))
             } catch {
                 guard !Task.isCancelled else { return }
                 self.onError?(error)
@@ -63,20 +59,10 @@ final class WorkerTranscriptionStream: TranscriptionStreaming {
         }
     }
 
-    private func transcribe(wav: Data, localMode: Bool) async throws -> (text: String, provider: String) {
-        guard Backends.isLocal == localMode else { throw CancellationError() }
-        let language = SpeechLanguage.current.requestCode
-        #if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
-        if localMode { return try await LocalBackend().transcription(wav: wav, language: language, session: session) }
-        #endif
-        let text = try await WorkerAPI.transcribe(wav: wav, language: language, session: session, expectedLocalMode: localMode)
-        return (text, SpeechToText.deepgramName)
-    }
-
     func disconnect() async {
         request?.cancel()
         request = nil
         audio = Data()
-        localModeAtStart = nil
+        isOpen = false
     }
 }

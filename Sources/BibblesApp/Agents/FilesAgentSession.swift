@@ -1,9 +1,9 @@
-#if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
+#if BIBBLES_DEVELOPER
 import Foundation
 
 /// One Files agent run: scan → summarize → plan (the one AI call) → apply +
 /// validate → preview → Start → execute (Stop) → Done · Undo → summary.
-/// Live can start a validated, reversible plan as soon as it is ready.
+/// Nothing changes on disk before the user presses Start.
 @MainActor
 final class FilesAgentSession: ObservableObject, Identifiable {
     enum Phase: Equatable {
@@ -19,12 +19,10 @@ final class FilesAgentSession: ObservableObject, Identifiable {
     }
 
     let id = UUID()
-    private let ownerID = AccountSession.shared.userID
     let request: AgentRequest
     let strings: FilesAgentStrings
     /// Where the request was recognised (developer log): "keyword" or "router".
     let layer: String
-    private let fromLive: Bool
 
     @Published private(set) var phase: Phase = .scanning
     @Published private(set) var preview = FilesAgentPreview()
@@ -36,6 +34,7 @@ final class FilesAgentSession: ObservableObject, Identifiable {
     @Published private(set) var modelNote: String?
 
     private(set) var result: AgentResult?
+    private var scan: FolderScan?
     private var executor: AgentExecutor?
     private var work: Task<Void, Never>?
     private var log = AgentLogEntry()
@@ -44,8 +43,7 @@ final class FilesAgentSession: ObservableObject, Identifiable {
     var onFinished: ((String) -> Void)?
     var onUndone: ((String) -> Void)?
 
-    init(text: String, layer: String = "keyword", fromLive: Bool = false) {
-        self.fromLive = fromLive
+    init(text: String, layer: String = "keyword") {
         request = AgentRequest(text: text)
         strings = FilesAgentStrings.forRequest(text)
         self.layer = layer
@@ -59,7 +57,6 @@ final class FilesAgentSession: ObservableObject, Identifiable {
     // MARK: Plan and preview
 
     func start() {
-        guard result == nil, executor == nil else { return }
         work?.cancel()
         phase = .scanning
         log = AgentLogEntry(layer: layer)
@@ -68,9 +65,6 @@ final class FilesAgentSession: ObservableObject, Identifiable {
             guard let self else { return }
             do {
                 guard LocalMode.isOn else { throw AgentError.needsLocalMode }
-                guard text.count <= 600 else {
-                    throw AgentError.tooBig("This request is longer than 600 characters. Describe one folder task at a time.")
-                }
                 guard let target = FilesAgentDetector.target(in: text), let root = target.url,
                       !FilesPathSafety.isSystemPath(root) else {
                     throw AgentError.folder("Say which folder to organise: Downloads, Desktop or Documents.")
@@ -88,6 +82,7 @@ final class FilesAgentSession: ObservableObject, Identifiable {
                         : AgentError.folder("Bibbles couldn't read your \(target.displayName) folder.")
                 }
                 try Task.checkCancellation()
+                self.scan = scan
                 self.log.filesScanned = scan.items.count
                 self.phase = .planning
                 let summary = FolderSummarizer.summarize(scan, folderName: target.displayName)
@@ -119,11 +114,9 @@ final class FilesAgentSession: ObservableObject, Identifiable {
                 self.planSummary = plan.summary
                 self.preview = preview
                 self.phase = .preview
-                if self.fromLive, preview.trash == 0, !preview.isEmpty { self.confirm() }
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled else { return }
                 self.phase = .failed(error.localizedDescription)
                 AgentLog.shared.record(self.log)
             }
@@ -132,16 +125,16 @@ final class FilesAgentSession: ObservableObject, Identifiable {
 
     // MARK: Execute
 
-    /// Execute the validated preview.
+    /// Start: the only way anything changes on disk.
     func confirm() {
         guard phase == .preview, !preview.isEmpty else { return }
         let executor = AgentExecutor()
         self.executor = executor
-        let approved = preview
-        phase = .running(done: 0, total: approved.operations.count)
+        let operations = preview.operations
+        phase = .running(done: 0, total: operations.count)
         work = Task { [weak self] in
             let result = await Task.detached(priority: .userInitiated) {
-                executor.run(approved) { done, total, _ in
+                executor.run(operations) { done, total, _ in
                     Task { @MainActor [weak self] in self?.progressChanged(done, total) }
                 }
             }.value
@@ -168,7 +161,7 @@ final class FilesAgentSession: ObservableObject, Identifiable {
             summary += " " + target.permissionMessage
         }
         resultSummary = summary
-        canUndo = AccountSession.shared.userID == ownerID && result.undo.isAvailable()
+        canUndo = result.undo.isAvailable()
         phase = .done
         log.executeMilliseconds = result.milliseconds
         log.stopped = result.stopped || result.timedOut
@@ -191,6 +184,7 @@ final class FilesAgentSession: ObservableObject, Identifiable {
             return true
         case (.stop, .scanning), (.stop, .planning), (.stop, .preview):
             cancel()
+            phase = .failed(strings.stopped(0, preview.operations.count))
             return true
         default:
             return false
@@ -200,9 +194,7 @@ final class FilesAgentSession: ObservableObject, Identifiable {
     // MARK: Undo
 
     /// Undo stays available for 30 minutes (here and in task history).
-    var undoAvailable: Bool {
-        AccountSession.shared.userID == ownerID && canUndo && (result?.undo.isAvailable() ?? false)
-    }
+    var undoAvailable: Bool { canUndo && (result?.undo.isAvailable() ?? false) }
 
     func undo() {
         guard undoAvailable, let undoLog = result?.undo else { canUndo = false; return }
@@ -210,15 +202,12 @@ final class FilesAgentSession: ObservableObject, Identifiable {
         canUndo = false
         let entryDate = log.date
         work = Task { [weak self] in
-            let outcome = await Task.detached(priority: .userInitiated) { AgentExecutor.undo(undoLog) }.value
+            _ = await Task.detached(priority: .userInitiated) { AgentExecutor.undo(undoLog) }.value
             guard let self else { return }
             self.phase = .undone
             AgentUndoRegistry.shared.remove(self)
             AgentLog.shared.markUndone(at: entryDate)
-            let summary = outcome.failed == 0 ? self.strings.undone
-                : "Undo restored \(outcome.restored) items and removed \(outcome.removedFolders) folders. \(outcome.failed) changes could not be undone."
-            self.resultSummary = summary
-            self.onUndone?(summary)
+            self.onUndone?(self.strings.undone)
         }
     }
 
@@ -226,14 +215,6 @@ final class FilesAgentSession: ObservableObject, Identifiable {
     func cancel() {
         work?.cancel()
         executor?.stop()
-        switch phase {
-        case .scanning, .planning, .preview:
-            phase = .failed(strings.stopped(0, preview.operations.count))
-        case .running:
-            phase = .stopping
-        default:
-            break
-        }
     }
 }
 
@@ -250,8 +231,6 @@ final class AgentUndoRegistry {
         sessions.append((answer.trimmingCharacters(in: .whitespacesAndNewlines), session))
     }
 
-    func removeAll() { sessions.removeAll() }
-
     func remove(_ session: FilesAgentSession) {
         sessions.removeAll { $0.session === session }
     }
@@ -260,13 +239,7 @@ final class AgentUndoRegistry {
     func session(forAnswer answer: String) -> FilesAgentSession? {
         prune()
         let key = answer.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matches = sessions.filter { $0.answer == key }
-        return matches.count == 1 ? matches.first?.session : nil
-    }
-
-    func session(forID id: UUID) -> FilesAgentSession? {
-        prune()
-        return sessions.first { $0.session.id == id }?.session
+        return sessions.last { $0.answer == key }?.session
     }
 
     var latest: FilesAgentSession? {

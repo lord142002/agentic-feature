@@ -1,4 +1,4 @@
-#if BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
+#if BIBBLES_DEVELOPER
 import Foundation
 
 // The reusable agent pipeline (developer builds only):
@@ -26,16 +26,6 @@ enum AgentSettings {
         set { UserDefaults.standard.set(newValue, forKey: screenKey) }
     }
 
-    static let screenLiveKey = "bibbles.dev.agents.screen.live"
-    static let googleScreenKey = "bibbles.dev.agents.screen.google"
-    static var screenLive: Bool {
-        get { UserDefaults.standard.bool(forKey: screenLiveKey) }
-        set { UserDefaults.standard.set(newValue, forKey: screenLiveKey) }
-    }
-
-    static let browserReadingKey = "bibbles.dev.agents.browserReading"
-    static var browserReading: Bool { UserDefaults.standard.bool(forKey: browserReadingKey) }
-
     static let appsKey = "bibbles.dev.agents.apps"
     /// Tests only.
     static var appsTestOverride: Bool?
@@ -54,7 +44,7 @@ enum AgentSettings {
     /// straight away. Final actions (send, pay, buy, delete…) and quitting apps
     /// always ask; the Files agent always shows its preview.
     static var askBeforeStart: Bool {
-        get { askBeforeStartTestOverride ?? (UserDefaults.standard.object(forKey: askBeforeStartKey) as? Bool ?? true) }
+        get { askBeforeStartTestOverride ?? UserDefaults.standard.bool(forKey: askBeforeStartKey) }
         set { UserDefaults.standard.set(newValue, forKey: askBeforeStartKey) }
     }
 
@@ -116,7 +106,7 @@ enum AgentError: LocalizedError, Equatable {
         switch self {
         case .needsLocalMode:
             return "Agents run in Local mode for now. Turn on Local mode in Settings → Developer."
-        case .planFailed(let detail): return "Bibbles couldn’t make a plan (\(detail)). No actions were sent for this plan."
+        case .planFailed(let detail): return "Bibbles couldn't make a plan for that (\(detail)). Nothing was changed."
         case .tooBig(let message), .permission(let message), .folder(let message): return message
         }
     }
@@ -257,16 +247,6 @@ enum AgentPlanParser {
         guard let action = AgentAction(rawValue: name) else {
             return fail(name.isEmpty ? "no action" : "action “\(String(name.prefix(30)))” is not allowed")
         }
-        let allowedKeys: Set<String>
-        switch action {
-        case .createFolder: allowedKeys = ["action", "path"]
-        case .move, .rename: allowedKeys = ["action", "match", "to"]
-        case .trash: allowedKeys = ["action", "match"]
-        }
-        if let unknown = object.keys.sorted().first(where: { !allowedKeys.contains($0) }) {
-            return fail("unexpected step field “" + String(unknown.prefix(30)) + "”")
-        }
-
         var step = AgentStep(action: action)
         step.path = (object["path"] as? String).map { $0.trimmingCharacters(in: .whitespaces) }
         step.to = (object["to"] as? String).map { $0.trimmingCharacters(in: .whitespaces) }
@@ -281,26 +261,12 @@ enum AgentPlanParser {
             step.match.kind = strings(matchObject["kind"]).map { $0.lowercased() }
             step.match.nameStarts = nonEmpty(matchObject["name_starts"])
             step.match.nameContains = nonEmpty(matchObject["name_contains"])
-            step.match.olderThanDays = number(matchObject["older_than_days"]).flatMap(Int.init(exactly:))
-            step.match.newerThanDays = number(matchObject["newer_than_days"]).flatMap(Int.init(exactly:))
+            step.match.olderThanDays = number(matchObject["older_than_days"]).map { Int($0) }
+            step.match.newerThanDays = number(matchObject["newer_than_days"]).map { Int($0) }
             step.match.minSize = size(matchObject["min_size"])
             step.match.maxSize = size(matchObject["max_size"])
-
-            let numericFields = [("older_than_days", step.match.olderThanDays.map(Int64.init)),
-                                 ("newer_than_days", step.match.newerThanDays.map(Int64.init)),
-                                 ("min_size", step.match.minSize), ("max_size", step.match.maxSize)]
-            if let invalid = numericFields.first(where: { field, value in
-                matchObject[field] != nil && (value == nil || Int64(0) > (value ?? 0))
-            }) { return fail("invalid “" + invalid.0 + "” filter") }
-            let textFields = [("name_starts", step.match.nameStarts), ("name_contains", step.match.nameContains)]
-            if let invalid = textFields.first(where: { matchObject[$0.0] != nil && $0.1 == nil }) {
-                return fail("invalid “" + invalid.0 + "” filter")
-            }
-            for (field, normalized) in [("ext", step.match.ext), ("kind", step.match.kind)] {
-                guard let raw = matchObject[field] else { continue }
-                if normalized.isEmpty || (raw as? [Any]).map({ $0.count != normalized.count }) == true {
-                    return fail("invalid “" + field + "” filter")
-                }
+            if [step.match.olderThanDays, step.match.newerThanDays].contains(where: { ($0 ?? 0) < 0 }) {
+                return fail("negative days")
             }
         }
         switch action {
@@ -335,12 +301,12 @@ enum AgentPlanParser {
 
     /// Bytes; also "100MB", "1.5 GB", "200kb".
     static func size(_ value: Any?) -> Int64? {
-        if let bytes = number(value) { return bytes >= 0 ? Int64(exactly: bytes) : nil }
+        if let bytes = number(value) { return bytes >= 0 ? Int64(bytes) : nil }
         guard let text = (value as? String)?.lowercased().replacingOccurrences(of: " ", with: "") else { return nil }
         let units: [(String, Double)] = [("gb", 1_000_000_000), ("mb", 1_000_000), ("kb", 1_000), ("b", 1)]
         for (unit, scale) in units where text.hasSuffix(unit) {
             guard let amount = Double(text.dropLast(unit.count)), amount >= 0 else { return nil }
-            return Int64(exactly: (amount * scale).rounded(.down))
+            return Int64(amount * scale)
         }
         return nil
     }
@@ -359,49 +325,6 @@ enum AgentOperation: Equatable {
     var isTrash: Bool { if case .trash = self { return true } else { return false } }
 }
 
-/// Binds the allowed roots to their filesystem identities. Resolve through
-/// an existing parent so a new destination under a link is checked too.
-struct FilesOperationScope: Equatable {
-    struct Root: Equatable {
-        let url: URL
-        let resolved: URL
-        let identity: RenameCheckpoint.Identity
-    }
-
-    let roots: [Root]
-
-    init(roots: [URL] = []) {
-        var seen: Set<String> = []
-        self.roots = roots.compactMap { root in
-            let url = root.standardizedFileURL
-            guard seen.insert(url.path).inserted, let identity = RenameCheckpoint.Identity.read(url) else { return nil }
-            return Root(url: url, resolved: url.resolvingSymlinksInPath().standardizedFileURL, identity: identity)
-        }
-    }
-
-    func contains(_ url: URL) -> Bool { resolvedPath(for: url) != nil }
-
-    func resolvedPath(for url: URL) -> String? {
-        let candidate = url.standardizedFileURL
-        for root in roots {
-            guard candidate.path != root.url.path,
-                  FilesPathSafety.isInside(candidate, root: root.url),
-                  RenameCheckpoint.Identity.read(root.url) == root.identity else { continue }
-            var existing = candidate
-            var missing: [String] = []
-            while RenameCheckpoint.Identity.read(existing) == nil, existing.path != root.url.path {
-                missing.append(existing.lastPathComponent)
-                existing = existing.deletingLastPathComponent().standardizedFileURL
-            }
-            guard FileManager.default.fileExists(atPath: existing.path) else { continue }
-            let resolved = existing.resolvingSymlinksInPath().standardizedFileURL
-            guard FilesPathSafety.isInside(resolved, root: root.resolved) else { continue }
-            return missing.reversed().reduce(resolved) { $0.appendingPathComponent($1) }.path
-        }
-        return nil
-    }
-}
-
 /// Everything an agent changed, newest last, so it can all be put back.
 struct UndoLog: Equatable {
     enum Entry: Equatable {
@@ -415,29 +338,15 @@ struct UndoLog: Equatable {
 
     private(set) var entries: [Entry] = []
     let createdAt: Date
-    let scope: FilesOperationScope
-    private(set) var identities: [URL: RenameCheckpoint.Identity] = [:]
 
-    init(createdAt: Date = Date(), scope: FilesOperationScope = FilesOperationScope()) {
-        self.createdAt = createdAt
-        self.scope = scope
-    }
+    init(createdAt: Date = Date()) { self.createdAt = createdAt }
 
-    mutating func append(_ entry: Entry, current: URL) {
-        guard let identity = RenameCheckpoint.Identity.read(current) else { return }
-        entries.append(entry)
-        identities[current] = identity
-    }
-
-    func matches(_ current: URL) -> Bool {
-        guard let identity = identities[current] else { return false }
-        return RenameCheckpoint.Identity.read(current) == identity
-    }
+    mutating func append(_ entry: Entry) { entries.append(entry) }
 
     var isEmpty: Bool { entries.isEmpty }
 
     func isAvailable(at date: Date = Date()) -> Bool {
-        !entries.isEmpty && (0..<Self.lifetime).contains(date.timeIntervalSince(createdAt))
+        !entries.isEmpty && date.timeIntervalSince(createdAt) < Self.lifetime
     }
 }
 
@@ -494,15 +403,14 @@ final class AgentExecutor: @unchecked Sendable {
     }
 
     /// `progress(done, total, operation)` after each operation.
-    func run(_ preview: FilesAgentPreview, progress: (Int, Int, AgentOperation) -> Void = { _, _, _ in }) -> AgentResult {
+    func run(_ operations: [AgentOperation], progress: (Int, Int, AgentOperation) -> Void = { _, _, _ in }) -> AgentResult {
         let started = Date()
-        let operations = preview.operations
-        var result = AgentResult(total: operations.count, undo: UndoLog(createdAt: started, scope: preview.scope))
+        var result = AgentResult(total: operations.count, undo: UndoLog(createdAt: started))
         for operation in operations {
             if isStopRequested { result.stopped = true; break }
             if Date().timeIntervalSince(started) > maxDuration { result.timedOut = true; break }
             do {
-                try perform(operation, preview: preview, into: &result)
+                try perform(operation, into: &result)
             } catch {
                 result.failed += 1
                 if result.firstError == nil { result.firstError = Self.describe(error) }
@@ -516,36 +424,23 @@ final class AgentExecutor: @unchecked Sendable {
         return result
     }
 
-    private enum ChangedPath: LocalizedError {
-        case invalidated
-        var errorDescription: String? { "a file or folder changed after preview" }
-    }
-
-    private func perform(_ operation: AgentOperation, preview: FilesAgentPreview, into result: inout AgentResult) throws {
-        func verifySource(_ url: URL) throws {
-            guard preview.scope.contains(url), let expected = preview.sourceIdentities[url],
-                  RenameCheckpoint.Identity.read(url) == expected else { throw ChangedPath.invalidated }
-        }
-
+    private func perform(_ operation: AgentOperation, into result: inout AgentResult) throws {
         switch operation {
         case .createFolder(let url):
-            guard preview.destinationMatches(url) else { throw ChangedPath.invalidated }
             var isDirectory: ObjCBool = false
             if fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory) {
                 guard isDirectory.boolValue else { throw CocoaError(.fileWriteFileExists) }
                 return
             }
             try fileManager.createDirectory(at: url, withIntermediateDirectories: false)
-            result.undo.append(.createdFolder(url), current: url)
+            result.undo.append(.createdFolder(url))
             result.foldersCreated += 1
         case .move(let from, let to), .rename(let from, let to):
-            try verifySource(from)
-            guard preview.destinationMatches(to) else { throw ChangedPath.invalidated }
+            guard fileManager.fileExists(atPath: from.path) else { throw CocoaError(.fileNoSuchFile) }
             // Never overwrite: if something appeared there since the preview, use "name 2".
             let destination = Self.freeURL(for: to, fileManager: fileManager)
-            guard preview.scope.contains(destination) else { throw ChangedPath.invalidated }
             try fileManager.moveItem(at: from, to: destination)
-            result.undo.append(.moved(from: from, to: destination), current: destination)
+            result.undo.append(.moved(from: from, to: destination))
             if case .rename = operation {
                 result.renamed += 1
             } else {
@@ -553,10 +448,10 @@ final class AgentExecutor: @unchecked Sendable {
                 result.destinationFolders.insert(destination.deletingLastPathComponent().standardizedFileURL)
             }
         case .trash(let url):
-            try verifySource(url)
+            guard fileManager.fileExists(atPath: url.path) else { throw CocoaError(.fileNoSuchFile) }
             var resulting: NSURL?
             try fileManager.trashItem(at: url, resultingItemURL: &resulting)
-            if let trashURL = resulting as URL? { result.undo.append(.trashed(original: url, trashURL: trashURL), current: trashURL) }
+            if let trashURL = resulting as URL? { result.undo.append(.trashed(original: url, trashURL: trashURL)) }
             result.trashed += 1
         }
     }
@@ -566,23 +461,19 @@ final class AgentExecutor: @unchecked Sendable {
     /// they are empty.
     static func undo(_ log: UndoLog, fileManager: FileManager = .default) -> UndoOutcome {
         var outcome = UndoOutcome()
-        guard log.isAvailable() else { return UndoOutcome(failed: log.entries.count) }
         for entry in log.entries.reversed() {
             do {
                 switch entry {
                 case .moved(let from, let to):
-                    guard log.scope.contains(from), log.scope.contains(to), log.matches(to) else { throw ChangedPath.invalidated }
                     try fileManager.moveItem(at: to, to: freeURL(for: from, fileManager: fileManager))
                     outcome.restored += 1
                 case .trashed(let original, let trashURL):
-                    guard log.scope.contains(original), log.matches(trashURL) else { throw ChangedPath.invalidated }
                     try fileManager.moveItem(at: trashURL, to: freeURL(for: original, fileManager: fileManager))
                     outcome.restored += 1
                 case .createdFolder(let url):
-                    guard log.scope.contains(url), log.matches(url) else { throw ChangedPath.invalidated }
-                    let contents = try fileManager.contentsOfDirectory(atPath: url.path)
+                    let contents = (try? fileManager.contentsOfDirectory(atPath: url.path)) ?? []
                     // Finder may have left a .DS_Store; anything else means it's in use.
-                    guard contents.allSatisfy({ $0 == ".DS_Store" }) else { outcome.failed += 1; continue }
+                    guard contents.allSatisfy({ $0 == ".DS_Store" }) else { continue }
                     try fileManager.removeItem(at: url)
                     outcome.removedFolders += 1
                 }
@@ -663,14 +554,6 @@ enum AgentPlanner {
         let parsed: AgentParseResult
     }
 
-    private struct RouteResult {
-        let model: ModelChoice
-        let reply: AgentPlannerReply?
-        let problem: String?
-        let started: Date
-        let transfer: PlannerTransferMetrics?
-    }
-
     static func plan(system: String, user: String, size: AgentSize? = nil,
                      session: URLSession = .shared) async throws -> Attempt {
         let (reply, parsed) = try await planned(system: system, user: user,
@@ -684,118 +567,50 @@ enum AgentPlanner {
         return Attempt(reply: reply, parsed: parsed)
     }
 
-    /// Returns the first validated plan. A second provider can start after a short head start.
+    /// One planning call per model in order (planner, then backup) until one
+    /// returns a plan `parse` accepts; each call is limited to 5 seconds.
     static func planned<Parsed>(system: String, user: String, models: [ModelChoice],
                                 schema: [String: Any] = AgentPlanParser.schema, schemaName: String = "agent_plan",
                                 strictSchema: [String: Any]? = nil,
                                 maxTokens: Int = maxOutputTokens, timeLimit: TimeInterval = timeout, image: Data? = nil,
-                                careful: Bool = true, effort: String? = nil, session: URLSession, metrics: PlannerTransferMetrics? = nil,
-                                retryProvider: Bool = true, backupDelay: Duration? = nil,
-                                backupTimeLimit: TimeInterval? = nil,
-                                accessibilityBackup: ((String) -> Parsed?)? = nil,
+                                careful: Bool = true, effort: String? = nil, session: URLSession,
                                 parse: (String) -> Parsed?) async throws -> (AgentPlannerReply, Parsed) {
         guard LocalMode.isOn else { throw AgentError.needsLocalMode }
-        guard !models.isEmpty else {
-            throw AgentError.planFailed("add an Anthropic or OpenRouter key, or enable Gemini direct screen planner with a Google key")
-        }
-        let sendsAccessibilityBackup = accessibilityBackup != nil
-        @Sendable func attempt(_ model: ModelChoice, backup: Bool) async throws -> RouteResult {
+        // A set thinking level (agent sizes think at "medium"): room and time to think.
+        let timeLimit = effort == nil ? timeLimit : max(timeLimit, 30)
+        // Each model's own problem, so the card says what really went wrong.
+        var problems: [String] = []
+        for (index, model) in models.enumerated() {
             let started = Date()
-            let transfer = metrics.map { _ in PlannerTransferMetrics() }
-            let allotted = backup ? (backupTimeLimit ?? timeLimit) : timeLimit
-            let deadline = effort == nil ? allotted : max(allotted, 30)
-            let textOnly = backup && sendsAccessibilityBackup
             var problem: String
             do {
-                let reply = try await withTimeout(deadline) {
-                    try await ask(model: model, system: system,
-                                  user: textOnly ? user + "\nUse the visible accessibility text only. Propose one press action with the exact button name, or no action if the evidence is insufficient." : user,
-                                  backup: backup, session: session,
+                let reply = try await withTimeout(timeLimit) {
+                    try await ask(model: model, system: system, user: user, backup: index > 0, session: session,
                                   schema: schema, schemaName: schemaName, strictSchema: strictSchema,
-                                  maxTokens: textOnly ? min(1000, maxTokens) : maxTokens,
-                                  image: textOnly ? nil : image, careful: textOnly ? false : careful, effort: textOnly ? nil : effort, metrics: transfer,
-                                  retryProvider: retryProvider)
+                                  maxTokens: maxTokens, image: image, careful: careful, effort: effort)
                 }
-                return RouteResult(model: model, reply: reply, problem: nil, started: started, transfer: transfer)
+                if let parsed = parse(reply.text) { return (reply, parsed) }
+                // Which kind of slip, for the developer log (never the reply itself: it may hold screen text).
+                let object = ClaudeAPI.lenientJSONObject(reply.text)
+                problem = object == nil ? "its plan wasn't JSON" : "its plan was JSON without usable steps ("
+                    + (object?.keys.sorted().prefix(4).joined(separator: ",") ?? "") + ")"
             } catch is CancellationError {
                 throw CancellationError()
             } catch AgentError.needsLocalMode {
                 throw AgentError.needsLocalMode
             } catch let error as LocalBackendError {
-                if case let .provider(_, status, _) = error, [408, 429, 500, 502, 503, 504].contains(status) {
-                    problem = "temporary network failure (HTTP \(status))"
-                } else {
-                    problem = error.localizedDescription
-                }
+                problem = error.localizedDescription
             } catch PlannerTimeout.timedOut {
-                problem = "no answer within \(Int(deadline)) s"
-            } catch let error as URLError {
-                try Task.checkCancellation()
-                switch error.code {
-                case .timedOut, .networkConnectionLost, .cannotConnectToHost, .dnsLookupFailed, .cannotFindHost:
-                    problem = "temporary network failure"
-                default:
-                    problem = "network problem"
-                }
+                problem = "no answer within \(Int(timeLimit)) s"
             } catch {
-                try Task.checkCancellation()
                 problem = "network problem"
             }
-            return RouteResult(model: model, reply: nil, problem: problem, started: started, transfer: transfer)
-        }
-
-        var problems: [String] = []
-        func accept(_ result: RouteResult) -> (AgentPlannerReply, Parsed)? {
-            if let reply = result.reply {
-                let parsed: Parsed?
-                if reply.usedBackup, let accessibilityBackup {
-                    parsed = accessibilityBackup(reply.text)
-                } else {
-                    parsed = parse(reply.text)
-                }
-                if let parsed {
-                    metrics?.use(result.transfer?.sample)
-                    return (reply, parsed)
-                }
-            }
-            let problem = result.problem ?? (result.reply.flatMap { ClaudeAPI.lenientJSONObject($0.text) } == nil
-                ? "its plan wasn't JSON" : "its plan was JSON without usable steps")
-            problems.append("\(result.model.name): \(problem)")
+            problems.append("\(model.name): \(problem)")
+            // Failed calls go in the cost log too (no tokens known).
             LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: schemaName.replacingOccurrences(of: "_", with: " ")
-                                                          + " FAILED: " + String(problem.prefix(60)), model: result.model.id,
+                                                          + " FAILED: " + String(problem.prefix(60)), model: model.id,
                                                           inputTokens: nil, outputTokens: nil, cost: nil,
-                                                          milliseconds: Int(Date().timeIntervalSince(result.started) * 1000)))
-            return nil
-        }
-
-        if let backupDelay, models.count == 2, models[0].id != models[1].id {
-            let winner = try await withThrowingTaskGroup(of: RouteResult?.self) { group -> (AgentPlannerReply, Parsed)? in
-                group.addTask { try await attempt(models[0], backup: false) }
-                group.addTask { try await Task.sleep(for: backupDelay); return nil }
-                defer { group.cancelAll() }
-                var backupStarted = false
-                var responses = 0
-                while let event = try await group.next() {
-                    try Task.checkCancellation()
-                    if let result = event {
-                        if let accepted = accept(result) { return accepted }
-                        responses += 1
-                        if responses == 2 { break }
-                    }
-                    if !backupStarted {
-                        backupStarted = true
-                        group.addTask { try await attempt(models[1], backup: true) }
-                    }
-                }
-                return nil
-            }
-            if let winner { return winner }
-        } else {
-            for (index, model) in models.enumerated() {
-                let result = try await attempt(model, backup: index > 0)
-                try Task.checkCancellation()
-                if let accepted = accept(result) { return accepted }
-            }
+                                                          milliseconds: Int(Date().timeIntervalSince(started) * 1000)))
         }
         throw AgentError.planFailed(problems.isEmpty ? "no reply" : problems.joined(separator: "; "))
     }
@@ -804,20 +619,18 @@ enum AgentPlanner {
                     session: URLSession, schema: [String: Any] = AgentPlanParser.schema,
                     schemaName: String = "agent_plan", strictSchema: [String: Any]? = nil,
                     maxTokens: Int = maxOutputTokens, image: Data? = nil, careful: Bool = true,
-                    effort: String? = nil, metrics: PlannerTransferMetrics? = nil, retryProvider: Bool = true) async throws -> AgentPlannerReply {
+                    effort: String? = nil) async throws -> AgentPlannerReply {
         let started = Date()
         let request = try request(model: model, system: system, user: user, schema: schema, schemaName: schemaName,
-                                  strictSchema: strictSchema, maxTokens: maxTokens, image: image, careful: careful, effort: effort)
-        let provider = model.provider.name
-        let data = try await LocalBackend.send(request, provider: provider, slot: model.provider.keySlot, session: session,
-                                               retryPlanning: retryProvider && schemaName == "screen_plan" && model.provider == .openrouter,
-                                               metrics: metrics)
-        let google = model.provider == .google ? googleReply(data) : nil
-        guard var text = google?.text ?? ClaudeAPI.responseText(from: data), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                                  strictSchema: strictSchema, maxTokens: maxTokens, image: image, careful: careful,
+                                  effort: effort)
+        let provider = model.provider == .anthropic ? "Anthropic" : "OpenRouter"
+        let data = try await LocalBackend.send(request, provider: provider, slot: model.provider.keySlot, session: session)
+        guard var text = ClaudeAPI.responseText(from: data), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw emptyReplyProblem(data, provider: provider)
         }
         if prefills(model), !text.trimmingCharacters(in: .whitespaces).hasPrefix("{") { text = "{" + text }
-        let usage = google?.usage ?? LocalCostLog.usage(in: data)
+        let usage = LocalCostLog.usage(in: data)
         let reply = AgentPlannerReply(text: text, model: model, milliseconds: Int(Date().timeIntervalSince(started) * 1000),
                                       inputTokens: usage.input, outputTokens: usage.output, usedBackup: backup,
                                       reportedCost: model.provider == .openrouter ? AgentPlannerReply.reportedCost(in: data) : nil)
@@ -826,17 +639,6 @@ enum AgentPlanner {
                                                       model: model.id, inputTokens: usage.input, outputTokens: usage.output,
                                                       cost: reply.estimatedCost, milliseconds: reply.milliseconds))
         return reply
-    }
-
-    static func googleReply(_ data: Data) -> (text: String, usage: (input: Int?, output: Int?))? {
-        guard let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let candidates = body["candidates"] as? [[String: Any]], let candidate = candidates.first,
-              candidate["finishReason"] as? String == "STOP", let content = candidate["content"] as? [String: Any],
-              let parts = content["parts"] as? [[String: Any]] else { return nil }
-        let text = parts.filter { ($0["thought"] as? Bool) != true }.compactMap { $0["text"] as? String }.joined()
-        let usage = body["usageMetadata"] as? [String: Int] ?? [:]
-        let output = usage["candidatesTokenCount"].map { $0 + (usage["thoughtsTokenCount"] ?? 0) }
-        return (text, (usage["promptTokenCount"], output))
     }
 
     /// Why a reply had no text: the model ran out of room (often while
@@ -869,18 +671,6 @@ enum AgentPlanner {
         // Thinking counts toward the limit: a set level gets room for it.
         let maxTokens = effort == nil ? maxTokens : maxTokens + 3_000
         switch model.provider {
-        case .google:
-            var input: [[String: Any]] = [["text": user]]
-            if let image {
-                input.append(["inlineData": ["mimeType": "image/jpeg", "data": image.base64EncodedString()]])
-            }
-            let body: [String: Any] = [
-                "systemInstruction": ["parts": [["text": system]]],
-                "contents": [["role": "user", "parts": input]],
-                "generationConfig": ["responseMimeType": "application/json", "maxOutputTokens": maxTokens * 2,
-                                     "thinkingConfig": ["thinkingLevel": "LOW"]]
-            ]
-            return try LocalBackend.googlePlanningRequest(model: model.id, body: body, key: LocalBackend.key(.google))
         case .openrouter:
             // A screenshot, when there is one, goes with the text as a data URL.
             let userContent: Any
@@ -901,18 +691,12 @@ enum AgentPlanner {
                 "reasoning": ["effort": effort ?? reasoningEffort(for: model, careful: careful)],
                 "usage": ["include": true]
             ]
-            if schemaName == "screen_plan" {
-                var routing = LocalBackend.privacy
-                routing["preferred_max_latency"] = ["p90": 4]
-                body["provider"] = routing
-            }
-            if model.id.hasPrefix("openai/") || model.strictFormat, let strictSchema {
+            if model.id.hasPrefix("openai/"), let strictSchema {
                 // OpenAI's strict mode: the reply must match the format exactly.
                 body["response_format"] = ["type": "json_schema",
                                            "json_schema": ["name": schemaName, "strict": true, "schema": strictSchema]]
-            } else if !model.id.hasPrefix("google/"), model.id != ModelCatalog.sonnet55OpenRouter.id {
-                // These hosted routes reject the loose schema envelope. The same
-                // prompt and local plan parser still require valid JSON.
+            } else if !model.id.hasPrefix("google/") {
+                // Gemini rejects loosely defined formats, so it gets plain JSON instructions only.
                 body["response_format"] = ["type": "json_schema",
                                            "json_schema": ["name": schemaName, "strict": false, "schema": schema]]
             }
@@ -950,8 +734,7 @@ enum AgentPlanner {
     /// OpenRouter thinking level: "low", and for a routine look on OpenAI models (which
     /// have a lower level) "minimal": the plan comes back sooner.
     static func reasoningEffort(for model: ModelChoice, careful: Bool) -> String {
-        if model.id == ModelCatalog.gpt61Terra.id { return careful ? "low" : "none" }
-        return !careful && model.id.hasPrefix("openai/") ? "minimal" : "low"
+        !careful && model.id.hasPrefix("openai/") ? "minimal" : "low"
     }
 
     /// Claude models through OpenRouter keep the instructions cached between looks
