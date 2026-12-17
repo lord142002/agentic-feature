@@ -163,6 +163,16 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private var skipped: [String] = []
     /// Times the AI was asked again because a step of its plan was skipped.
     private var skipRetries = 0
+    /// The last plan's steps and the screen they were planned on, to spot a repeat with no progress.
+    private var lastLook: (steps: [String], screen: String)?
+    /// Repeats already told to the planner since the last progress.
+    private var repeatWarnings = 0
+    /// Why Bibbles stopped by itself (shown while testing): a limit hit, or a repeat.
+    private var stopReason: String?
+    /// Told to the planner when it plans the same steps again on an unchanged screen.
+    static let repeatLine = "REPEATING: you planned exactly the same steps as last time, and the screen hasn't changed since, "
+        + "so they didn't work. Don't plan them again. Do it a different way (keys instead of clicks, a direct web address, "
+        + "a menu, another action), or answer done:true if it is already done, or set needs_user if only the user can do it."
     /// The next look needs full thought: a new app or page, or the last part went wrong.
     /// Otherwise (same screen, all went fine) it is a routine look, planned with less thinking: faster.
     private var lookCarefully = true
@@ -352,6 +362,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         finalStateConfirmed = false
         windowRefreshes = 0
         startApproved = false
+        lastLook = nil
+        repeatWarnings = 0
+        stopReason = nil
         // Live watches the window as it works: connected-app API-only mode is for regular tasks.
         apiOnly = !live && ConnectedAppRouting.isAPIOnly(request.text, among: ConnectedAppsStore.shared.connectedApps)
             && !ScreenAgentDetector.isDetailsFill(request.text)
@@ -627,6 +640,36 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     self.modelNote = sizing.map { AgentSizing.note(model: reply.model, size: $0.size, backup: reply.usedBackup) }
                         ?? reply.model.name
                 }
+                // The same steps again on a screen that didn't change: the last ones did nothing.
+                // Once, the planner is told and tries another way; a second time, Bibbles stops (each look costs).
+                let screenNow = snapshot.describe(details: details)
+                let stepsNow = plan.steps.map(\.repeatKey)
+                if !self.live, !stepsNow.isEmpty, let last = self.lastLook, last.steps == stepsNow, last.screen == screenNow {
+                    if self.repeatWarnings >= 1 {
+                        let count = stepsNow.count
+                        let first = plan.steps.first.map(Self.stepName) ?? ""
+                        self.result.stopped = true
+                        self.stopReason = "repeated the same \(count) step\(count == 1 ? "" : "s") twice and the screen didn't "
+                            + "change (round \(self.round)); first step: \(first)"
+                        self.log.stepsPlanned += plan.steps.count
+                        self.finish()
+                        return
+                    }
+                    self.repeatWarnings += 1
+                    self.history.append(Self.repeatLine)
+                    self.lookCarefully = true
+                    self.round += 1
+                    if self.round > Self.maxRounds {
+                        self.result.stopped = true
+                        self.stopReason = "reached the \(Self.maxRounds)-round limit while repeating (round \(Self.maxRounds))"
+                        self.finish()
+                        return
+                    }
+                    self.planRound()
+                    return
+                }
+                if let last = self.lastLook, last.steps != stepsNow || last.screen != screenNow { self.repeatWarnings = 0 }
+                self.lastLook = (stepsNow, screenNow)
                 var preview = ScreenPlanValidator.preview(plan, snapshot: snapshot, request: text, details: details, dropped: dropped,
                                                           knownFiles: self.knownFiles)
                 if let pageReadingHint { preview.notes.append(pageReadingHint) }
@@ -1319,10 +1362,16 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 self.result.firstError = "the final state could not be confirmed within the remaining checks"
             }
             if roundResult.stopped || roundResult.firstError != nil || self.result.firstError != nil || self.planDone || self.round >= self.roundLimit || outOfTime || outOfBudget {
-                if !self.planDone, self.round >= self.roundLimit || outOfTime { self.result.stopped = true }
+                if !self.planDone, self.round >= self.roundLimit || outOfTime {
+                    self.result.stopped = true
+                    self.stopReason = outOfTime ? "reached the \(Int(Self.maxDuration / 60))-minute limit (round \(self.round))"
+                        : "reached the \(self.roundLimit)-round limit (round \(self.round))"
+                }
                 if outOfBudget, !self.planDone {
                     self.result.stopped = true
-                    if self.result.firstError == nil { self.result.firstError = "reached the \(Self.maxTotalSteps)-step limit" }
+                    if self.result.firstError == nil {
+                        self.result.firstError = "reached the \(Self.maxTotalSteps)-step limit (round \(self.round))"
+                    }
                 }
                 if self.planDone, !self.result.stopped, self.result.firstError == nil {
                     // "Done" — unless the page now waits for a code or a check only the user can do.
@@ -1708,6 +1757,23 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     }
 
     /// Task memory: keep a plan that worked in one part; drop a remembered one that failed.
+    /// A step in a few readable words, for the stop reason: "click “Send”", "type “hello”".
+    static func stepName(_ step: ScreenStep) -> String {
+        func cut(_ text: String) -> String { text.count > 40 ? String(text.prefix(40)) + "…" : text }
+        switch step {
+        case let .click(_, _, label, _): return "click “\(cut(label))”"
+        case let .clickItem(number, label, _): return "click [\(number)] “\(cut(label))”"
+        case let .type(text): return "type “\(cut(text))”"
+        case let .key(keys, _): return "press \(keys)"
+        case let .press(target): return "press “\(cut(target))”"
+        case let .fill(field, _): return "fill “\(cut(field))”"
+        case let .scroll(direction, _, _, _): return "scroll \(direction)"
+        case let .appAction(tool, _): return tool
+        case let .findAppAction(app, query): return "find \(app) action “\(cut(query))”"
+        default: return cut(String(describing: step))
+        }
+    }
+
     private func updateTaskMemory() {
         guard AccountSession.shared.userID == ownerID else { return }
         let failed = resultNeedsAttention
@@ -1757,6 +1823,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             sentences.append("Stopped: \(message)\(punctuation)")
             if let last = history.last(where: { !$0.hasPrefix("Not done") && !$0.hasPrefix("Unconfirmed attempt") && !$0.hasPrefix("Failed:") }) { sentences.append("Last step done: \(last).") }
         }
+        else if let stopReason { sentences.append("Stopped: \(stopReason).") }
         else if result.stopped { sentences.append(strings.stopped(result.done, result.total)) }
         // The task plan: all ticked when it finished well, else where it stopped.
         let wentWell = !resultNeedsAttention && planDone && !handedOver
@@ -1838,7 +1905,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             let at = checklist.doneCount < checklist.items.count ? checklist.items[checklist.doneCount] : nil
             if let at { headline = "Stopped at “\(at)”" }
             else if status == .stopped { headline = "Stopped after \(steps) step\(steps == 1 ? "" : "s")" }
-            if let problem = result.firstError { detail = [problem.prefix(1).uppercased() + problem.dropFirst()] }
+            if let problem = result.firstError ?? stopReason { detail = [problem.prefix(1).uppercased() + problem.dropFirst()] }
         }
 
         var lines: [AgentTaskCard.Step] = []
