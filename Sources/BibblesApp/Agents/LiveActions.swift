@@ -74,6 +74,14 @@ final class LiveActions {
     func stop() { executor.stop() }
 
     func run(_ name: String, args: [String: Any]) async -> [String: Any] {
+        let response = await perform(name, args: args)
+        // Names and outcomes only: never screen text or what was typed.
+        Diagnostics.log("live", ["tool": name, "ok": response["error"] == nil,
+                                 "controls": (response["controls"] as? [Any])?.count ?? -1])
+        return response
+    }
+
+    private func perform(_ name: String, args: [String: Any]) async -> [String: Any] {
         guard !busy else { return ["error": "Another step is still running. Wait for its result."] }
         busy = true
         defer { busy = false }

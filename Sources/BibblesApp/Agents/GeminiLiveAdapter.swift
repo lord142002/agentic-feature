@@ -46,6 +46,11 @@ final class GeminiLiveAdapter {
     private var qwen = false
     private var qwenAudioStarted = false
     private var qwenConfigured = false
+    /// Qwen: function names by call/item id (some events carry only the id), calls already run,
+    /// and the event types seen this turn (names only) for the diagnostics log.
+    private var qwenCallNames: [String: String] = [:]
+    private var qwenDispatched = Set<String>()
+    private var qwenEventCounts: [String: Int] = [:]
     /// Cost log: Gemini's latest usage report this turn, logged when the turn ends.
     private var turnUsage: [String: Any]?
     private var turnStarted = Date()
@@ -227,6 +232,34 @@ final class GeminiLiveAdapter {
         ]]
     }
 
+    /// A function call in an output item (added: remember its name; done: run it).
+    private func qwenFunctionItem(_ item: [String: Any], final: Bool, forward: ([String: Any]) throws -> Void) throws {
+        guard item["type"] as? String == "function_call" else { return }
+        let callID = item["call_id"] as? String ?? item["id"] as? String ?? ""
+        if let name = item["name"] as? String {
+            qwenCallNames[callID] = name
+            if let itemID = item["id"] as? String { qwenCallNames[itemID] = name }
+        }
+        guard final else { return }
+        try qwenCall(id: callID, name: item["name"] as? String ?? qwenCallNames[callID],
+                     arguments: item["arguments"], forward: forward)
+    }
+
+    /// Runs a Qwen function call once, whichever event announced it.
+    private func qwenCall(id: String, name: String?, arguments: Any?, forward: ([String: Any]) throws -> Void) throws {
+        guard !id.isEmpty, id.count <= 128, let name, calls.count < 8, !seen.contains(id),
+              qwenDispatched.insert(id).inserted else { return }
+        let args: [String: Any]
+        if let text = arguments as? String {
+            args = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] ?? [:]
+        } else {
+            args = arguments as? [String: Any] ?? [:]
+        }
+        calls[id] = name
+        Diagnostics.log("live", ["qwenTool": name])
+        try forward(["type": "call", "id": id, "name": name, "args": args])
+    }
+
     private func logGeminiTurn() {
         if let usage = turnUsage, let line = LiveCost.gemini(usage) { LiveCost.record(line, since: turnStarted) }
         turnUsage = nil
@@ -249,6 +282,10 @@ final class GeminiLiveAdapter {
 
     private func handleQwen(_ event: [String: Any], socket: URLSessionWebSocketTask, inputDevice: AudioDeviceID?) async throws {
         func forward(_ payload: [String: Any]) throws { try handle(payload, inputDevice: inputDevice) }
+        let kind = event["type"] as? String ?? "?"
+        if !kind.hasPrefix("response.text") && !kind.hasPrefix("response.audio"), qwenEventCounts.count < 40 {
+            qwenEventCounts[kind, default: 0] += 1
+        }
         switch event["type"] as? String {
         case "session.created":
             if !qwenConfigured {
@@ -272,18 +309,24 @@ final class GeminiLiveAdapter {
             if let text = event["delta"] as? String { try forward(["type": "caption", "text": text]) }
         case "response.done":
             newCaption = true
-            if let usage = (event["response"] as? [String: Any])?["usage"] as? [String: Any],
-               let line = LiveCost.qwen(usage) {
+            let response = event["response"] as? [String: Any] ?? [:]
+            for item in response["output"] as? [[String: Any]] ?? [] { try qwenFunctionItem(item, final: true, forward: forward) }
+            if let usage = response["usage"] as? [String: Any], let line = LiveCost.qwen(usage) {
                 LiveCost.record(line, since: turnStarted)
             }
             turnStarted = Date()
+            let seenTypes = qwenEventCounts.sorted { $0.key < $1.key }.map { "\($0.key):\($0.value)" }.joined(separator: ",")
+            Diagnostics.log("live", ["qwenTurn": seenTypes, "status": response["status"] as? String ?? "?"])
+            qwenEventCounts.removeAll()
+        case "response.output_item.added", "response.output_item.done":
+            if let item = event["item"] as? [String: Any] {
+                try qwenFunctionItem(item, final: kind == "response.output_item.done", forward: forward)
+            }
         case "response.function_call_arguments.done":
-            guard let id = event["call_id"] as? String, let name = event["name"] as? String,
-                  id.count <= 128, calls.count < 8, !seen.contains(id) else { return }
-            let raw = event["arguments"] as? String ?? "{}"
-            let args = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] ?? [:]
-            calls[id] = name
-            try forward(["type": "call", "id": id, "name": name, "args": args])
+            let callID = event["call_id"] as? String ?? ""
+            let itemID = event["item_id"] as? String ?? ""
+            let name = event["name"] as? String ?? qwenCallNames[callID] ?? qwenCallNames[itemID]
+            try qwenCall(id: callID.isEmpty ? itemID : callID, name: name, arguments: event["arguments"], forward: forward)
         default:
             break
         }
