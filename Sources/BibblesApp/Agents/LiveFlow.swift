@@ -113,6 +113,7 @@ enum LiveScreenLines {
         case "AXLink": return "link"
         case "AXMenuItem", "AXMenuBarItem": return "menu"
         case "AXCell": return "cell"
+        case "AXRow": return "row"
         default: return role.replacingOccurrences(of: "AX", with: "").lowercased()
         }
     }

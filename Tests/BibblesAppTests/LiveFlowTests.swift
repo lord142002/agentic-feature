@@ -70,6 +70,8 @@ final class LiveFlowTests: XCTestCase {
         XCTAssertEqual(LiveScreenLines.line(id: "c3", role: "AXButton", title: " Reply ", isOn: nil), "c3 button \"Reply\"")
         XCTAssertEqual(LiveScreenLines.line(id: "c4", role: "AXCheckBox", title: "Bold", isOn: true), "c4 toggle \"Bold\" on")
         XCTAssertEqual(LiveScreenLines.line(id: "c5", role: "AXSearchField", title: "", isOn: nil), "c5 textbox")
+        // Sidebar and list rows are clickable too (System Settings' Wi-Fi).
+        XCTAssertEqual(LiveScreenLines.line(id: "c6", role: "AXRow", title: "Wi-Fi · Menu Bar", isOn: nil), "c6 row \"Wi-Fi · Menu Bar\"")
         XCTAssertNil(LiveScreenLines.listingKey(role: "AXButton", title: "  ", isText: false))
         XCTAssertEqual(LiveScreenLines.listingKey(role: "AXSearchField", title: "", isText: true), "textbox|")
     }

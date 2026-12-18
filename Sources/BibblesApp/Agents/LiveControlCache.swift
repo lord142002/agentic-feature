@@ -112,8 +112,7 @@ final class LiveControlCache {
         guard let app, !app.isTerminated else { entries = []; return }
         stale = false
         lastRefresh = Date()
-        let found = ScreenAX.controls(of: app, deadline: Date().addingTimeInterval(0.4),
-                                      roles: ScreenAX.controlRoles.union(ScreenAX.textRoles), limit: 120, budget: 8000)
+        let found = Self.read(app, deadline: Date().addingTimeInterval(0.4), limit: 120, budget: 8000)
         var listed: [(control: ScreenControl, element: AXUIElement)] = []
         var labels = Set<String>()
         for item in found where listed.count < Self.limit {
@@ -175,6 +174,76 @@ final class LiveControlCache {
         while !Task.isCancelled, !LiveSettle.isSettled(now: Date(), started: started, lastChange: lastChange) {
             try? await Task.sleep(nanoseconds: 25_000_000)
         }
+    }
+
+    /// Live's own read of the focused window: buttons, links, toggles, text boxes, and also the rows of
+    /// sidebars and lists (System Settings' Wi-Fi, Notion's pages, Mail's mailboxes), which the Screen
+    /// agent's reader skips. Only rows on screen are read, so long tables stay cheap.
+    static func read(_ app: NSRunningApplication, deadline: Date, limit: Int, budget start: Int)
+        -> [(control: ScreenControl, element: AXUIElement)] {
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        guard let window = ScreenAX.element(appElement, kAXFocusedWindowAttribute) else { return [] }
+        let roles = ScreenAX.controlRoles.union(ScreenAX.textRoles)
+        var found: [(control: ScreenControl, element: AXUIElement)] = []
+        var budget = start
+        func visit(_ node: AXUIElement, depth: Int) {
+            guard budget > 0, depth < 60, found.count < limit, Date() < deadline else { return }
+            budget -= 1
+            let role = ScreenAX.string(node, kAXRoleAttribute) ?? ""
+            let enabled = (ScreenAX.value(node, kAXEnabledAttribute) as? Bool) ?? true
+            if roles.contains(role) {
+                var name = ScreenAX.title(node)
+                if name.isEmpty, ScreenAX.textRoles.contains(role) {
+                    name = ScreenAX.string(node, kAXPlaceholderValueAttribute) ?? ""
+                }
+                if enabled, !name.isEmpty || ScreenAX.textRoles.contains(role) {
+                    let isOn = role == "AXCheckBox" || role == "AXRadioButton"
+                        ? (ScreenAX.value(node, kAXValueAttribute) as? NSNumber).map { $0.intValue == 1 } : nil
+                    found.append((ScreenControl(role: role, title: name, isOn: isOn, options: [],
+                                                center: ScreenAX.center(of: node)), node))
+                }
+                if role != "AXPopUpButton" { return }
+            }
+            if role == "AXRow" {
+                let title = ScreenAX.title(node)
+                let name = title.isEmpty ? rowText(node) : title
+                if !name.isEmpty {
+                    found.append((ScreenControl(role: role, title: name, isOn: nil, options: [],
+                                                center: ScreenAX.center(of: node)), node))
+                }
+                // A row can hold its own buttons ("Details…", "…"): look inside too.
+            }
+            if ["AXScrollBar", "AXMenuBar"].contains(role) { return }
+            var next = ScreenAX.children(node)
+            if role == "AXOutline" || role == "AXTable" || role == "AXList",
+               let visible = ScreenAX.value(node, kAXVisibleRowsAttribute) as? [AXUIElement], !visible.isEmpty {
+                // Only the rows on screen; their headers and columns aren't controls.
+                next = visible
+            }
+            for child in next { visit(child, depth: depth + 1) }
+        }
+        visit(window, depth: 0)
+        return found
+    }
+
+    /// A row's first two lines of text: "Wi-Fi · Menu Bar" tells search results apart.
+    private static func rowText(_ row: AXUIElement) -> String {
+        var lines: [String] = []
+        func visit(_ node: AXUIElement, depth: Int) {
+            guard depth < 4, lines.count < 2 else { return }
+            for child in ScreenAX.children(node).prefix(8) where lines.count < 2 {
+                if ScreenAX.string(child, kAXRoleAttribute) == "AXStaticText",
+                   let text = ScreenAX.string(child, kAXValueAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !text.isEmpty, !lines.contains(text) {
+                    lines.append(text)
+                } else {
+                    visit(child, depth: depth + 1)
+                }
+            }
+        }
+        visit(row, depth: 0)
+        return lines.joined(separator: " · ")
     }
 }
 #endif
