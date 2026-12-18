@@ -289,6 +289,7 @@ final class GeminiLiveAdapter {
         }
         taskMetrics = LiveTaskMetrics()
         qwenTaskUsage = LiveCost.QwenUsage()
+        actions?.endTurn()
     }
 
     /// Qwen's session: text replies (shown as captions), server turn detection, compact video, the Live tools.

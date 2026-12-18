@@ -97,6 +97,9 @@ final class LiveFlowTests: XCTestCase {
     func testDeltaSaysWhenNothingVisibleChanged() {
         let state = LiveScreenState(app: "Notes", window: "Notes", focused: nil, lines: ["c1 button \"New Note\""])
         XCTAssertEqual(LiveScreenDelta.make(before: state, after: state)["changes"] as? String, "none visible")
+        var focused = state
+        focused.focused = "c1 button \"New Note\""
+        XCTAssertNil(LiveScreenDelta.make(before: state, after: focused)["changes"], "a focus change is a change")
     }
 
     func testDeltaInAnotherAppGivesTheShortScreen() {
@@ -282,6 +285,33 @@ final class LiveFlowTests: XCTestCase {
         XCTAssertNil(LiveEarlyApp.named(in: "don't open Safari", apps: apps))
         XCTAssertNil(LiveEarlyApp.named(in: "close Mail", apps: apps))
         XCTAssertNil(LiveEarlyApp.named(in: "Open No", apps: apps), "half a word isn't an app yet")
+    }
+
+    // MARK: Going round in circles
+
+    func testLoopGuardStopsAfterThreeStepsThatChangeNothing() {
+        var loop = LiveLoopGuard()
+        XCTAssertNil(loop.record(changedScreen: false, failed: false))
+        XCTAssertNil(loop.record(changedScreen: true, failed: true))
+        XCTAssertNotNil(loop.record(changedScreen: false, failed: false))
+        XCTAssertNotNil(loop.stopped, "later actions stay refused")
+        loop.reset()
+        XCTAssertNil(loop.stopped)
+    }
+
+    func testLoopGuardProgressResetsTheCount() {
+        var loop = LiveLoopGuard()
+        _ = loop.record(changedScreen: false, failed: false)
+        _ = loop.record(changedScreen: false, failed: false)
+        XCTAssertNil(loop.record(changedScreen: true, failed: false))
+        XCTAssertNil(loop.record(changedScreen: false, failed: false))
+    }
+
+    func testLoopGuardCapsActionsPerTask() {
+        var loop = LiveLoopGuard()
+        XCTAssertNil(loop.record(changedScreen: true, failed: false, steps: 8))
+        XCTAssertNil(loop.record(changedScreen: true, failed: false, steps: 3))
+        XCTAssertNotNil(loop.record(changedScreen: true, failed: false))
     }
 }
 #endif

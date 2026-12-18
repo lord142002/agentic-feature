@@ -174,7 +174,8 @@ enum LiveScreenDelta {
         if !appeared.isEmpty { delta["appeared"] = capped(appeared) }
         if !changed.isEmpty { delta["changed"] = capped(changed, limit: max(1, limit - appeared.count)) }
         if !gone.isEmpty { delta["gone"] = gone.prefix(30).joined(separator: ",") + (gone.count > 30 ? ",…" : "") }
-        if appeared.isEmpty, changed.isEmpty, gone.isEmpty, opened.isEmpty, closed.isEmpty, after.window == before.window {
+        if appeared.isEmpty, changed.isEmpty, gone.isEmpty, opened.isEmpty, closed.isEmpty, after.window == before.window,
+           after.focused == before.focused {
             delta["changes"] = "none visible"
         }
         return delta
@@ -396,5 +397,30 @@ enum LiveEarlyApp {
         let kept = text.lowercased().map { $0.isLetter || $0.isNumber || $0 == "'" ? $0 : " " }
         return String(kept).split(separator: " ").joined(separator: " ")
     }
+}
+
+/// Stops a task that is going round in circles: 3 actions in a row that changed nothing (or failed),
+/// or 12 actions in one spoken task. Further actions are refused until the next task.
+struct LiveLoopGuard {
+    static let quietLimit = 3
+    static let actionLimit = 12
+
+    private(set) var stopped: String?
+    private var unchanged = 0
+    private var actions = 0
+
+    /// After an action (a batch counts its steps). Returns why the task stops, if it does.
+    mutating func record(changedScreen: Bool, failed: Bool, steps: Int = 1) -> String? {
+        actions += max(1, steps)
+        unchanged = changedScreen && !failed ? 0 : unchanged + 1
+        if stopped == nil, unchanged >= Self.quietLimit {
+            stopped = "Stopped: \(Self.quietLimit) steps in a row changed nothing. Tell the user you couldn't do it, and ask how to go on."
+        } else if stopped == nil, actions >= Self.actionLimit {
+            stopped = "Stopped after \(Self.actionLimit) steps. Tell the user how far you got, and ask how to go on."
+        }
+        return stopped
+    }
+
+    mutating func reset() { self = LiveLoopGuard() }
 }
 #endif

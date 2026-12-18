@@ -134,8 +134,21 @@ final class LiveActions {
         return nil
     }
 
+    /// Stops a task that goes round in circles.
+    private var loop = LiveLoopGuard()
+
     func run(_ name: String, args: [String: Any]) async -> [String: Any] {
-        let response = await perform(name, args: args)
+        if name != "get_screen", let stopped = loop.stopped { return ["error": stopped] }
+        var response = await perform(name, args: args)
+        if name != "get_screen" {
+            // Typed text doesn't show in the control list: typing that worked is progress.
+            let unchanged = response["changes"] as? String == "none visible" && name != "type_text"
+            let steps = (response["steps"] as? [Any])?.count ?? 1
+            if let stopped = loop.record(changedScreen: !unchanged, failed: response["error"] != nil, steps: steps) {
+                response["stop"] = stopped
+                Diagnostics.log("live", ["loopGuard": true])
+            }
+        }
         // Names and outcomes only: never screen text or what was typed.
         Diagnostics.log("live", ["tool": name, "ok": response["error"] == nil,
                                  "controls": (response["controls"] as? String).map { $0.split(separator: "\n").count } ?? -1])
@@ -370,7 +383,10 @@ final class LiveActions {
     }
 
     /// The next spoken task starts fresh.
-    func endTurn() { early = nil }
+    func endTurn() {
+        early = nil
+        loop.reset()
+    }
 
     private static func target(named name: String) -> ScreenAppTarget? {
         guard !name.isEmpty, !ScreenApps.isNeverSwitch(name) else { return nil }
