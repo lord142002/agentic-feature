@@ -233,7 +233,11 @@ enum LiveCost {
         let input = count(usage["input_tokens"])
         let output = count(usage["output_tokens"])
         guard input + output > 0 else { return nil }
-        let details = usage["input_token_details"] as? [String: Any] ?? [:]
+        // OpenAI spells it input_token_details, Alibaba input_tokens_details; take whichever has the split.
+        let details = ["input_token_details", "input_tokens_details", "prompt_tokens_details"]
+            .compactMap { usage[$0] as? [String: Any] }
+            .first { $0["audio_tokens"] != nil || $0["image_tokens"] != nil || $0["text_tokens"] != nil } ?? [:]
+        if details.isEmpty { Diagnostics.log("realtime", ["qwenUsageFields": usage.keys.sorted().joined(separator: ",")]) }
         let model = "Qwen 3.8 Omni Flash Realtime (in: audio \(count(details["audio_tokens"])), "
             + "image \(count(details["image_tokens"])), text \(count(details["text_tokens"])))"
         let cost = (Double(input) * Qwen.input + Double(output) * Qwen.output) / 1_000_000
