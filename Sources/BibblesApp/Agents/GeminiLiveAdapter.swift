@@ -51,6 +51,8 @@ final class GeminiLiveAdapter {
     private var qwenCallNames: [String: String] = [:]
     private var qwenDispatched = Set<String>()
     private var qwenEventCounts: [String: Int] = [:]
+    /// Qwen takes the frames sent during each spoken turn, so a still screen is sent again now and then.
+    private var qwenFrameSentAt = Date.distantPast
     /// Cost log: Gemini's latest usage report this turn, logged when the turn ends.
     private var turnUsage: [String: Any]?
     private var turnStarted = Date()
@@ -550,7 +552,16 @@ final class GeminiLiveAdapter {
         do {
             guard let jpeg = try screenJPEG() else { return }
             let signature = fingerprint(jpeg)
-            guard signature != lastImage else { return }
+            // Qwen: no frame until audio has started (it would be refused), and a still
+            // screen is re-sent every 2 s so each spoken turn has a picture.
+            if qwen && !qwenAudioStarted { return }
+            let resend = qwen && Date().timeIntervalSince(qwenFrameSentAt) >= 2
+            guard signature != lastImage || resend else { return }
+            if qwen { qwenFrameSentAt = Date() }
+            if signature == lastImage {
+                enqueue(["type": "video", "data": jpeg.base64EncodedString()])
+                return
+            }
             if let pendingAction, pendingAction.version != nil {
                 result(pendingAction.id, ["error": "Screen changed before the action."])
                 clearAction()
