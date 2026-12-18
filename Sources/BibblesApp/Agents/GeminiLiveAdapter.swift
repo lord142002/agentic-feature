@@ -55,7 +55,8 @@ final class GeminiLiveAdapter {
     private var qwenResponsePending = false
     private var qwenEventCounts: [String: Int] = [:]
     /// Qwen takes the frames sent during each spoken turn, so a still screen is sent again now and then.
-    private var qwenFrameSentAt = Date.distantPast
+    /// When frames go out: on change (Gemini and Qwen), plus Qwen's keep-alive.
+    private var framePacer = LiveFramePacer.gemini
     /// Cost log: Gemini's latest usage report this turn, logged when the turn ends.
     private var turnUsage: [String: Any]?
     private var turnStarted = Date()
@@ -127,6 +128,7 @@ final class GeminiLiveAdapter {
                qwenKey: String? = nil, actions: LiveActions? = nil) {
         self.actions = actions
         qwen = qwenKey != nil
+        framePacer = qwen ? .qwen : .gemini
         direct = directKey != nil || qwen
         sharingDisplay = share && direct
         self.window = share ? window : nil
@@ -583,6 +585,7 @@ final class GeminiLiveAdapter {
                 targets.removeAll()
                 version = nil
                 lastImage = nil
+                framePacer.reset()
             }
         } else if !validWindow() {
             endScreenSharing("Screen sharing ended because window access changed.")
@@ -591,15 +594,16 @@ final class GeminiLiveAdapter {
         do {
             guard let jpeg = try screenJPEG() else { return }
             let signature = fingerprint(jpeg)
-            // Qwen: no frame until audio has started (it would be refused), and a still
-            // screen is re-sent every 2 s so each spoken turn has a picture.
-            if qwen && !qwenAudioStarted { return }
-            let resend = qwen && Date().timeIntervalSince(qwenFrameSentAt) >= 2
-            guard signature != lastImage || resend else { return }
-            if qwen { qwenFrameSentAt = Date() }
-            if signature == lastImage {
+            // A frame when the picture changes; Qwen also gets a keep-alive on a still screen
+            // (and nothing before audio starts, which it would refuse).
+            switch framePacer.decide(signature: signature, now: Date(), audioStarted: qwenAudioStarted) {
+            case .skip:
+                return
+            case .send(changed: false):
                 enqueue(["type": "video", "data": jpeg.base64EncodedString()])
                 return
+            case .send(changed: true):
+                break
             }
             if let pendingAction, pendingAction.version != nil {
                 result(pendingAction.id, ["error": "Screen changed before the action."])
@@ -637,6 +641,8 @@ final class GeminiLiveAdapter {
                 guard let self, !self.closed else { return }
                 self.taskMetrics.tool(name, started: started, milliseconds: Int(Date().timeIntervalSince(started) * 1000),
                                       steps: (response["steps"] as? [Any])?.count ?? 1)
+                // The new picture goes out with the result, not up to a second later.
+                if self.screenTask != nil { self.screenTick() }
                 self.result(id, response)
             }
             return nil

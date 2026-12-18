@@ -317,4 +317,41 @@ struct LiveUserActivity {
     func mustPause(now: Date) -> Bool { now.timeIntervalSince(lastInput) < Self.pauseWithin }
     func mayResume(now: Date) -> Bool { now.timeIntervalSince(lastInput) >= Self.resumeAfter }
 }
+
+/// When to send the model a screen frame: when the picture changed, and (for Qwen) a keep-alive
+/// frame on a still screen so each spoken turn has a picture. Qwen refuses frames before audio.
+struct LiveFramePacer {
+    enum Decision: Equatable {
+        case skip
+        case send(changed: Bool)
+    }
+
+    let keepAlive: TimeInterval?
+    let needsAudioFirst: Bool
+    private(set) var lastSent = Date.distantPast
+    private var lastSignature: String?
+
+    static let gemini = LiveFramePacer(keepAlive: nil, needsAudioFirst: false)
+    static let qwen = LiveFramePacer(keepAlive: 5, needsAudioFirst: true)
+
+    init(keepAlive: TimeInterval?, needsAudioFirst: Bool) {
+        self.keepAlive = keepAlive
+        self.needsAudioFirst = needsAudioFirst
+    }
+
+    mutating func decide(signature: String, now: Date, audioStarted: Bool) -> Decision {
+        if needsAudioFirst && !audioStarted { return .skip }
+        let changed = signature != lastSignature
+        let due = keepAlive.map { now.timeIntervalSince(lastSent) >= $0 } ?? false
+        guard changed || due else { return .skip }
+        lastSent = now
+        lastSignature = signature
+        return .send(changed: changed)
+    }
+
+    /// Another window: its first frame always goes.
+    mutating func reset() {
+        lastSignature = nil
+    }
+}
 #endif

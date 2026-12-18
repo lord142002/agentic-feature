@@ -232,5 +232,30 @@ final class LiveFlowTests: XCTestCase {
         activity.input(at: start.addingTimeInterval(0.5)) // the user
         XCTAssertTrue(activity.mustPause(now: start.addingTimeInterval(0.6)))
     }
+
+    // MARK: Screen frames
+
+    func testQwenGetsFramesOnChangeWithAKeepAlive() {
+        let start = Date(timeIntervalSince1970: 0)
+        var pacer = LiveFramePacer.qwen
+        XCTAssertEqual(pacer.decide(signature: "a", now: start, audioStarted: false), .skip, "no frame before audio")
+        XCTAssertEqual(pacer.decide(signature: "a", now: start, audioStarted: true), .send(changed: true))
+        // A still screen isn't re-sent every tick (it was every 2 s)...
+        XCTAssertEqual(pacer.decide(signature: "a", now: start.addingTimeInterval(2), audioStarted: true), .skip)
+        XCTAssertEqual(pacer.decide(signature: "a", now: start.addingTimeInterval(4.5), audioStarted: true), .skip)
+        // ...only as a keep-alive after 5 s.
+        XCTAssertEqual(pacer.decide(signature: "a", now: start.addingTimeInterval(5.1), audioStarted: true), .send(changed: false))
+        // A change goes at once.
+        XCTAssertEqual(pacer.decide(signature: "b", now: start.addingTimeInterval(5.6), audioStarted: true), .send(changed: true))
+    }
+
+    func testGeminiGetsFramesOnlyOnChange() {
+        let start = Date(timeIntervalSince1970: 0)
+        var pacer = LiveFramePacer.gemini
+        XCTAssertEqual(pacer.decide(signature: "a", now: start, audioStarted: false), .send(changed: true))
+        XCTAssertEqual(pacer.decide(signature: "a", now: start.addingTimeInterval(60), audioStarted: false), .skip)
+        pacer.reset()
+        XCTAssertEqual(pacer.decide(signature: "a", now: start.addingTimeInterval(61), audioStarted: false), .send(changed: true))
+    }
 }
 #endif
