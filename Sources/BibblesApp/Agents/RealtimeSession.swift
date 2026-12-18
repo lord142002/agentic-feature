@@ -263,15 +263,17 @@ final class RealtimeSession: ObservableObject {
             startManagedGemini(target: target, inputDevice: inputDevice)
             return
         }
-        // Gemini 3.8 Live (the default Live voice model) connects straight to Google
-        // with the developer Google key, not through OpenRouter.
-        if !dryRun && self.automaticCommands && (nativeAudioPreferred || !LiveVoiceModel.usesQwen) && !deviceVoiceOnly {
-            guard let key = DeveloperKeychain.read(.google, refresh: true), !key.isEmpty else {
-                fail("Add a Google (Gemini) API key in Settings → Developer → API keys to use Gemini Live.")
+        // Live mode: the picked Live model (Gemini 3.8 Live straight from Google, or Qwen 3.8
+        // Omni Flash Realtime from EmpirioLabs) hears, sees the screen and does the task itself.
+        if !dryRun && self.automaticCommands && !deviceVoiceOnly {
+            let qwen = LiveVoiceModel.usesQwen && !nativeAudioPreferred
+            guard let key = DeveloperKeychain.read(qwen ? .empirio : .google, refresh: true), !key.isEmpty else {
+                fail(qwen ? "Add an EmpirioLabs key in Settings → Developer → API keys to use Qwen Live."
+                     : "Add a Google (Gemini) API key in Settings → Developer → API keys to use Gemini Live.")
                 return
             }
             guard prepareForCapture() else { fail("Finish dictation before starting Live."); return }
-            startManagedGemini(target: target, inputDevice: inputDevice, directKey: key)
+            startManagedGemini(target: target, inputDevice: inputDevice, directKey: qwen ? nil : key, qwenKey: qwen ? key : nil)
             return
         }
         cloudProvider = LiveVoiceModel.usesQwen ? .qwen : .openrouter
@@ -1155,7 +1157,12 @@ final class RealtimeSession: ObservableObject {
         if active { stop("Live stopped.") }
     }
 
-    private func startManagedGemini(target: ScreenTaskWindow?, inputDevice: AudioDeviceID?, directKey: String? = nil) {
+    private func startManagedGemini(target: ScreenTaskWindow?, inputDevice: AudioDeviceID?, directKey: String? = nil,
+                                    qwenKey: String? = nil) {
+        let direct = directKey != nil || qwenKey != nil
+        let brand = qwenKey != nil ? "Qwen Live" : "Gemini Live"
+        // A direct Live session does the task itself; the agent isn't used.
+        let actions = direct ? LiveActions() : nil
         let input = inputDevice ?? (useBuiltInMicrophone ? HardwareTestAudio.device(scope: kAudioObjectPropertyScopeInput) : nil)
         if useBuiltInMicrophone && input == nil {
             stop("Built-in microphone unavailable. Select System default and retry.")
@@ -1164,9 +1171,9 @@ final class RealtimeSession: ObservableObject {
         replyCaption = ""
         usingManagedGemini = true
         desktopVoice = !managedGeminiShareScreen
-        targetName = desktopVoice ? "Microphone only" : (directKey == nil ? target?.appName ?? "Selected window" : "Main display")
+        targetName = desktopVoice ? "Microphone only" : (!direct ? target?.appName ?? "Selected window" : "Main display")
         phase = .connecting
-        status = "Connecting to Gemini Live…"
+        status = "Connecting to \(brand)…"
         LiveCompanion.shared.thinking()
         let id = UUID()
         generation = id
@@ -1175,10 +1182,10 @@ final class RealtimeSession: ObservableObject {
             switch event {
             case .ready:
                 self.connected = true
-                if directKey != nil { Diagnostics.log("realtime", ["gemini38DirectReady": true]) }
+                if direct { Diagnostics.log("realtime", ["liveDirectReady": brand]) }
                 self.phase = .listening
-                self.status = self.desktopVoice ? "Gemini Live · Mic only" : "Gemini Live · Sharing screen"
-                self.privacyStatus = self.desktopVoice ? nil : (directKey == nil ? "Sharing this window with Gemini" : "Sharing the entire main display with Gemini")
+                self.status = self.desktopVoice ? "\(brand) · Mic only" : "\(brand) · Listening · Say a task"
+                self.privacyStatus = self.desktopVoice ? nil : (!direct ? "Sharing this window with Gemini" : "Sharing your main display with \(brand)")
                 self.meter.begin()
                 self.onActivityChanged?()
             case .caption(let text):
@@ -1200,8 +1207,12 @@ final class RealtimeSession: ObservableObject {
                 self.stop(message, keepWords: true)
             }
         }
+        actions?.onStep = { [weak self] step in
+            guard let self, self.generation == id else { return }
+            self.status = "\(brand) · " + step
+        }
         adapter.onAppPlan = { [weak self] text in
-            guard let self, self.generation == id, self.automaticCommands, self.phase == .listening else { return false }
+            guard actions == nil, let self, self.generation == id, self.automaticCommands, self.phase == .listening else { return false }
             return self.onAppPlan?(text) == true
         }
         adapter.mayPerformEarly = { [weak self] in
@@ -1209,7 +1220,7 @@ final class RealtimeSession: ObservableObject {
             return self.generation == id && self.phase == .listening && !self.isWorking()
         }
         adapter.onDesktopTask = { [weak self] text, window in
-            guard let self, self.generation == id, self.automaticCommands, self.phase == .listening,
+            guard actions == nil, let self, self.generation == id, self.automaticCommands, self.phase == .listening,
                   !self.isWorking(), LocalMode.isOn,
                   AgentSettings.screenEnabled || AgentSettings.appsEnabled || AgentSettings.filesEnabled else { return false }
             guard let status = self.onCommand?(text, window), !status.isEmpty else { return false }
@@ -1220,7 +1231,8 @@ final class RealtimeSession: ObservableObject {
         if (CommandLine.arguments.contains("--test-native-audio") || CommandLine.arguments.contains("--fixture-live-voice")), let fixtureAudio {
             adapter.fixtureAudio = fixtureAudio
         }
-        adapter.start(window: target, share: managedGeminiShareScreen, inputDevice: input, directKey: directKey)
+        adapter.start(window: target, share: managedGeminiShareScreen, inputDevice: input, directKey: directKey,
+                      qwenKey: qwenKey, actions: actions)
         onActivityChanged?()
     }
 

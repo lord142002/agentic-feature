@@ -39,6 +39,13 @@ final class GeminiLiveAdapter {
     private var queue: [String] = []
     private var queuedVideo: String?
     private var direct = false
+    /// Live does the task itself with these tools (no handoff to the agent).
+    private var actions: LiveActions?
+    private var actsItself: Bool { actions != nil }
+    /// Qwen 3.8 Omni Flash Realtime (EmpirioLabs, OpenAI Realtime-style events) instead of Gemini.
+    private var qwen = false
+    private var qwenAudioStarted = false
+    private var qwenConfigured = false
     private var calls: [String: String] = [:]
     private var ready = false
     var fixtureAudio: Data?
@@ -100,14 +107,20 @@ final class GeminiLiveAdapter {
         return url.url
     }
 
-    func start(window: ScreenTaskWindow?, share: Bool, inputDevice: AudioDeviceID?, directKey: String? = nil) {
-        direct = directKey != nil
+    func start(window: ScreenTaskWindow?, share: Bool, inputDevice: AudioDeviceID?, directKey: String? = nil,
+               qwenKey: String? = nil, actions: LiveActions? = nil) {
+        self.actions = actions
+        qwen = qwenKey != nil
+        direct = directKey != nil || qwen
         sharingDisplay = share && direct
         self.window = share ? window : nil
         self.windowBounds = self.window?.bounds()
         deadline = Task { [weak self] in
             try? await Task.sleep(for: .seconds(12))
-            if !Task.isCancelled { self?.fail("Gemini Live setup timed out. Try the existing Live voice option.") }
+            if !Task.isCancelled {
+                self?.fail(self?.qwen == true ? "Qwen Live didn't answer. Check the EmpirioLabs key and try again."
+                           : "Gemini Live didn't answer. Check the Google key and try again.")
+            }
         }
         receive = Task { [weak self] in
             guard let self else { return }
@@ -121,7 +134,11 @@ final class GeminiLiveAdapter {
             }
             do {
                 var request: URLRequest
-                if let directKey {
+                if let qwenKey {
+                    let url = URL(string: "wss://api.empiriolabs.ai/v1/realtime?model=qwen3-8-omni-flash-realtime")!
+                    request = URLRequest(url: url)
+                    request.setValue("Bearer " + qwenKey, forHTTPHeaderField: "Authorization")
+                } else if let directKey {
                     let url = URL(string: "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")!
                     request = URLRequest(url: url)
                     request.setValue(directKey, forHTTPHeaderField: "x-goog-api-key")
@@ -135,10 +152,10 @@ final class GeminiLiveAdapter {
                 let session = URLSession(configuration: .ephemeral, delegate: redirectDelegate, delegateQueue: nil)
                 self.session = session
                 let socket = session.webSocketTask(with: request)
-                socket.maximumMessageSize = 300_000
+                socket.maximumMessageSize = qwen ? 4_000_000 : 300_000
                 self.socket = socket
                 socket.resume()
-                if direct { try await socket.send(Self.wire(Self.directSetup(share: share))) }
+                if direct && !qwen { try await socket.send(Self.wire(Self.directSetup(share: share, actsItself: actsItself))) }
                 while !Task.isCancelled {
                     let data: Data
                     switch try await socket.receive() {
@@ -147,7 +164,9 @@ final class GeminiLiveAdapter {
                     @unknown default: continue
                     }
                     guard let event = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
-                    if direct {
+                    if qwen {
+                        try await handleQwen(event, socket: socket, inputDevice: inputDevice)
+                    } else if direct {
                         try handleDirect(event, inputDevice: inputDevice)
                     } else {
                         try handle(event, inputDevice: inputDevice)
@@ -155,7 +174,8 @@ final class GeminiLiveAdapter {
                 }
             } catch {
                 if !Task.isCancelled {
-                    fail("Gemini Live disconnected or is unavailable. You can switch back to the existing Live voice option.")
+                    fail(qwen ? "Qwen Live disconnected. Check the EmpirioLabs key and your internet, then try again."
+                         : "Gemini Live disconnected. Check the Google key and your internet, then try again.")
                 }
             }
         }
@@ -165,7 +185,17 @@ final class GeminiLiveAdapter {
         .string(String(decoding: try JSONSerialization.data(withJSONObject: event), as: UTF8.self))
     }
 
-    static func directSetup(share: Bool) -> [String: Any] {
+    static func directSetup(share: Bool, actsItself: Bool = false) -> [String: Any] {
+        if actsItself {
+            let declarations = LiveActions.declarations(gemini: true)
+            return ["setup": [
+                "model": "models/gemini-3.8-live",
+                "generationConfig": ["responseModalities": ["AUDIO"]],
+                "inputAudioTranscription": [:], "outputAudioTranscription": [:],
+                "systemInstruction": ["parts": [["text": LiveActions.instructions]]],
+                "tools": [["functionDeclarations": declarations]]
+            ]]
+        }
         func declaration(_ name: String, _ description: String, _ fields: [String]) -> [String: Any] {
             ["name": name, "description": description, "behavior": "BLOCKING",
              "parameters": ["type": "OBJECT", "properties": Dictionary(uniqueKeysWithValues: fields.map { ($0, ["type": "STRING"]) }),
@@ -192,6 +222,57 @@ final class GeminiLiveAdapter {
                 """]]],
             "tools": [["functionDeclarations": tools]]
         ]]
+    }
+
+    /// Qwen's session: text replies (shown as captions), server turn detection, compact video, the Live tools.
+    static func qwenSession() -> [String: Any] {
+        let tools = LiveActions.declarations(gemini: false)
+        return ["type": "session.update", "session": [
+            "modalities": ["text"],
+            "instructions": LiveActions.instructions,
+            "input_audio_format": "pcm16",
+            "turn_detection": ["type": "server_vad"],
+            "video_representation_compact": "normal",
+            "tools": tools,
+            "tool_choice": "auto"
+        ]]
+    }
+
+    private func handleQwen(_ event: [String: Any], socket: URLSessionWebSocketTask, inputDevice: AudioDeviceID?) async throws {
+        func forward(_ payload: [String: Any]) throws { try handle(payload, inputDevice: inputDevice) }
+        switch event["type"] as? String {
+        case "session.created":
+            if !qwenConfigured {
+                qwenConfigured = true
+                try await socket.send(Self.wire(Self.qwenSession()))
+            }
+        case "session.updated":
+            try forward(["type": "ready"])
+        case "error":
+            let code = ((event["error"] as? [String: Any])?["code"] as? String) ?? ""
+            // Harmless: nothing buffered yet, or nothing to cancel.
+            if ["input_audio_buffer_commit_empty", "response_cancel_not_active"].contains(code) { return }
+            if !ready {
+                fail(["invalid_api_key", "unauthorized", "authentication_error"].contains(code)
+                     ? "EmpirioLabs rejected the key. Update it in Settings → Developer → API keys."
+                     : "Qwen Live couldn't start (\(code.isEmpty ? "error" : code)).")
+            } else {
+                Diagnostics.log("realtime", ["qwenError": code])
+            }
+        case "response.text.delta", "response.output_text.delta", "response.audio_transcript.delta":
+            if let text = event["delta"] as? String { try forward(["type": "caption", "text": text]) }
+        case "response.done":
+            newCaption = true
+        case "response.function_call_arguments.done":
+            guard let id = event["call_id"] as? String, let name = event["name"] as? String,
+                  id.count <= 128, calls.count < 8, !seen.contains(id) else { return }
+            let raw = event["arguments"] as? String ?? "{}"
+            let args = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] ?? [:]
+            calls[id] = name
+            try forward(["type": "call", "id": id, "name": name, "args": args])
+        default:
+            break
+        }
     }
 
     private func handleDirect(_ event: [String: Any], inputDevice: AudioDeviceID?) throws {
@@ -237,7 +318,7 @@ final class GeminiLiveAdapter {
         case "ready" where !ready:
             ready = true
             deadline?.cancel()
-            startLocalSpeech()
+            if !actsItself { startLocalSpeech() }
             engine.attach(player)
             engine.connect(player, to: engine.mainMixerNode, format: format)
             try engine.start()
@@ -299,7 +380,7 @@ final class GeminiLiveAdapter {
                 localFallback?.cancel()
                 clearAudio()
             }
-            if event["type"] as? String == "turn_complete", direct, !spokenRequest.isEmpty {
+            if event["type"] as? String == "turn_complete", direct, !actsItself, !spokenRequest.isEmpty {
                 transcriptFinished = true
                 if pendingAction != nil { performPendingAction() }
                 else { dispatchDesktopSpeech() }
@@ -318,7 +399,7 @@ final class GeminiLiveAdapter {
                 transcriptFinished = false
                 spokenRequest = String((spokenRequest + text).prefix(601))
                 spokenAt = .now
-                if direct, pendingAction == nil, earlyNavigation == nil, mayPerformEarly?() == true,
+                if direct, !actsItself, pendingAction == nil, earlyNavigation == nil, mayPerformEarly?() == true,
                    let prefix = EarlyCommand.navigationPrefix(spokenRequest),
                    pressSpokenNavigation("click " + prefix.label) {
                     earlyNavigation = prefix.label
@@ -330,7 +411,7 @@ final class GeminiLiveAdapter {
             // for the streaming transcript to settle before matching the command.
             transcriptFinished = event["finished"] as? Bool == true
             if transcriptFinished, pendingAction != nil { performPendingAction() }
-            else if direct { scheduleLocalSpeech() }
+            else if direct && !actsItself { scheduleLocalSpeech() }
         case "cancel":
             for id in event["ids"] as? [String] ?? [] where canceled.count < 256 {
                 canceled.insert(id)
@@ -437,6 +518,15 @@ final class GeminiLiveAdapter {
     }
 
     private func tool(_ name: String?, id: String, args: [String: Any]) -> [String: Any]? {
+        if let actions, let name {
+            guard LiveActions.names.contains(name) else { return ["error": "Tool not allowed."] }
+            Task { [weak self] in
+                let response = await actions.run(name, args: args)
+                guard let self, !self.closed else { return }
+                self.result(id, response)
+            }
+            return nil
+        }
         if direct, name == "run_desktop_task" {
             guard args.isEmpty, pendingAction == nil else { return ["error": "Another action is pending."] }
             schedule(id, .desktop, nil)
@@ -723,7 +813,12 @@ final class GeminiLiveAdapter {
     }
 
     private func result(_ id: String, _ response: [String: Any]) {
-        if direct, let name = calls.removeValue(forKey: id) {
+        if qwen, calls.removeValue(forKey: id) != nil {
+            let output = (try? JSONSerialization.data(withJSONObject: response)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+            enqueue(["type": "conversation.item.create",
+                     "item": ["type": "function_call_output", "call_id": id, "output": output]])
+            enqueue(["type": "response.create"])
+        } else if direct, let name = calls.removeValue(forKey: id) {
             enqueue(["toolResponse": ["functionResponses": [["id": id, "name": name, "response": response]]]])
         } else if !direct {
             enqueue(["type": "result", "id": id, "response": response])
@@ -757,7 +852,16 @@ final class GeminiLiveAdapter {
     private func enqueue(_ message: [String: Any]) {
         guard ready, !closed, let socket else { return }
         var payload = message
-        if direct, let data = message["data"] as? String {
+        if qwen, let data = message["data"] as? String {
+            if message["type"] as? String == "audio" {
+                qwenAudioStarted = true
+                payload = ["type": "input_audio_buffer.append", "audio": data]
+            } else {
+                // Frames are only accepted once audio has started.
+                guard qwenAudioStarted else { return }
+                payload = ["type": "input_image_buffer.append", "image": data]
+            }
+        } else if direct, let data = message["data"] as? String {
             let audio = message["type"] as? String == "audio"
             let mime = audio ? "audio/pcm;rate=16000" : "image/jpeg"
             payload = ["realtimeInput": [audio ? "audio" : "video": ["mimeType": mime, "data": data]]]
@@ -825,6 +929,7 @@ final class GeminiLiveAdapter {
         guard !closed else { return }
         closed = true
         ready = false
+        actions?.stop()
         deadline?.cancel()
         receive?.cancel()
         send?.cancel()
