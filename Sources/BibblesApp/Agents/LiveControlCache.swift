@@ -25,7 +25,15 @@ final class LiveControlCache {
     private var refreshTask: Task<Void, Never>?
 
     static let limit = 60
-    private static let debounce: UInt64 = 50_000_000
+    private static let debounce: TimeInterval = 0.05
+    /// Apps that change all the time (a video, a progress bar) are re-read at most this often in the background.
+    private static let minimumGap: TimeInterval = 0.25
+    private var lastRefresh = Date.distantPast
+
+    deinit {
+        // A released cache must never get another notification.
+        if let observer { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode) }
+    }
 
     private static let notifications = [
         kAXFocusedUIElementChangedNotification, kAXValueChangedNotification, kAXWindowCreatedNotification,
@@ -78,8 +86,9 @@ final class LiveControlCache {
         if name == kAXMenuClosedNotification as String { menuOpen = false }
         stale = true
         guard refreshTask == nil else { return }
+        let wait = max(Self.debounce, Self.minimumGap - Date().timeIntervalSince(lastRefresh))
         refreshTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: Self.debounce)
+            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
             guard let self, !Task.isCancelled else { return }
             self.refreshTask = nil
             if self.stale { self.refresh() }
@@ -102,6 +111,7 @@ final class LiveControlCache {
     func refresh() {
         guard let app, !app.isTerminated else { entries = []; return }
         stale = false
+        lastRefresh = Date()
         let found = ScreenAX.controls(of: app, deadline: Date().addingTimeInterval(0.4),
                                       roles: ScreenAX.controlRoles.union(ScreenAX.textRoles), limit: 120, budget: 8000)
         var listed: [(control: ScreenControl, element: AXUIElement)] = []
