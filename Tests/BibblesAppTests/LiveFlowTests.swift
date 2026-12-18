@@ -488,5 +488,78 @@ final class LiveFlowTests: XCTestCase {
         XCTAssertEqual(LiveDesktop.mode("desktop"), .desktop)
         XCTAssertEqual(LiveDesktop.mode(nil), .desktop)
     }
+
+    // MARK: Live calls
+
+    func testScreenCallsRunOneAtATimeInArrivalOrder() {
+        var queue = LiveCallQueue()
+        XCTAssertTrue(queue.arrive("a", lane: .screen))
+        XCTAssertFalse(queue.arrive("b", lane: .screen))
+        XCTAssertFalse(queue.arrive("c", lane: .screen))
+        // A simulated run: whatever starts, starts only once the one before it finished.
+        var ran: [String] = []
+        var current: String? = "a"
+        while let id = current {
+            XCTAssertEqual(queue.running[.screen], id, "only one screen call runs at a time")
+            ran.append(id)
+            current = queue.finished(id, lane: .screen)
+        }
+        XCTAssertEqual(ran, ["a", "b", "c"])
+        XCTAssertFalse(queue.screenBusy)
+    }
+
+    func testOffScreenCallsDontWaitBehindAClick() {
+        var queue = LiveCallQueue()
+        XCTAssertEqual(LiveCallQueue.lane("move_files"), .offScreen)
+        XCTAssertEqual(LiveCallQueue.lane("do_steps"), .screen)
+        XCTAssertEqual(LiveCallQueue.lane("create_note"), .screen, "it shows the note in Notes")
+        XCTAssertTrue(queue.arrive("click", lane: .screen))
+        XCTAssertTrue(queue.arrive("volume", lane: .offScreen))
+        XCTAssertFalse(queue.arrive("files", lane: .offScreen), "off-screen calls are one at a time among themselves")
+        XCTAssertEqual(queue.finished("volume", lane: .offScreen), "files")
+        XCTAssertEqual(queue.running[.screen], "click")
+    }
+
+    func testCancelledCallsNeverRun() {
+        var queue = LiveCallQueue()
+        XCTAssertTrue(queue.arrive("a", lane: .screen))
+        XCTAssertFalse(queue.arrive("b", lane: .screen))
+        XCTAssertFalse(queue.arrive("c", lane: .screen))
+        XCTAssertEqual(queue.cancel("b"), .dropped)
+        XCTAssertEqual(queue.cancel("a"), .running(.screen))
+        XCTAssertEqual(queue.cancel("zzz"), .unknown)
+        XCTAssertEqual(queue.finished("a", lane: .screen), "c", "b was cancelled while waiting: it never starts")
+        XCTAssertNil(queue.finished("c", lane: .screen))
+        XCTAssertTrue(queue.arrive("d", lane: .screen))
+        XCTAssertFalse(queue.arrive("e", lane: .screen))
+        XCTAssertEqual(queue.dropAll(), ["e"])
+        XCTAssertNil(queue.finished("d", lane: .screen))
+    }
+
+    func testQwenResultsWaitForResponseDoneAndKeepCallOrder() {
+        var results = LiveQwenResults()
+        results.responseStarted()
+        results.called("1")
+        results.called("2")
+        // Call 2 finished first, and both finished while the response still ran: nothing goes yet.
+        XCTAssertEqual(results.result("2", output: "two"), [])
+        XCTAssertEqual(results.result("1", output: "one"), [])
+        XCTAssertEqual(results.pending, 2)
+        XCTAssertEqual(results.responseDone(), [.init(id: "1", output: "one"), .init(id: "2", output: "two")])
+        XCTAssertEqual(results.pending, 0)
+    }
+
+    func testQwenResultAfterResponseDoneGoesAtOnceButNotAheadOfAnEarlierCall() {
+        var results = LiveQwenResults()
+        results.responseStarted()
+        results.called("1")
+        results.called("2")
+        XCTAssertEqual(results.responseDone(), [])
+        XCTAssertEqual(results.result("2", output: "two"), [], "call 1 has no result yet")
+        XCTAssertEqual(results.result("1", output: "one"), [.init(id: "1", output: "one"), .init(id: "2", output: "two")])
+        results.called("3")
+        XCTAssertEqual(results.drop("3"), [])
+        XCTAssertEqual(results.result("3", output: "late"), [], "a cancelled call's result is never sent")
+    }
 }
 #endif

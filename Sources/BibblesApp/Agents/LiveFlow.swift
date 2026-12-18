@@ -786,4 +786,123 @@ struct LiveFileMove: Equatable {
         return (title, lines.joined(separator: "\n"))
     }
 }
+/// Live's tool calls, run in the order the model made them. Calls that act on the screen (or read
+/// it) run one at a time, in arrival order: a click never overlaps another. Calls that don't touch
+/// the screen (files, reminders, volume…) have a lane of their own, so they don't wait behind a click.
+/// A cancelled call that hasn't started never runs; a running one is stopped at its next safe point.
+struct LiveCallQueue: Equatable {
+    enum Lane: Hashable { case screen, offScreen }
+    enum Cancelled: Equatable {
+        /// It was waiting: it never runs.
+        case dropped
+        /// It is running: stop it at the next safe point.
+        case running(Lane)
+        /// Finished or never seen.
+        case unknown
+    }
+
+    /// Tools that never touch the screen or the app in front.
+    static let offScreenTools: Set<String> = ["move_files", "undo_files", "create_reminder", "create_calendar_event",
+                                              "set_volume", "set_brightness", "set_dark_mode", "find_files", "create_folder",
+                                              "rename_item", "clear_drawing"]
+
+    static func lane(_ tool: String) -> Lane { offScreenTools.contains(tool) ? .offScreen : .screen }
+
+    private var waiting: [Lane: [String]] = [:]
+    private(set) var running: [Lane: String] = [:]
+
+    /// A call arrived: true when it may start now; otherwise `finished` names it when its turn comes.
+    mutating func arrive(_ id: String, lane: Lane) -> Bool {
+        if running[lane] == nil, waiting[lane, default: []].isEmpty {
+            running[lane] = id
+            return true
+        }
+        waiting[lane, default: []].append(id)
+        return false
+    }
+
+    /// The running call of a lane ended: the next one that starts now, if any.
+    mutating func finished(_ id: String, lane: Lane) -> String? {
+        guard running[lane] == id else { return nil }
+        running[lane] = nil
+        guard var queue = waiting[lane], !queue.isEmpty else { return nil }
+        let next = queue.removeFirst()
+        waiting[lane] = queue
+        running[lane] = next
+        return next
+    }
+
+    mutating func cancel(_ id: String) -> Cancelled {
+        for lane in [Lane.screen, .offScreen] {
+            if running[lane] == id { return .running(lane) }
+            if let index = waiting[lane]?.firstIndex(of: id) {
+                waiting[lane]?.remove(at: index)
+                return .dropped
+            }
+        }
+        return .unknown
+    }
+
+    /// Live stopped: every waiting call is dropped (returned, so each can be told).
+    mutating func dropAll() -> [String] {
+        let all = (waiting[.screen] ?? []) + (waiting[.offScreen] ?? [])
+        waiting.removeAll()
+        return all
+    }
+
+    var screenBusy: Bool { running[.screen] != nil || !(waiting[.screen] ?? []).isEmpty }
+}
+
+/// Qwen's tool results: each is sent once the response that asked for it is done (the server takes no
+/// new item while a response runs), in the order the calls were made; the next response is asked for
+/// once every call of the turn has its result.
+struct LiveQwenResults: Equatable {
+    struct Output: Equatable {
+        let id: String
+        let output: String
+    }
+
+    private var order: [String] = []
+    private var ready: [String: String] = [:]
+    private(set) var responseActive = false
+
+    /// A call was dispatched (arguments complete).
+    mutating func called(_ id: String) {
+        if !order.contains(id) { order.append(id) }
+    }
+
+    mutating func responseStarted() { responseActive = true }
+
+    /// A call's result is in: what may be sent now, in call order.
+    mutating func result(_ id: String, output: String) -> [Output] {
+        guard order.contains(id) else { return [] }
+        ready[id] = output
+        return responseActive ? [] : flush()
+    }
+
+    /// response.done: the results held back go out now.
+    mutating func responseDone() -> [Output] {
+        responseActive = false
+        return flush()
+    }
+
+    /// A cancelled call: no result is sent for it, and the calls after it aren't held behind it.
+    mutating func drop(_ id: String) -> [Output] {
+        order.removeAll { $0 == id }
+        ready.removeValue(forKey: id)
+        return responseActive ? [] : flush()
+    }
+
+    /// Calls still without a result.
+    var pending: Int { order.count }
+
+    private mutating func flush() -> [Output] {
+        var out: [Output] = []
+        while let first = order.first, let output = ready.removeValue(forKey: first) {
+            out.append(Output(id: first, output: output))
+            order.removeFirst()
+        }
+        return out
+    }
+}
 #endif

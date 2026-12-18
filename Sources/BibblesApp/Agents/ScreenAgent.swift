@@ -3313,6 +3313,9 @@ final class ScreenExecutor {
 
     func stop() { stopRequested = true }
 
+    /// Live: a cancelled call was stopped; the next call may run.
+    func clearStop() { stopRequested = false }
+
     static var isDarkMode: Bool { UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark" }
 
     // MARK: Verify after action (borrowed from Hermes' verify ladder)

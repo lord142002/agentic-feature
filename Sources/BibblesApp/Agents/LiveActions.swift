@@ -195,7 +195,17 @@ final class LiveActions {
 
     private let executor = ScreenExecutor(inserter: FocusedTextInserter())
     private let cache = LiveControlCache()
-    private var busy = false
+    /// The model's calls in the order it made them (screen calls one at a time).
+    private var calls = LiveCallQueue()
+    /// Waiting calls, resumed with true when their turn comes, false when cancelled.
+    private var turns: [String: CheckedContinuation<Bool, Never>] = [:]
+    /// Calls admitted and not yet started or dropped.
+    private var admitted = Set<String>()
+    /// Turns that came (true) or cancels that hit (false) before the call's task got to wait.
+    private var decided: [String: Bool] = [:]
+    /// The executor was stopped for a cancelled call (not for Live's end): the next call clears it.
+    private var stoppedForCancel = false
+    private var busy: Bool { calls.screenBusy }
 
     private var activity = LiveUserActivity()
     /// The last type_text opened a suggestion menu.
@@ -207,6 +217,8 @@ final class LiveActions {
 
     func stop() {
         executor.stop()
+        stoppedForCancel = false
+        for id in calls.dropAll() { resume(id, startsNow: false) }
         drawing.clear()
         cache.detach()
         if let inputMonitor { NSEvent.removeMonitor(inputMonitor) }
@@ -239,7 +251,51 @@ final class LiveActions {
     /// Stops a task that goes round in circles.
     private var loop = LiveLoopGuard()
 
-    func run(_ name: String, args: [String: Any]) async -> [String: Any] {
+    /// A call arrived (in the order the model made it). Call before `run`, at once, so the order
+    /// is the model's even if the tasks that run them start in another order.
+    func admit(_ id: String, name: String) {
+        guard admitted.insert(id).inserted else { return }
+        if calls.arrive(id, lane: LiveCallQueue.lane(name)) { decided[id] = true }
+    }
+
+    /// The model cancelled calls: one still waiting never runs; a running screen call stops at its next safe point.
+    func cancel(_ ids: [String]) {
+        for id in ids {
+            switch calls.cancel(id) {
+            case .dropped:
+                resume(id, startsNow: false)
+            case .running(.screen):
+                executor.stop()
+                stoppedForCancel = true
+            case .running(.offScreen), .unknown:
+                break   // a file move or a setting finishes (it is short); its result isn't sent
+            }
+        }
+    }
+
+    private func resume(_ id: String, startsNow: Bool) {
+        if let turn = turns.removeValue(forKey: id) { turn.resume(returning: startsNow) } else { decided[id] = startsNow }
+    }
+
+    func run(_ name: String, args: [String: Any], id: String = UUID().uuidString) async -> [String: Any] {
+        admit(id, name: name)
+        let lane = LiveCallQueue.lane(name)
+        let startsNow: Bool
+        if let known = decided.removeValue(forKey: id) {
+            startsNow = known
+        } else {
+            startsNow = await withCheckedContinuation { (turn: CheckedContinuation<Bool, Never>) in turns[id] = turn }
+        }
+        admitted.remove(id)
+        guard startsNow else { return ["error": "Cancelled before it started."] }
+        defer {
+            // A call stopped because it was cancelled: the calls after it may run.
+            if lane == .screen, stoppedForCancel {
+                stoppedForCancel = false
+                executor.clearStop()
+            }
+            if let next = calls.finished(id, lane: lane) { resume(next, startsNow: true) }
+        }
         if name != "get_screen", let stopped = loop.stopped { return ["error": stopped] }
         var response = await perform(name, args: args)
         if name != "get_screen" {
@@ -258,9 +314,6 @@ final class LiveActions {
     }
 
     private func perform(_ name: String, args: [String: Any]) async -> [String: Any] {
-        guard !busy else { return ["error": "Another step is still running. Wait for its result."] }
-        busy = true
-        defer { busy = false }
         guard AXIsProcessTrusted() else { return ["error": "Bibbles needs Accessibility permission. Tell the user."] }
         watchUser()
         if name != "get_screen", let reason = await waitForUser() { return ["error": reason] }

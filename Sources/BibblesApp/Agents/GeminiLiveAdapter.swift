@@ -53,6 +53,8 @@ final class GeminiLiveAdapter {
     /// Qwen rejects response.create while a response is still running, so the next step waits for response.done.
     private var qwenResponseActive = false
     private var qwenResponsePending = false
+    /// Qwen's tool results, held until the response that asked for them is done.
+    private var qwenResults = LiveQwenResults()
     private var qwenEventCounts: [String: Int] = [:]
     /// Qwen takes the frames sent during each spoken turn, so a still screen is sent again now and then.
     /// When frames go out: on change (Gemini and Qwen), plus Qwen's keep-alive.
@@ -267,6 +269,7 @@ final class GeminiLiveAdapter {
             args = arguments as? [String: Any] ?? [:]
         }
         calls[id] = name
+        qwenResults.called(id)
         Diagnostics.log("live", ["qwenTool": name])
         try forward(["type": "call", "id": id, "name": name, "args": args])
     }
@@ -323,6 +326,7 @@ final class GeminiLiveAdapter {
             try forward(["type": "ready"])
         case "response.created":
             qwenResponseActive = true
+            qwenResults.responseStarted()
         case "error":
             let code = ((event["error"] as? [String: Any])?["code"] as? String) ?? ""
             if code == "conversation_already_has_active_response" {
@@ -360,6 +364,8 @@ final class GeminiLiveAdapter {
             Diagnostics.log("live", ["qwenTurn": seenTypes, "status": response["status"] as? String ?? "?"])
             qwenEventCounts.removeAll()
             qwenResponseActive = false
+            // The results that came while this response ran go now, in call order.
+            for held in qwenResults.responseDone() { sendQwenResult(held) }
             qwenRequestResponse()
         case "response.output_item.added", "response.output_item.done":
             if let item = event["item"] as? [String: Any] {
@@ -523,9 +529,16 @@ final class GeminiLiveAdapter {
             if transcriptFinished, pendingAction != nil { performPendingAction() }
             else if direct && !actsItself { scheduleLocalSpeech() }
         case "cancel":
-            for id in event["ids"] as? [String] ?? [] where canceled.count < 256 {
+            let ids = event["ids"] as? [String] ?? []
+            for id in ids where canceled.count < 256 {
                 canceled.insert(id)
                 if pendingAction?.id == id { clearAction() }
+            }
+            // A cancelled call that hasn't started never runs; a running one stops at its next safe point.
+            actions?.cancel(ids)
+            if qwen {
+                for id in ids { for ready in qwenResults.drop(id) { sendQwenResult(ready) } }
+                qwenRequestResponse()
             }
         case "call" where ready:
             guard let id = event["id"] as? String, seen.count < 256,
@@ -658,9 +671,11 @@ final class GeminiLiveAdapter {
     private func tool(_ name: String?, id: String, args: [String: Any]) -> [String: Any]? {
         if let actions, let name {
             guard LiveActions.names.contains(name) else { return ["error": "Tool not allowed."] }
+            // Its place in line is taken now, in the order the model made the calls.
+            actions.admit(id, name: name)
             Task { [weak self] in
                 let started = Date()
-                let response = await actions.run(name, args: args)
+                let response = await actions.run(name, args: args, id: id)
                 guard let self, !self.closed else { return }
                 self.taskMetrics.tool(name, started: started, milliseconds: Int(Date().timeIntervalSince(started) * 1000),
                                       steps: (response["steps"] as? [Any])?.count ?? 1)
@@ -957,17 +972,23 @@ final class GeminiLiveAdapter {
 
     /// Asks Qwen for its next step once every tool result is in and no response is running.
     private func qwenRequestResponse() {
-        guard qwen, qwenResponsePending, !qwenResponseActive, calls.isEmpty else { return }
+        guard qwen, qwenResponsePending, !qwenResponseActive, calls.isEmpty, qwenResults.pending == 0 else { return }
         qwenResponsePending = false
         qwenResponseActive = true
+        qwenResults.responseStarted()
         enqueue(["type": "response.create"])
+    }
+
+    private func sendQwenResult(_ result: LiveQwenResults.Output) {
+        enqueue(["type": "conversation.item.create",
+                 "item": ["type": "function_call_output", "call_id": result.id, "output": result.output]])
     }
 
     private func result(_ id: String, _ response: [String: Any]) {
         if qwen, calls.removeValue(forKey: id) != nil {
             let output = (try? JSONSerialization.data(withJSONObject: response)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
-            enqueue(["type": "conversation.item.create",
-                     "item": ["type": "function_call_output", "call_id": id, "output": output]])
+            // Sent once the response that asked for it is done (Qwen takes no item while one runs).
+            for ready in qwenResults.result(id, output: output) { sendQwenResult(ready) }
             qwenResponsePending = true
             qwenRequestResponse()
         } else if direct, let name = calls.removeValue(forKey: id) {
