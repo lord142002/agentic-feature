@@ -19,6 +19,8 @@ final class LiveActions {
         on the Mac, do it yourself with the tools, using as few calls as possible:
         - For a System Settings page (Wi-Fi, Bluetooth, Sound, Displays…), call open_settings with the page.
         - In a sidebar or list, click its row by id (rows are listed like buttons); don't search for what is listed.
+        - To put apps in places on the screen (side by side, left/right half, thirds, corners), call \
+        arrange_windows once with every app and its position; it opens apps that aren't open.
         - To open or switch to an app, call open_app directly. To quit an app, call quit_app. \
         Neither needs get_screen first, and their result already lists the app's controls: act on those ids. \
         Use Spotlight only if open_app says the app wasn't found.
@@ -54,6 +56,9 @@ final class LiveActions {
              fields: [("name", "The app's name, for example Calculator.")]),
         Tool(name: "open_settings", description: "Open a System Settings page directly, in one step.",
              fields: [("page", "The page, for example Wi-Fi, Bluetooth, Sound, Displays, General, Privacy & Security.")]),
+        Tool(name: "arrange_windows", description: "Put apps' windows in places on the screen in one step, "
+             + "opening any app that isn't open. Positions: left, right, top, bottom, full, center, left_third, middle_third, "
+             + "right_third, left_two_thirds, right_two_thirds, top_left, top_right, bottom_left, bottom_right.", fields: []),
         Tool(name: "act", description: "Run up to 8 predictable steps in order (click, type_text, press_keys, scroll). "
              + "Stops at the first failure and before anything that needs the user's confirmation.", fields: []),
     ]
@@ -70,9 +75,16 @@ final class LiveActions {
                 let property: [String: Any] = ["type": gemini ? "STRING" : "string", "description": about]
                 properties[field] = property
             }
-            if tool.name == "act" { properties["steps"] = stepsSchema(gemini: gemini) }
-            let parameters: [String: Any] = ["type": gemini ? "OBJECT" : "object", "properties": properties,
-                                             "required": tool.name == "act" ? ["steps"] : tool.fields.map { $0.0 }]
+            var required = tool.fields.map { $0.0 }
+            if tool.name == "act" {
+                properties["steps"] = stepsSchema(gemini: gemini)
+                required = ["steps"]
+            }
+            if tool.name == "arrange_windows" {
+                properties["windows"] = windowsSchema(gemini: gemini)
+                required = ["windows"]
+            }
+            let parameters: [String: Any] = ["type": gemini ? "OBJECT" : "object", "properties": properties, "required": required]
             var declaration: [String: Any] = ["name": tool.name, "description": tool.description, "parameters": parameters]
             if gemini { declaration["behavior"] = "BLOCKING" } else { declaration["type"] = "function" }
             result.append(declaration)
@@ -92,6 +104,17 @@ final class LiveActions {
         ]
         return ["type": gemini ? "ARRAY" : "array", "description": "The steps, in order (at most 8).",
                 "items": ["type": gemini ? "OBJECT" : "object", "properties": fields, "required": ["tool"]] as [String: Any]]
+    }
+
+    /// arrange_windows' list: each app and where it goes.
+    private static func windowsSchema(gemini: Bool) -> [String: Any] {
+        let text = gemini ? "STRING" : "string"
+        let fields: [String: Any] = [
+            "app": ["type": text, "description": "The app's name, for example Calculator."],
+            "position": ["type": text, "description": "Where its window goes, for example left or right."],
+        ]
+        return ["type": gemini ? "ARRAY" : "array", "description": "Every app to place and its position (at most 6).",
+                "items": ["type": gemini ? "OBJECT" : "object", "properties": fields, "required": ["app", "position"]] as [String: Any]]
     }
 
     /// Shown while a step runs ("Clicking Reply…").
@@ -170,6 +193,7 @@ final class LiveActions {
         if name == "open_app" { return await openApp(args["name"] as? String ?? "") }
         if name == "quit_app" { return await quitApp(args["name"] as? String ?? "") }
         if name == "open_settings" { return await openSettings(args["page"] as? String ?? "") }
+        if name == "arrange_windows" { return await arrangeWindows(args["windows"]) }
         guard let app = Self.frontApp() else { return ["error": "No app window is in front. Use open_app first."] }
         switch name {
         case "get_screen":
@@ -403,6 +427,38 @@ final class LiveActions {
         }
         guard let target, !ScreenApps.isNeverSwitch(target.name) else { return nil }
         return target
+    }
+
+    /// Places windows with the Apps & windows agent's own checks and mover (it never acts on Bibbles,
+    /// and opens apps that aren't open).
+    private func arrangeWindows(_ raw: Any?) async -> [String: Any] {
+        let placements: [(app: String, position: String)]
+        switch LiveArrange.parse(raw) {
+        case .invalid(let problem): return ["error": problem]
+        case .placements(let list): placements = list
+        }
+        if let blocked = placements.first(where: { ScreenApps.isNeverSwitch($0.app) }) {
+            return ["error": "Bibbles doesn't move \(blocked.app)."]
+        }
+        let plan = AppsPlan(summary: "", steps: placements.map {
+            AppsStep(action: .arrange, app: $0.app, position: AppsPosition(rawValue: $0.position))
+        })
+        let preview = AppsPlanApplier.apply(plan, to: AppsSnapshot.current())
+        guard !preview.operations.isEmpty else {
+            let reasons = preview.dropped.map(\.reason).joined(separator: "; ")
+            return ["error": reasons.isEmpty ? "Nothing to place." : reasons]
+        }
+        onStep("Arranging windows…")
+        let before = Self.frontApp().map { cache.state(for: $0) }
+        let started = Date()
+        activity.beginActing()
+        let result = await AppsExecutor().run(preview.operations) { _, _ in }
+        activity.endActing(at: Date())
+        var outcome: [String: Any] = ["ok": preview.operations.map(\.description).joined(separator: "; ")]
+        let problems = result.problems + preview.dropped.map(\.reason)
+        if !problems.isEmpty { outcome["problems"] = problems.joined(separator: "; ") }
+        if result.done == 0 { outcome = ["error": problems.isEmpty ? "Couldn't place the windows." : problems.joined(separator: "; ")] }
+        return await changes(outcome, since: before, started: started)
     }
 
     /// A System Settings page by its system link: one step, no sidebar or search.

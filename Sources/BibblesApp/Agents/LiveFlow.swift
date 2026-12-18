@@ -472,4 +472,58 @@ enum LiveSettingsPage {
         return URL(string: "x-apple.systempreferences:" + match.id)
     }
 }
+
+/// arrange_windows: where each app goes, in the Apps & windows agent's positions.
+enum LiveArrange {
+    static let positions = ["left", "right", "top", "bottom", "full", "center", "left_third", "middle_third", "right_third",
+                            "left_two_thirds", "right_two_thirds", "top_left", "top_right", "bottom_left", "bottom_right"]
+    static let maxApps = 6
+
+    /// "left half", "Right side", "top-left", "centre", "fullscreen" → a position name.
+    static func position(_ spoken: String) -> String? {
+        var text = spoken.lowercased().replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "centre", with: "center")
+        for filler in ["of the screen", "of screen", "half", "side", "corner", "quarter", "the "] {
+            text = text.replacingOccurrences(of: filler, with: " ")
+        }
+        let key = text.split(separator: " ").joined(separator: "_")
+        let aliases = ["fullscreen": "full", "full_screen": "full", "maximize": "full", "maximized": "full", "whole": "full",
+                       "middle": "center", "left_2/3": "left_two_thirds", "right_2/3": "right_two_thirds"]
+        let name = aliases[key] ?? key
+        return positions.contains(name) ? name : nil
+    }
+
+    enum Parsed: Equatable {
+        case placements([(app: String, position: String)])
+        case invalid(String)
+
+        static func == (a: Parsed, b: Parsed) -> Bool {
+            switch (a, b) {
+            case (.invalid(let x), .invalid(let y)): return x == y
+            case (.placements(let x), .placements(let y)):
+                return x.map { $0.app + "|" + $0.position } == y.map { $0.app + "|" + $0.position }
+            default: return false
+            }
+        }
+    }
+
+    static func parse(_ raw: Any?) -> Parsed {
+        var value = raw
+        if let text = raw as? String { value = try? JSONSerialization.jsonObject(with: Data(text.utf8)) }
+        guard let list = value as? [Any], !list.isEmpty else { return .invalid("Give windows: a list of {app, position}.") }
+        guard list.count <= maxApps else { return .invalid("At most \(maxApps) apps at once.") }
+        var placements: [(app: String, position: String)] = []
+        for item in list {
+            guard let object = item as? [String: Any],
+                  let app = (object["app"] as? String)?.trimmingCharacters(in: .whitespaces), !app.isEmpty else {
+                return .invalid("Each window needs an app.")
+            }
+            let spoken = object["position"] as? String ?? "full"
+            guard let position = position(spoken) else {
+                return .invalid("“\(spoken)” isn't a position. Use one of: " + positions.joined(separator: ", ") + ".")
+            }
+            placements.append((app, position))
+        }
+        return .placements(placements)
+    }
+}
 #endif

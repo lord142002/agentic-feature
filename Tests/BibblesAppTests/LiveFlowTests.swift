@@ -323,5 +323,24 @@ final class LiveFlowTests: XCTestCase {
         XCTAssertNotNil(LiveSettingsPage.url(for: "Bluetooth"))
         XCTAssertNil(LiveSettingsPage.url(for: "Game Center"), "unknown pages go through the sidebar")
     }
+
+    // MARK: Placing windows
+
+    func testArrangePositionsFromSpokenWords() {
+        XCTAssertEqual(LiveArrange.position("left half"), "left")
+        XCTAssertEqual(LiveArrange.position("Right side of the screen"), "right")
+        XCTAssertEqual(LiveArrange.position("top-left corner"), "top_left")
+        XCTAssertEqual(LiveArrange.position("centre"), "center")
+        XCTAssertEqual(LiveArrange.position("full screen"), "full")
+        XCTAssertEqual(LiveArrange.position("left_third"), "left_third")
+        XCTAssertNil(LiveArrange.position("somewhere nice"))
+    }
+
+    func testArrangeParsesEveryWindow() {
+        let raw: [Any] = [["app": "System Settings", "position": "right half"], ["app": "Calculator", "position": "left"]]
+        XCTAssertEqual(LiveArrange.parse(raw), .placements([("System Settings", "right"), ("Calculator", "left")]))
+        guard case .invalid = LiveArrange.parse([["app": "Notes", "position": "upside down"]]) else { return XCTFail("bad position") }
+        guard case .invalid = LiveArrange.parse([Any]()) else { return XCTFail("empty") }
+    }
 }
 #endif
