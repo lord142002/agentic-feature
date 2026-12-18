@@ -214,15 +214,11 @@ final class LiveActions {
             }
             let label = control.title.isEmpty ? control.role : control.title
             onStep("Clicking \(label)…")
-            if let element = cache.entry(id)?.element { raiseWindow(of: element, in: app) }
+            guard let element = cache.entry(id)?.element else { return gone(id, in: app) }
+            raiseWindow(of: element, in: app)
             let final = ScreenSafety.blockedWord(in: control.title) != nil
-            let action: ScreenAction
-            if let center = control.center {
-                action = .click(center, label: label, final: final)
-            } else {
-                action = .press(control.title)
-            }
-            return await runAction(action, in: app, done: "Clicked \(label)")
+            // The exact element: the executor checks it and what is under it, then clicks, with no search by name.
+            return await runAction(.pressElement(element, label: label, final: final), in: app, done: "Clicked \(label)")
         case "type_text":
             guard let text = args["text"], !text.isEmpty, text.count <= 2000 else {
                 return ["error": "Give the text to type."]

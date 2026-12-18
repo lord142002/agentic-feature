@@ -2321,6 +2321,8 @@ enum ScreenAction {
     case save(folder: URL?, createFolder: Bool, name: String?)
     /// Screen point (top-left origin of the main display).
     case click(CGPoint, label: String, final: Bool)
+    /// An exact element the caller already holds (Live's controls): no search by name first.
+    case pressElement(AXUIElement, label: String, final: Bool)
     case type(String)
     case key(String, final: Bool)
     case play([ScreenPlayNote])
@@ -2389,7 +2391,7 @@ enum ScreenAction {
         case .choose: return "choose"
         case .mac: return "mac"
         case .save: return "save"
-        case .click: return "click"
+        case .click, .pressElement: return "click"
         case .type: return "type"
         case .key: return "key"
         case .play: return "play"
@@ -3585,6 +3587,26 @@ final class ScreenExecutor {
             case .unverifiable: break
             }
             if await pickSuggestion(for: text, box: field.element, before: shownBefore) == .notPicked { result.looksAgain = true }
+        case .pressElement(let element, let label, let isFinalStep):
+            // The same checks as a click, on the element itself, and on what is really under its middle.
+            ScreenAX.scrollIntoView(element)
+            guard let middle = ScreenAX.center(of: element) else { return "“\(label)” is gone from the screen" }
+            let underneath = ScreenAX.titleAt(middle) ?? ""
+            if ScreenSafety.neverWord(in: label) != nil || ScreenSafety.neverWord(in: underneath) != nil {
+                return "“\(underneath.isEmpty ? label : underneath)” is never pressed by Bibbles"
+            }
+            if isFinalStep || ScreenSafety.blockedWord(in: label) != nil || ScreenSafety.blockedWord(in: underneath) != nil {
+                guard await confirm("Click “\(label)”", app) else { return "you stopped before “\(label)”" }
+            }
+            let role = ScreenAX.string(element, kAXRoleAttribute) ?? ""
+            if ScreenAX.textRoles.contains(role) {
+                AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                ScreenAX.click(at: middle)
+            } else if role == "AXRow" || role == "AXCell" || !ScreenAX.press(element) {
+                // Rows are selected by a real click; pressing them does nothing in most apps.
+                ScreenAX.click(at: middle)
+            }
+            try? await Task.sleep(nanoseconds: 150_000_000)
         case .click(let point, let label, let isFinalStep):
             // By name first: a real "Reply" button or "Message body" box is exact.
             if !label.isEmpty,
