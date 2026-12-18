@@ -21,7 +21,9 @@ final class LiveActions {
         Neither needs get_screen. Use Spotlight only if open_app says the app wasn't found.
         - Call get_screen only when you need a control you have no id for. It lists the front app's \
         controls, one per line: id, kind, label.
-        - Act with ONE tool at a time: click (an id), type_text, press_keys, scroll or open_app.
+        - Use act for predictable sequences in one call, for example click a box, type_text, press_keys return; \
+        or open a menu and pick an item you already have the id of. Use single actions (click, type_text, \
+        press_keys, scroll) when the next step depends on what appears.
         - Each action's result tells you what changed (focus, new popups, controls that appeared or went, \
         or the new app's screen). Only call get_screen when the result isn't enough. An id keeps naming the \
         same control while it is on screen; if it is gone, the result gives the current list.
@@ -47,6 +49,8 @@ final class LiveActions {
              fields: [("name", "The app's name, for example Notes or Safari.")]),
         Tool(name: "quit_app", description: "Quit a running Mac app by name. The app still asks to save unsaved work.",
              fields: [("name", "The app's name, for example Calculator.")]),
+        Tool(name: "act", description: "Run up to 8 predictable steps in order (click, type_text, press_keys, scroll). "
+             + "Stops at the first failure and before anything that needs the user's confirmation.", fields: []),
     ]
 
     static let names = Set(tools.map(\.name))
@@ -61,13 +65,28 @@ final class LiveActions {
                 let property: [String: Any] = ["type": gemini ? "STRING" : "string", "description": about]
                 properties[field] = property
             }
+            if tool.name == "act" { properties["steps"] = stepsSchema(gemini: gemini) }
             let parameters: [String: Any] = ["type": gemini ? "OBJECT" : "object", "properties": properties,
-                                             "required": tool.fields.map { $0.0 }]
+                                             "required": tool.name == "act" ? ["steps"] : tool.fields.map { $0.0 }]
             var declaration: [String: Any] = ["name": tool.name, "description": tool.description, "parameters": parameters]
             if gemini { declaration["behavior"] = "BLOCKING" } else { declaration["type"] = "function" }
             result.append(declaration)
         }
         return result
+    }
+
+    /// act's list: each step names its tool and that tool's own field.
+    private static func stepsSchema(gemini: Bool) -> [String: Any] {
+        let text = gemini ? "STRING" : "string"
+        let fields: [String: Any] = [
+            "tool": ["type": text, "description": "click, type_text, press_keys or scroll."],
+            "id": ["type": text, "description": "For click: the control id."],
+            "text": ["type": text, "description": "For type_text: the exact text."],
+            "keys": ["type": text, "description": "For press_keys: for example return or cmd+f."],
+            "direction": ["type": text, "description": "For scroll: up or down."],
+        ]
+        return ["type": gemini ? "ARRAY" : "array", "description": "The steps, in order (at most 8).",
+                "items": ["type": gemini ? "OBJECT" : "object", "properties": fields, "required": ["tool"]] as [String: Any]]
     }
 
     /// Shown while a step runs ("Clicking Reply…").
@@ -101,8 +120,55 @@ final class LiveActions {
         switch name {
         case "get_screen":
             return screen(of: app)
+        case "act":
+            guard case .steps(let steps) = LiveBatch.parse(args["steps"]) else {
+                if case .invalid(let problem) = LiveBatch.parse(args["steps"]) { return ["error": problem] }
+                return ["error": "Give steps."]
+            }
+            let before = cache.state(for: app)
+            let started = Date()
+            let report = await LiveBatch.run(steps, isStopped: { executor.stopRequested },
+                                             gate: { gate($0, in: app) }) { step in
+                let stepStarted = Date()
+                let outcome = await execute(step.tool, args: step.args, in: app)
+                // The next step's id must find the screen as it is now.
+                await cache.waitUntilSettled(since: stepStarted)
+                cache.refresh()
+                return outcome
+            }
+            return await changes(report, since: before, started: started)
+        default:
+            guard LiveBatch.tools.contains(name) else { return ["error": "Unknown tool."] }
+            var strings: [String: String] = [:]
+            for (key, value) in args { if let text = value as? String { strings[key] = text } }
+            let before = cache.state(for: app)
+            let started = Date()
+            let outcome = await execute(name, args: strings, in: app)
+            return await changes(outcome, since: before, started: started)
+        }
+    }
+
+    /// Whether a batch step may run now. Single actions need no gate: the executor asks the user
+    /// before final actions itself; a batch stops before them instead.
+    private func gate(_ step: LiveStep, in app: NSRunningApplication) -> LiveBatch.Gate {
+        switch step.tool {
         case "click":
-            guard let id = args["id"] as? String else { return ["error": "Give the control id."] }
+            guard let id = step.args["id"], let title = cache.entry(id)?.control.title else { return .go }
+            if let never = ScreenSafety.neverWord(in: title) { return .neverPress(never) }
+            if ScreenSafety.blockedWord(in: title) != nil { return .needsConfirmation("click “\(title)”") }
+        case "press_keys":
+            if let keys = step.args["keys"]?.lowercased(), sends(keys, in: app) { return .needsConfirmation("press \(keys)") }
+        default:
+            break
+        }
+        return .go
+    }
+
+    /// One click, type_text, press_keys or scroll through the executor. Returns ok or error only.
+    private func execute(_ name: String, args: [String: String], in app: NSRunningApplication) async -> [String: Any] {
+        switch name {
+        case "click":
+            guard let id = args["id"] else { return ["error": "Give the control id."] }
             _ = cache.current(for: app)
             guard let control = cache.entry(id)?.control else { return gone(id, in: app) }
             if let never = ScreenSafety.neverWord(in: control.title) {
@@ -117,29 +183,43 @@ final class LiveActions {
             } else {
                 action = .press(control.title)
             }
-            return await perform(action, in: app, done: "Clicked \(label)")
+            return await runAction(action, in: app, done: "Clicked \(label)")
         case "type_text":
-            guard let text = args["text"] as? String, !text.isEmpty, text.count <= 2000 else {
+            guard let text = args["text"], !text.isEmpty, text.count <= 2000 else {
                 return ["error": "Give the text to type."]
             }
+            if let handoff = handoff(in: app) { return ["error": handoff] }
             onStep("Typing…")
-            return await perform(.type(text), in: app, done: "Typed the text")
+            return await runAction(.type(text), in: app, done: "Typed the text")
         case "press_keys":
-            guard let keys = (args["keys"] as? String)?.lowercased().trimmingCharacters(in: .whitespaces), !keys.isEmpty else {
+            guard let keys = args["keys"]?.lowercased().trimmingCharacters(in: .whitespaces), !keys.isEmpty else {
                 return ["error": "Give the keys to press."]
             }
             guard ScreenKeys.parse(keys) != nil else { return ["error": "Bibbles can't press \(keys)."] }
             onStep("Pressing \(keys)…")
             // Return in a chat app sends the message: the user confirms first.
-            let sends = ["return", "enter"].contains(keys) && Self.chatApps.contains { (app.localizedName ?? "").lowercased().contains($0) }
-            return await perform(.key(keys, final: sends), in: app, done: "Pressed \(keys)")
+            return await runAction(.key(keys, final: sends(keys, in: app)), in: app, done: "Pressed \(keys)")
         case "scroll":
-            let down = (args["direction"] as? String)?.lowercased() != "up"
+            let down = args["direction"]?.lowercased() != "up"
             onStep(down ? "Scrolling down…" : "Scrolling up…")
-            return await perform(.scroll(at: nil, dx: 0, dy: down ? -6 : 6), in: app, done: down ? "Scrolled down" : "Scrolled up")
+            return await runAction(.scroll(at: nil, dx: 0, dy: down ? -6 : 6), in: app, done: down ? "Scrolled down" : "Scrolled up")
         default:
             return ["error": "Unknown tool."]
         }
+    }
+
+    private func sends(_ keys: String, in app: NSRunningApplication) -> Bool {
+        ["return", "enter"].contains(keys) && Self.chatApps.contains { (app.localizedName ?? "").lowercased().contains($0) }
+    }
+
+    /// Passwords, codes and CAPTCHAs are the user's to type.
+    private func handoff(in app: NSRunningApplication) -> String? {
+        guard let focused = ScreenAX.element(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedUIElementAttribute) else {
+            return nil
+        }
+        let label = [ScreenAX.title(focused), ScreenAX.string(focused, kAXPlaceholderValueAttribute) ?? ""].joined(separator: " ")
+        return LiveHandoff.reason(role: ScreenAX.string(focused, kAXRoleAttribute) ?? "",
+                                  subrole: ScreenAX.string(focused, kAXSubroleAttribute), label: label)
     }
 
     private static let chatApps = ["messages", "whatsapp", "slack", "telegram", "discord", "signal", "teams"]
@@ -167,13 +247,10 @@ final class LiveActions {
         return result
     }
 
-    private func perform(_ action: ScreenAction, in app: NSRunningApplication, done: String) async -> [String: Any] {
-        let before = cache.state(for: app)
-        let started = Date()
+    private func runAction(_ action: ScreenAction, in app: NSRunningApplication, done: String) async -> [String: Any] {
         let result = await executor.run([action], in: app) { _, _ in }
         if result.stopped && result.firstError == nil { return ["error": "Stopped. Tell the user."] }
-        let outcome: [String: Any] = result.firstError.map { ["error": $0] } ?? ["ok": done]
-        return await changes(outcome, since: before, started: started)
+        return result.firstError.map { ["error": $0] } ?? ["ok": done]
     }
 
     /// Adds what changed on screen once it settles: focus, new popups, controls that came and went.

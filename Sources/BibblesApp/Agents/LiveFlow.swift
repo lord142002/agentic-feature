@@ -194,4 +194,97 @@ enum LiveSettle {
         return now.timeIntervalSince(max(started, lastChange)) >= quiet
     }
 }
+
+/// One step of an act batch: a click, type_text, press_keys or scroll with its arguments.
+struct LiveStep: Equatable {
+    let tool: String
+    let args: [String: String]
+}
+
+/// act(steps): several predictable actions in one model turn. Steps run in order through the
+/// same checks as single actions; the batch stops at the first failure, before any step that
+/// needs the user's confirmation, and at any never-press control.
+enum LiveBatch {
+    static let maxSteps = 8
+    static let tools: Set<String> = ["click", "type_text", "press_keys", "scroll"]
+
+    enum Parsed: Equatable {
+        case steps([LiveStep])
+        case invalid(String)
+    }
+
+    /// The model's steps: a list of objects (or that list as JSON text), each with a "tool".
+    static func parse(_ raw: Any?) -> Parsed {
+        var value = raw
+        if let text = raw as? String {
+            value = (try? JSONSerialization.jsonObject(with: Data(text.utf8)))
+        }
+        guard let list = value as? [Any], !list.isEmpty else { return .invalid("Give steps: a list of actions.") }
+        guard list.count <= maxSteps else { return .invalid("At most \(maxSteps) steps in one act.") }
+        var steps: [LiveStep] = []
+        for (index, item) in list.enumerated() {
+            guard let object = item as? [String: Any],
+                  let tool = (object["tool"] ?? object["name"] ?? object["action"]) as? String,
+                  tools.contains(tool) else {
+                return .invalid("Step \(index + 1) must be one of click, type_text, press_keys, scroll.")
+            }
+            var args: [String: String] = [:]
+            for (key, value) in object where !["tool", "name", "action"].contains(key) {
+                if let text = value as? String { args[key] = text } else if let number = value as? NSNumber { args[key] = number.stringValue }
+            }
+            steps.append(LiveStep(tool: tool, args: args))
+        }
+        return .steps(steps)
+    }
+
+    enum Gate: Equatable {
+        case go
+        case needsConfirmation(String)
+        case neverPress(String)
+    }
+
+    /// Runs the steps; `gate` is asked just before each step, on the screen as it is then.
+    @MainActor
+    static func run(_ steps: [LiveStep], isStopped: () -> Bool, gate: (LiveStep) -> Gate,
+                    perform: (LiveStep) async -> [String: Any]) async -> [String: Any] {
+        var results: [[String: Any]] = []
+        func stop(at index: Int, _ reason: String) -> [String: Any] {
+            ["steps": results, "stopped_at": index + 1, "reason": reason]
+        }
+        for (index, step) in steps.enumerated() {
+            if isStopped() { return stop(at: index, "Stopped by the user.") }
+            switch gate(step) {
+            case .go: break
+            case .needsConfirmation(let what):
+                return stop(at: index, "Step \(index + 1) needs the user's confirmation (\(what)). "
+                            + "Call it on its own; the user will be asked.")
+            case .neverPress(let what):
+                return stop(at: index, "Bibbles never presses “\(what)”. Tell the user to do it themselves.")
+            }
+            var result = await perform(step)
+            result["step"] = index + 1
+            result["tool"] = step.tool
+            results.append(result)
+            if let error = result["error"] as? String { return stop(at: index, "Step \(index + 1) failed: \(error)") }
+        }
+        return ["steps": results, "ok": "All \(steps.count) steps done."]
+    }
+}
+
+/// Steps only the user may take: passwords, one-time codes, CAPTCHAs.
+enum LiveHandoff {
+    static func reason(role: String, subrole: String?, label: String) -> String? {
+        if role == "AXSecureTextField" || subrole == "AXSecureTextField" {
+            return "needs_user: this is a password box. Ask the user to type it themselves."
+        }
+        let label = label.lowercased()
+        if ["captcha", "i'm not a robot", "i am not a robot"].contains(where: label.contains) {
+            return "needs_user: this is a CAPTCHA. Ask the user to solve it."
+        }
+        if ["verification code", "one-time code", "otp", "security code", "2fa", "authentication code"].contains(where: label.contains) {
+            return "needs_user: this box wants a code. Ask the user to enter it."
+        }
+        return nil
+    }
+}
 #endif

@@ -128,5 +128,85 @@ final class LiveFlowTests: XCTestCase {
         // ...but never more than a second.
         XCTAssertTrue(LiveSettle.isSettled(now: start.addingTimeInterval(1), started: start, lastChange: start.addingTimeInterval(0.99)))
     }
+
+    // MARK: act batches
+
+    func testBatchParsesListsAndJSONText() {
+        let list: [Any] = [["tool": "click", "id": "c3"], ["tool": "type_text", "text": "budget"], ["tool": "press_keys", "keys": "return"]]
+        XCTAssertEqual(LiveBatch.parse(list), .steps([
+            LiveStep(tool: "click", args: ["id": "c3"]), LiveStep(tool: "type_text", args: ["text": "budget"]),
+            LiveStep(tool: "press_keys", args: ["keys": "return"]),
+        ]))
+        XCTAssertEqual(LiveBatch.parse(#"[{"name":"scroll","direction":"down"}]"#), .steps([LiveStep(tool: "scroll", args: ["direction": "down"])]))
+    }
+
+    func testBatchRefusesUnknownToolsAndLongLists() {
+        guard case .invalid = LiveBatch.parse([["tool": "open_app", "name": "Notes"]]) else { return XCTFail("open_app isn't a batch step") }
+        guard case .invalid = LiveBatch.parse(Array(repeating: ["tool": "scroll"], count: 9)) else { return XCTFail("9 steps") }
+        guard case .invalid = LiveBatch.parse([Any]()) else { return XCTFail("empty") }
+    }
+
+    private func steps(_ tools: [String]) -> [LiveStep] { tools.map { LiveStep(tool: $0, args: [:]) } }
+
+    func testBatchRunsEveryStepInOrder() async {
+        var ran: [String] = []
+        let report = await LiveBatch.run(steps(["click", "type_text", "press_keys"]), isStopped: { false }, gate: { _ in .go }) { step in
+            ran.append(step.tool)
+            return ["ok": "done"]
+        }
+        XCTAssertEqual(ran, ["click", "type_text", "press_keys"])
+        XCTAssertEqual((report["steps"] as? [[String: Any]])?.count, 3)
+        XCTAssertNil(report["stopped_at"])
+    }
+
+    func testBatchStopsAtTheFirstFailure() async {
+        var ran: [String] = []
+        let report = await LiveBatch.run(steps(["click", "type_text", "press_keys"]), isStopped: { false }, gate: { _ in .go }) { step in
+            ran.append(step.tool)
+            return step.tool == "type_text" ? ["error": "no text box"] : ["ok": "done"]
+        }
+        XCTAssertEqual(ran, ["click", "type_text"])
+        XCTAssertEqual(report["stopped_at"] as? Int, 2)
+        XCTAssertEqual(report["reason"] as? String, "Step 2 failed: no text box")
+    }
+
+    func testBatchStopsBeforeAStepThatNeedsConfirmation() async {
+        var ran: [String] = []
+        let report = await LiveBatch.run(steps(["type_text", "click", "scroll"]), isStopped: { false },
+                                         gate: { $0.tool == "click" ? .needsConfirmation("Send") : .go }) { step in
+            ran.append(step.tool)
+            return ["ok": "done"]
+        }
+        XCTAssertEqual(ran, ["type_text"], "the confirmation step and everything after it wait")
+        XCTAssertEqual(report["stopped_at"] as? Int, 2)
+        XCTAssertTrue((report["reason"] as? String ?? "").contains("needs the user's confirmation (Send)"))
+    }
+
+    func testBatchNeverPressesANeverPressControl() async {
+        var ran: [String] = []
+        let report = await LiveBatch.run(steps(["click"]), isStopped: { false }, gate: { _ in .neverPress("Delete Account") }) { step in
+            ran.append(step.tool)
+            return ["ok": "done"]
+        }
+        XCTAssertTrue(ran.isEmpty)
+        XCTAssertEqual(report["stopped_at"] as? Int, 1)
+    }
+
+    func testBatchStopsWhenTheUserStopsLive() async {
+        var ran = 0
+        let report = await LiveBatch.run(steps(["click", "click", "click"]), isStopped: { ran >= 1 }, gate: { _ in .go }) { _ in
+            ran += 1
+            return ["ok": "done"]
+        }
+        XCTAssertEqual(ran, 1)
+        XCTAssertEqual(report["reason"] as? String, "Stopped by the user.")
+    }
+
+    func testPasswordsCodesAndCaptchasAreForTheUser() {
+        XCTAssertNotNil(LiveHandoff.reason(role: "AXTextField", subrole: "AXSecureTextField", label: "Password"))
+        XCTAssertNotNil(LiveHandoff.reason(role: "AXTextField", subrole: nil, label: "Enter verification code"))
+        XCTAssertNotNil(LiveHandoff.reason(role: "AXTextField", subrole: nil, label: "Type the CAPTCHA"))
+        XCTAssertNil(LiveHandoff.reason(role: "AXTextField", subrole: nil, label: "Search"))
+    }
 }
 #endif
