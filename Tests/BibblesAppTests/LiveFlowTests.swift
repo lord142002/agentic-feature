@@ -395,9 +395,10 @@ final class LiveFlowTests: XCTestCase {
     func testToday() {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: "UTC")!
-        let date = calendar.date(from: DateComponents(year: 2026, month: 12, day: 18))!
+        let date = calendar.date(from: DateComponents(year: 2026, month: 12, day: 18, hour: 13, minute: 5))!
         XCTAssertEqual(LiveToday.line(date, calendar: calendar),
-                       "Today is Friday, 18 December 2026. A date without a year is the next one from today.")
+                       "Today is Friday, 18 December 2026. A date without a year is the next one from today. "
+                       + "The time when this session started: 13:05 UTC+00:00.")
     }
 
     func testNoteAndContext() {
@@ -406,6 +407,26 @@ final class LiveFlowTests: XCTestCase {
         XCTAssertNil(LiveContext.note(title: " ", text: nil))
         XCTAssertEqual(LiveContext.geminiCompression["triggerTokens"] as? Int, 32_000)
         XCTAssertEqual((LiveContext.geminiCompression["slidingWindow"] as? [String: Int])?["targetTokens"], 16_000)
+    }
+
+    func testMacToolDeclarations() {
+        let tool: [String: Any] = ["name": "set_volume", "description": "Change the volume.",
+                                   "input_schema": ["type": "object",
+                                                    "properties": ["action": ["type": "string", "description": "set, up"],
+                                                                   "level": ["type": "integer", "description": "0-100"]],
+                                                    "required": ["action"]]]
+        let gemini = LiveMacTools.declaration(tool, gemini: true)
+        let parameters = gemini?["parameters"] as? [String: Any]
+        XCTAssertEqual(parameters?["type"] as? String, "OBJECT")
+        XCTAssertEqual(((parameters?["properties"] as? [String: Any])?["level"] as? [String: Any])?["type"] as? String, "INTEGER")
+        XCTAssertEqual(parameters?["required"] as? [String], ["action"])
+        XCTAssertEqual(gemini?["behavior"] as? String, "BLOCKING")
+        let qwen = LiveMacTools.declaration(tool, gemini: false)
+        XCTAssertEqual(qwen?["type"] as? String, "function")
+        XCTAssertEqual(((qwen?["parameters"] as? [String: Any])?["properties"] as? [String: Any])?.count, 2)
+        // Live's own open_app isn't replaced, and unknown tools aren't offered.
+        XCTAssertNil(LiveMacTools.declaration(["name": "open_app", "input_schema": [:] as [String: Any]], gemini: true))
+        XCTAssertNil(LiveMacTools.declaration(["name": "delete_everything", "input_schema": [:] as [String: Any]], gemini: true))
     }
 }
 #endif

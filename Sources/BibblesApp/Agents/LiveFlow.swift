@@ -558,6 +558,33 @@ enum LiveContext {
     }
 }
 
+/// The agent's quick Mac tools (music, volume, reminders…) offered to Live as they are. open_app and
+/// open_website are Live's own. Their schemas are the agent's, rewritten for Gemini or Qwen.
+enum LiveMacTools {
+    static let names: Set<String> = ["music", "lock_screen", "open_folder", "find_files", "create_folder", "rename_item",
+                                     "create_reminder", "create_calendar_event", "set_volume", "set_brightness",
+                                     "set_dark_mode"]
+
+    /// One agent tool ({name, description, input_schema}) as a Live declaration. Gemini spells types in
+    /// capitals; Qwen (OpenAI style) adds "type": "function".
+    static func declaration(_ tool: [String: Any], gemini: Bool) -> [String: Any]? {
+        guard let name = tool["name"] as? String, names.contains(name),
+              let schema = tool["input_schema"] as? [String: Any] else { return nil }
+        var properties: [String: Any] = [:]
+        for (key, value) in schema["properties"] as? [String: Any] ?? [:] {
+            guard let property = value as? [String: Any] else { continue }
+            let type = property["type"] as? String ?? "string"
+            properties[key] = ["type": gemini ? type.uppercased() : type, "description": property["description"] as? String ?? ""]
+        }
+        let parameters: [String: Any] = ["type": gemini ? "OBJECT" : "object", "properties": properties,
+                                         "required": schema["required"] as? [String] ?? []]
+        var declaration: [String: Any] = ["name": name, "description": tool["description"] as? String ?? "",
+                                          "parameters": parameters]
+        if gemini { declaration["behavior"] = "BLOCKING" } else { declaration["type"] = "function" }
+        return declaration
+    }
+}
+
 /// Today's date for the Live model, which doesn't know it: "on 11 Jan" means the next 11 January.
 enum LiveToday {
     static func line(_ date: Date, calendar: Calendar = .current) -> String {
@@ -566,7 +593,10 @@ enum LiveToday {
         formatter.timeZone = calendar.timeZone
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "EEEE, d MMMM yyyy"
-        return "Today is \(formatter.string(from: date)). A date without a year is the next one from today."
+        let day = formatter.string(from: date)
+        formatter.dateFormat = "HH:mm 'UTC'xxx"
+        return "Today is \(day). A date without a year is the next one from today. "
+            + "The time when this session started: \(formatter.string(from: date))."
     }
 }
 

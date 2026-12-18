@@ -31,6 +31,9 @@ final class LiveActions {
         match the request (places, date, item); if not, fill the site's form. To see more of a page, scroll. \
         Read the important results to the user in one or two short sentences. Never log in, book or pay: \
         stop before that and tell the user.
+        - For music, volume, brightness, dark mode, locking the Mac, reminders, calendar events, opening a \
+        folder, finding files, making a folder or renaming one, call that tool directly; never click through \
+        apps or System Settings for them. Times are the user's local time with its UTC offset.
         - To make a note (for example flights and prices you read), call create_note once with the title and the \
         whole text, one item per line; never open Notes and type. Write it from the page lists you already have.
         - For a System Settings page (Wi-Fi, Bluetooth, Sound, Displays…), call open_settings with the page.
@@ -96,7 +99,7 @@ final class LiveActions {
              + "Stops at the first failure and before anything that needs the user's confirmation.", fields: []),
     ]
 
-    static let names = Set(tools.map(\.name))
+    static let names = Set(tools.map(\.name)).union(LiveMacTools.names)
 
     /// Tool declarations. Gemini spells types in capitals ("STRING"); OpenAI-style APIs (Qwen) in lower case
     /// and add "type": "function".
@@ -123,6 +126,8 @@ final class LiveActions {
             if gemini { declaration["behavior"] = "BLOCKING" } else { declaration["type"] = "function" }
             result.append(declaration)
         }
+        // The agent's quick Mac tools, as the agent declares them.
+        result += CommandAgent.tools.compactMap { LiveMacTools.declaration($0, gemini: gemini) }
         return result
     }
 
@@ -230,6 +235,7 @@ final class LiveActions {
         if name == "arrange_windows" { return await arrangeWindows(args["windows"]) }
         if name == "open_website" { return await openWebsite(args["url"] as? String ?? "") }
         if name == "create_note" { return createNote(args) }
+        if LiveMacTools.names.contains(name) { return await macTool(name, args) }
         if name == "move_files" { return await moveFiles(args) }
         if name == "undo_files" { return await undoFiles() }
         guard let app = Self.frontApp() else { return ["error": "No app window is in front. Use open_app first."] }
@@ -440,6 +446,7 @@ final class LiveActions {
 
     /// Opens or focuses the app a request clearly names, while the user is still talking. Nothing else happens early.
     func openEarly(fromTranscript transcript: String) -> Bool {
+        heard = transcript
         guard early == nil, !busy, !executor.stopRequested, !activity.mustPause(now: Date()),
               let name = LiveEarlyApp.named(in: transcript, apps: appNames),
               let target = Self.target(named: name) else { return false }
@@ -594,6 +601,46 @@ final class LiveActions {
     }
 
     /// Opens the app the way the agent does: find it, bring it to the front and wait until it is there.
+    /// What the user said, for the agent's rule on which Mac tools need an OK first.
+    private var heard = ""
+
+    /// One of the agent's quick Mac tools, run by the agent's own code. Anything lasting that the user
+    /// didn't clearly name (a reminder, an event, locking) is shown to them first, as in the agent.
+    private func macTool(_ name: String, _ args: [String: Any]) async -> [String: Any] {
+        let call = AgentToolCall(name: name, input: args.mapValues(AgentValue.init))
+        let about = CommandAgent.describe(call)
+        if CommandAgent.needsConfirmation(call, command: heard) {
+            onStep("Waiting for your OK…")
+            activity.beginActing()
+            let yes = Self.confirm(about + "?", button: "Do it")
+            activity.endActing(at: Date())
+            guard yes else { return ["error": "The user said no. Nothing was done."] }
+        }
+        onStep(about + "…")
+        activity.beginActing()
+        defer { activity.endActing(at: Date()) }
+        do {
+            let result = try await CommandAgent.run(call) { old, new, place in
+                Self.confirm("Rename “\(old)” to “\(new)” in \(place)?", button: "Rename")
+            }
+            Diagnostics.log("live", ["macTool": name, "ok": true])
+            return ["ok": String(result.message.prefix(1500))]
+        } catch {
+            Diagnostics.log("live", ["macTool": name, "ok": false])
+            return ["error": error.localizedDescription]
+        }
+    }
+
+    private static func confirm(_ question: String, button: String) -> Bool {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = question
+        alert.informativeText = "Bibbles is about to do this for you."
+        alert.addButton(withTitle: button)
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
     /// The agent's own note maker (Notes by AppleScript): no clicking or typing in Notes.
     private func createNote(_ args: [String: Any]) -> [String: Any] {
         guard let note = LiveContext.note(title: args["title"] as? String, text: args["text"] as? String) else {
