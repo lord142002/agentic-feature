@@ -245,9 +245,17 @@ enum LiveCost {
         let details = ["input_token_details", "input_tokens_details", "prompt_tokens_details"]
             .compactMap { usage[$0] as? [String: Any] }
             .first { $0["audio_tokens"] != nil || $0["image_tokens"] != nil || $0["text_tokens"] != nil } ?? [:]
-        if details.isEmpty { Diagnostics.log("realtime", ["qwenUsageFields": usage.keys.sorted().joined(separator: ",")]) }
-        let model = "Qwen 3.8 Omni Flash Realtime (in: audio \(count(details["audio_tokens"])), "
-            + "image \(count(details["image_tokens"])), text \(count(details["text_tokens"])))"
+        Diagnostics.log("realtime", [
+            "qwenUsageFields": usage.keys.sorted().joined(separator: ","),
+            "qwenDetailFields": details.keys.sorted().joined(separator: ","),
+        ])
+        let audio = count(details["audio_tokens"])
+        // Frames may be billed as video rather than image tokens.
+        let image = count(details["image_tokens"]) + count(details["video_tokens"])
+        let text = count(details["text_tokens"])
+        let other = max(0, input - audio - image - text)
+        let model = "Qwen 3.8 Omni Flash Realtime (in: audio \(audio), image/video \(image), text \(text)"
+            + (other > 0 ? ", other \(other))" : ")")
         let cost = (Double(input) * Qwen.input + Double(output) * Qwen.output) / 1_000_000
         return Line(model: model, input: input, output: output, cost: cost)
     }

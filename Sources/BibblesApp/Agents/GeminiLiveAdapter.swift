@@ -50,6 +50,9 @@ final class GeminiLiveAdapter {
     /// and the event types seen this turn (names only) for the diagnostics log.
     private var qwenCallNames: [String: String] = [:]
     private var qwenDispatched = Set<String>()
+    /// Qwen rejects response.create while a response is still running, so the next step waits for response.done.
+    private var qwenResponseActive = false
+    private var qwenResponsePending = false
     private var qwenEventCounts: [String: Int] = [:]
     /// Qwen takes the frames sent during each spoken turn, so a still screen is sent again now and then.
     private var qwenFrameSentAt = Date.distantPast
@@ -296,8 +299,15 @@ final class GeminiLiveAdapter {
             }
         case "session.updated":
             try forward(["type": "ready"])
+        case "response.created":
+            qwenResponseActive = true
         case "error":
             let code = ((event["error"] as? [String: Any])?["code"] as? String) ?? ""
+            if code == "conversation_already_has_active_response" {
+                qwenResponsePending = true
+                Diagnostics.log("realtime", ["qwenError": code, "retry": "after response.done"])
+                return
+            }
             // Harmless: nothing buffered yet, or nothing to cancel.
             if ["input_audio_buffer_commit_empty", "response_cancel_not_active"].contains(code) { return }
             if !ready {
@@ -320,6 +330,8 @@ final class GeminiLiveAdapter {
             let seenTypes = qwenEventCounts.sorted { $0.key < $1.key }.map { "\($0.key):\($0.value)" }.joined(separator: ",")
             Diagnostics.log("live", ["qwenTurn": seenTypes, "status": response["status"] as? String ?? "?"])
             qwenEventCounts.removeAll()
+            qwenResponseActive = false
+            qwenRequestResponse()
         case "response.output_item.added", "response.output_item.done":
             if let item = event["item"] as? [String: Any] {
                 try qwenFunctionItem(item, final: kind == "response.output_item.done", forward: forward)
@@ -884,12 +896,21 @@ final class GeminiLiveAdapter {
         result(click.id, ["pressed": pressed])
     }
 
+    /// Asks Qwen for its next step once every tool result is in and no response is running.
+    private func qwenRequestResponse() {
+        guard qwen, qwenResponsePending, !qwenResponseActive, calls.isEmpty else { return }
+        qwenResponsePending = false
+        qwenResponseActive = true
+        enqueue(["type": "response.create"])
+    }
+
     private func result(_ id: String, _ response: [String: Any]) {
         if qwen, calls.removeValue(forKey: id) != nil {
             let output = (try? JSONSerialization.data(withJSONObject: response)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
             enqueue(["type": "conversation.item.create",
                      "item": ["type": "function_call_output", "call_id": id, "output": output]])
-            enqueue(["type": "response.create"])
+            qwenResponsePending = true
+            qwenRequestResponse()
         } else if direct, let name = calls.removeValue(forKey: id) {
             enqueue(["toolResponse": ["functionResponses": [["id": id, "name": name, "response": response]]]])
         } else if !direct {
