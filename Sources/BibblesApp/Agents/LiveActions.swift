@@ -251,6 +251,19 @@ final class LiveActions {
     /// Stops a task that goes round in circles.
     private var loop = LiveLoopGuard()
 
+    /// While the user finishes speaking and the model starts answering: the cache watches the app in
+    /// front and has its controls read, so the first call doesn't wait for a fresh read. Nothing is
+    /// pressed or typed, and nothing runs that a call would check first. Web pages are read only
+    /// when asked (they change all the time), and never while a call runs.
+    func prepare() {
+        guard !calls.screenBusy, !executor.stopRequested, let app = Self.frontApp(),
+              !ScreenSnapshot.browserIDs.contains(app.bundleIdentifier ?? "") else { return }
+        cache.attach(app)
+        guard cache.isStale, cache.pageItems == 0 else { return }
+        cache.refresh()
+        Diagnostics.log("live", ["prepared": cache.entries.count])
+    }
+
     /// A call arrived (in the order the model made it). Call before `run`, at once, so the order
     /// is the model's even if the tasks that run them start in another order.
     func admit(_ id: String, name: String) {

@@ -483,6 +483,8 @@ final class GeminiLiveAdapter {
             break // Gemini output transcription supplies the visible reply.
         case "caption" where ready:
             if let text = event["text"] as? String {
+                // The model started answering: its first call finds the controls already read.
+                if newCaption, actsItself { actions?.prepare() }
                 notify(.caption(newCaption ? "\n" + text : text))
                 newCaption = false
             }
@@ -526,6 +528,7 @@ final class GeminiLiveAdapter {
             // A final input transcript can authorize immediately; otherwise wait
             // for the streaming transcript to settle before matching the command.
             transcriptFinished = event["finished"] as? Bool == true
+            if transcriptFinished, actsItself { actions?.prepare() }
             if transcriptFinished, pendingAction != nil { performPendingAction() }
             else if direct && !actsItself { scheduleLocalSpeech() }
         case "cancel":

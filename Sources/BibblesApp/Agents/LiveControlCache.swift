@@ -101,6 +101,9 @@ final class LiveControlCache {
         }
     }
 
+    /// Something changed since the last read (or nothing was read yet).
+    var isStale: Bool { stale || entries.isEmpty }
+
     /// The app's controls now: from the cache when nothing changed, otherwise read directly.
     func current(for target: NSRunningApplication) -> [Entry] {
         attach(target)
