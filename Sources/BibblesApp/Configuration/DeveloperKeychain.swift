@@ -15,7 +15,7 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
         case .anthropic: return "Anthropic"
         case .deepgram: return "Deepgram"
         case .openai: return "OpenAI (optional)"
-        case .google: return "Google (optional)"
+        case .google: return "Google (Gemini Live)"
         case .empirio: return "EmpirioLabs (Live, optional)"
         case .composio: return "Composio (connected apps)"
         }
@@ -28,7 +28,7 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
         case .anthropic: return "Deep tasks, light backup, AI router, agent backup."
         case .deepgram: return "Backup speech to text."
         case .openai: return "Optional, only to call OpenAI models directly."
-        case .google: return "Optional, only to call Google models directly."
+        case .google: return "Gemini 3.8 Live in Live mode, straight from Google. Also for calling Google models directly."
         case .empirio: return "Qwen 3.8 Omni Flash Realtime, when Live uses Qwen (Settings → Developer → Live)."
         case .composio: return "Lets agents use apps you connect below (Notion, Gmail, Calendar…) through their own API, off-screen."
         }
@@ -50,7 +50,7 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
 /// Which model listens and watches in Live mode.
 enum LiveVoiceModel {
     static let key = "bibbles.dev.liveVoiceModel"
-    /// Gemini 3.8 Live through OpenRouter (the OpenRouter key).
+    /// Gemini 3.8 Live straight from Google (the Google key).
     static let gemini = "gemini"
     /// Qwen 3.8 Omni Flash Realtime through EmpirioLabs (the EmpirioLabs key).
     static let qwen = "qwen"

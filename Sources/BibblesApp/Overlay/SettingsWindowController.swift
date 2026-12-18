@@ -2269,10 +2269,10 @@ private struct DeveloperPage: View {
             SectionLabel(text: "Live")
             Card {
                 SettingRow(title: "Live voice model",
-                           detail: "Listens and watches the front window while Live is on. Gemini uses your OpenRouter key; "
-                               + "Qwen uses your EmpirioLabs key. With no key, Live hears you on this Mac instead.") {
+                           detail: "Listens and watches your screen while Live is on. Gemini uses your Google (Gemini) key; "
+                               + "Qwen uses your EmpirioLabs key.") {
                     Picker("", selection: $liveVoiceModel) {
-                        Text("Gemini 3.8 Live · OpenRouter").tag(LiveVoiceModel.gemini)
+                        Text("Gemini 3.8 Live · Google key").tag(LiveVoiceModel.gemini)
                         Text("Qwen 3.8 Omni Flash Realtime · EmpirioLabs").tag(LiveVoiceModel.qwen)
                     }
                     .labelsHidden()

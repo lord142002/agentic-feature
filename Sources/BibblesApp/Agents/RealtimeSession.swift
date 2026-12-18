@@ -263,9 +263,11 @@ final class RealtimeSession: ObservableObject {
             startManagedGemini(target: target, inputDevice: inputDevice)
             return
         }
-        if !dryRun && self.automaticCommands && nativeAudioPreferred && !deviceVoiceOnly {
+        // Gemini 3.8 Live (the default Live voice model) connects straight to Google
+        // with the developer Google key, not through OpenRouter.
+        if !dryRun && self.automaticCommands && (nativeAudioPreferred || !LiveVoiceModel.usesQwen) && !deviceVoiceOnly {
             guard let key = DeveloperKeychain.read(.google, refresh: true), !key.isEmpty else {
-                fail("Add a Google API key in Developer settings to start Gemini Live.")
+                fail("Add a Google (Gemini) API key in Settings → Developer → API keys to use Gemini Live.")
                 return
             }
             guard prepareForCapture() else { fail("Finish dictation before starting Live."); return }
