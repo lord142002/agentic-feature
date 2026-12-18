@@ -585,6 +585,69 @@ enum LiveMacTools {
     }
 }
 
+/// Live's do_steps: steps in the agent's own step language (play, save_screenshot, drag, menu…), run by
+/// the agent's validator and executor. Live names a spot by an id from its list, or by x,y from 0 to 1000
+/// on the picture of the window it sees; the agent's steps use 0 to 1000 on the whole display.
+enum LiveAgentSteps {
+    static let maxSteps = 12
+
+    /// The steps with every spot in display coordinates. `window` and `display` are global rects with a
+    /// top-left origin; `resolve` gives an id's centre in the same space.
+    static func toDisplay(_ steps: [[String: Any]], window: CGRect, display: CGRect,
+                          resolve: (String) -> CGPoint?) -> Result<[[String: Any]], LiveStepProblem> {
+        guard display.width > 0, display.height > 0 else { return .failure(LiveStepProblem("No screen to work on.")) }
+        func onDisplay(_ point: CGPoint) -> (Double, Double) {
+            (Double((point.x - display.minX) / display.width * 1000), Double((point.y - display.minY) / display.height * 1000))
+        }
+        func fromWindow(_ x: Double, _ y: Double) -> (Double, Double) {
+            onDisplay(CGPoint(x: window.minX + CGFloat(x / 1000) * window.width, y: window.minY + CGFloat(y / 1000) * window.height))
+        }
+        func number(_ value: Any?) -> Double? {
+            if let value = value as? NSNumber { return value.doubleValue }
+            if let value = value as? String { return Double(value) }
+            return nil
+        }
+        func convert(_ object: [String: Any]) throws -> [String: Any] {
+            var object = object
+            if object["element"] != nil { throw LiveStepProblem("Use an id from the list (for example c12), not element.") }
+            for (idKey, xKey, yKey) in [("id", "x", "y"), ("to_id", "to_x", "to_y")] {
+                if let id = object[idKey] as? String {
+                    guard let point = resolve(id) else { throw LiveStepProblem("\(id) is gone: call get_screen for the current ids.") }
+                    (object[xKey], object[yKey]) = onDisplay(point)
+                    object[idKey] = nil
+                } else if let x = number(object[xKey]), let y = number(object[yKey]) {
+                    (object[xKey], object[yKey]) = fromWindow(x, y)
+                }
+            }
+            if let to = object["to"] as? [String: Any] { object["to"] = try convert(to) }
+            for key in ["notes", "points"] {
+                if let list = object[key] as? [[String: Any]] { object[key] = try list.map(convert) }
+            }
+            return object
+        }
+        guard !steps.isEmpty else { return .failure(LiveStepProblem("Give the steps.")) }
+        guard steps.count <= maxSteps else { return .failure(LiveStepProblem("At most \(maxSteps) steps at a time.")) }
+        do { return .success(try steps.map(convert)) } catch let problem as LiveStepProblem { return .failure(problem) } catch {
+            return .failure(LiveStepProblem("The steps couldn't be read."))
+        }
+    }
+
+    /// do_steps' argument: a JSON array (as text, since the schema can't list every step's fields) or an array.
+    static func list(_ raw: Any?) -> [[String: Any]]? {
+        if let array = raw as? [[String: Any]] { return array }
+        guard let text = raw as? String, let data = text.data(using: .utf8),
+              let parsed = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        if let array = parsed as? [[String: Any]] { return array }
+        if let one = parsed as? [String: Any] { return [one] }
+        return nil
+    }
+}
+
+struct LiveStepProblem: Error, Equatable {
+    let message: String
+    init(_ message: String) { self.message = message }
+}
+
 /// Today's date for the Live model, which doesn't know it: "on 11 Jan" means the next 11 January.
 enum LiveToday {
     static func line(_ date: Date, calendar: Calendar = .current) -> String {

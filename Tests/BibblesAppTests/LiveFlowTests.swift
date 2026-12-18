@@ -428,5 +428,40 @@ final class LiveFlowTests: XCTestCase {
         XCTAssertNil(LiveMacTools.declaration(["name": "open_app", "input_schema": [:] as [String: Any]], gemini: true))
         XCTAssertNil(LiveMacTools.declaration(["name": "delete_everything", "input_schema": [:] as [String: Any]], gemini: true))
     }
+
+    func testAgentStepsSpotsGoOnTheDisplay() {
+        // The window is the right half of a 2000×1000 display that starts at x 1000 (a second screen).
+        let display = CGRect(x: 1000, y: 0, width: 2000, height: 1000)
+        let window = CGRect(x: 2000, y: 0, width: 1000, height: 1000)
+        let ids: [String: CGPoint] = ["c40": CGPoint(x: 1500, y: 250)]
+        let steps: [[String: Any]] = [
+            ["action": "play", "notes": [["id": "c40", "ms": 300], ["key": "a", "ms": 300],
+                                         ["points": [["x": 0, "y": 0], ["x": 1000, "y": 1000]], "ms": 200]]],
+            ["action": "drag", "id": "c40", "to_x": 500, "to_y": 500],
+            ["action": "save_screenshot", "folder": "Downloads"],
+        ]
+        guard case .success(let out) = LiveAgentSteps.toDisplay(steps, window: window, display: display, resolve: { ids[$0] }) else {
+            return XCTFail("should convert")
+        }
+        let notes = out[0]["notes"] as? [[String: Any]] ?? []
+        XCTAssertEqual(notes[0]["x"] as? Double, 250)
+        XCTAssertEqual(notes[0]["y"] as? Double, 250)
+        XCTAssertNil(notes[0]["id"])
+        XCTAssertEqual(notes[1]["key"] as? String, "a")
+        let points = notes[2]["points"] as? [[String: Any]] ?? []
+        XCTAssertEqual(points[0]["x"] as? Double, 500)
+        XCTAssertEqual(points[1]["x"] as? Double, 1000)
+        XCTAssertEqual(points[1]["y"] as? Double, 1000)
+        XCTAssertEqual(out[1]["x"] as? Double, 250)
+        XCTAssertEqual(out[1]["to_x"] as? Double, 750)
+        XCTAssertEqual(out[1]["to_y"] as? Double, 500)
+        XCTAssertEqual(out[2]["folder"] as? String, "Downloads")
+        guard case .failure(let gone) = LiveAgentSteps.toDisplay([["action": "click", "id": "c9"]], window: window, display: display,
+                                                               resolve: { ids[$0] }) else { return XCTFail("gone id") }
+        XCTAssertTrue(gone.message.contains("c9 is gone"))
+        XCTAssertEqual(LiveAgentSteps.list("[{\"action\":\"wait\",\"ms\":500}]")?.first?["action"] as? String, "wait")
+        XCTAssertEqual(LiveAgentSteps.list("{\"action\":\"wait\"}")?.count, 1)
+        XCTAssertNil(LiveAgentSteps.list("not json"))
+    }
 }
 #endif

@@ -34,6 +34,20 @@ final class LiveActions {
         - For music, volume, brightness, dark mode, locking the Mac, reminders, calendar events, opening a \
         folder, finding files, making a folder or renaming one, call that tool directly; never click through \
         apps or System Settings for them. Times are the user's local time with its UTC offset.
+        - For anything your other tools can't do, use do_steps with the Bibbles agent's own steps, as a JSON \
+        array in "steps". A spot is "id" (from the list) or x,y from 0 to 1000 on the window picture you see. Steps: \
+        play {"notes":[{"id":"c40","ms":300},{"key":"a","ms":300},{"keys":["a","d"],"ms":400,"hold":600}]} \
+        (music on a piano, drums or any instrument on screen: compose an original tune of 16-64 notes; "ms" is the \
+        time to the next note, "keys" are pressed together; prefer keyboard keys when the page shows a key per \
+        note) · save_screenshot {"folder":"Downloads","name":"Piano"} (the whole screen; add x,y,to_x,to_y for a part, \
+        0,0,1000,1000 for the window; never press cmd+shift+3/4/5) · drag {"id":"c3","to_x":800,"to_y":500} · \
+        click {"x":512,"y":300,"label":"…"} (things with no id) · menu {"path":["File","Export as PDF…"]} · \
+        compose_email {"recipients":"…","subject":"…","body":"…"} · make_table {"title":"…","rows":[["A","B"],["1","2"]]} · \
+        look_up {"query":"…"} (facts that change: scores, news, weather) · calculate {"expression":"…"} · \
+        list_files {"folder":"Downloads"} · read_file {"name":"…","folder":"…"} · write_file {"name":"a.txt","folder":"Desktop","text":"…"} · \
+        copy_files / rename_file / convert_images · copy_to_note {"title":"…","select_all":true} · \
+        open_file {"name":"…"} · attach {"name":"…"} · wait {"ms":1000}. The result gives what was found (files, \
+        text, search results, sums) and what changed.
         - To make a note (for example flights and prices you read), call create_note once with the title and the \
         whole text, one item per line; never open Notes and type. Write it from the page lists you already have.
         - For a System Settings page (Wi-Fi, Bluetooth, Sound, Displays…), call open_settings with the page.
@@ -83,6 +97,9 @@ final class LiveActions {
         Tool(name: "create_note", description: "Make a new note in Apple Notes with this text, in one step, and show it.",
              fields: [("title", "The note's title, for example Mumbai → Delhi flights, 11 Jan."),
                       ("text", "The note's text, one item per line, for example IndiGo 6E 2134 · 06:00–08:10 · ₹5,233.")]),
+        Tool(name: "do_steps", description: "Run the Bibbles agent's own steps (play, save_screenshot, drag, click at "
+             + "a spot, menu, compose_email, make_table, look_up, calculate, file steps…), with its safety checks.",
+             fields: [("steps", "A JSON array of steps, for example [{\"action\":\"save_screenshot\",\"folder\":\"Downloads\"}].")]),
         Tool(name: "move_files", description: "Move files from Desktop, Downloads or Documents into a folder, in one step. "
              + "The user sees the list and says OK first. Give at least one of kind, ext, name_contains, name_starts.",
              fields: [("from", "desktop, downloads or documents."),
@@ -239,6 +256,7 @@ final class LiveActions {
         if name == "move_files" { return await moveFiles(args) }
         if name == "undo_files" { return await undoFiles() }
         guard let app = Self.frontApp() else { return ["error": "No app window is in front. Use open_app first."] }
+        if name == "do_steps" { return await doSteps(args["steps"], in: app) }
         switch name {
         case "get_screen":
             return screen(of: app)
@@ -601,6 +619,74 @@ final class LiveActions {
     }
 
     /// Opens the app the way the agent does: find it, bring it to the front and wait until it is there.
+    /// The agent's own steps, checked by its validator (never-press words, names only from the request,
+    /// folders in the home folder…) and run by its executor, which asks before anything final.
+    private func doSteps(_ raw: Any?, in app: NSRunningApplication) async -> [String: Any] {
+        guard let objects = LiveAgentSteps.list(raw) else {
+            return ["error": "Give steps as a JSON array, for example [{\"action\":\"save_screenshot\",\"folder\":\"Downloads\"}]."]
+        }
+        let primaryHeight = ScreenGeometry.primaryHeight
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        let windowFrame = ScreenAX.element(appElement, kAXFocusedWindowAttribute).flatMap { ScreenAX.frame(of: $0) }
+        let anchor = windowFrame.map { CGPoint(x: $0.midX, y: primaryHeight - $0.midY) } ?? NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(anchor) }) ?? NSScreen.main ?? NSScreen.screens.first else {
+            return ["error": "No screen found."]
+        }
+        let display = CGRect(x: screen.frame.minX, y: primaryHeight - screen.frame.maxY,
+                             width: screen.frame.width, height: screen.frame.height)
+        _ = cache.current(for: app)
+        let converted = LiveAgentSteps.toDisplay(objects.map(ScreenPlanParser.normalized), window: windowFrame ?? display,
+                                                 display: display) { id in self.cache.entry(id)?.control.center }
+        let objectsOnDisplay: [[String: Any]]
+        switch converted {
+        case .failure(let problem): return ["error": problem.message]
+        case .success(let list): objectsOnDisplay = list
+        }
+        var steps: [ScreenStep] = []
+        var unread: [String] = []
+        for (index, object) in objectsOnDisplay.enumerated() {
+            if let step = ScreenPlanParser.step(from: object) { steps.append(step) } else {
+                unread.append("step \(index + 1) (\(object["action"] as? String ?? "no action"))")
+            }
+        }
+        guard !steps.isEmpty else { return ["error": "Couldn't read " + unread.joined(separator: ", ") + ". Check the step's fields."] }
+        // The screen's controls, menus and fields only for the steps that name them (reading them takes a moment).
+        let namesControls = steps.contains { step in
+            switch step {
+            case .menu, .press, .fill, .toggle, .choose, .save, .attach, .composeEmail: return true
+            default: return false
+            }
+        }
+        onStep("Getting ready…")
+        var snapshot = namesControls ? await ScreenAX.snapshot(of: app)
+            : ScreenSnapshot(appName: app.localizedName ?? "this app", menus: [], controls: [], fields: [])
+        snapshot.screenFrame = screen.frame
+        snapshot.primaryHeight = primaryHeight
+        snapshot.isBrowser = ScreenSnapshot.browserIDs.contains(app.bundleIdentifier ?? "")
+        let preview = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: steps), snapshot: snapshot, request: heard,
+                                                  details: MyDetailsStore.load())
+        var skipped = preview.dropped.map { "step \($0.index + 1): \($0.reason)" }
+        if !unread.isEmpty { skipped.append("couldn't read " + unread.joined(separator: ", ")) }
+        guard !preview.actions.isEmpty else {
+            return ["error": "Nothing could run: " + (skipped.isEmpty ? "no steps" : skipped.joined(separator: "; "))]
+        }
+        let before = cache.state(for: app)
+        let started = Date()
+        onStep((preview.lines.first?.text ?? "Working") + "…")
+        activity.beginActing()
+        let result = await executor.run(preview.actions, in: app) { _, _ in }
+        activity.endActing(at: Date())
+        var response: [String: Any] = ["ok": "Done: " + preview.lines.map(\.text).joined(separator: "; ")]
+        if !result.foundOnWeb.isEmpty { response["found"] = String(result.foundOnWeb.joined(separator: "\n").prefix(4000)) }
+        if let saved = result.savedFile { response["saved"] = saved.lastPathComponent }
+        if !skipped.isEmpty { response["skipped"] = skipped.joined(separator: "; ") }
+        if result.stopped { response = ["error": "Stopped. Tell the user."] }
+        else if let error = result.firstError, result.done == 0 { response = ["error": error] }
+        else if let error = result.firstError { response["problem"] = error }
+        Diagnostics.log("live", ["doSteps": steps.count, "ran": result.done, "skipped": skipped.count])
+        return await changes(response, since: before, started: started)
+    }
+
     /// What the user said, for the agent's rule on which Mac tools need an OK first.
     private var heard = ""
 
