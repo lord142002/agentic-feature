@@ -289,8 +289,27 @@ enum LiveCost {
         return Line(model: model, input: prompt, output: response + thoughts, cost: cost)
     }
 
+    /// Qwen's usage, summed over a task's responses.
+    struct QwenUsage: Equatable {
+        var input = 0, output = 0, audio = 0, image = 0, text = 0
+
+        static func + (a: QwenUsage, b: QwenUsage) -> QwenUsage {
+            QwenUsage(input: a.input + b.input, output: a.output + b.output, audio: a.audio + b.audio,
+                      image: a.image + b.image, text: a.text + b.text)
+        }
+
+        var line: Line? {
+            guard input + output > 0 else { return nil }
+            let other = max(0, input - audio - image - text)
+            let model = "Qwen 3.8 Omni Flash Realtime (in: audio \(audio), image/video \(image), text \(text)"
+                + (other > 0 ? ", other \(other))" : ")")
+            let cost = (Double(input) * Qwen.input + Double(output) * Qwen.output) / 1_000_000
+            return Line(model: model, input: input, output: output, cost: cost)
+        }
+    }
+
     /// Qwen (OpenAI Realtime style): response.done's usage.
-    static func qwen(_ usage: [String: Any]) -> Line? {
+    static func qwenUsage(_ usage: [String: Any]) -> QwenUsage? {
         let input = count(usage["input_tokens"])
         let output = count(usage["output_tokens"])
         guard input + output > 0 else { return nil }
@@ -298,25 +317,21 @@ enum LiveCost {
         let details = ["input_token_details", "input_tokens_details", "prompt_tokens_details"]
             .compactMap { usage[$0] as? [String: Any] }
             .first { $0["audio_tokens"] != nil || $0["image_tokens"] != nil || $0["text_tokens"] != nil } ?? [:]
-        Diagnostics.log("realtime", [
-            "qwenUsageFields": usage.keys.sorted().joined(separator: ","),
-            "qwenDetailFields": details.keys.sorted().joined(separator: ","),
-        ])
-        let audio = count(details["audio_tokens"])
         // Frames may be billed as video rather than image tokens.
-        let image = count(details["image_tokens"]) + count(details["video_tokens"])
-        let text = count(details["text_tokens"])
-        let other = max(0, input - audio - image - text)
-        let model = "Qwen 3.8 Omni Flash Realtime (in: audio \(audio), image/video \(image), text \(text)"
-            + (other > 0 ? ", other \(other))" : ")")
-        let cost = (Double(input) * Qwen.input + Double(output) * Qwen.output) / 1_000_000
-        return Line(model: model, input: input, output: output, cost: cost)
+        return QwenUsage(input: input, output: output, audio: count(details["audio_tokens"]),
+                         image: count(details["image_tokens"]) + count(details["video_tokens"]),
+                         text: count(details["text_tokens"]))
     }
 
-    static func record(_ line: Line, since started: Date) {
+    static func qwen(_ usage: [String: Any]) -> Line? { qwenUsage(usage)?.line }
+
+    /// One cost line per task, with its timing: turns, actions, time to first action, per step, total.
+    static func record(_ line: Line, metrics: LiveTaskMetrics, fallbackStart: Date, now: Date = Date()) {
+        let summary = metrics.isEmpty ? "" : " · " + metrics.summary(now: now)
+        let started = metrics.spokeAt ?? fallbackStart
         LocalCostLog.shared.record(LocalCostLog.Entry(
-            date: Date(), feature: "live", model: line.model, inputTokens: line.input, outputTokens: line.output,
-            cost: line.cost, milliseconds: Int(Date().timeIntervalSince(started) * 1000)))
+            date: now, feature: "live", model: line.model + summary, inputTokens: line.input, outputTokens: line.output,
+            cost: line.cost, milliseconds: Int(now.timeIntervalSince(started) * 1000)))
     }
 }
 #endif

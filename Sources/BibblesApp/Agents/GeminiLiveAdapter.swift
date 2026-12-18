@@ -59,6 +59,9 @@ final class GeminiLiveAdapter {
     /// Cost log: Gemini's latest usage report this turn, logged when the turn ends.
     private var turnUsage: [String: Any]?
     private var turnStarted = Date()
+    /// The spoken task in progress: model turns, actions and timing (logged with its cost line).
+    private var taskMetrics = LiveTaskMetrics()
+    private var qwenTaskUsage = LiveCost.QwenUsage()
     private var calls: [String: String] = [:]
     private var ready = false
     var fixtureAudio: Data?
@@ -266,9 +269,24 @@ final class GeminiLiveAdapter {
     }
 
     private func logGeminiTurn() {
-        if let usage = turnUsage, let line = LiveCost.gemini(usage) { LiveCost.record(line, since: turnStarted) }
+        if let usage = turnUsage {
+            taskMetrics.modelTurn()
+            if let line = LiveCost.gemini(usage) { LiveCost.record(line, metrics: taskMetrics, fallbackStart: turnStarted) }
+        }
+        finishTask()
         turnUsage = nil
         turnStarted = Date()
+    }
+
+    /// The model gave its final reply: log the task's timing and start counting the next one.
+    private func finishTask() {
+        if !taskMetrics.isEmpty {
+            var fields = taskMetrics.fields(now: Date())
+            fields["model"] = qwen ? "qwen" : "gemini"
+            Diagnostics.log("liveTask", fields)
+        }
+        taskMetrics = LiveTaskMetrics()
+        qwenTaskUsage = LiveCost.QwenUsage()
     }
 
     /// Qwen's session: text replies (shown as captions), server turn detection, compact video, the Live tools.
@@ -322,11 +340,18 @@ final class GeminiLiveAdapter {
         case "response.done":
             newCaption = true
             let response = event["response"] as? [String: Any] ?? [:]
-            for item in response["output"] as? [[String: Any]] ?? [] { try qwenFunctionItem(item, final: true, forward: forward) }
-            if let usage = response["usage"] as? [String: Any], let line = LiveCost.qwen(usage) {
-                LiveCost.record(line, since: turnStarted)
+            let output = response["output"] as? [[String: Any]] ?? []
+            for item in output { try qwenFunctionItem(item, final: true, forward: forward) }
+            taskMetrics.modelTurn()
+            if let usage = response["usage"] as? [String: Any], let used = LiveCost.qwenUsage(usage) {
+                qwenTaskUsage = qwenTaskUsage + used
             }
-            turnStarted = Date()
+            // No tool call in this response: it was the final reply, and the task's cost line is written.
+            if !output.contains(where: { $0["type"] as? String == "function_call" }), calls.isEmpty {
+                if let line = qwenTaskUsage.line { LiveCost.record(line, metrics: taskMetrics, fallbackStart: turnStarted) }
+                finishTask()
+                turnStarted = Date()
+            }
             let seenTypes = qwenEventCounts.sorted { $0.key < $1.key }.map { "\($0.key):\($0.value)" }.joined(separator: ",")
             Diagnostics.log("live", ["qwenTurn": seenTypes, "status": response["status"] as? String ?? "?"])
             qwenEventCounts.removeAll()
@@ -363,6 +388,7 @@ final class GeminiLiveAdapter {
             try forward(input)
         }
         if let tool = event["toolCall"] as? [String: Any], let proposals = tool["functionCalls"] as? [[String: Any]] {
+            taskMetrics.modelTurn()
             for var proposal in proposals {
                 guard let id = proposal["id"] as? String, let name = proposal["name"] as? String,
                       id.count <= 128, calls.count < 8, !seen.contains(id), !canceled.contains(id) else { continue }
@@ -515,6 +541,7 @@ final class GeminiLiveAdapter {
             endScreenSharing("Screen sharing ended because window access changed.")
         }
         if VoiceLevel.normalizedRMS(frame.linearPCM16) >= 0.24 {
+            if actsItself { taskMetrics.heard(at: Date()) }
             if direct, let previous = lastInputVoice, previous.duration(to: frame.capturedAt) > .seconds(1),
                pendingAction == nil, earlyNavigation == nil {
                 voiceDispatched = false
@@ -605,8 +632,11 @@ final class GeminiLiveAdapter {
         if let actions, let name {
             guard LiveActions.names.contains(name) else { return ["error": "Tool not allowed."] }
             Task { [weak self] in
+                let started = Date()
                 let response = await actions.run(name, args: args)
                 guard let self, !self.closed else { return }
+                self.taskMetrics.tool(name, started: started, milliseconds: Int(Date().timeIntervalSince(started) * 1000),
+                                      steps: (response["steps"] as? [Any])?.count ?? 1)
                 self.result(id, response)
             }
             return nil
@@ -1022,7 +1052,12 @@ final class GeminiLiveAdapter {
         guard !closed else { return }
         closed = true
         ready = false
-        if !qwen { logGeminiTurn() }
+        if !qwen {
+            logGeminiTurn()
+        } else {
+            if let line = qwenTaskUsage.line { LiveCost.record(line, metrics: taskMetrics, fallbackStart: turnStarted) }
+            finishTask()
+        }
         actions?.stop()
         deadline?.cancel()
         receive?.cancel()
