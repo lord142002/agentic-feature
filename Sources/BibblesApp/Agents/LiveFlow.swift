@@ -114,6 +114,7 @@ enum LiveScreenLines {
         case "AXMenuItem", "AXMenuBarItem": return "menu"
         case "AXCell": return "cell"
         case "AXRow": return "row"
+        case "AXStaticText": return "text"
         default: return role.replacingOccurrences(of: "AX", with: "").lowercased()
         }
     }
@@ -142,11 +143,15 @@ struct LiveScreenState: Equatable {
     var popups: [String] = []
     /// get_screen lines; each starts with its id.
     var lines: [String] = []
+    /// A web page is in front: its whole visible list goes in a result when it is new.
+    var isPage = false
 }
 
 /// The compact "what changed" every action returns, so the model rarely needs get_screen.
 enum LiveScreenDelta {
     static let limit = 20
+    /// A whole new page: everything on it, up to this many lines.
+    static let pageLimit = 130
 
     static func id(of line: String) -> String { String(line.prefix { $0 != " " }) }
 
@@ -158,7 +163,7 @@ enum LiveScreenDelta {
             // Another app: the whole (short) screen, since every old id is gone.
             delta["app"] = after.app
             if let window = after.window { delta["window"] = window }
-            delta["screen"] = capped(after.lines)
+            delta["screen"] = capped(after.lines, limit: after.isPage ? pageLimit : limit)
             return delta
         }
         if after.window != before.window { delta["window"] = after.window ?? "none" }
@@ -171,6 +176,11 @@ enum LiveScreenDelta {
         let appeared = after.lines.filter { old[id(of: $0)] == nil }
         let changed = after.lines.filter { line in old[id(of: line)].map { $0 != line } ?? false }
         let gone = before.lines.map(id(of:)).filter { !now.contains($0) }
+        if after.window != before.window || after.isPage, appeared.count * 2 > after.lines.count, after.lines.count > limit {
+            // A new web page (or a new window): the whole list, since nearly every old id is gone.
+            delta["screen"] = capped(after.lines, limit: after.isPage ? pageLimit : limit)
+            return delta
+        }
         if !appeared.isEmpty { delta["appeared"] = capped(appeared) }
         if !changed.isEmpty { delta["changed"] = capped(changed, limit: max(1, limit - appeared.count)) }
         if !gone.isEmpty { delta["gone"] = gone.prefix(30).joined(separator: ",") + (gone.count > 30 ? ",…" : "") }
@@ -529,6 +539,18 @@ enum LiveArrange {
 
 /// move_files: which files (in Desktop, Downloads or Documents) go to which folder.
 /// The Files agent's scanner, matcher and path checks do the rest.
+/// Today's date for the Live model, which doesn't know it: "on 11 Jan" means the next 11 January.
+enum LiveToday {
+    static func line(_ date: Date, calendar: Calendar = .current) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "EEEE, d MMMM yyyy"
+        return "Today is \(formatter.string(from: date)). A date without a year is the next one from today."
+    }
+}
+
 struct LiveFileMove: Equatable {
     var from: String
     var kinds: [String] = []

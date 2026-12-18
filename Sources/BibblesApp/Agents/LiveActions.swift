@@ -14,9 +14,23 @@ final class LiveActions {
         let fields: [(String, String)]
     }
 
-    static let instructions = """
+    /// Sent when a Live session starts: the rules, then today's date.
+    static var instructions: String { rules + "\n" + LiveToday.line(Date()) }
+
+    static let rules = """
         You are Bibbles, controlling the user's Mac by voice. When the user asks for something to be done \
         on the Mac, do it yourself with the tools, using as few calls as possible:
+        - For a website, call open_website with its address. When you know the site's search address, open the \
+        results directly instead of filling its form, for example MakeMyTrip flights \
+        https://www.makemytrip.com/flight/search?itinerary=BOM-DEL-11/01/2027&tripType=O&paxType=A-1_C-0_I-0&intl=false&cabinClass=E \
+        (airport codes, date DD/MM/YYYY, intl=true when a city is abroad, A-2 for 2 adults), Google Flights \
+        https://www.google.com/travel/flights?q=Flights%20from%20Mumbai%20to%20Delhi%20on%202027-01-11, Amazon \
+        https://www.amazon.in/s?k=wireless+earbuds, Flipkart https://www.flipkart.com/search?q=wireless+earbuds, \
+        YouTube https://www.youtube.com/results?search_query=lofi+music, Google https://www.google.com/search?q=…. \
+        Its result lists what is on the page (links, buttons, boxes and text such as prices): check the results \
+        match the request (places, date, item); if not, fill the site's form. To see more of a page, scroll. \
+        Read the important results to the user in one or two short sentences. Never log in, book or pay: \
+        stop before that and tell the user.
         - For a System Settings page (Wi-Fi, Bluetooth, Sound, Displays…), call open_settings with the page.
         - In a sidebar or list, click its row by id (rows are listed like buttons); don't search for what is listed.
         - To move files (for example all screenshots on the Desktop into a folder), call move_files once; \
@@ -58,6 +72,9 @@ final class LiveActions {
              fields: [("name", "The app's name, for example Calculator.")]),
         Tool(name: "open_settings", description: "Open a System Settings page directly, in one step.",
              fields: [("page", "The page, for example Wi-Fi, Bluetooth, Sound, Displays, General, Privacy & Security.")]),
+        Tool(name: "open_website", description: "Open a web address in the browser and wait for the page. "
+             + "The result lists what is on the page.",
+             fields: [("url", "The full address, for example https://www.makemytrip.com/flight/search?…")]),
         Tool(name: "move_files", description: "Move files from Desktop, Downloads or Documents into a folder, in one step. "
              + "The user sees the list and says OK first. Give at least one of kind, ext, name_contains, name_starts.",
              fields: [("from", "desktop, downloads or documents."),
@@ -206,6 +223,7 @@ final class LiveActions {
         if name == "quit_app" { return await quitApp(args["name"] as? String ?? "") }
         if name == "open_settings" { return await openSettings(args["page"] as? String ?? "") }
         if name == "arrange_windows" { return await arrangeWindows(args["windows"]) }
+        if name == "open_website" { return await openWebsite(args["url"] as? String ?? "") }
         if name == "move_files" { return await moveFiles(args) }
         if name == "undo_files" { return await undoFiles() }
         guard let app = Self.frontApp() else { return ["error": "No app window is in front. Use open_app first."] }
@@ -570,6 +588,43 @@ final class LiveActions {
     }
 
     /// Opens the app the way the agent does: find it, bring it to the front and wait until it is there.
+    /// Opens the address in the user's default browser, as the agent does, then waits for the page to
+    /// fill in (10 s at most) so the result can list it.
+    private func openWebsite(_ raw: String) async -> [String: Any] {
+        guard let url = AppLauncher.websiteURL(from: raw) else {
+            return ["error": "Give a full web address, for example https://www.makemytrip.com."]
+        }
+        let host = url.host ?? "the website"
+        onStep("Opening \(host)…")
+        let before = Self.frontApp().map { cache.state(for: $0) }
+        let started = Date()
+        let expected = NSWorkspace.shared.urlForApplication(toOpen: url)?.standardizedFileURL
+        let wasOpen = NSWorkspace.shared.runningApplications.contains { $0.bundleURL?.standardizedFileURL == expected }
+        guard NSWorkspace.shared.open(url) else { return ["error": "The browser didn't open."] }
+        var browser = await ScreenApps.waitForFront(timeout: wasOpen ? 4 : 15) { app in
+            expected == nil || app.bundleURL?.standardizedFileURL == expected
+        }
+        if browser == nil, let expected, let running = NSWorkspace.shared.runningApplications.first(where: {
+            $0.bundleURL?.standardizedFileURL == expected && !$0.isTerminated
+        }) {
+            running.activate(options: [.activateIgnoringOtherApps])
+            browser = await ScreenApps.waitForFront(timeout: 3) { $0.processIdentifier == running.processIdentifier }
+        }
+        guard let browser else { return ["error": "The browser didn't come to the front."] }
+        cache.attach(browser)
+        let appElement = AXUIElementCreateApplication(browser.processIdentifier)
+        let oldTitle = before?.app == browser.localizedName ? before?.window : nil
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline, !executor.stopRequested {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            let title = ScreenAX.element(appElement, kAXFocusedWindowAttribute).map { ScreenAX.title($0) }
+            guard title != nil, title != oldTitle else { continue }
+            cache.refresh()
+            if cache.pageItems >= 8, Date().timeIntervalSince(cache.lastChange) > 0.5 { break }
+        }
+        return await changes(["ok": "Opened \(host) in \(browser.localizedName ?? "the browser")."], since: before, started: started)
+    }
+
     private func openApp(_ name: String) async -> [String: Any] {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, !ScreenApps.isNeverSwitch(name) else { return ["error": "Bibbles doesn't open that app."] }

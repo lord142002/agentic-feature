@@ -363,5 +363,41 @@ final class LiveFlowTests: XCTestCase {
         XCTAssertTrue(question.detail.contains("…and 2 more"))
         XCTAssertTrue(question.detail.contains("undo"))
     }
+
+    func testNewPageGivesTheWholeList() {
+        var oldLines: [String] = []
+        for number in 1...30 { oldLines.append("c\(number) link \"old \(number)\"") }
+        var newLines: [String] = []
+        for number in 100...160 { newLines.append("c\(number) text \"new \(number)\"") }
+        let before = LiveScreenState(app: "Safari", window: "Google", lines: oldLines)
+        let after = LiveScreenState(app: "Safari", window: "MakeMyTrip", lines: newLines)
+        let delta = LiveScreenDelta.make(before: before, after: after)
+        XCTAssertNotNil(delta["screen"])
+        // A page opened from another app lists all of it (up to 130 lines), an app only 20.
+        var page = after
+        page.isPage = true
+        var many: [String] = []
+        for number in 1...50 { many.append("c\(number) text \"t\(number)\"") }
+        page.lines = many
+        let finder = LiveScreenState(app: "Finder", window: "Desktop", lines: [])
+        XCTAssertFalse((LiveScreenDelta.make(before: finder, after: page)["screen"] as? String ?? "").contains("more"))
+        page.isPage = false
+        XCTAssertTrue((LiveScreenDelta.make(before: finder, after: page)["screen"] as? String ?? "").contains("+30 more"))
+        XCTAssertNil(delta["appeared"])
+        XCTAssertEqual(delta["window"] as? String, "MakeMyTrip")
+        // A small change in the same window stays a delta.
+        var small = before
+        small.lines.append("c99 button \"Search\"")
+        XCTAssertEqual(LiveScreenDelta.make(before: before, after: small)["appeared"] as? String, "c99 button \"Search\"")
+        XCTAssertEqual(LiveScreenLines.line(id: "c4", role: "AXStaticText", title: "Rs 4,520", isOn: nil), "c4 text \"Rs 4,520\"")
+    }
+
+    func testToday() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        let date = calendar.date(from: DateComponents(year: 2026, month: 12, day: 18))!
+        XCTAssertEqual(LiveToday.line(date, calendar: calendar),
+                       "Today is Friday, 18 December 2026. A date without a year is the next one from today.")
+    }
 }
 #endif

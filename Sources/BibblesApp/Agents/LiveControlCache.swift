@@ -18,6 +18,8 @@ final class LiveControlCache {
     /// When Accessibility last reported a change in the app.
     private(set) var lastChange = Date.distantPast
     private(set) var menuOpen = false
+    /// Things read from the web page in front (0 outside a browser): a loading page has few.
+    private(set) var pageItems = 0
 
     private var ids = LiveControlIDs<AXUIElement>()
     private var observer: AXObserver?
@@ -25,6 +27,9 @@ final class LiveControlCache {
     private var refreshTask: Task<Void, Never>?
 
     static let limit = 60
+    /// In a browser: the page's visible items, and the browser's own controls after them.
+    static let pageLimit = 110
+    static let browserLimit = 20
     private static let debounce: TimeInterval = 0.05
     /// Apps that change all the time (a video, a progress bar) are re-read at most this often in the background.
     private static let minimumGap: TimeInterval = 0.25
@@ -85,7 +90,8 @@ final class LiveControlCache {
         if name == kAXMenuOpenedNotification as String { menuOpen = true }
         if name == kAXMenuClosedNotification as String { menuOpen = false }
         stale = true
-        guard refreshTask == nil else { return }
+        // Web pages change all the time (ads, animations): read them only when asked, never in the background.
+        guard refreshTask == nil, pageItems == 0 else { return }
         let wait = max(Self.debounce, Self.minimumGap - Date().timeIntervalSince(lastRefresh))
         refreshTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
@@ -112,10 +118,22 @@ final class LiveControlCache {
         guard let app, !app.isTerminated else { entries = []; return }
         stale = false
         lastRefresh = Date()
-        let found = Self.read(app, deadline: Date().addingTimeInterval(0.4), limit: 120, budget: 8000)
+        var webArea: AXUIElement?
+        let found = Self.read(app, deadline: Date().addingTimeInterval(0.4), limit: 120, budget: 8000, webArea: &webArea)
         var listed: [(control: ScreenControl, element: AXUIElement)] = []
         var labels = Set<String>()
-        for item in found where listed.count < Self.limit {
+        var chromeLimit = Self.limit
+        if let webArea {
+            // The page first, everything visible on it (repeats too: two "11"s are two days); then the
+            // browser's own buttons, a few.
+            let page = Self.readPage(webArea, deadline: Date().addingTimeInterval(0.8), budget: 5000, limit: Self.pageLimit)
+            listed = page
+            pageItems = page.count
+            chromeLimit = page.count + Self.browserLimit
+        } else {
+            pageItems = 0
+        }
+        for item in found where listed.count < chromeLimit {
             let isText = ScreenAX.textRoles.contains(item.control.role)
             guard let key = LiveScreenLines.listingKey(role: item.control.role, title: item.control.title, isText: isText),
                   labels.insert(key).inserted else { continue }
@@ -161,7 +179,7 @@ final class LiveControlCache {
         }
         return LiveScreenState(app: target.localizedName ?? "App",
                                window: window.map { String(ScreenAX.title($0).prefix(80)) },
-                               focused: focused, popups: popups, lines: lines)
+                               focused: focused, popups: popups, lines: lines, isPage: pageItems > 0)
     }
 
     private static func named(_ kind: String, _ element: AXUIElement) -> String {
@@ -170,8 +188,11 @@ final class LiveControlCache {
     }
 
     /// Returns once Accessibility has been quiet for 150 ms after `started` (1 s at most).
+    /// On a web page: quiet for 400 ms (a page fills in bit by bit), 2.5 s at most.
     func waitUntilSettled(since started: Date) async {
-        while !Task.isCancelled, !LiveSettle.isSettled(now: Date(), started: started, lastChange: lastChange) {
+        let page = pageItems > 0
+        while !Task.isCancelled, !LiveSettle.isSettled(now: Date(), started: started, lastChange: lastChange,
+                                                       quiet: page ? 0.4 : 0.15, maxWait: page ? 2.5 : 1) {
             try? await Task.sleep(nanoseconds: 25_000_000)
         }
     }
@@ -179,18 +200,27 @@ final class LiveControlCache {
     /// Live's own read of the focused window: buttons, links, toggles, text boxes, and also the rows of
     /// sidebars and lists (System Settings' Wi-Fi, Notion's pages, Mail's mailboxes), which the Screen
     /// agent's reader skips. Only rows on screen are read, so long tables stay cheap.
-    static func read(_ app: NSRunningApplication, deadline: Date, limit: Int, budget start: Int)
-        -> [(control: ScreenControl, element: AXUIElement)] {
+    static func read(_ app: NSRunningApplication, deadline: Date, limit: Int, budget start: Int,
+                     webArea: inout AXUIElement?) -> [(control: ScreenControl, element: AXUIElement)] {
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         guard let window = ScreenAX.element(appElement, kAXFocusedWindowAttribute) else { return [] }
         let roles = ScreenAX.controlRoles.union(ScreenAX.textRoles)
         var found: [(control: ScreenControl, element: AXUIElement)] = []
         var budget = start
+        var largestPage: CGFloat = 0
         func visit(_ node: AXUIElement, depth: Int) {
             guard budget > 0, depth < 60, found.count < limit, Date() < deadline else { return }
             budget -= 1
             let role = ScreenAX.string(node, kAXRoleAttribute) ?? ""
+            if role == "AXWebArea" {
+                // The page is read on its own (readPage): only what is in view, with its text.
+                if let frame = ScreenAX.frame(of: node), frame.width * frame.height > largestPage {
+                    largestPage = frame.width * frame.height
+                    webArea = node
+                }
+                return
+            }
             let enabled = (ScreenAX.value(node, kAXEnabledAttribute) as? Bool) ?? true
             if roles.contains(role) {
                 var name = ScreenAX.title(node)
@@ -225,6 +255,51 @@ final class LiveControlCache {
         }
         visit(window, depth: 0)
         return found
+    }
+
+    /// The web page as the user sees it: links, buttons, boxes, tabs, days and options, and the text
+    /// (prices, times, names: a text can be clicked too, as sites make anything clickable), only what is
+    /// in view, top to bottom. Parts of the page that are off screen aren't walked at all.
+    static func readPage(_ area: AXUIElement, deadline: Date, budget start: Int, limit: Int)
+        -> [(control: ScreenControl, element: AXUIElement)] {
+        guard let view = ScreenAX.frame(of: area), view.width > 0, view.height > 0 else { return [] }
+        let roles = ScreenAX.controlRoles.union(ScreenAX.textRoles).union(["AXTab", "AXMenuItem", "AXSwitch", "AXCell"])
+        var found: [(control: ScreenControl, element: AXUIElement, top: CGFloat, left: CGFloat)] = []
+        var budget = start
+        func visit(_ node: AXUIElement, depth: Int) {
+            guard budget > 0, depth < 80, found.count < limit * 2, Date() < deadline else { return }
+            budget -= 1
+            let frame = ScreenAX.frame(of: node)
+            if let frame, frame.width > 0, frame.height > 0, !frame.intersects(view) { return }
+            let visible = frame.map { view.contains(CGPoint(x: $0.midX, y: $0.midY)) } ?? false
+            let role = ScreenAX.string(node, kAXRoleAttribute) ?? ""
+            if role == "AXStaticText" {
+                if visible, let frame,
+                   let text = ScreenAX.string(node, kAXValueAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                    found.append((ScreenControl(role: role, title: String(text.prefix(80)), isOn: nil, options: [],
+                                                center: CGPoint(x: frame.midX, y: frame.midY)), node, frame.minY, frame.minX))
+                }
+                return
+            }
+            if roles.contains(role) {
+                let isText = ScreenAX.textRoles.contains(role)
+                var name = ScreenAX.title(node).replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                if name.isEmpty, isText { name = ScreenAX.string(node, kAXPlaceholderValueAttribute) ?? "" }
+                let enabled = (ScreenAX.value(node, kAXEnabledAttribute) as? Bool) ?? true
+                if visible, enabled, let frame, !name.isEmpty || isText {
+                    let isOn = ["AXCheckBox", "AXRadioButton", "AXSwitch", "AXTab"].contains(role)
+                        ? (ScreenAX.value(node, kAXValueAttribute) as? NSNumber).map { $0.intValue != 0 } : nil
+                    found.append((ScreenControl(role: role, title: String(name.prefix(80)), isOn: isOn, options: [],
+                                                center: CGPoint(x: frame.midX, y: frame.midY)), node, frame.minY, frame.minX))
+                    // Its text is its name; a pop-up or box can hold more.
+                    if !isText, role != "AXPopUpButton" { return }
+                }
+            }
+            for child in ScreenAX.children(node) { visit(child, depth: depth + 1) }
+        }
+        visit(area, depth: 0)
+        found.sort { abs($0.top - $1.top) > 6 ? $0.top < $1.top : $0.left < $1.left }
+        return found.prefix(limit).map { (control: $0.control, element: $0.element) }
     }
 
     /// A row's first two lines of text: "Wi-Fi · Menu Bar" tells search results apart.
