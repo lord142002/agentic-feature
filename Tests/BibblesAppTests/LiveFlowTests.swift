@@ -342,5 +342,26 @@ final class LiveFlowTests: XCTestCase {
         guard case .invalid = LiveArrange.parse([["app": "Notes", "position": "upside down"]]) else { return XCTFail("bad position") }
         guard case .invalid = LiveArrange.parse([Any]()) else { return XCTFail("empty") }
     }
+
+    // MARK: Moving files
+
+    func testFileMoveNeedsWhichFilesAndWhere() {
+        XCTAssertEqual(LiveFileMove.parse(["from": "Desktop", "kind": "image", "name_contains": "Screenshot", "to": "mohit"]),
+                       .request(LiveFileMove(from: "desktop", kinds: ["image"], nameContains: "Screenshot", to: "mohit")))
+        XCTAssertEqual(LiveFileMove.parse(["ext": ".png, jpg", "to": "Pictures"]),
+                       .request(LiveFileMove(from: "desktop", extensions: ["png", "jpg"], to: "Pictures")))
+        guard case .invalid = LiveFileMove.parse(["from": "desktop", "to": "mohit"]) else { return XCTFail("every file isn't a request") }
+        guard case .invalid = LiveFileMove.parse(["kind": "image"]) else { return XCTFail("no destination") }
+        guard case .invalid = LiveFileMove.parse(["from": "/System", "kind": "image", "to": "x"]) else { return XCTFail("only home folders") }
+    }
+
+    func testFileMoveQuestionListsTheFiles() {
+        let names = (1...14).map { "Screenshot \($0).png" }
+        let question = LiveFileMove.question(count: 14, folder: "mohit", newFolder: false, names: names)
+        XCTAssertEqual(question.title, "Move 14 files to “mohit”?")
+        XCTAssertTrue(question.detail.contains("• Screenshot 1.png"))
+        XCTAssertTrue(question.detail.contains("…and 2 more"))
+        XCTAssertTrue(question.detail.contains("undo"))
+    }
 }
 #endif

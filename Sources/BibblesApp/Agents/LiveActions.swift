@@ -19,6 +19,8 @@ final class LiveActions {
         on the Mac, do it yourself with the tools, using as few calls as possible:
         - For a System Settings page (Wi-Fi, Bluetooth, Sound, Displays…), call open_settings with the page.
         - In a sidebar or list, click its row by id (rows are listed like buttons); don't search for what is listed.
+        - To move files (for example all screenshots on the Desktop into a folder), call move_files once; \
+        never drag files in Finder. If the user says undo after a move, call undo_files.
         - To put apps in places on the screen (side by side, left/right half, thirds, corners), call \
         arrange_windows once with every app and its position; it opens apps that aren't open.
         - To open or switch to an app, call open_app directly. To quit an app, call quit_app. \
@@ -56,6 +58,15 @@ final class LiveActions {
              fields: [("name", "The app's name, for example Calculator.")]),
         Tool(name: "open_settings", description: "Open a System Settings page directly, in one step.",
              fields: [("page", "The page, for example Wi-Fi, Bluetooth, Sound, Displays, General, Privacy & Security.")]),
+        Tool(name: "move_files", description: "Move files from Desktop, Downloads or Documents into a folder, in one step. "
+             + "The user sees the list and says OK first. Give at least one of kind, ext, name_contains, name_starts.",
+             fields: [("from", "desktop, downloads or documents."),
+                      ("kind", "Optional: image, pdf, video, audio, document, spreadsheet, presentation, archive, text, code."),
+                      ("ext", "Optional: extensions, for example png, jpg."),
+                      ("name_contains", "Optional: part of the file name, for example Screenshot."),
+                      ("name_starts", "Optional: how the file name starts."),
+                      ("to", "The folder, inside the same place or ~/…, for example mohit. Made if it doesn't exist.")]),
+        Tool(name: "undo_files", description: "Put back the files the last move_files moved (within 30 minutes).", fields: []),
         Tool(name: "arrange_windows", description: "Put apps' windows in places on the screen in one step, "
              + "opening any app that isn't open. Positions: left, right, top, bottom, full, center, left_third, middle_third, "
              + "right_third, left_two_thirds, right_two_thirds, top_left, top_right, bottom_left, bottom_right.", fields: []),
@@ -76,6 +87,7 @@ final class LiveActions {
                 properties[field] = property
             }
             var required = tool.fields.map { $0.0 }
+            if tool.name == "move_files" { required = ["to"] }
             if tool.name == "act" {
                 properties["steps"] = stepsSchema(gemini: gemini)
                 required = ["steps"]
@@ -194,6 +206,8 @@ final class LiveActions {
         if name == "quit_app" { return await quitApp(args["name"] as? String ?? "") }
         if name == "open_settings" { return await openSettings(args["page"] as? String ?? "") }
         if name == "arrange_windows" { return await arrangeWindows(args["windows"]) }
+        if name == "move_files" { return await moveFiles(args) }
+        if name == "undo_files" { return await undoFiles() }
         guard let app = Self.frontApp() else { return ["error": "No app window is in front. Use open_app first."] }
         switch name {
         case "get_screen":
@@ -427,6 +441,80 @@ final class LiveActions {
         }
         guard let target, !ScreenApps.isNeverSwitch(target.name) else { return nil }
         return target
+    }
+
+    /// What the last move_files did, so "undo" can put it back (30 minutes).
+    private var filesUndo: UndoLog?
+
+    /// Moves files with the Files agent's own scanner, matcher, path checks and mover: only inside
+    /// Desktop, Downloads and Documents, never hidden files, apps or links leading out, never overwriting.
+    /// The user sees the list and confirms first.
+    private func moveFiles(_ args: [String: Any]) async -> [String: Any] {
+        let move: LiveFileMove
+        switch LiveFileMove.parse(args) {
+        case .invalid(let problem): return ["error": problem]
+        case .request(let request): move = request
+        }
+        let source: FilesAgentTarget = move.from == "downloads" ? .downloads : move.from == "documents" ? .documents : .desktop
+        guard let root = source.url else { return ["error": "Couldn't find the \(source.displayName) folder."] }
+        onStep("Finding the files…")
+        let scan: FolderScan
+        do {
+            scan = try await Task.detached(priority: .userInitiated) { try FolderScanner.scan(root) }.value
+        } catch {
+            return ["error": AgentExecutor.isPermission(error) ? source.permissionMessage
+                    : "Couldn't read the \(source.displayName) folder."]
+        }
+        var match = AgentMatch()
+        match.kind = move.kinds
+        match.ext = move.extensions
+        match.nameContains = move.nameContains
+        match.nameStarts = move.nameStarts
+        let step = AgentStep(action: .move, path: nil, match: match, to: move.to)
+        let preview = FilesPlanApplier.apply(AgentRulePlan(summary: "", steps: [step]), to: scan)
+        guard preview.moves > 0 else {
+            let reasons = preview.dropped.map(\.reason).joined(separator: "; ")
+            return ["error": reasons.isEmpty ? "No files in \(source.displayName) match. Nothing was moved." : reasons]
+        }
+        let question = LiveFileMove.question(count: preview.moves, folder: move.to, newFolder: preview.foldersToCreate > 0,
+                                             names: preview.lines.map(\.name))
+        onStep("Waiting for your OK…")
+        activity.beginActing()
+        let approved = Self.ask(question.title, question.detail)
+        activity.endActing(at: Date())
+        guard approved else { return ["error": "The user said no. Nothing was moved."] }
+        onStep("Moving \(preview.moves) files…")
+        let operations = preview.operations
+        let result = await Task.detached { AgentExecutor().run(operations) }.value
+        if !result.undo.isEmpty { filesUndo = result.undo }
+        var outcome: [String: Any] = ["ok": "Moved \(result.moved) file\(result.moved == 1 ? "" : "s") to \(move.to). "
+                                      + "The user can say undo within 30 minutes."]
+        if result.failed > 0 { outcome["problems"] = "\(result.failed) couldn't move: \(result.firstError ?? "unknown")" }
+        if result.moved == 0 { outcome = ["error": result.firstError ?? "Nothing was moved."] }
+        Diagnostics.log("live", ["moveFiles": result.moved, "failed": result.failed])
+        return outcome
+    }
+
+    private func undoFiles() async -> [String: Any] {
+        guard let log = filesUndo, log.isAvailable() else { return ["error": "There's no file move to undo (it lasts 30 minutes)."] }
+        onStep("Putting the files back…")
+        let outcome = await Task.detached { AgentExecutor.undo(log) }.value
+        filesUndo = nil
+        return outcome.restored > 0 || outcome.removedFolders > 0
+            ? ["ok": "Put back \(outcome.restored) file\(outcome.restored == 1 ? "" : "s")."
+                + (outcome.failed > 0 ? " \(outcome.failed) couldn't be put back." : "")]
+            : ["error": "Couldn't put the files back."]
+    }
+
+    /// The question before files move: the count, the folder and the first names.
+    private static func ask(_ title: String, _ detail: String) -> Bool {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = detail
+        alert.addButton(withTitle: "Move")
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
     }
 
     /// Places windows with the Apps & windows agent's own checks and mover (it never acts on Bibbles,

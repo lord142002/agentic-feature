@@ -526,4 +526,52 @@ enum LiveArrange {
         return .placements(placements)
     }
 }
+
+/// move_files: which files (in Desktop, Downloads or Documents) go to which folder.
+/// The Files agent's scanner, matcher and path checks do the rest.
+struct LiveFileMove: Equatable {
+    var from: String
+    var kinds: [String] = []
+    var extensions: [String] = []
+    var nameContains: String?
+    var nameStarts: String?
+    var to: String
+
+    static let sources = ["desktop", "downloads", "documents"]
+
+    enum Parsed: Equatable {
+        case request(LiveFileMove)
+        case invalid(String)
+    }
+
+    static func parse(_ args: [String: Any]) -> Parsed {
+        func text(_ key: String) -> String? {
+            let value = (args[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return value?.isEmpty == false ? value : nil
+        }
+        func list(_ key: String) -> [String] {
+            (text(key) ?? "").lowercased().split(whereSeparator: { $0 == "," || $0 == " " })
+                .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: ".")) }.filter { !$0.isEmpty }
+        }
+        let from = (text("from") ?? "desktop").lowercased()
+        guard sources.contains(from) else { return .invalid("from must be Desktop, Downloads or Documents.") }
+        guard let to = text("to") else { return .invalid("Say which folder the files go to.") }
+        let move = LiveFileMove(from: from, kinds: list("kind"), extensions: list("ext"),
+                                nameContains: text("name_contains"), nameStarts: text("name_starts"), to: to)
+        guard !move.kinds.isEmpty || !move.extensions.isEmpty || move.nameContains != nil || move.nameStarts != nil else {
+            return .invalid("Say which files: a kind (image, pdf…), an extension, or part of the name.")
+        }
+        return .request(move)
+    }
+
+    /// The confirmation: how many files, where, and the first names.
+    static func question(count: Int, folder: String, newFolder: Bool, names: [String]) -> (title: String, detail: String) {
+        let title = "Move \(count) file\(count == 1 ? "" : "s") to “\(folder)”\(newFolder ? " (a new folder)" : "")?"
+        var lines = names.prefix(12).map { "• " + $0 }
+        if names.count > 12 { lines.append("…and \(names.count - 12) more") }
+        lines.append("")
+        lines.append("Say “undo” within 30 minutes to put them back.")
+        return (title, lines.joined(separator: "\n"))
+    }
+}
 #endif
