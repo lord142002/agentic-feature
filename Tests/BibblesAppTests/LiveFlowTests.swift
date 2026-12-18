@@ -73,5 +73,60 @@ final class LiveFlowTests: XCTestCase {
         XCTAssertNil(LiveScreenLines.listingKey(role: "AXButton", title: "  ", isText: false))
         XCTAssertEqual(LiveScreenLines.listingKey(role: "AXSearchField", title: "", isText: true), "textbox|")
     }
+
+    // MARK: What an action changed
+
+    func testDeltaListsAppearedChangedAndGoneControls() {
+        let before = LiveScreenState(app: "Notes", window: "Notes", focused: nil,
+                                     lines: ["c1 button \"New Note\"", "c2 toggle \"Bold\" off", "c3 button \"Share\""])
+        let after = LiveScreenState(app: "Notes", window: "Notes", focused: "c4 textbox \"Title\"", popups: ["sheet \"Share\""],
+                                    lines: ["c1 button \"New Note\"", "c2 toggle \"Bold\" on", "c4 textbox \"Title\""])
+        let delta = LiveScreenDelta.make(before: before, after: after)
+        XCTAssertEqual(delta["appeared"] as? String, "c4 textbox \"Title\"")
+        XCTAssertEqual(delta["changed"] as? String, "c2 toggle \"Bold\" on")
+        XCTAssertEqual(delta["gone"] as? String, "c3")
+        XCTAssertEqual(delta["focused"] as? String, "c4 textbox \"Title\"")
+        XCTAssertEqual(delta["new_popups"] as? String, "sheet \"Share\"")
+        XCTAssertNil(delta["app"])
+        XCTAssertNil(delta["window"])
+        XCTAssertNil(delta["changes"])
+    }
+
+    func testDeltaSaysWhenNothingVisibleChanged() {
+        let state = LiveScreenState(app: "Notes", window: "Notes", focused: nil, lines: ["c1 button \"New Note\""])
+        XCTAssertEqual(LiveScreenDelta.make(before: state, after: state)["changes"] as? String, "none visible")
+    }
+
+    func testDeltaInAnotherAppGivesTheShortScreen() {
+        let before = LiveScreenState(app: "Finder", window: "Desktop", focused: nil, lines: ["c1 button \"Back\""])
+        let lines = (1...25).map { "c\($0 + 10) button \"B\($0)\"" }
+        let after = LiveScreenState(app: "Safari", window: "Start Page", focused: "c11 textbox", lines: lines)
+        let delta = LiveScreenDelta.make(before: before, after: after)
+        XCTAssertEqual(delta["app"] as? String, "Safari")
+        XCTAssertEqual(delta["window"] as? String, "Start Page")
+        let screen = delta["screen"] as? String ?? ""
+        XCTAssertEqual(screen.split(separator: "\n").count, LiveScreenDelta.limit + 1)
+        XCTAssertTrue(screen.hasSuffix("(+5 more: call get_screen for all)"))
+        XCTAssertNil(delta["gone"])
+    }
+
+    func testDeltaCapsLongLists() {
+        let before = LiveScreenState(app: "Safari", window: "w", focused: nil, lines: [])
+        let after = LiveScreenState(app: "Safari", window: "w", focused: nil, lines: (1...30).map { "c\($0) link \"L\($0)\"" })
+        let appeared = LiveScreenDelta.make(before: before, after: after)["appeared"] as? String ?? ""
+        XCTAssertEqual(appeared.split(separator: "\n").count, 21)
+    }
+
+    func testSettleWaitsForQuietButNeverPastTheLimit() {
+        let start = Date(timeIntervalSince1970: 0)
+        // Always at least the quiet time after the action started.
+        XCTAssertFalse(LiveSettle.isSettled(now: start.addingTimeInterval(0.1), started: start, lastChange: .distantPast))
+        XCTAssertTrue(LiveSettle.isSettled(now: start.addingTimeInterval(0.16), started: start, lastChange: .distantPast))
+        // Notifications keep it waiting...
+        XCTAssertFalse(LiveSettle.isSettled(now: start.addingTimeInterval(0.5), started: start, lastChange: start.addingTimeInterval(0.4)))
+        XCTAssertTrue(LiveSettle.isSettled(now: start.addingTimeInterval(0.56), started: start, lastChange: start.addingTimeInterval(0.4)))
+        // ...but never more than a second.
+        XCTAssertTrue(LiveSettle.isSettled(now: start.addingTimeInterval(1), started: start, lastChange: start.addingTimeInterval(0.99)))
+    }
 }
 #endif

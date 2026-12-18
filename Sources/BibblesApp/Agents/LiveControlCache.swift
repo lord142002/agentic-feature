@@ -118,5 +118,53 @@ final class LiveControlCache {
                   line: LiveScreenLines.line(id: id, role: item.control.role, title: item.control.title, isOn: item.control.isOn))
         }
     }
+
+    /// The app, window, focus, open popups and controls now: what an action's result compares.
+    func state(for target: NSRunningApplication) -> LiveScreenState {
+        let lines = current(for: target).map(\.line)
+        let appElement = AXUIElementCreateApplication(target.processIdentifier)
+        let window = ScreenAX.element(appElement, kAXFocusedWindowAttribute)
+        var popups: [String] = []
+        if menuOpen { popups.append("menu open") }
+        if let window {
+            for child in ScreenAX.children(window) {
+                switch ScreenAX.string(child, kAXRoleAttribute) {
+                case "AXSheet": popups.append(Self.named("sheet", child))
+                case "AXPopover": popups.append(Self.named("popover", child))
+                default: break
+                }
+            }
+        }
+        for other in ScreenAX.value(appElement, kAXWindowsAttribute) as? [AXUIElement] ?? [] {
+            let subrole = ScreenAX.string(other, kAXSubroleAttribute) ?? ""
+            if subrole == "AXDialog" || subrole == "AXSystemDialog" { popups.append(Self.named("dialog", other)) }
+        }
+        var focused: String?
+        if let element = ScreenAX.element(appElement, kAXFocusedUIElementAttribute) {
+            if let known = entries.first(where: { CFEqual($0.element, element) }) {
+                focused = known.line
+            } else {
+                // Its label only, never its value (it may be a password box).
+                let role = ScreenAX.string(element, kAXRoleAttribute) ?? ""
+                let title = String(ScreenAX.title(element).prefix(60))
+                focused = LiveScreenLines.kind(of: role) + (title.isEmpty ? "" : " \"\(title)\"")
+            }
+        }
+        return LiveScreenState(app: target.localizedName ?? "App",
+                               window: window.map { String(ScreenAX.title($0).prefix(80)) },
+                               focused: focused, popups: popups, lines: lines)
+    }
+
+    private static func named(_ kind: String, _ element: AXUIElement) -> String {
+        let title = String(ScreenAX.title(element).prefix(60))
+        return title.isEmpty ? kind : "\(kind) \"\(title)\""
+    }
+
+    /// Returns once Accessibility has been quiet for 150 ms after `started` (1 s at most).
+    func waitUntilSettled(since started: Date) async {
+        while !Task.isCancelled, !LiveSettle.isSettled(now: Date(), started: started, lastChange: lastChange) {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+    }
 }
 #endif

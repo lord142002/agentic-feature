@@ -132,4 +132,66 @@ enum LiveScreenLines {
         return "\(kind(of: role))|\(title)"
     }
 }
+
+/// What an action's result says about the screen: the app, window, focus, open popups and controls.
+struct LiveScreenState: Equatable {
+    var app: String
+    var window: String?
+    var focused: String?
+    var popups: [String] = []
+    /// get_screen lines; each starts with its id.
+    var lines: [String] = []
+}
+
+/// The compact "what changed" every action returns, so the model rarely needs get_screen.
+enum LiveScreenDelta {
+    static let limit = 20
+
+    static func id(of line: String) -> String { String(line.prefix { $0 != " " }) }
+
+    static func make(before: LiveScreenState?, after: LiveScreenState) -> [String: Any] {
+        var delta: [String: Any] = [:]
+        if let focused = after.focused { delta["focused"] = focused }
+        if !after.popups.isEmpty { delta["popups"] = after.popups.joined(separator: "; ") }
+        guard let before, before.app == after.app else {
+            // Another app: the whole (short) screen, since every old id is gone.
+            delta["app"] = after.app
+            if let window = after.window { delta["window"] = window }
+            delta["screen"] = capped(after.lines)
+            return delta
+        }
+        if after.window != before.window { delta["window"] = after.window ?? "none" }
+        let opened = after.popups.filter { !before.popups.contains($0) }
+        let closed = before.popups.filter { !after.popups.contains($0) }
+        if !opened.isEmpty { delta["new_popups"] = opened.joined(separator: "; ") }
+        if !closed.isEmpty { delta["closed_popups"] = closed.joined(separator: "; ") }
+        let old = Dictionary(before.lines.map { (id(of: $0), $0) }, uniquingKeysWith: { first, _ in first })
+        let now = Set(after.lines.map(id(of:)))
+        let appeared = after.lines.filter { old[id(of: $0)] == nil }
+        let changed = after.lines.filter { line in old[id(of: line)].map { $0 != line } ?? false }
+        let gone = before.lines.map(id(of:)).filter { !now.contains($0) }
+        if !appeared.isEmpty { delta["appeared"] = capped(appeared) }
+        if !changed.isEmpty { delta["changed"] = capped(changed, limit: max(1, limit - appeared.count)) }
+        if !gone.isEmpty { delta["gone"] = gone.prefix(30).joined(separator: ",") + (gone.count > 30 ? ",…" : "") }
+        if appeared.isEmpty, changed.isEmpty, gone.isEmpty, opened.isEmpty, closed.isEmpty, after.window == before.window {
+            delta["changes"] = "none visible"
+        }
+        return delta
+    }
+
+    private static func capped(_ lines: [String], limit: Int = limit) -> String {
+        var text = lines.prefix(limit).joined(separator: "\n")
+        if lines.count > limit { text += "\n(+\(lines.count - limit) more: call get_screen for all)" }
+        return text
+    }
+}
+
+/// When the screen has settled after an action: Accessibility quiet for `quiet`, at most `maxWait` in all.
+enum LiveSettle {
+    static func isSettled(now: Date, started: Date, lastChange: Date,
+                          quiet: TimeInterval = 0.15, maxWait: TimeInterval = 1) -> Bool {
+        if now.timeIntervalSince(started) >= maxWait { return true }
+        return now.timeIntervalSince(max(started, lastChange)) >= quiet
+    }
+}
 #endif

@@ -19,11 +19,12 @@ final class LiveActions {
         on the Mac, do it yourself with the tools, using as few calls as possible:
         - To open or switch to an app, call open_app directly. To quit an app, call quit_app. \
         Neither needs get_screen. Use Spotlight only if open_app says the app wasn't found.
-        - Call get_screen only when you need to click something or find a text box. It lists the front app's \
+        - Call get_screen only when you need a control you have no id for. It lists the front app's \
         controls, one per line: id, kind, label.
         - Act with ONE tool at a time: click (an id), type_text, press_keys, scroll or open_app.
-        - After an action, call get_screen again only if the next step needs the new screen. An id keeps \
-        naming the same control while it is on screen; if it is gone, the result gives the current list.
+        - Each action's result tells you what changed (focus, new popups, controls that appeared or went, \
+        or the new app's screen). Only call get_screen when the result isn't enough. An id keeps naming the \
+        same control while it is on screen; if it is gone, the result gives the current list.
         To type into a box, click the box first, then type_text. Use press_keys for shortcuts \
         (cmd+t, cmd+l, return, escape, tab).
         Speak very little: at most a few words while working, and one short sentence when done. \
@@ -167,11 +168,22 @@ final class LiveActions {
     }
 
     private func perform(_ action: ScreenAction, in app: NSRunningApplication, done: String) async -> [String: Any] {
+        let before = cache.state(for: app)
+        let started = Date()
         let result = await executor.run([action], in: app) { _, _ in }
-        try? await Task.sleep(nanoseconds: 350_000_000)
-        if let problem = result.firstError { return ["error": problem] }
-        if result.stopped { return ["error": "Stopped. Tell the user."] }
-        return ["ok": done]
+        if result.stopped && result.firstError == nil { return ["error": "Stopped. Tell the user."] }
+        let outcome: [String: Any] = result.firstError.map { ["error": $0] } ?? ["ok": done]
+        return await changes(outcome, since: before, started: started)
+    }
+
+    /// Adds what changed on screen once it settles: focus, new popups, controls that came and went.
+    private func changes(_ outcome: [String: Any], since before: LiveScreenState?, started: Date) async -> [String: Any] {
+        await cache.waitUntilSettled(since: started)
+        guard let front = Self.frontApp() else { return outcome.merging(["app": "none in front"]) { first, _ in first } }
+        cache.attach(front)
+        cache.refresh()
+        let delta = LiveScreenDelta.make(before: before, after: cache.state(for: front))
+        return outcome.merging(delta) { first, _ in first }
     }
 
     private func quitApp(_ name: String) async -> [String: Any] {
@@ -185,9 +197,11 @@ final class LiveActions {
         }
         guard !matches.isEmpty else { return ["error": "\(name) isn't running."] }
         onStep("Quitting \(matches[0].localizedName ?? name)…")
+        let started = Date()
         matches.forEach { $0.terminate() }
         try? await Task.sleep(nanoseconds: 500_000_000)
-        return matches.allSatisfy(\.isTerminated) ? ["ok": "Quit"] : ["ok": "Asked to quit; it may be asking to save."]
+        let outcome = matches.allSatisfy(\.isTerminated) ? ["ok": "Quit"] : ["ok": "Asked to quit; it may be asking to save."]
+        return await changes(outcome, since: nil, started: started)
     }
 
     /// Opens the app the way the agent does: find it, bring it to the front and wait until it is there.
@@ -204,10 +218,12 @@ final class LiveActions {
                     "with that name, or search for it with Spotlight (press_keys cmd+space, type_text, press_keys return)."]
         }
         onStep("Opening \(target.name)…")
+        let before = Self.frontApp().map { cache.state(for: $0) }
+        let started = Date()
         guard let app = await ScreenApps.activate(target) else {
             return ["error": "\(target.name) didn't come to the front. Try open_app once more."]
         }
-        return ["ok": "\(app.localizedName ?? target.name) is open and in front."]
+        return await changes(["ok": "\(app.localizedName ?? target.name) is open and in front."], since: before, started: started)
     }
 }
 #endif
