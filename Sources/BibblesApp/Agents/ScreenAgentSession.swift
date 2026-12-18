@@ -128,6 +128,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         finishedAt.map { max(1, Int($0.timeIntervalSince(startedAt).rounded())) }
     }
     private var work: Task<Void, Never>?
+    /// The round being planned while its first steps already run (streamed rounds).
+    private var streamed: StreamedScreenRound?
     private var log = AgentLogEntry(route: "agent_screen")
     /// Total steps done across all rounds (for the step budget cap).
     private var totalStepsDone = 0
@@ -364,10 +366,11 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                                                              snapshot: snapshot.describe(details: details)
                                                                 + (apiOnly ? ScreenAgentPrompt.apiOnlyNote : ""),
                                                              history: self.history, checklist: self.checklist)
-                    func ask(_ message: String) async throws -> (AgentPlannerReply, ScreenParseResult) {
+                    let system = ScreenAgentPrompt.system(replyLanguage: ToolGate.replyLanguageRule)
+                        + ScreenAgentPrompt.connectedApps(ConnectedAppsStore.shared.connectedApps, request: text)
+                    func ask(_ message: String, models: [ModelChoice]) async throws -> (AgentPlannerReply, ScreenParseResult) {
                         try await AgentPlanner.planned(
-                            system: ScreenAgentPrompt.system(replyLanguage: ToolGate.replyLanguageRule)
-                                + ScreenAgentPrompt.connectedApps(ConnectedAppsStore.shared.connectedApps, request: text),
+                            system: system,
                             user: message, models: models, schema: ScreenPlanParser.schema, schemaName: "screen_plan",
                             strictSchema: ScreenPlanParser.strictSchema,
                             maxTokens: 4_000, timeLimit: 45, image: capture?.jpeg,
@@ -378,13 +381,32 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                             return candidate.isValid ? candidate : nil
                         }
                     }
-                    var (reply, parsed) = try await ask(userMessage)
+                    var answer: (AgentPlannerReply, ScreenParseResult)?
+                    var askModels = models
+                    // Streamed: the first steps run while the planner is still writing the next ones.
+                    if self.mayStream(screen: snapshot.describe(details: details)), let first = models.first {
+                        switch try await self.planStreamed(model: first, system: system, user: userMessage, image: capture?.jpeg,
+                                                           careful: careful, effort: sizing.map { careful ? $0.size.thinking : "low" },
+                                                           app: app, snapshot: snapshot, details: details) {
+                        case .reply(let streamedReply, let streamedParse):
+                            answer = (streamedReply, streamedParse)
+                        case .fellThrough:
+                            // Nothing ran: the usual way, with the next model (as when a plan fails today).
+                            if models.count > 1 { askModels = Array(models.dropFirst()) }
+                        case .endedEarly:
+                            return
+                        }
+                    }
+                    var reply: AgentPlannerReply
+                    var parsed: ScreenParseResult
+                    if let answer { (reply, parsed) = answer } else { (reply, parsed) = try await ask(userMessage, models: askModels) }
                     // Steps that couldn't be read and nothing usable: ask once more, saying exactly why.
                     if parsed.plan?.steps.isEmpty ?? true, !parsed.dropped.isEmpty {
+                        self.dropStreamed()
                         let reasons = parsed.dropped.prefix(4).map(\.reason).joined(separator: "; ")
                         let retry = userMessage + "\n\nYour previous answer couldn't be used: \(reasons). "
                             + "Answer again with every step as an object with an \"action\" field, exactly in the format described."
-                        (reply, parsed) = try await ask(retry)
+                        (reply, parsed) = try await ask(retry, models: models)
                     }
                     try Task.checkCancellation()
                     guard let parsedPlan = parsed.plan else { throw AgentError.planFailed("invalid plan") }
@@ -462,6 +484,21 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 self.checklist.update(with: plan)
                 if self.taskTitle == nil, let title = plan.title { self.taskTitle = title }
                 self.preview = preview
+                if let live = self.streamed {
+                    // A streamed round: the steps that ran early were checked as this plan's first ones.
+                    self.streamed = nil
+                    if let run = live.run {
+                        if !preview.isEmpty, !(AgentSettings.askBeforeStart && (isFirst || preview.needsApproval)) {
+                            // The rest runs after them, under today's rules (final actions still ask).
+                            live.pipeline.replyEnded(lines: preview.lines.map(\.text), actions: preview.actions)
+                        } else {
+                            live.pipeline.stop("the rest of the plan waits for you")
+                        }
+                        await self.finishStreamed(live, run: run, lines: preview.lines.map(\.text))
+                        return
+                    }
+                    live.pipeline.stop("nothing ran early")
+                }
                 if let handoff = plan.needsUser, preview.isEmpty {
                     // A code, a CAPTCHA…: the user's turn. Bibbles waits and carries on after.
                     self.enterHandoff(handoff)
@@ -559,14 +596,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// Start / Continue: the only way anything happens on screen.
     func confirm() {
         guard phase == .preview, !preview.isEmpty, let app else { return }
-        let executor = self.executor ?? ScreenExecutor(inserter: inserter)
-        executor.stepBudget = max(0, Self.maxTotalSteps - totalStepsDone)
-        executor.confirm = { [weak self] action, app in
-            guard let self else { return false }
-            return await self.askUser(action, in: app)
-        }
-        executor.aboutNextConfirm = { [weak self] files, connectedApp in self?.nextConfirm = (files, connectedApp) }
-        self.executor = executor
+        let executor = prepareExecutor()
         let actions = preview.actions
         let lines = preview.lines.map(\.text)
         phase = .running(done: 0, total: actions.count)
@@ -576,46 +606,217 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 self?.phase = .running(done: done, total: total)
             }
             guard let self else { return }
-            self.merge(roundResult)
-            if let switched = roundResult.switchedApp { self.app = switched }
-            // Pauses are not steps: left out of the count and of what the next look reads.
-            self.history += lines.prefix(roundResult.done).filter { !$0.hasPrefix("Wait ") }
-            // What a web search found: the next look plans with it (kept in full).
-            self.history += roundResult.foundOnWeb
-            self.knownFiles += roundResult.knownFiles
-            self.totalStepsDone += roundResult.done - roundResult.waits
-            self.log.executeMilliseconds = (self.log.executeMilliseconds ?? 0) + Int(Date().timeIntervalSince(roundStarted) * 1000)
-            let outOfTime = Date().timeIntervalSince(self.startedAt) > Self.maxDuration
-            // A list opened that Bibbles couldn't pick from: look again before going on.
-            if roundResult.looksAgain || roundResult.failed > 0 || roundResult.switchedApp != nil { self.lookCarefully = true }
-            if roundResult.looksAgain {
-                self.planDone = false
-                self.history.append("Typing opened a list of suggestions that Bibbles couldn't pick from: click the right one first")
-            }
-            let outOfBudget = self.totalStepsDone >= Self.maxTotalSteps
-            if roundResult.stopped || roundResult.firstError != nil || self.planDone || self.round >= Self.maxRounds || outOfTime || outOfBudget {
-                if !self.planDone, self.round >= Self.maxRounds || outOfTime {
-                    self.result.stopped = true
-                    self.stopReason = outOfTime ? "reached the \(Int(Self.maxDuration / 60))-minute limit (round \(self.round))"
-                        : "reached the \(Self.maxRounds)-round limit (round \(self.round))"
-                }
-                if outOfBudget, !self.planDone {
-                    self.result.stopped = true
-                    if self.result.firstError == nil {
-                        self.result.firstError = "reached the \(Self.maxTotalSteps)-step limit (round \(self.round))"
-                    }
-                }
-                if self.planDone, !self.result.stopped, self.result.firstError == nil {
-                    // "Done" — unless the page now waits for a code or a check only the user can do.
-                    self.finishOrHandOff(after: actions)
-                } else {
-                    self.finish()
-                }
-            } else {
-                self.round += 1
-                self.planRound()
-            }
+            self.afterRun(roundResult, actions: actions, lines: lines, roundStarted: roundStarted)
         }
+    }
+
+    /// The executor for this round: the step budget left, and its questions asked in the agent card.
+    private func prepareExecutor() -> ScreenExecutor {
+        let executor = self.executor ?? ScreenExecutor(inserter: inserter)
+        executor.stepBudget = max(0, Self.maxTotalSteps - totalStepsDone)
+        executor.confirm = { [weak self] action, app in
+            guard let self else { return false }
+            return await self.askUser(action, in: app)
+        }
+        executor.aboutNextConfirm = { [weak self] files, connectedApp in self?.nextConfirm = (files, connectedApp) }
+        self.executor = executor
+        return executor
+    }
+
+    /// After a round's steps ran: what they did goes in the history, then the task ends or the next look starts.
+    private func afterRun(_ roundResult: ScreenRunResult, actions: [ScreenAction], lines: [String], roundStarted: Date) {
+        self.merge(roundResult)
+        if let switched = roundResult.switchedApp { self.app = switched }
+        // Pauses are not steps: left out of the count and of what the next look reads.
+        self.history += lines.prefix(roundResult.done).filter { !$0.hasPrefix("Wait ") }
+        // What a web search found: the next look plans with it (kept in full).
+        self.history += roundResult.foundOnWeb
+        self.knownFiles += roundResult.knownFiles
+        self.totalStepsDone += roundResult.done - roundResult.waits
+        self.log.executeMilliseconds = (self.log.executeMilliseconds ?? 0) + Int(Date().timeIntervalSince(roundStarted) * 1000)
+        let outOfTime = Date().timeIntervalSince(self.startedAt) > Self.maxDuration
+        // A list opened that Bibbles couldn't pick from: look again before going on.
+        if roundResult.looksAgain || roundResult.failed > 0 || roundResult.switchedApp != nil { self.lookCarefully = true }
+        if roundResult.looksAgain {
+            self.planDone = false
+            self.history.append("Typing opened a list of suggestions that Bibbles couldn't pick from: click the right one first")
+        }
+        let outOfBudget = self.totalStepsDone >= Self.maxTotalSteps
+        if roundResult.stopped || roundResult.firstError != nil || self.planDone || self.round >= Self.maxRounds || outOfTime || outOfBudget {
+            if !self.planDone, self.round >= Self.maxRounds || outOfTime {
+                self.result.stopped = true
+                self.stopReason = outOfTime ? "reached the \(Int(Self.maxDuration / 60))-minute limit (round \(self.round))"
+                    : "reached the \(Self.maxRounds)-round limit (round \(self.round))"
+            }
+            if outOfBudget, !self.planDone {
+                self.result.stopped = true
+                if self.result.firstError == nil {
+                    self.result.firstError = "reached the \(Self.maxTotalSteps)-step limit (round \(self.round))"
+                }
+            }
+            if self.planDone, !self.result.stopped, self.result.firstError == nil {
+                // "Done" — unless the page now waits for a code or a check only the user can do.
+                self.finishOrHandOff(after: actions)
+            } else {
+                self.finish()
+            }
+        } else {
+            self.round += 1
+            self.planRound()
+        }
+    }
+
+    // MARK: Streamed rounds
+
+    /// Streamed rounds can be turned off for testing (defaults write … bibbles.dev.streamedRounds -bool NO).
+    static var streamsRounds: Bool { UserDefaults.standard.object(forKey: "bibbles.dev.streamedRounds") as? Bool ?? true }
+
+    /// A round streams only where today's rules run it straight on: no Start to wait for
+    /// (Ask before starting is off), a screen to work on, and not a repeat of the last look
+    /// (that check compares whole plans, so its round waits for the whole reply).
+    private func mayStream(screen: String) -> Bool {
+        guard Self.streamsRounds, !apiOnly, !AgentSettings.askBeforeStart else { return false }
+        if let last = lastLook, last.screen == screen { return false }
+        return true
+    }
+
+    enum StreamedOutcome {
+        /// The whole reply arrived and reads as a plan: today's code goes on with it
+        /// (`streamed` still holds the steps that ran or wait to run).
+        case reply(AgentPlannerReply, ScreenParseResult)
+        /// Nothing ran: plan the usual way.
+        case fellThrough
+        /// Steps ran, then the reply broke off or was stopped: the round ended with what ran.
+        case endedEarly
+    }
+
+    /// Asks the first model with its reply streamed. Each step goes through the parser and the
+    /// validator as part of the plan so far; the ones today's rules would run straight away run at
+    /// once, in order, on the same executor. The reply is read whole at the end as today.
+    private func planStreamed(model: ModelChoice, system: String, user: String, image: Data?, careful: Bool, effort: String?,
+                              app: NSRunningApplication, snapshot: ScreenSnapshot, details: MyDetails) async throws -> StreamedOutcome {
+        let request = self.request.text
+        let knownFiles = self.knownFiles
+        let live = StreamedScreenRound()
+        live.pipeline = StreamedPipeline<ScreenAction>(check: { [weak self] elements in
+            let (steps, dropped) = ScreenPlanParser.steps(from: elements)
+            let preview = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: steps, done: false), snapshot: snapshot,
+                                                      request: request, details: details, dropped: dropped, knownFiles: knownFiles)
+            // The island shows the steps as they arrive.
+            if !preview.isEmpty { self?.preview = preview }
+            let problem: String? = !preview.dropped.isEmpty ? "a step was skipped"
+                : preview.looksAgain ? "Bibbles looks again before the next steps" : nil
+            return (StreamedRound.Check(lines: preview.lines.map(\.text), asksFirst: preview.lines.map(\.asksFirst), problem: problem), preview.actions)
+        }, cancelStream: { [weak live] in live?.stream?.cancel() })
+        self.streamed = live
+        var parser = StreamedPlanParser(limit: ScreenPlanParser.maxSteps)
+        var fed = 0
+        let onText: @MainActor (String) -> Void = { [weak self, weak live] text in
+            guard let self, let live, live.pipeline.mayRun else { return }
+            let utf8 = text.utf8
+            guard utf8.count > fed else { return }
+            let chunk = String(decoding: utf8.dropFirst(fed), as: UTF8.self)
+            fed = utf8.count
+            for event in parser.feed(chunk) {
+                switch event {
+                case .step(_, let json): live.pipeline.add(StreamedPlanParser.object(json) ?? json)
+                case .unreadable: live.pipeline.add("(not a step)")
+                }
+            }
+            if live.run == nil, !live.pipeline.releasedActions.isEmpty { self.startStreamedRun(live, app: app) }
+        }
+        live.stream = Task { @MainActor in
+            try await AgentPlanner.askStreamed(model: model, system: system, user: user, session: .shared,
+                                               schema: ScreenPlanParser.schema, schemaName: "screen_plan",
+                                               strictSchema: ScreenPlanParser.strictSchema, maxTokens: 4_000, image: image,
+                                               careful: careful, effort: effort, onText: onText)
+        }
+        // The same time limit as a whole reply (45 s); steps that already ran are kept.
+        let watchdog = Task { @MainActor [weak live] in
+            try? await Task.sleep(nanoseconds: 45_000_000_000)
+            live?.stream?.cancel()
+        }
+        defer { watchdog.cancel() }
+        do {
+            guard let stream = live.stream else { throw CancellationError() }
+            let reply = try await stream.value
+            let parsed = ScreenPlanParser.parse(reply.text)
+            guard parsed.isValid, live.pipeline.mayRun else { throw AgentError.planFailed("the streamed plan couldn't be used") }
+            return .reply(reply, parsed)
+        } catch {
+            let reason: String
+            if case .stopped(let why) = live.pipeline.end { reason = why } else { reason = "the planner's reply broke off" }
+            live.pipeline.stop(reason)
+            self.streamed = nil
+            guard let run = live.run else {
+                if Task.isCancelled { throw CancellationError() }
+                return .fellThrough
+            }
+            self.log.stepsValid += live.pipeline.releasedActions.count
+            await finishStreamed(live, run: run, lines: nil)
+            return .endedEarly
+        }
+    }
+
+    /// The executor starts on the first released step and takes the next as each is released.
+    private func startStreamedRun(_ live: StreamedScreenRound, app: NSRunningApplication) {
+        let executor = prepareExecutor()
+        let pipeline = live.pipeline!
+        live.firstStep = Date()
+        phase = .running(done: 0, total: pipeline.releasedActions.count)
+        var screen: String?
+        live.run = Task { @MainActor [weak self] in
+            let result = await executor.run(pipeline.actions, total: { pipeline.releasedActions.count }, in: app, mayRun: { action in
+                guard pipeline.mayRun else { return false }
+                // Once the whole reply is in, its steps run as a whole plan does today.
+                guard !pipeline.replyIn, !action.isOffScreen else { return true }
+                // The next steps were written for the screen as it was: a new window, a sheet or another
+                // app in front means they may not fit any more. Stop, and look again.
+                let now = Self.screenKey(app)
+                if let screen, screen != now {
+                    pipeline.stop("the screen changed before the next step")
+                    return false
+                }
+                screen = now
+                return true
+            }) { done, total in
+                self?.phase = .running(done: done, total: total)
+            }
+            pipeline.executorEnded()
+            return result
+        }
+    }
+
+    /// The app in front, how many windows the app has, and whether its window shows a sheet.
+    private static func screenKey(_ app: NSRunningApplication) -> String {
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let element = AXUIElementCreateApplication(app.processIdentifier)
+        let windows = (ScreenAX.value(element, kAXWindowsAttribute) as? [AXUIElement])?.count ?? 0
+        let sheets = ScreenAX.element(element, kAXFocusedWindowAttribute)
+            .flatMap { ScreenAX.value($0, kAXChildrenAttribute) as? [AXUIElement] }?
+            .filter { ScreenAX.string($0, kAXRoleAttribute) == "AXSheet" }.count ?? 0
+        return "\(front)|\(windows)|\(sheets)"
+    }
+
+    /// Waits for the streamed round's steps, then goes on as after any round. Stopped early, the
+    /// task isn't done: the next look plans the rest, told why.
+    private func finishStreamed(_ live: StreamedScreenRound, run: Task<ScreenRunResult, Never>, lines: [String]?) async {
+        let roundResult = await run.value
+        var ranLines = lines ?? live.pipeline.released
+        if case .stopped(let why) = live.pipeline.end {
+            ranLines = live.pipeline.released
+            planDone = false
+            lookCarefully = true
+            if !roundResult.stopped, roundResult.firstError == nil { history.append("Stopped early: \(why)") }
+        }
+        afterRun(roundResult, actions: live.pipeline.releasedActions, lines: ranLines, roundStarted: live.firstStep ?? live.started)
+    }
+
+    /// The round is planned the usual way after all: nothing of the stream runs.
+    private func dropStreamed() {
+        guard let live = streamed, live.run == nil else { return }
+        live.pipeline.stop("planned again")
+        streamed = nil
     }
 
     private func merge(_ part: ScreenRunResult) {
@@ -640,6 +841,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
 
     func stop() {
         answerConfirmation(false)
+        streamed?.pipeline.stop("you stopped it")
         switch phase {
         case .running:
             executor?.stop()
@@ -1035,9 +1237,20 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
 
     func cancel() {
         answerConfirmation(false)
+        streamed?.pipeline.stop("you stopped it")
         handoffWatch?.cancel()
         work?.cancel()
         executor?.stop()
     }
+}
+
+/// A Screen agent round whose steps run while the planner still writes it.
+@MainActor
+final class StreamedScreenRound {
+    var pipeline: StreamedPipeline<ScreenAction>!
+    var stream: Task<AgentPlannerReply, Error>?
+    var run: Task<ScreenRunResult, Never>?
+    let started = Date()
+    var firstStep: Date?
 }
 #endif

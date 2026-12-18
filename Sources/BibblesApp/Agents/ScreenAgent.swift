@@ -388,15 +388,7 @@ enum ScreenPlanParser {
         }
         guard let rawSteps = stepsValue as? [Any] else { return ScreenParseResult(error: "no steps") }
         guard rawSteps.count <= maxSteps else { return ScreenParseResult(error: "more than \(maxSteps) steps") }
-        var steps: [ScreenStep] = []
-        var dropped: [AgentDroppedStep] = []
-        for (index, value) in rawSteps.enumerated() {
-            if let item = value as? [String: Any], let step = step(from: normalized(item)) {
-                steps.append(step)
-            } else {
-                dropped.append(AgentDroppedStep(index: index, reason: problem(with: value)))
-            }
-        }
+        let (steps, dropped) = Self.steps(from: rawSteps)
         let summary = (object["summary"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let done = (object["done"] as? Bool) ?? true
         var plan = ScreenPlan(summary: String(summary.prefix(300)), steps: steps, done: done)
@@ -410,6 +402,20 @@ enum ScreenPlanParser {
             plan.answer = String(answer.prefix(400))
         }
         return ScreenParseResult(plan: plan, dropped: dropped)
+    }
+
+    /// The plan's "steps" list read one element at a time (a streamed round reads its first ones the same way).
+    static func steps(from rawSteps: [Any]) -> (steps: [ScreenStep], dropped: [AgentDroppedStep]) {
+        var steps: [ScreenStep] = []
+        var dropped: [AgentDroppedStep] = []
+        for (index, value) in rawSteps.enumerated() {
+            if let item = value as? [String: Any], let step = step(from: normalized(item)) {
+                steps.append(step)
+            } else {
+                dropped.append(AgentDroppedStep(index: index, reason: problem(with: value)))
+            }
+        }
+        return (steps, dropped)
     }
 
     /// ["Open MakeMyTrip", …], or items written as {"step": "…"}, or one line per item.
@@ -3385,17 +3391,47 @@ final class ScreenExecutor {
 
     func run(_ actions: [ScreenAction], in app: NSRunningApplication,
              progress: (Int, Int) -> Void) async -> ScreenRunResult {
-        var result = ScreenRunResult(total: actions.count)
+        var next = actions.makeIterator()
+        return await run(next: { next.next() }, total: { actions.count }, in: app,
+                         frontFirst: !actions.allSatisfy(\.isOffScreen), progress: progress)
+    }
+
+    #if BIBBLES_DEVELOPER
+    /// A streamed round: actions arrive while the planner still writes the next ones. The same loop
+    /// as a whole plan; `mayRun` is asked before each action (after the app is in front), so a step
+    /// queued before a stop or a screen change never runs.
+    func run(_ stream: AsyncStream<ScreenAction>, total: @escaping () -> Int, in app: NSRunningApplication,
+             mayRun: @escaping (ScreenAction) -> Bool, progress: (Int, Int) -> Void) async -> ScreenRunResult {
+        var next = stream.makeAsyncIterator()
+        return await run(next: { await next.next() }, total: total, in: app, frontFirst: nil, mayRun: mayRun, progress: progress)
+    }
+    #endif
+
+    /// `frontFirst`: bring the app to the front before the first action (a whole plan with a step on
+    /// screen), or nil to do it just before the first on-screen action (a streamed round).
+    private func run(next: () async -> ScreenAction?, total: () -> Int, in app: NSRunningApplication, frontFirst: Bool?,
+                     mayRun: (ScreenAction) -> Bool = { _ in true },
+                     progress: (Int, Int) -> Void) async -> ScreenRunResult {
+        var result = ScreenRunResult(total: total())
         consecutiveFailures = 0
         lastFailedActionKind = nil
         documentFolder = ScreenAX.documentURL(of: app)?.deletingLastPathComponent()
         // Work on files and the web needs no screen: the user keeps whatever they are doing.
-        if !actions.allSatisfy(\.isOffScreen) {
+        var inFront = false
+        if frontFirst == true {
             _ = await bringToFront(app)
             try? await Task.sleep(nanoseconds: 200_000_000)
+            inFront = true
         }
-        for action in actions {
+        while let action = await next() {
+            result.total = max(result.total, total())
             if stopRequested || Task.isCancelled { result.stopped = true; break }
+            if frontFirst == nil, !inFront, !action.isOffScreen {
+                _ = await bringToFront(app)
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                inFront = true
+            }
+            guard mayRun(action) else { break }
             if result.done - result.waits >= stepBudget {
                 result.stopped = true
                 if result.firstError == nil { result.firstError = "reached the \(ScreenAgentSession.maxTotalSteps)-step limit" }
@@ -3409,17 +3445,19 @@ final class ScreenExecutor {
                 if isStalled {
                     let first = result.firstError.map { " (first: \($0))" } ?? ""
                     result.firstError = "\(Self.stallThreshold) “\(lastFailedActionKind ?? "action")” steps failed in a row\(first)"
-                    result.stopped = true; result.done += 1; progress(result.done, actions.count); break
+                    result.stopped = true; result.done += 1; progress(result.done, result.total); break
                 }
                 // Later steps depend on this one: stop rather than act on the wrong screen.
-                if case .fill = action {} else { result.stopped = true; result.done += 1; progress(result.done, actions.count); break }
+                if case .fill = action {} else { result.stopped = true; result.done += 1; progress(result.done, result.total); break }
             } else {
                 recordOutcome(actionKind: action.kindName, failed: false)
             }
             result.done += 1
-            progress(result.done, actions.count)
+            progress(result.done, result.total)
             if result.looksAgain { break }
         }
+        // A streamed round stopped while it waited for the next step (Stop closes the stream).
+        if frontFirst == nil, stopRequested { result.stopped = true }
         return result
     }
 

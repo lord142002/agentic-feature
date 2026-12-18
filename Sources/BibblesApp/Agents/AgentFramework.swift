@@ -641,6 +641,41 @@ enum AgentPlanner {
         return reply
     }
 
+    #if BIBBLES_DEVELOPER
+    /// `ask`, with the reply read as it is written: `onText` gets the text so far (with the "{" the
+    /// model was given in front). The same request (format, thinking, image) and the same cost log.
+    static func askStreamed(model: ModelChoice, system: String, user: String, session: URLSession,
+                            schema: [String: Any], schemaName: String, strictSchema: [String: Any]?,
+                            maxTokens: Int, image: Data?, careful: Bool, effort: String?,
+                            onText: @MainActor (String) -> Void) async throws -> AgentPlannerReply {
+        guard LocalMode.isOn else { throw AgentError.needsLocalMode }
+        let started = Date()
+        let request = try request(model: model, system: system, user: user, schema: schema, schemaName: schemaName,
+                                  strictSchema: strictSchema, maxTokens: maxTokens, image: image, careful: careful,
+                                  effort: effort, stream: true)
+        let provider = model.provider == .anthropic ? "Anthropic" : "OpenRouter"
+        let prefix = prefills(model) ? "{" : ""
+        let result = try await LocalBackend.stream(request, provider: provider, slot: model.provider.keySlot, session: session) { text in
+            onText(prefix + text)
+        }
+        guard !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            let problem = result.stopReason == "length" || result.stopReason == "max_tokens"
+                ? "ran out of room before answering (it spent it thinking)" : "sent no plan"
+            throw LocalBackendError.provider(name: provider, status: 200, problem: problem)
+        }
+        var text = result.text
+        if !prefix.isEmpty, !text.trimmingCharacters(in: .whitespaces).hasPrefix("{") { text = prefix + text }
+        let usage = WorkerAPI.lastUsage
+        let reply = AgentPlannerReply(text: text, model: model, milliseconds: Int(Date().timeIntervalSince(started) * 1000),
+                                      inputTokens: usage?.input, outputTokens: usage?.output, usedBackup: false)
+        LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: schemaName.replacingOccurrences(of: "_", with: " ")
+                                                          + (careful ? "" : " (quick)") + " (streamed)",
+                                                      model: model.id, inputTokens: usage?.input, outputTokens: usage?.output,
+                                                      cost: reply.estimatedCost, milliseconds: reply.milliseconds))
+        return reply
+    }
+    #endif
+
     /// Why a reply had no text: the model ran out of room (often while
     /// thinking), declined, or something else.
     static func emptyReplyProblem(_ data: Data, provider: String) -> LocalBackendError {
@@ -667,7 +702,7 @@ enum AgentPlanner {
                         schema: [String: Any] = AgentPlanParser.schema, schemaName: String = "agent_plan",
                         strictSchema: [String: Any]? = nil,
                         maxTokens: Int = maxOutputTokens, image: Data? = nil, careful: Bool = true,
-                        effort: String? = nil) throws -> URLRequest {
+                        effort: String? = nil, stream: Bool = false) throws -> URLRequest {
         // Thinking counts toward the limit: a set level gets room for it.
         let maxTokens = effort == nil ? maxTokens : maxTokens + 3_000
         switch model.provider {
@@ -701,7 +736,10 @@ enum AgentPlanner {
                                            "json_schema": ["name": schemaName, "strict": false, "schema": schema]]
             }
             if model.acceptsTemperature { body["temperature"] = 0 }
-            return try LocalBackend.openRouterRequest(path: "chat/completions", json: body, key: LocalBackend.key(.openrouter))
+            if stream { body["stream"] = true }
+            var request = try LocalBackend.openRouterRequest(path: "chat/completions", json: body, key: LocalBackend.key(.openrouter))
+            if stream { request.timeoutInterval = LocalBackend.streamTimeout }
+            return request
         case .anthropic:
             let userContent: Any
             if let image {
@@ -727,7 +765,8 @@ enum AgentPlanner {
                 // and a routine look (same screen, last part went fine) less still: faster.
                 body["output_config"] = ["effort": effort ?? (careful ? "medium" : "low")]
             }
-            return try LocalBackend.anthropicRequest(body: body, key: LocalBackend.key(.anthropic))
+            if stream { body["stream"] = true }
+            return try LocalBackend.anthropicRequest(body: body, key: LocalBackend.key(.anthropic), stream: stream)
         }
     }
 
