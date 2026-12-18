@@ -97,6 +97,11 @@ final class LiveActions {
     private var busy = false
 
     private var activity = LiveUserActivity()
+    /// The last type_text opened a suggestion menu.
+    private var menuOpenedByTyping = false
+    /// Turns Bibbles' Escape-stops-Live hotkey off (false) and back on (true), so Live's own
+    /// Escape reaches the app instead of stopping Live.
+    var escapeCapture: (Bool) -> Void = { _ in }
     private var inputMonitor: Any?
 
     func stop() {
@@ -198,6 +203,7 @@ final class LiveActions {
     private func execute(_ name: String, args: [String: String], in app: NSRunningApplication) async -> [String: Any] {
         // Between batch steps too: the user taking over pauses Live.
         if let reason = await waitForUser() { return ["error": reason] }
+        defer { if name != "type_text" { menuOpenedByTyping = false } }
         switch name {
         case "click":
             guard let id = args["id"] else { return ["error": "Give the control id."] }
@@ -208,6 +214,7 @@ final class LiveActions {
             }
             let label = control.title.isEmpty ? control.role : control.title
             onStep("Clicking \(label)…")
+            if let element = cache.entry(id)?.element { raiseWindow(of: element, in: app) }
             let final = ScreenSafety.blockedWord(in: control.title) != nil
             let action: ScreenAction
             if let center = control.center {
@@ -222,15 +229,28 @@ final class LiveActions {
             }
             if let handoff = handoff(in: app) { return ["error": handoff] }
             onStep("Typing…")
-            return await runAction(.type(text), in: app, done: "Typed the text")
+            let menuBefore = cache.menuOpen
+            let started = Date()
+            let outcome = await runAction(.type(text), in: app, done: "Typed the text")
+            await cache.waitUntilSettled(since: started)
+            menuOpenedByTyping = !menuBefore && cache.menuOpen
+            return outcome
         case "press_keys":
             guard let keys = args["keys"]?.lowercased().trimmingCharacters(in: .whitespaces), !keys.isEmpty else {
                 return ["error": "Give the keys to press."]
             }
             guard ScreenKeys.parse(keys) != nil else { return ["error": "Bibbles can't press \(keys)."] }
             onStep("Pressing \(keys)…")
+            var done = "Pressed \(keys)"
+            if LiveAutocomplete.dismissFirst(keys: keys, menuOpenedByTyping: menuOpenedByTyping, menuStillOpen: cache.menuOpen,
+                                             app: app.localizedName ?? "") {
+                let started = Date()
+                if let error = (await runAction(.key("escape", final: false), in: app, done: ""))["error"] { return ["error": error] }
+                await cache.waitUntilSettled(since: started)
+                done = "Closed the suggestion list, then pressed \(keys)"
+            }
             // Return in a chat app sends the message: the user confirms first.
-            return await runAction(.key(keys, final: sends(keys, in: app)), in: app, done: "Pressed \(keys)")
+            return await runAction(.key(keys, final: sends(keys, in: app)), in: app, done: done)
         case "scroll":
             let down = args["direction"]?.lowercased() != "up"
             onStep(down ? "Scrolling down…" : "Scrolling up…")
@@ -242,6 +262,15 @@ final class LiveActions {
 
     private func sends(_ keys: String, in app: NSRunningApplication) -> Bool {
         ["return", "enter"].contains(keys) && Self.chatApps.contains { (app.localizedName ?? "").lowercased().contains($0) }
+    }
+
+    /// The control's window comes forward first when another window of the app is in front of it.
+    private func raiseWindow(of element: AXUIElement, in app: NSRunningApplication) {
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        guard let window = ScreenAX.element(element, kAXWindowAttribute) else { return }
+        if let focused = ScreenAX.element(appElement, kAXFocusedWindowAttribute), CFEqual(focused, window) { return }
+        AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+        AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
     }
 
     /// Passwords, codes and CAPTCHAs are the user's to type.
@@ -281,7 +310,11 @@ final class LiveActions {
 
     private func runAction(_ action: ScreenAction, in app: NSRunningApplication, done: String) async -> [String: Any] {
         activity.beginActing()
+        var escape = false
+        if case .key(let keys, _) = action, keys.lowercased() == "escape" || keys.lowercased() == "esc" { escape = true }
+        if escape { escapeCapture(false) }
         let result = await executor.run([action], in: app) { _, _ in }
+        if escape { escapeCapture(true) }
         activity.endActing(at: Date())
         if result.stopped && result.firstError == nil { return ["error": "Stopped. Tell the user."] }
         return result.firstError.map { ["error": $0] } ?? ["ok": done]
@@ -333,6 +366,12 @@ final class LiveActions {
         let started = Date()
         guard let app = await ScreenApps.activate(target) else {
             return ["error": "\(target.name) didn't come to the front. Try open_app once more."]
+        }
+        // A starting app can be in front before its window is: wait for the window (5 s at most).
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        let windowDeadline = Date().addingTimeInterval(5)
+        while ScreenAX.element(appElement, kAXFocusedWindowAttribute) == nil, Date() < windowDeadline, !executor.stopRequested {
+            try? await Task.sleep(nanoseconds: 100_000_000)
         }
         return await changes(["ok": "\(app.localizedName ?? target.name) is open and in front."], since: before, started: started)
     }

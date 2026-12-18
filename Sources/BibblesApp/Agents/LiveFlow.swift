@@ -354,4 +354,17 @@ struct LiveFramePacer {
         lastSignature = nil
     }
 }
+
+/// Typing opened a suggestion menu and the model now presses Return: Escape closes the menu
+/// first so Return does what the model meant, not pick a suggestion. Not in browsers, where
+/// Escape in the address bar throws away what was typed, and where the list is the result.
+enum LiveAutocomplete {
+    static let browsers = ["safari", "chrome", "arc", "brave", "firefox", "edge", "opera", "vivaldi", "orion", "zen"]
+
+    static func dismissFirst(keys: String, menuOpenedByTyping: Bool, menuStillOpen: Bool, app: String) -> Bool {
+        guard ["return", "enter"].contains(keys), menuOpenedByTyping, menuStillOpen else { return false }
+        let app = app.lowercased()
+        return !browsers.contains { app.contains($0) }
+    }
+}
 #endif

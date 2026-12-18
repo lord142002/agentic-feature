@@ -257,5 +257,15 @@ final class LiveFlowTests: XCTestCase {
         pacer.reset()
         XCTAssertEqual(pacer.decide(signature: "a", now: start.addingTimeInterval(61), audioStarted: false), .send(changed: true))
     }
+
+    // MARK: Steps Bibbles does itself
+
+    func testSuggestionMenuIsClosedBeforeReturnOutsideBrowsers() {
+        XCTAssertTrue(LiveAutocomplete.dismissFirst(keys: "return", menuOpenedByTyping: true, menuStillOpen: true, app: "Mail"))
+        XCTAssertFalse(LiveAutocomplete.dismissFirst(keys: "return", menuOpenedByTyping: true, menuStillOpen: true, app: "Safari"))
+        XCTAssertFalse(LiveAutocomplete.dismissFirst(keys: "return", menuOpenedByTyping: false, menuStillOpen: true, app: "Mail"))
+        XCTAssertFalse(LiveAutocomplete.dismissFirst(keys: "return", menuOpenedByTyping: true, menuStillOpen: false, app: "Mail"))
+        XCTAssertFalse(LiveAutocomplete.dismissFirst(keys: "tab", menuOpenedByTyping: true, menuStillOpen: true, app: "Mail"))
+    }
 }
 #endif

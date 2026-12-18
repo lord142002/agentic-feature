@@ -207,6 +207,8 @@ final class RealtimeSession: ObservableObject {
 
     var active: Bool { phase != .idle }
     var prepareForCapture: () -> Bool = { true }
+    /// Turns the Escape-stops-Live hotkey off and on around Live's own Escape key.
+    var escapeCapture: (Bool) -> Void = { _ in }
 
     func start(inputDevice: AudioDeviceID? = nil, dryRun: Bool = false, automaticCommands: Bool = false, makePeer: @escaping @MainActor () throws -> RealtimePeer = { try RealtimePeer() }) {
         guard !active else { return }
@@ -1207,6 +1209,7 @@ final class RealtimeSession: ObservableObject {
                 self.stop(message, keepWords: true)
             }
         }
+        actions?.escapeCapture = { [weak self] on in self?.escapeCapture(on) }
         actions?.onStep = { [weak self] step in
             guard let self, self.generation == id else { return }
             self.status = "\(brand) · " + step

@@ -2927,6 +2927,10 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             return true
         }
         live.onActivityChanged = { [weak self] in self?.updateEscapeCapture() }
+        live.escapeCapture = { [weak self] on in
+            guard let self else { return }
+            if on { self.updateEscapeCapture() } else { self.hotkeys.setEscapeCaptureEnabled(false) }
+        }
         live.isWorking = { [weak self] in self?.activeScreenSession?.isActive == true }
         live.onCaption = { [weak self] in
             guard let self else { return }
