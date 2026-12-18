@@ -22,8 +22,8 @@ final class LiveActions {
         - Call get_screen only when you need to click something or find a text box. It lists the front app's \
         controls, one per line: id, kind, label.
         - Act with ONE tool at a time: click (an id), type_text, press_keys, scroll or open_app.
-        - After an action, call get_screen again only if the next step needs the new screen. Ids from an \
-        older get_screen stop working after the screen changes.
+        - After an action, call get_screen again only if the next step needs the new screen. An id keeps \
+        naming the same control while it is on screen; if it is gone, the result gives the current list.
         To type into a box, click the box first, then type_text. Use press_keys for shortcuts \
         (cmd+t, cmd+l, return, escape, tab).
         Speak very little: at most a few words while working, and one short sentence when done. \
@@ -73,11 +73,13 @@ final class LiveActions {
     var onStep: (String) -> Void = { _ in }
 
     private let executor = ScreenExecutor(inserter: FocusedTextInserter())
-    private var controls: [String: ScreenControl] = [:]
-    private var controlsApp: pid_t?
+    private let cache = LiveControlCache()
     private var busy = false
 
-    func stop() { executor.stop() }
+    func stop() {
+        executor.stop()
+        cache.detach()
+    }
 
     func run(_ name: String, args: [String: Any]) async -> [String: Any] {
         let response = await perform(name, args: args)
@@ -99,9 +101,9 @@ final class LiveActions {
         case "get_screen":
             return screen(of: app)
         case "click":
-            guard let id = args["id"] as? String, let control = controls[id], controlsApp == app.processIdentifier else {
-                return ["error": "Unknown or old id. Call get_screen again."]
-            }
+            guard let id = args["id"] as? String else { return ["error": "Give the control id."] }
+            _ = cache.current(for: app)
+            guard let control = cache.entry(id)?.control else { return gone(id, in: app) }
             if let never = ScreenSafety.neverWord(in: control.title) {
                 return ["error": "Bibbles never presses “\(never)”. Tell the user to do it themselves."]
             }
@@ -149,46 +151,19 @@ final class LiveActions {
     }
 
     /// The front app's controls as short lines (`c3 button "Reply"`), far fewer tokens than JSON.
+    /// Answered from the cache, which Accessibility notifications keep current.
     private func screen(of app: NSRunningApplication) -> [String: Any] {
-        let found = ScreenAX.controls(of: app, deadline: Date().addingTimeInterval(0.6),
-                                      roles: ScreenAX.controlRoles.union(ScreenAX.textRoles), limit: 120, budget: 8000)
-        controls.removeAll()
-        controlsApp = app.processIdentifier
-        var lines: [String] = []
-        var labels = Set<String>()
-        for item in found {
-            guard lines.count < Self.screenLimit else { break }
-            let control = item.control
-            let isText = ScreenAX.textRoles.contains(control.role)
-            let title = control.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !title.isEmpty || isText else { continue }
-            let kind = Self.kind(of: control.role)
-            // The same label and kind twice (toolbar copies) adds nothing.
-            guard labels.insert("\(kind)|\(title)").inserted else { continue }
-            let id = "c\(lines.count + 1)"
-            controls[id] = control
-            var line = "\(id) \(kind)"
-            if !title.isEmpty { line += " \"\(String(title.prefix(60)))\"" }
-            if let on = control.isOn { line += on ? " on" : " off" }
-            lines.append(line)
-        }
+        let lines = cache.current(for: app).map(\.line)
         var result: [String: Any] = ["app": app.localizedName ?? "App", "controls": lines.joined(separator: "\n")]
         if ScreenAX.focusedEditable(in: app) != nil { result["text_box_focused"] = true }
         return result
     }
 
-    private static let screenLimit = 60
-
-    private static func kind(of role: String) -> String {
-        switch role {
-        case "AXButton", "AXMenuButton", "AXPopUpButton": return "button"
-        case "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox": return "textbox"
-        case "AXCheckBox", "AXSwitch": return "toggle"
-        case "AXRadioButton", "AXTab": return "tab"
-        case "AXLink": return "link"
-        case "AXMenuItem", "AXMenuBarItem": return "menu"
-        default: return role.replacingOccurrences(of: "AX", with: "").lowercased()
-        }
+    /// A stale id never clicks a guess: say so and give the current list.
+    private func gone(_ id: String, in app: NSRunningApplication) -> [String: Any] {
+        var result = screen(of: app)
+        result["error"] = "Control \(id) is gone. Here is the current list: use one of these ids."
+        return result
     }
 
     private func perform(_ action: ScreenAction, in app: NSRunningApplication, done: String) async -> [String: Any] {

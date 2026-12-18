@@ -1,0 +1,122 @@
+#if BIBBLES_DEVELOPER
+import AppKit
+
+/// Keeps the front app's control list current while Live works, so get_screen answers
+/// at once and an id the model saw a moment ago still names the same element.
+/// Accessibility notifications mark the list stale; a short debounce re-reads it.
+@MainActor
+final class LiveControlCache {
+    struct Entry {
+        let id: String
+        let control: ScreenControl
+        let element: AXUIElement
+        let line: String
+    }
+
+    private(set) var app: NSRunningApplication?
+    private(set) var entries: [Entry] = []
+    /// When Accessibility last reported a change in the app.
+    private(set) var lastChange = Date.distantPast
+    private(set) var menuOpen = false
+
+    private var ids = LiveControlIDs<AXUIElement>()
+    private var observer: AXObserver?
+    private var stale = true
+    private var refreshTask: Task<Void, Never>?
+
+    static let limit = 60
+    private static let debounce: UInt64 = 50_000_000
+
+    private static let notifications = [
+        kAXFocusedUIElementChangedNotification, kAXValueChangedNotification, kAXWindowCreatedNotification,
+        kAXWindowMovedNotification, kAXUIElementDestroyedNotification, kAXMenuOpenedNotification,
+        kAXMenuClosedNotification, kAXFocusedWindowChangedNotification, kAXSheetCreatedNotification,
+        kAXTitleChangedNotification, kAXLayoutChangedNotification,
+    ]
+
+    /// Watches this app (a no-op when already watching it).
+    func attach(_ target: NSRunningApplication) {
+        guard target.processIdentifier != app?.processIdentifier || observer == nil else { return }
+        detach()
+        app = target
+        ids.reset()
+        stale = true
+        var created: AXObserver?
+        let callback: AXObserverCallback = { _, _, notification, refcon in
+            guard let refcon else { return }
+            let cache = Unmanaged<LiveControlCache>.fromOpaque(refcon).takeUnretainedValue()
+            let name = notification as String
+            Task { @MainActor in cache.changed(name) }
+        }
+        guard AXObserverCreate(target.processIdentifier, callback, &created) == .success, let created else { return }
+        let element = AXUIElementCreateApplication(target.processIdentifier)
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        for name in Self.notifications {
+            AXObserverAddNotification(created, element, name as CFString, refcon)
+        }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .defaultMode)
+        observer = created
+    }
+
+    func detach() {
+        refreshTask?.cancel()
+        refreshTask = nil
+        if let observer {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+        }
+        observer = nil
+        app = nil
+        entries = []
+        menuOpen = false
+        stale = true
+    }
+
+    /// Something changed: read again shortly (bursts of notifications cost one read).
+    private func changed(_ name: String) {
+        lastChange = Date()
+        if name == kAXMenuOpenedNotification as String { menuOpen = true }
+        if name == kAXMenuClosedNotification as String { menuOpen = false }
+        stale = true
+        guard refreshTask == nil else { return }
+        refreshTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Self.debounce)
+            guard let self, !Task.isCancelled else { return }
+            self.refreshTask = nil
+            if self.stale { self.refresh() }
+        }
+    }
+
+    /// The app's controls now: from the cache when nothing changed, otherwise read directly.
+    func current(for target: NSRunningApplication) -> [Entry] {
+        attach(target)
+        if stale || entries.isEmpty { refresh() }
+        return entries
+    }
+
+    func entry(_ id: String) -> Entry? {
+        guard let element = ids.key(for: id) else { return nil }
+        return entries.first { CFEqual($0.element, element) }
+    }
+
+    /// Reads the focused window's controls and keeps the ids of elements still there.
+    func refresh() {
+        guard let app, !app.isTerminated else { entries = []; return }
+        stale = false
+        let found = ScreenAX.controls(of: app, deadline: Date().addingTimeInterval(0.4),
+                                      roles: ScreenAX.controlRoles.union(ScreenAX.textRoles), limit: 120, budget: 8000)
+        var listed: [(control: ScreenControl, element: AXUIElement)] = []
+        var labels = Set<String>()
+        for item in found where listed.count < Self.limit {
+            let isText = ScreenAX.textRoles.contains(item.control.role)
+            guard let key = LiveScreenLines.listingKey(role: item.control.role, title: item.control.title, isText: isText),
+                  labels.insert(key).inserted else { continue }
+            listed.append(item)
+        }
+        let assigned = ids.assign(listed.map(\.element))
+        entries = zip(assigned, listed).map { id, item in
+            Entry(id: id, control: item.control, element: item.element,
+                  line: LiveScreenLines.line(id: id, role: item.control.role, title: item.control.title, isOn: item.control.isOn))
+        }
+    }
+}
+#endif

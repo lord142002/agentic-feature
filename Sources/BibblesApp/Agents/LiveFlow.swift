@@ -64,4 +64,72 @@ struct LiveTaskMetrics {
 
     private static func ms(_ seconds: TimeInterval) -> Int { max(0, Int((seconds * 1000).rounded())) }
 }
+
+/// Ids for the front app's controls ("c7") that stay the same while the element exists.
+/// A new element always gets a fresh id, so an id the model saw earlier never clicks
+/// something else: it either finds the same element or nothing.
+struct LiveControlIDs<Key: Hashable> {
+    private var ids: [Key: String] = [:]
+    private var keys: [String: Key] = [:]
+    private var next = 1
+
+    /// The id of each key in `current`, in order. Keys no longer present lose their id for good.
+    mutating func assign(_ current: [Key]) -> [String] {
+        var kept: [Key: String] = [:]
+        var result: [String] = []
+        for key in current {
+            let id: String
+            if let known = kept[key] ?? ids[key] {
+                id = known
+            } else {
+                id = "c\(next)"
+                next += 1
+            }
+            kept[key] = id
+            result.append(id)
+        }
+        ids = kept
+        keys = Dictionary(kept.map { ($0.value, $0.key) }, uniquingKeysWith: { first, _ in first })
+        return result
+    }
+
+    func key(for id: String) -> Key? { keys[id] }
+
+    /// Another app: nothing carries over. The counter keeps going, so old ids stay unknown.
+    mutating func reset() {
+        ids.removeAll()
+        keys.removeAll()
+    }
+}
+
+/// get_screen's short lines: `c3 button "Reply"`.
+enum LiveScreenLines {
+    static func kind(of role: String) -> String {
+        switch role {
+        case "AXButton", "AXMenuButton", "AXPopUpButton": return "button"
+        case "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox": return "textbox"
+        case "AXCheckBox", "AXSwitch": return "toggle"
+        case "AXRadioButton", "AXTab": return "tab"
+        case "AXLink": return "link"
+        case "AXMenuItem", "AXMenuBarItem": return "menu"
+        case "AXCell": return "cell"
+        default: return role.replacingOccurrences(of: "AX", with: "").lowercased()
+        }
+    }
+
+    static func line(id: String, role: String, title: String, isOn: Bool?) -> String {
+        var line = "\(id) \(kind(of: role))"
+        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !title.isEmpty { line += " \"\(String(title.prefix(60)))\"" }
+        if let isOn { line += isOn ? " on" : " off" }
+        return line
+    }
+
+    /// Whether a control is worth listing, and the key that hides repeats (toolbar copies).
+    static func listingKey(role: String, title: String, isText: Bool) -> String? {
+        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty || isText else { return nil }
+        return "\(kind(of: role))|\(title)"
+    }
+}
 #endif
