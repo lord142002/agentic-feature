@@ -423,4 +423,53 @@ struct LiveLoopGuard {
 
     mutating func reset() { self = LiveLoopGuard() }
 }
+
+/// System Settings pages Live opens directly with a system link, in one step.
+enum LiveSettingsPage {
+    /// (names people say, the page's settings extension).
+    static let pages: [(names: [String], id: String)] = [
+        (["wi-fi", "wifi", "wireless"], "com.apple.wifi-settings-extension"),
+        (["bluetooth"], "com.apple.BluetoothSettings"),
+        (["network"], "com.apple.Network-Settings.extension"),
+        (["vpn"], "com.apple.NetworkExtensionSettingsUI.NESettingsUIExtension"),
+        (["battery", "energy"], "com.apple.Battery-Settings.extension"),
+        (["general"], "com.apple.systempreferences.GeneralSettings"),
+        (["about", "about this mac"], "com.apple.SystemProfiler.AboutExtension"),
+        (["software update", "updates", "update"], "com.apple.Software-Update-Settings.extension"),
+        (["storage"], "com.apple.settings.Storage"),
+        (["sound", "volume"], "com.apple.Sound-Settings.extension"),
+        (["displays", "display", "brightness"], "com.apple.Displays-Settings.extension"),
+        (["appearance", "dark mode", "light mode"], "com.apple.Appearance-Settings.extension"),
+        (["desktop & dock", "desktop and dock", "dock"], "com.apple.Desktop-Settings.extension"),
+        (["notifications"], "com.apple.Notifications-Settings.extension"),
+        (["focus", "do not disturb"], "com.apple.Focus-Settings.extension"),
+        (["accessibility"], "com.apple.Accessibility-Settings.extension"),
+        (["privacy & security", "privacy and security", "privacy", "security"], "com.apple.settings.PrivacySecurity.extension"),
+        (["keyboard"], "com.apple.Keyboard-Settings.extension"),
+        (["trackpad"], "com.apple.Trackpad-Settings.extension"),
+        (["mouse"], "com.apple.Mouse-Settings.extension"),
+        (["wallpaper"], "com.apple.Wallpaper-Settings.extension"),
+        (["control centre", "control center", "menu bar"], "com.apple.ControlCenter-Settings.extension"),
+        (["siri", "apple intelligence & siri", "apple intelligence"], "com.apple.Siri-Settings.extension"),
+        (["spotlight"], "com.apple.Spotlight-Settings.extension"),
+        (["users & groups", "users and groups", "users"], "com.apple.Users-Groups-Settings.extension"),
+        (["passwords"], "com.apple.Passwords-Settings.extension"),
+        (["internet accounts"], "com.apple.Internet-Accounts-Settings.extension"),
+        (["date & time", "date and time", "time"], "com.apple.Date-Time-Settings.extension"),
+        (["language & region", "language and region", "language"], "com.apple.Localization-Settings.extension"),
+        (["login items", "login items & extensions"], "com.apple.LoginItems-Settings.extension"),
+        (["sharing"], "com.apple.Sharing-Settings.extension"),
+        (["time machine"], "com.apple.Time-Machine-Settings.extension"),
+        (["lock screen"], "com.apple.Lock-Screen-Settings.extension"),
+        (["screen time"], "com.apple.Screen-Time-Settings.extension"),
+        (["printers & scanners", "printers", "printer"], "com.apple.Print-Scan-Settings.extension"),
+    ]
+
+    static func url(for page: String) -> URL? {
+        let wanted = page.lowercased().replacingOccurrences(of: "settings", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters.subtracting(CharacterSet(charactersIn: "&-"))))
+        guard let match = pages.first(where: { $0.names.contains(wanted) }) else { return nil }
+        return URL(string: "x-apple.systempreferences:" + match.id)
+    }
+}
 #endif

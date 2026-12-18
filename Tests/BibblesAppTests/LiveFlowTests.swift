@@ -313,5 +313,15 @@ final class LiveFlowTests: XCTestCase {
         XCTAssertNil(loop.record(changedScreen: true, failed: false, steps: 3))
         XCTAssertNotNil(loop.record(changedScreen: true, failed: false))
     }
+
+    // MARK: Settings pages
+
+    func testSettingsPagesOpenByName() {
+        XCTAssertEqual(LiveSettingsPage.url(for: "Wi-Fi")?.absoluteString, "x-apple.systempreferences:com.apple.wifi-settings-extension")
+        XCTAssertEqual(LiveSettingsPage.url(for: "wifi settings")?.absoluteString, "x-apple.systempreferences:com.apple.wifi-settings-extension")
+        XCTAssertEqual(LiveSettingsPage.url(for: "Desktop & Dock")?.absoluteString, "x-apple.systempreferences:com.apple.Desktop-Settings.extension")
+        XCTAssertNotNil(LiveSettingsPage.url(for: "Bluetooth"))
+        XCTAssertNil(LiveSettingsPage.url(for: "Game Center"), "unknown pages go through the sidebar")
+    }
 }
 #endif
