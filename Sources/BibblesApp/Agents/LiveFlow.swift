@@ -716,6 +716,16 @@ enum LiveDrawing {
     }
 }
 
+/// show_desktop: leave full screen only, or leave it and show the desktop (apps hidden, nothing closed).
+enum LiveDesktop: Equatable {
+    case exitFullScreen, desktop
+
+    static func mode(_ raw: Any?) -> LiveDesktop {
+        let text = ((raw as? String) ?? "").lowercased()
+        return text.contains("full") || text.contains("exit") ? .exitFullScreen : .desktop
+    }
+}
+
 /// Today's date for the Live model, which doesn't know it: "on 11 Jan" means the next 11 January.
 enum LiveToday {
     static func line(_ date: Date, calendar: Calendar = .current) -> String {

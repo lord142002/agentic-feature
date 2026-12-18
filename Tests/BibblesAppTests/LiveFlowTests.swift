@@ -482,5 +482,11 @@ final class LiveFlowTests: XCTestCase {
         guard case .failure = LiveDrawing.parse("[{\"points\":[[1,2],[5000,3]]}]") else { return XCTFail("off the picture") }
         guard case .failure = LiveDrawing.parse("nope") else { return XCTFail("not json") }
     }
+
+    func testDesktopMode() {
+        XCTAssertEqual(LiveDesktop.mode("exit_full_screen"), .exitFullScreen)
+        XCTAssertEqual(LiveDesktop.mode("desktop"), .desktop)
+        XCTAssertEqual(LiveDesktop.mode(nil), .desktop)
+    }
 }
 #endif
