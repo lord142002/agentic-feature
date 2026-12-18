@@ -1173,7 +1173,7 @@ final class RealtimeSession: ObservableObject {
         replyCaption = ""
         usingManagedGemini = true
         desktopVoice = !managedGeminiShareScreen
-        targetName = desktopVoice ? "Microphone only" : (!direct ? target?.appName ?? "Selected window" : "Main display")
+        targetName = desktopVoice ? "Microphone only" : (!direct ? target?.appName ?? "Selected window" : "Window in front")
         phase = .connecting
         status = "Connecting to \(brand)…"
         LiveCompanion.shared.thinking()
@@ -1187,7 +1187,7 @@ final class RealtimeSession: ObservableObject {
                 if direct { Diagnostics.log("realtime", ["liveDirectReady": brand]) }
                 self.phase = .listening
                 self.status = self.desktopVoice ? "\(brand) · Mic only" : "\(brand) · Listening · Say a task"
-                self.privacyStatus = self.desktopVoice ? nil : (!direct ? "Sharing this window with Gemini" : "Sharing your main display with \(brand)")
+                self.privacyStatus = self.desktopVoice ? nil : (!direct ? "Sharing this window with Gemini" : "Sharing the window in front with \(brand) · password boxes hidden")
                 self.meter.begin()
                 self.onActivityChanged?()
             case .caption(let text):

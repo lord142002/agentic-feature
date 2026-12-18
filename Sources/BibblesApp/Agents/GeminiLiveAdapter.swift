@@ -70,7 +70,7 @@ final class GeminiLiveAdapter {
     private var closed = false
     private var window: ScreenTaskWindow?
     private var windowBounds: CGRect?
-    private var sharingDisplay = false
+    private var followsActiveWindow = false
     private var lastImage: String?
     private var version: String?
     private var targets: [String: Target] = [:]
@@ -130,7 +130,7 @@ final class GeminiLiveAdapter {
         qwen = qwenKey != nil
         framePacer = qwen ? .qwen : .gemini
         direct = directKey != nil || qwen
-        sharingDisplay = share && direct
+        followsActiveWindow = share && direct
         self.window = share ? window : nil
         self.windowBounds = self.window?.bounds()
         deadline = Task { [weak self] in
@@ -146,7 +146,7 @@ final class GeminiLiveAdapter {
                 if !Task.isCancelled { fail("Microphone access is required for Gemini Live.") }
                 return
             }
-            if share, sharingDisplay ? !CGPreflightScreenCaptureAccess() : (self.window == nil || !validWindow()) {
+            if share, followsActiveWindow ? !CGPreflightScreenCaptureAccess() : (self.window == nil || !validWindow()) {
                 fail("Choose an allowed window and grant Screen Recording and Accessibility before sharing.")
                 return
             }
@@ -445,8 +445,8 @@ final class GeminiLiveAdapter {
                     }
                 }
             } else { try mic.start(deviceID: inputDevice) }
-            if sharingDisplay {
-                feed.beginDisplay()
+            if followsActiveWindow {
+                // The window in front is shared (masked) from the first tick; nothing else on the display is.
                 screenTask = Task { [weak self] in
                     while !Task.isCancelled {
                         self?.screenTick()
@@ -541,9 +541,9 @@ final class GeminiLiveAdapter {
             fail("Microphone permission was revoked.")
             return
         }
-        if sharingDisplay && !CGPreflightScreenCaptureAccess() {
+        if followsActiveWindow && !CGPreflightScreenCaptureAccess() {
             endScreenSharing("Screen Recording permission was revoked.")
-        } else if !sharingDisplay, let window,
+        } else if !followsActiveWindow, let window,
            !CGPreflightScreenCaptureAccess() || NSWorkspace.shared.frontmostApplication?.processIdentifier != window.pid {
             endScreenSharing("Screen sharing ended because window access changed.")
         }
@@ -577,7 +577,7 @@ final class GeminiLiveAdapter {
     }
 
     private func screenTick() {
-        if sharingDisplay {
+        if followsActiveWindow {
             guard CGPreflightScreenCaptureAccess() else { endScreenSharing("Screen Recording permission was revoked."); return }
             let active = ScreenTaskWindow.capture()
             if active != window || active?.bounds() != windowBounds {
@@ -591,7 +591,15 @@ final class GeminiLiveAdapter {
                 version = nil
                 lastImage = nil
                 framePacer.reset()
+                // Only the app's own window, with password boxes and unverified frames hidden.
+                if let active, !ScreenApps.isNeverSwitch(active.appName) {
+                    feed.begin(active, protectingVideo: true)
+                } else {
+                    feed.stop()
+                }
             }
+            // The desktop, Bibbles itself or a never-shared app: no picture at all.
+            guard let window, !ScreenApps.isNeverSwitch(window.appName) else { return }
         } else if !validWindow() {
             endScreenSharing("Screen sharing ended because window access changed.")
             return
@@ -618,7 +626,15 @@ final class GeminiLiveAdapter {
             version = UUID().uuidString
             targets.removeAll()
             enqueue(["type": "video", "data": jpeg.base64EncodedString()])
-        } catch { endScreenSharing("Protected screen capture ended.") }
+        } catch {
+            if followsActiveWindow {
+                // This window's frames couldn't be protected: none of them go out. The next window starts afresh.
+                feed.stop()
+                Diagnostics.log("livePrivacy", ["state": "windowDropped"])
+            } else {
+                endScreenSharing("Protected screen capture ended.")
+            }
+        }
     }
 
     private func screenJPEG() throws -> Data? {
@@ -966,8 +982,8 @@ final class GeminiLiveAdapter {
     }
 
     private func endScreenSharing(_ message: String) {
-        guard sharingDisplay || window != nil else { return }
-        sharingDisplay = false
+        guard followsActiveWindow || window != nil else { return }
+        followsActiveWindow = false
         if let pendingAction { result(pendingAction.id, ["error": "Screen sharing ended."]) }
         clearAction()
         screenTask?.cancel()

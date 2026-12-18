@@ -91,37 +91,6 @@ final class LiveWindowFeed {
 
     var videoPrivacyMessage: String? { samples?.videoPrivacyMessage }
 
-    /// Developer Live captures the primary display, including its desktop and windows.
-    func beginDisplay() {
-        stop()
-        let output = WindowSamples(privacy: nil)
-        samples = output
-        startup = Task.detached(priority: .userInitiated) { [weak self] in
-            do {
-                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-                guard !Task.isCancelled,
-                      let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) else {
-                    await self?.failedStartup(output)
-                    return
-                }
-                let filter = SCContentFilter(display: display, excludingWindows: [])
-                let config = SCStreamConfiguration()
-                let scale = min(1, 1920.0 / Double(max(display.width, display.height)))
-                config.width = max(1, Int(Double(display.width) * scale))
-                config.height = max(1, Int(Double(display.height) * scale))
-                config.pixelFormat = kCVPixelFormatType_32BGRA
-                config.showsCursor = true
-                config.capturesAudio = false
-                config.minimumFrameInterval = CMTime(value: 1, timescale: 15)
-                config.queueDepth = 3
-                let feed = SCStream(filter: filter, configuration: config, delegate: output)
-                try feed.addStreamOutput(output, type: .screen, sampleHandlerQueue: DispatchQueue(label: "bibbles.display.frames"))
-                try await feed.startCapture()
-                if await self?.install(feed, output: output) != true { try? await feed.stopCapture() }
-            } catch { await self?.failedStartup(output) }
-        }
-    }
-
     func begin(_ target: ScreenTaskWindow, protectingVideo: Bool = false) {
         guard #available(macOS 14.2, *), CGPreflightScreenCaptureAccess(),
               NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid,
