@@ -211,7 +211,8 @@ final class GeminiLiveAdapter {
                 "generationConfig": ["responseModalities": ["AUDIO"]],
                 "inputAudioTranscription": [:], "outputAudioTranscription": [:],
                 "systemInstruction": ["parts": [["text": LiveActions.instructions]]],
-                "tools": [["functionDeclarations": declarations]]
+                "tools": [["functionDeclarations": declarations]],
+                "contextWindowCompression": LiveContext.geminiCompression
             ]]
         }
         func declaration(_ name: String, _ description: String, _ fields: [String]) -> [String: Any] {

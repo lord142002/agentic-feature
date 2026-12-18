@@ -399,5 +399,13 @@ final class LiveFlowTests: XCTestCase {
         XCTAssertEqual(LiveToday.line(date, calendar: calendar),
                        "Today is Friday, 18 December 2026. A date without a year is the next one from today.")
     }
+
+    func testNoteAndContext() {
+        XCTAssertEqual(LiveContext.note(title: " Flights ", text: "IndiGo 5,233\nAir India 6,010\n"), "Flights\nIndiGo 5,233\nAir India 6,010")
+        XCTAssertEqual(LiveContext.note(title: nil, text: "Only text"), "Only text")
+        XCTAssertNil(LiveContext.note(title: " ", text: nil))
+        XCTAssertEqual(LiveContext.geminiCompression["triggerTokens"] as? Int, 32_000)
+        XCTAssertEqual((LiveContext.geminiCompression["slidingWindow"] as? [String: Int])?["targetTokens"], 16_000)
+    }
 }
 #endif

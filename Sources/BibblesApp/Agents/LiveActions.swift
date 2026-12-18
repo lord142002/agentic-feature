@@ -31,6 +31,8 @@ final class LiveActions {
         match the request (places, date, item); if not, fill the site's form. To see more of a page, scroll. \
         Read the important results to the user in one or two short sentences. Never log in, book or pay: \
         stop before that and tell the user.
+        - To make a note (for example flights and prices you read), call create_note once with the title and the \
+        whole text, one item per line; never open Notes and type. Write it from the page lists you already have.
         - For a System Settings page (Wi-Fi, Bluetooth, Sound, Displays…), call open_settings with the page.
         - In a sidebar or list, click its row by id (rows are listed like buttons); don't search for what is listed.
         - To move files (for example all screenshots on the Desktop into a folder), call move_files once; \
@@ -75,6 +77,9 @@ final class LiveActions {
         Tool(name: "open_website", description: "Open a web address in the browser and wait for the page. "
              + "The result lists what is on the page.",
              fields: [("url", "The full address, for example https://www.makemytrip.com/flight/search?…")]),
+        Tool(name: "create_note", description: "Make a new note in Apple Notes with this text, in one step, and show it.",
+             fields: [("title", "The note's title, for example Mumbai → Delhi flights, 11 Jan."),
+                      ("text", "The note's text, one item per line, for example IndiGo 6E 2134 · 06:00–08:10 · ₹5,233.")]),
         Tool(name: "move_files", description: "Move files from Desktop, Downloads or Documents into a folder, in one step. "
              + "The user sees the list and says OK first. Give at least one of kind, ext, name_contains, name_starts.",
              fields: [("from", "desktop, downloads or documents."),
@@ -224,6 +229,7 @@ final class LiveActions {
         if name == "open_settings" { return await openSettings(args["page"] as? String ?? "") }
         if name == "arrange_windows" { return await arrangeWindows(args["windows"]) }
         if name == "open_website" { return await openWebsite(args["url"] as? String ?? "") }
+        if name == "create_note" { return createNote(args) }
         if name == "move_files" { return await moveFiles(args) }
         if name == "undo_files" { return await undoFiles() }
         guard let app = Self.frontApp() else { return ["error": "No app window is in front. Use open_app first."] }
@@ -588,6 +594,17 @@ final class LiveActions {
     }
 
     /// Opens the app the way the agent does: find it, bring it to the front and wait until it is there.
+    /// The agent's own note maker (Notes by AppleScript): no clicking or typing in Notes.
+    private func createNote(_ args: [String: Any]) -> [String: Any] {
+        guard let note = LiveContext.note(title: args["title"] as? String, text: args["text"] as? String) else {
+            return ["error": "Give the note's text."]
+        }
+        onStep("Making the note…")
+        if let problem = ScreenExecutor.createNote(note) { return ["error": problem + ". Tell the user."] }
+        Diagnostics.log("live", ["note": true, "characters": note.count])
+        return ["ok": "The note is made and shown in Notes."]
+    }
+
     /// Opens the address in the user's default browser, as the agent does, then waits for the page to
     /// fill in (10 s at most) so the result can list it.
     private func openWebsite(_ raw: String) async -> [String: Any] {

@@ -539,6 +539,25 @@ enum LiveArrange {
 
 /// move_files: which files (in Desktop, Downloads or Documents) go to which folder.
 /// The Files agent's scanner, matcher and path checks do the rest.
+/// How much of the session Gemini keeps: past this many tokens it drops the oldest turns (old page
+/// lists, old frames) down to the target, so each turn costs about the same however long the session is.
+enum LiveContext {
+    static let triggerTokens = 32_000
+    static let targetTokens = 16_000
+    static var geminiCompression: [String: Any] {
+        ["triggerTokens": triggerTokens, "slidingWindow": ["targetTokens": targetTokens]]
+    }
+
+    /// A note's text: the title on the first line, then the body. nil when there is nothing to write.
+    static func note(title: String?, text: String?) -> String? {
+        let title = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty || !title.isEmpty else { return nil }
+        let joined = title.isEmpty ? body : body.isEmpty ? title : title + "\n" + body
+        return String(joined.prefix(8000))
+    }
+}
+
 /// Today's date for the Live model, which doesn't know it: "on 11 Jan" means the next 11 January.
 enum LiveToday {
     static func line(_ date: Date, calendar: Calendar = .current) -> String {
