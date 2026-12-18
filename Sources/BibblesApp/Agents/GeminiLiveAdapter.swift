@@ -46,6 +46,9 @@ final class GeminiLiveAdapter {
     private var qwen = false
     private var qwenAudioStarted = false
     private var qwenConfigured = false
+    /// Cost log: Gemini's latest usage report this turn, logged when the turn ends.
+    private var turnUsage: [String: Any]?
+    private var turnStarted = Date()
     private var calls: [String: String] = [:]
     private var ready = false
     var fixtureAudio: Data?
@@ -224,6 +227,12 @@ final class GeminiLiveAdapter {
         ]]
     }
 
+    private func logGeminiTurn() {
+        if let usage = turnUsage, let line = LiveCost.gemini(usage) { LiveCost.record(line, since: turnStarted) }
+        turnUsage = nil
+        turnStarted = Date()
+    }
+
     /// Qwen's session: text replies (shown as captions), server turn detection, compact video, the Live tools.
     static func qwenSession() -> [String: Any] {
         let tools = LiveActions.declarations(gemini: false)
@@ -263,6 +272,11 @@ final class GeminiLiveAdapter {
             if let text = event["delta"] as? String { try forward(["type": "caption", "text": text]) }
         case "response.done":
             newCaption = true
+            if let usage = (event["response"] as? [String: Any])?["usage"] as? [String: Any],
+               let line = LiveCost.qwen(usage) {
+                LiveCost.record(line, since: turnStarted)
+            }
+            turnStarted = Date()
         case "response.function_call_arguments.done":
             guard let id = event["call_id"] as? String, let name = event["name"] as? String,
                   id.count <= 128, calls.count < 8, !seen.contains(id) else { return }
@@ -279,6 +293,7 @@ final class GeminiLiveAdapter {
         func forward(_ payload: [String: Any]) throws { try handle(payload, inputDevice: inputDevice) }
         if event["error"] != nil || event["goAway"] != nil { fail("Google ended the Gemini 3.8 Live session."); return }
         if event["setupComplete"] != nil { try forward(["type": "ready"]) }
+        if let usage = event["usageMetadata"] as? [String: Any] { turnUsage = usage }
         if let cancellation = event["toolCallCancellation"] as? [String: Any],
            let ids = cancellation["ids"] as? [String] {
             for id in ids { calls.removeValue(forKey: id) }
@@ -310,7 +325,10 @@ final class GeminiLiveAdapter {
                 try forward(["type": "audio", "data": data])
             }
         }
-        if content["turnComplete"] as? Bool == true { try forward(["type": "turn_complete"]) }
+        if content["turnComplete"] as? Bool == true {
+            logGeminiTurn()
+            try forward(["type": "turn_complete"])
+        }
     }
 
     private func handle(_ event: [String: Any], inputDevice: AudioDeviceID?) throws {
@@ -929,6 +947,7 @@ final class GeminiLiveAdapter {
         guard !closed else { return }
         closed = true
         ready = false
+        if !qwen { logGeminiTurn() }
         actions?.stop()
         deadline?.cancel()
         receive?.cancel()

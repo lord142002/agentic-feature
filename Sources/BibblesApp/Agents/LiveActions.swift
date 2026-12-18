@@ -175,3 +175,75 @@ final class LiveActions {
     }
 }
 #endif
+
+#if BIBBLES_DEVELOPER
+/// Live mode's cost lines in the developer cost log, one per Live turn.
+/// Prices are per million tokens. Gemini 3.8 Live: as reported for the Gemini API
+/// (check ai.google.dev/pricing); Qwen: EmpirioLabs' listed price.
+enum LiveCost {
+    struct Line: Equatable {
+        let model: String
+        let input: Int
+        let output: Int
+        let cost: Double
+    }
+
+    enum Gemini {
+        static let textIn = 0.75, audioIn = 3.00, imageIn = 1.00
+        static let textOut = 4.50, audioOut = 12.00
+    }
+
+    enum Qwen {
+        static let input = 0.46, output = 1.40
+    }
+
+    private static func count(_ value: Any?) -> Int { (value as? NSNumber)?.intValue ?? 0 }
+
+    /// Gemini Live's usageMetadata: tokens split by modality (TEXT, AUDIO, IMAGE, VIDEO).
+    static func gemini(_ usage: [String: Any]) -> Line? {
+        let prompt = count(usage["promptTokenCount"])
+        let response = count(usage["responseTokenCount"]) + count(usage["candidatesTokenCount"])
+        let thoughts = count(usage["thoughtsTokenCount"])
+        guard prompt + response + thoughts > 0 else { return nil }
+        func split(_ key: String) -> [String: Int] {
+            var parts: [String: Int] = [:]
+            for item in usage[key] as? [[String: Any]] ?? [] {
+                parts[(item["modality"] as? String ?? "").uppercased(), default: 0] += count(item["tokenCount"])
+            }
+            return parts
+        }
+        var inputs = split("promptTokensDetails")
+        var outputs = split("responseTokensDetails")
+        // Without a split, Live input is mostly audio and the reply is audio.
+        if inputs.isEmpty { inputs["AUDIO"] = prompt }
+        if outputs.isEmpty { outputs["AUDIO"] = response }
+        let audioIn = inputs["AUDIO", default: 0]
+        let imageIn = inputs["IMAGE", default: 0] + inputs["VIDEO", default: 0]
+        let textIn = max(0, prompt - audioIn - imageIn)
+        let audioOut = outputs["AUDIO", default: 0]
+        let textOut = max(0, response - audioOut) + thoughts
+        let cost = (Double(textIn) * Gemini.textIn + Double(audioIn) * Gemini.audioIn + Double(imageIn) * Gemini.imageIn
+                    + Double(textOut) * Gemini.textOut + Double(audioOut) * Gemini.audioOut) / 1_000_000
+        let model = "Gemini 3.8 Live (in: audio \(audioIn), image \(imageIn), text \(textIn) · out: audio \(audioOut), text \(textOut))"
+        return Line(model: model, input: prompt, output: response + thoughts, cost: cost)
+    }
+
+    /// Qwen (OpenAI Realtime style): response.done's usage.
+    static func qwen(_ usage: [String: Any]) -> Line? {
+        let input = count(usage["input_tokens"])
+        let output = count(usage["output_tokens"])
+        guard input + output > 0 else { return nil }
+        let details = usage["input_token_details"] as? [String: Any] ?? [:]
+        let model = "Qwen 3.8 Omni Flash Realtime (in: audio \(count(details["audio_tokens"])), "
+            + "image \(count(details["image_tokens"])), text \(count(details["text_tokens"])))"
+        let cost = (Double(input) * Qwen.input + Double(output) * Qwen.output) / 1_000_000
+        return Line(model: model, input: input, output: output, cost: cost)
+    }
+
+    static func record(_ line: Line, since started: Date) {
+        LocalCostLog.shared.record(LocalCostLog.Entry(
+            date: Date(), feature: "live", model: line.model, inputTokens: line.input, outputTokens: line.output,
+            cost: line.cost, milliseconds: Int(Date().timeIntervalSince(started) * 1000)))
+    }
+}
+#endif
