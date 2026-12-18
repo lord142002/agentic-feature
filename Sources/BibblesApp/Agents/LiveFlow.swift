@@ -287,4 +287,34 @@ enum LiveHandoff {
         return nil
     }
 }
+
+/// The user moving the mouse or typing pauses Live's actions until they have been idle a moment.
+/// Live's own clicks and keys don't count (they happen while it acts).
+struct LiveUserActivity {
+    /// Input this recent pauses the next action...
+    static let pauseWithin: TimeInterval = 0.8
+    /// ...until there has been none for this long.
+    static let resumeAfter: TimeInterval = 1.0
+    /// Then Live gives up and asks.
+    static let longestPause: TimeInterval = 20
+
+    private(set) var lastInput = Date.distantPast
+    private var actingUntil = Date.distantPast
+    private var acting = false
+
+    mutating func input(at time: Date) {
+        if !acting && time > actingUntil { lastInput = time }
+    }
+
+    mutating func beginActing() { acting = true }
+
+    /// Events Live posted can still arrive just after its step.
+    mutating func endActing(at time: Date) {
+        acting = false
+        actingUntil = time.addingTimeInterval(0.3)
+    }
+
+    func mustPause(now: Date) -> Bool { now.timeIntervalSince(lastInput) < Self.pauseWithin }
+    func mayResume(now: Date) -> Bool { now.timeIntervalSince(lastInput) >= Self.resumeAfter }
+}
 #endif

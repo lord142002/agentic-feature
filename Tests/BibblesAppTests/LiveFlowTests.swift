@@ -208,5 +208,29 @@ final class LiveFlowTests: XCTestCase {
         XCTAssertNotNil(LiveHandoff.reason(role: "AXTextField", subrole: nil, label: "Type the CAPTCHA"))
         XCTAssertNil(LiveHandoff.reason(role: "AXTextField", subrole: nil, label: "Search"))
     }
+
+    // MARK: The user takes over
+
+    func testUserInputPausesUntilIdle() {
+        let start = Date(timeIntervalSince1970: 100)
+        var activity = LiveUserActivity()
+        XCTAssertFalse(activity.mustPause(now: start))
+        activity.input(at: start)
+        XCTAssertTrue(activity.mustPause(now: start.addingTimeInterval(0.5)))
+        XCTAssertFalse(activity.mayResume(now: start.addingTimeInterval(0.9)))
+        XCTAssertTrue(activity.mayResume(now: start.addingTimeInterval(1.1)))
+    }
+
+    func testLiveOwnEventsDontPauseIt() {
+        let start = Date(timeIntervalSince1970: 100)
+        var activity = LiveUserActivity()
+        activity.beginActing()
+        activity.input(at: start) // Live's own click
+        activity.endActing(at: start.addingTimeInterval(0.1))
+        activity.input(at: start.addingTimeInterval(0.2)) // its click arriving late
+        XCTAssertFalse(activity.mustPause(now: start.addingTimeInterval(0.3)))
+        activity.input(at: start.addingTimeInterval(0.5)) // the user
+        XCTAssertTrue(activity.mustPause(now: start.addingTimeInterval(0.6)))
+    }
 }
 #endif

@@ -96,9 +96,37 @@ final class LiveActions {
     private let cache = LiveControlCache()
     private var busy = false
 
+    private var activity = LiveUserActivity()
+    private var inputMonitor: Any?
+
     func stop() {
         executor.stop()
         cache.detach()
+        if let inputMonitor { NSEvent.removeMonitor(inputMonitor) }
+        inputMonitor = nil
+    }
+
+    /// Notices the user's mouse and keys (Live's own steps are ignored).
+    private func watchUser() {
+        guard inputMonitor == nil else { return }
+        inputMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown, .rightMouseDown,
+                                                                    .leftMouseDragged, .scrollWheel, .keyDown]) { [weak self] _ in
+            let time = Date()
+            Task { @MainActor in self?.activity.input(at: time) }
+        }
+    }
+
+    /// Waits while the user is using the Mac. nil to go ahead; otherwise why not.
+    private func waitForUser() async -> String? {
+        guard activity.mustPause(now: Date()) else { return nil }
+        onStep("Paused while you use the Mac…")
+        let end = Date().addingTimeInterval(LiveUserActivity.longestPause)
+        while !activity.mayResume(now: Date()) {
+            if executor.stopRequested { return "Stopped by the user." }
+            if Date() > end { return "The user is using the Mac. Ask whether to go on." }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return nil
     }
 
     func run(_ name: String, args: [String: Any]) async -> [String: Any] {
@@ -114,6 +142,8 @@ final class LiveActions {
         busy = true
         defer { busy = false }
         guard AXIsProcessTrusted() else { return ["error": "Bibbles needs Accessibility permission. Tell the user."] }
+        watchUser()
+        if name != "get_screen", let reason = await waitForUser() { return ["error": reason] }
         if name == "open_app" { return await openApp(args["name"] as? String ?? "") }
         if name == "quit_app" { return await quitApp(args["name"] as? String ?? "") }
         guard let app = Self.frontApp() else { return ["error": "No app window is in front. Use open_app first."] }
@@ -166,6 +196,8 @@ final class LiveActions {
 
     /// One click, type_text, press_keys or scroll through the executor. Returns ok or error only.
     private func execute(_ name: String, args: [String: String], in app: NSRunningApplication) async -> [String: Any] {
+        // Between batch steps too: the user taking over pauses Live.
+        if let reason = await waitForUser() { return ["error": reason] }
         switch name {
         case "click":
             guard let id = args["id"] else { return ["error": "Give the control id."] }
@@ -248,7 +280,9 @@ final class LiveActions {
     }
 
     private func runAction(_ action: ScreenAction, in app: NSRunningApplication, done: String) async -> [String: Any] {
+        activity.beginActing()
         let result = await executor.run([action], in: app) { _, _ in }
+        activity.endActing(at: Date())
         if result.stopped && result.firstError == nil { return ["error": "Stopped. Tell the user."] }
         return result.firstError.map { ["error": $0] } ?? ["ok": done]
     }
