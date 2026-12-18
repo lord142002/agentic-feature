@@ -18,7 +18,7 @@ final class LiveActions {
         You are Bibbles, controlling the user's Mac by voice. When the user asks for something to be done \
         on the Mac, do it yourself with the tools, using as few calls as possible:
         - To open or switch to an app, call open_app directly. To quit an app, call quit_app. \
-        Neither needs get_screen.
+        Neither needs get_screen. Use Spotlight only if open_app says the app wasn't found.
         - Call get_screen only when you need to click something or find a text box. It lists the front app's \
         controls, one per line: id, kind, label.
         - Act with ONE tool at a time: click (an id), type_text, press_keys, scroll or open_app.
@@ -215,17 +215,24 @@ final class LiveActions {
         return matches.allSatisfy(\.isTerminated) ? ["ok": "Quit"] : ["ok": "Asked to quit; it may be asking to save."]
     }
 
+    /// Opens the app the way the agent does: find it, bring it to the front and wait until it is there.
     private func openApp(_ name: String) async -> [String: Any] {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, !ScreenApps.isNeverSwitch(name) else { return ["error": "Bibbles doesn't open that app."] }
-        onStep("Opening \(name)…")
-        do {
-            let result = try await AppLauncher.open(appNamed: name)
-            try? await Task.sleep(nanoseconds: 700_000_000)
-            return ["ok": result.message]
-        } catch {
-            return ["error": "Couldn't open \(name)."]
+        var target = ScreenApps.find(name)
+        if target == nil, let url = AppLauncher.bestMatch(for: name, in: AppLauncher.installedApps()) {
+            // Near matches the agent's exact lookup misses ("chrome" → Google Chrome).
+            target = ScreenAppTarget(name: url.deletingPathExtension().lastPathComponent, bundleURL: url, processID: nil)
         }
+        guard let target, !ScreenApps.isNeverSwitch(target.name) else {
+            return ["error": "No app called \(name) was found by name. If it exists under another name, try open_app " +
+                    "with that name, or search for it with Spotlight (press_keys cmd+space, type_text, press_keys return)."]
+        }
+        onStep("Opening \(target.name)…")
+        guard let app = await ScreenApps.activate(target) else {
+            return ["error": "\(target.name) didn't come to the front. Try open_app once more."]
+        }
+        return ["ok": "\(app.localizedName ?? target.name) is open and in front."]
     }
 }
 #endif
