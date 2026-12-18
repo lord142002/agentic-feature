@@ -463,5 +463,24 @@ final class LiveFlowTests: XCTestCase {
         XCTAssertEqual(LiveAgentSteps.list("{\"action\":\"wait\"}")?.count, 1)
         XCTAssertNil(LiveAgentSteps.list("not json"))
     }
+
+    func testDrawingStrokes() {
+        let raw = "[{\"points\":[[0,500],[1000,500]],\"color\":\"green\",\"label\":\"Support 98.20\"},"
+            + "{\"points\":[{\"x\":100,\"y\":100},{\"x\":200,\"y\":1020}],\"color\":\"#FF0000\",\"width\":40,\"closed\":true}]"
+        guard case .success(let strokes) = LiveDrawing.parse(raw) else { return XCTFail("should parse") }
+        XCTAssertEqual(strokes.count, 2)
+        XCTAssertEqual(strokes[0].color, 0x34C759)
+        XCTAssertEqual(strokes[0].label, "Support 98.20")
+        XCTAssertEqual(strokes[1].color, 0xFF0000)
+        XCTAssertEqual(strokes[1].width, 12)
+        XCTAssertEqual(strokes[1].points[1].y, 1000)
+        XCTAssertTrue(strokes[1].closed)
+        let window = CGRect(x: 200, y: 100, width: 800, height: 600)
+        XCTAssertEqual(LiveDrawing.onScreen(strokes[0], window: window), [CGPoint(x: 200, y: 400), CGPoint(x: 1000, y: 400)])
+        XCTAssertEqual(LiveDrawing.color("nonsense"), LiveDrawing.defaultColor)
+        guard case .failure = LiveDrawing.parse("[{\"points\":[[1,2]]}]") else { return XCTFail("one point") }
+        guard case .failure = LiveDrawing.parse("[{\"points\":[[1,2],[5000,3]]}]") else { return XCTFail("off the picture") }
+        guard case .failure = LiveDrawing.parse("nope") else { return XCTFail("not json") }
+    }
 }
 #endif

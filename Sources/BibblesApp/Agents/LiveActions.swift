@@ -48,6 +48,11 @@ final class LiveActions {
         copy_files / rename_file / convert_images · copy_to_note {"title":"…","select_all":true} · \
         open_file {"name":"…"} · attach {"name":"…"} · wait {"ms":1000}. The result gives what was found (files, \
         text, search results, sums) and what changed.
+        - To draw on the screen (a sketch, an arrow or circle around something, lines on a chart such as support \
+        and resistance), call draw once with every stroke: points as [x,y] from 0 to 1000 on the window picture \
+        you see, placed exactly on what you mean (a price level's line spans the chart at that level), with a \
+        color and a short label where it helps. For a picture (a sailboat, a house), draw recognizable outlines \
+        with smooth curves made of many points. clear_drawing takes away the last drawing, or all of them.
         - To make a note (for example flights and prices you read), call create_note once with the title and the \
         whole text, one item per line; never open Notes and type. Write it from the page lists you already have.
         - For a System Settings page (Wi-Fi, Bluetooth, Sound, Displays…), call open_settings with the page.
@@ -100,6 +105,11 @@ final class LiveActions {
         Tool(name: "do_steps", description: "Run the Bibbles agent's own steps (play, save_screenshot, drag, click at "
              + "a spot, menu, compose_email, make_table, look_up, calculate, file steps…), with its safety checks.",
              fields: [("steps", "A JSON array of steps, for example [{\"action\":\"save_screenshot\",\"folder\":\"Downloads\"}].")]),
+        Tool(name: "draw", description: "Draw lines and shapes on the screen over the window, in one step.",
+             fields: [("strokes", "A JSON array of strokes: {\"points\":[[x,y],…] (0-1000 on the window picture), "
+                       + "\"color\":\"green\" or \"#RRGGBB\", \"width\":3, \"closed\":false, \"label\":\"Support 98.20\"}.")]),
+        Tool(name: "clear_drawing", description: "Take away Live's drawing on the screen.",
+             fields: [("which", "last or all.")]),
         Tool(name: "move_files", description: "Move files from Desktop, Downloads or Documents into a folder, in one step. "
              + "The user sees the list and says OK first. Give at least one of kind, ext, name_contains, name_starts.",
              fields: [("from", "desktop, downloads or documents."),
@@ -190,6 +200,7 @@ final class LiveActions {
 
     func stop() {
         executor.stop()
+        drawing.clear()
         cache.detach()
         if let inputMonitor { NSEvent.removeMonitor(inputMonitor) }
         inputMonitor = nil
@@ -252,11 +263,17 @@ final class LiveActions {
         if name == "arrange_windows" { return await arrangeWindows(args["windows"]) }
         if name == "open_website" { return await openWebsite(args["url"] as? String ?? "") }
         if name == "create_note" { return createNote(args) }
+        if name == "clear_drawing" {
+            let all = (args["which"] as? String)?.lowercased() == "all"
+            if all { drawing.clear(); return ["ok": "Cleared the drawing."] }
+            return drawing.undo() ? ["ok": "Took away the last drawing."] : ["error": "There is no drawing to take away."]
+        }
         if LiveMacTools.names.contains(name) { return await macTool(name, args) }
         if name == "move_files" { return await moveFiles(args) }
         if name == "undo_files" { return await undoFiles() }
         guard let app = Self.frontApp() else { return ["error": "No app window is in front. Use open_app first."] }
         if name == "do_steps" { return await doSteps(args["steps"], in: app) }
+        if name == "draw" { return draw(args["strokes"], in: app) }
         switch name {
         case "get_screen":
             return screen(of: app)
@@ -685,6 +702,28 @@ final class LiveActions {
         else if let error = result.firstError { response["problem"] = error }
         Diagnostics.log("live", ["doSteps": steps.count, "ran": result.done, "skipped": skipped.count])
         return await changes(response, since: before, started: started)
+    }
+
+    /// Live's drawings on the screen.
+    private let drawing = LiveDrawingOverlay()
+
+    /// Strokes from 0-1000 on the window picture (what the model sees), drawn over that window.
+    private func draw(_ raw: Any?, in app: NSRunningApplication) -> [String: Any] {
+        let strokes: [LiveDrawing.Stroke]
+        switch LiveDrawing.parse(raw) {
+        case .failure(let problem): return ["error": problem.message]
+        case .success(let parsed): strokes = parsed
+        }
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        guard let window = ScreenAX.element(appElement, kAXFocusedWindowAttribute).flatMap({ ScreenAX.frame(of: $0) }),
+              window.width > 0, window.height > 0 else {
+            return ["error": "No window in front to draw on."]
+        }
+        onStep("Drawing…")
+        let drawn = drawing.draw(strokes.map { (points: LiveDrawing.onScreen($0, window: window), stroke: $0) })
+        Diagnostics.log("live", ["draw": drawn])
+        return drawn > 0 ? ["ok": "Drew \(drawn) stroke\(drawn == 1 ? "" : "s") on the screen. clear_drawing takes it away."]
+            : ["error": "Nothing could be drawn."]
     }
 
     /// What the user said, for the agent's rule on which Mac tools need an OK first.

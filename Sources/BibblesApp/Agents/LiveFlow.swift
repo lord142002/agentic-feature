@@ -648,6 +648,74 @@ struct LiveStepProblem: Error, Equatable {
     init(_ message: String) { self.message = message }
 }
 
+/// Live's drawing on the screen (a sketch, arrows and circles, lines on a chart): strokes the Live model
+/// gives from what it sees, as points from 0 to 1000 on the window picture.
+enum LiveDrawing {
+    struct Stroke: Equatable {
+        var points: [CGPoint]
+        var color: UInt32
+        var width: Double
+        var closed: Bool
+        var label: String?
+    }
+
+    static let maxStrokes = 40
+    static let maxPoints = 200
+    static let defaultColor: UInt32 = 0x7C5CFF
+    static let colorNames: [String: UInt32] = [
+        "red": 0xFF3B30, "green": 0x34C759, "blue": 0x0A84FF, "yellow": 0xFFD60A, "orange": 0xFF9F0A,
+        "purple": 0xAF52DE, "violet": 0x7C5CFF, "pink": 0xFF2D55, "black": 0x111111, "white": 0xFFFFFF,
+        "teal": 0x30B0C7, "cyan": 0x32ADE6, "brown": 0xA2845E, "gray": 0x8E8E93, "grey": 0x8E8E93,
+    ]
+
+    static func color(_ raw: Any?) -> UInt32 {
+        guard let text = (raw as? String)?.trimmingCharacters(in: .whitespaces).lowercased(), !text.isEmpty else { return defaultColor }
+        if let named = colorNames[text] { return named }
+        let hex = text.hasPrefix("#") ? String(text.dropFirst()) : text
+        guard hex.count == 6, let value = UInt32(hex, radix: 16) else { return defaultColor }
+        return value
+    }
+
+    /// draw's argument: a JSON array of strokes {points:[[x,y],…], color, width, closed, label}.
+    static func parse(_ raw: Any?) -> Result<[Stroke], LiveStepProblem> {
+        guard let list = LiveAgentSteps.list(raw), !list.isEmpty else {
+            return .failure(LiveStepProblem("Give strokes as a JSON array, for example [{\"points\":[[100,500],[900,500]],\"color\":\"green\"}]."))
+        }
+        guard list.count <= maxStrokes else { return .failure(LiveStepProblem("At most \(maxStrokes) strokes at a time.")) }
+        func number(_ value: Any?) -> Double? {
+            if let value = value as? NSNumber { return value.doubleValue }
+            if let value = value as? String { return Double(value) }
+            return nil
+        }
+        var strokes: [Stroke] = []
+        for (index, object) in list.enumerated() {
+            let rawPoints = object["points"] as? [Any] ?? []
+            var points: [CGPoint] = []
+            for raw in rawPoints.prefix(maxPoints) {
+                var x: Double?, y: Double?
+                if let pair = raw as? [Any], pair.count == 2 { (x, y) = (number(pair[0]), number(pair[1])) }
+                if let point = raw as? [String: Any] { (x, y) = (number(point["x"]), number(point["y"])) }
+                guard let x, let y, x.isFinite, y.isFinite, (-50...1050).contains(x), (-50...1050).contains(y) else {
+                    return .failure(LiveStepProblem("Stroke \(index + 1): points are [x,y] from 0 to 1000."))
+                }
+                points.append(CGPoint(x: min(max(x, 0), 1000), y: min(max(y, 0), 1000)))
+            }
+            guard points.count >= 2 else { return .failure(LiveStepProblem("Stroke \(index + 1) needs at least 2 points.")) }
+            let label = (object["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            strokes.append(Stroke(points: points, color: color(object["color"]),
+                                  width: min(max(number(object["width"]) ?? 3, 1), 12),
+                                  closed: object["closed"] as? Bool ?? false,
+                                  label: label.flatMap { $0.isEmpty ? nil : String($0.prefix(40)) }))
+        }
+        return .success(strokes)
+    }
+
+    /// A stroke's points on screen (global, top-left origin), from 0-1000 on the window picture.
+    static func onScreen(_ stroke: Stroke, window: CGRect) -> [CGPoint] {
+        stroke.points.map { CGPoint(x: window.minX + $0.x / 1000 * window.width, y: window.minY + $0.y / 1000 * window.height) }
+    }
+}
+
 /// Today's date for the Live model, which doesn't know it: "on 11 Jan" means the next 11 January.
 enum LiveToday {
     static func line(_ date: Date, calendar: Calendar = .current) -> String {
