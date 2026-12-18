@@ -489,6 +489,7 @@ final class GeminiLiveAdapter {
                 else { dispatchDesktopSpeech() }
             }
             localSpeechDeadline?.cancel()
+            if event["type"] as? String == "turn_complete" { actions?.endTurn() }
             if let pendingAction { result(pendingAction.id, ["error": "Turn ended before execution."]) }
             clearAction()
             transcriptFinished = false
@@ -502,6 +503,10 @@ final class GeminiLiveAdapter {
                 transcriptFinished = false
                 spokenRequest = String((spokenRequest + text).prefix(601))
                 spokenAt = .now
+                // Live doing the task itself: open the app the request names before the user finishes.
+                if actsItself, let actions, actions.openEarly(fromTranscript: spokenRequest) {
+                    taskMetrics.tool("open_app", started: Date(), milliseconds: 0)
+                }
                 if direct, !actsItself, pendingAction == nil, earlyNavigation == nil, mayPerformEarly?() == true,
                    let prefix = EarlyCommand.navigationPrefix(spokenRequest),
                    pressSpokenNavigation("click " + prefix.label) {

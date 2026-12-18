@@ -367,4 +367,33 @@ enum LiveAutocomplete {
         return !browsers.contains { app.contains($0) }
     }
 }
+
+/// The app a request clearly names while the user is still speaking ("open Notion", "…in Notion…"),
+/// so it can be opened before the turn ends. Only ever opens or focuses an app; nothing else is early.
+enum LiveEarlyApp {
+    static let triggers = ["open ", "launch ", "start ", "switch to ", "go to ", "in ", "on ", "using "]
+    static let negations = ["don't", "dont", "do not", "not ", "never", "close", "quit", "stop", "without", "instead of"]
+
+    static func named(in transcript: String, apps: [String]) -> String? {
+        let spoken = " " + normalized(transcript) + " "
+        var best: (app: String, at: String.Index)?
+        for app in apps {
+            let name = normalized(app)
+            guard name.count >= 3 else { continue }
+            for trigger in triggers {
+                guard let range = spoken.range(of: " " + trigger + name + " ") ?? spoken.range(of: " " + trigger + "the " + name + " ") else { continue }
+                if best == nil || name.count > normalized(best!.app).count { best = (app, range.lowerBound) }
+            }
+        }
+        guard let best else { return nil }
+        let before = String(spoken[..<best.at])
+        if negations.contains(where: before.contains) { return nil }
+        return best.app
+    }
+
+    private static func normalized(_ text: String) -> String {
+        let kept = text.lowercased().map { $0.isLetter || $0.isNumber || $0 == "'" ? $0 : " " }
+        return String(kept).split(separator: " ").joined(separator: " ")
+    }
+}
 #endif

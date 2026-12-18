@@ -267,5 +267,19 @@ final class LiveFlowTests: XCTestCase {
         XCTAssertFalse(LiveAutocomplete.dismissFirst(keys: "return", menuOpenedByTyping: true, menuStillOpen: false, app: "Mail"))
         XCTAssertFalse(LiveAutocomplete.dismissFirst(keys: "tab", menuOpenedByTyping: true, menuStillOpen: true, app: "Mail"))
     }
+
+    // MARK: Opening the named app early
+
+    func testEarlyAppNeedsAClearRequest() {
+        let apps = ["Notion", "Notes", "Safari", "System Settings", "Mail"]
+        XCTAssertEqual(LiveEarlyApp.named(in: "Open Notion and go to my", apps: apps), "Notion")
+        XCTAssertEqual(LiveEarlyApp.named(in: "search for budget in Notion", apps: apps), "Notion")
+        XCTAssertEqual(LiveEarlyApp.named(in: "open system settings and", apps: apps), "System Settings")
+        XCTAssertEqual(LiveEarlyApp.named(in: "open the Notes app", apps: apps), "Notes")
+        XCTAssertNil(LiveEarlyApp.named(in: "I took notes yesterday", apps: apps), "a word, not a request")
+        XCTAssertNil(LiveEarlyApp.named(in: "don't open Safari", apps: apps))
+        XCTAssertNil(LiveEarlyApp.named(in: "close Mail", apps: apps))
+        XCTAssertNil(LiveEarlyApp.named(in: "Open No", apps: apps), "half a word isn't an app yet")
+    }
 }
 #endif

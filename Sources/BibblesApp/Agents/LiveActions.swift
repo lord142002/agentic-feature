@@ -348,23 +348,64 @@ final class LiveActions {
         return await changes(outcome, since: nil, started: started)
     }
 
-    /// Opens the app the way the agent does: find it, bring it to the front and wait until it is there.
-    private func openApp(_ name: String) async -> [String: Any] {
-        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, !ScreenApps.isNeverSwitch(name) else { return ["error": "Bibbles doesn't open that app."] }
+    /// Installed and running apps, for spotting an app named while the user is still speaking.
+    private(set) lazy var appNames: [String] = {
+        var names = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.compactMap(\.localizedName)
+        for folder in ScreenApps.folders {
+            names += ((try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? [])
+                .filter { $0.hasSuffix(".app") }.map { String($0.dropLast(4)) }
+        }
+        return Array(Set(names)).filter { !ScreenApps.isNeverSwitch($0) && $0 != "Bibbles" }
+    }()
+
+    /// An app opened before the user finished speaking; open_app for it waits on this instead of starting again.
+    private var early: (name: String, task: Task<NSRunningApplication?, Never>)?
+
+    /// Opens or focuses the app a request clearly names, while the user is still talking. Nothing else happens early.
+    func openEarly(fromTranscript transcript: String) -> Bool {
+        guard early == nil, !busy, !executor.stopRequested, !activity.mustPause(now: Date()),
+              let name = LiveEarlyApp.named(in: transcript, apps: appNames),
+              let target = Self.target(named: name) else { return false }
+        if NSWorkspace.shared.frontmostApplication?.localizedName == target.name { return false }
+        onStep("Opening \(target.name)…")
+        early = (target.name, Task { await ScreenApps.activate(target) })
+        Diagnostics.log("live", ["earlyApp": true])
+        return true
+    }
+
+    /// The next spoken task starts fresh.
+    func endTurn() { early = nil }
+
+    private static func target(named name: String) -> ScreenAppTarget? {
+        guard !name.isEmpty, !ScreenApps.isNeverSwitch(name) else { return nil }
         var target = ScreenApps.find(name)
         if target == nil, let url = AppLauncher.bestMatch(for: name, in: AppLauncher.installedApps()) {
             // Near matches the agent's exact lookup misses ("chrome" → Google Chrome).
             target = ScreenAppTarget(name: url.deletingPathExtension().lastPathComponent, bundleURL: url, processID: nil)
         }
-        guard let target, !ScreenApps.isNeverSwitch(target.name) else {
+        guard let target, !ScreenApps.isNeverSwitch(target.name) else { return nil }
+        return target
+    }
+
+    /// Opens the app the way the agent does: find it, bring it to the front and wait until it is there.
+    private func openApp(_ name: String) async -> [String: Any] {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !ScreenApps.isNeverSwitch(name) else { return ["error": "Bibbles doesn't open that app."] }
+        let target = Self.target(named: name)
+        guard let target else {
             return ["error": "No app called \(name) was found by name. If it exists under another name, try open_app " +
                     "with that name, or search for it with Spotlight (press_keys cmd+space, type_text, press_keys return)."]
         }
         onStep("Opening \(target.name)…")
         let before = Self.frontApp().map { cache.state(for: $0) }
         let started = Date()
-        guard let app = await ScreenApps.activate(target) else {
+        let opening: NSRunningApplication?
+        if let early, early.name == target.name {
+            opening = await early.task.value
+        } else {
+            opening = await ScreenApps.activate(target)
+        }
+        guard let app = opening else {
             return ["error": "\(target.name) didn't come to the front. Try open_app once more."]
         }
         // A starting app can be in front before its window is: wait for the window (5 s at most).
