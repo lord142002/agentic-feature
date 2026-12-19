@@ -2417,7 +2417,8 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
               notchPill.isOnActiveSpace else { return }   // hidden in full-screen apps
         #if BIBBLES_DEVELOPER
         // A robot task is showing in the notch island: the history would cover it.
-        if agentIsland.isVisible { return }
+        // Working with the island tucked away: nothing opens over the screen it's using.
+        if agentIsland.isVisible || agentIsland.isWorking { return }
         #endif
         taskHistory.showBelowNotch(anchor: notchPill.frame)
     }

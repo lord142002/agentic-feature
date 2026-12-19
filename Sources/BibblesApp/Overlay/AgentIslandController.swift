@@ -49,6 +49,8 @@ final class AgentIslandController {
     }
 
     var isVisible: Bool { panel.isVisible }
+    /// A screen task is working with the island tucked away (nothing else should open over the screen).
+    var isWorking: Bool { session.map { Self.tucksAway($0.phase, asking: false) } ?? false }
     var frame: CGRect { panel.frame }
 
     /// A new Screen agent task: the island shows it from now on.
@@ -73,14 +75,15 @@ final class AgentIslandController {
             }
             .frame(width: Self.islandWidth + 2 * Self.margin, alignment: .top)
         panel.contentView = NotchHostingView(rootView: view)
-        watch = session.$phase.sink { [weak self] phase in
+        // A question waiting on the user brings the island back while it's tucked away.
+        watch = session.$phase.combineLatest(session.$pendingConfirmation).sink { [weak self] phase, _ in
             Task { @MainActor in self?.phaseChanged(phase) }
         }
         // Waited 5 minutes for a code: tuck away (the chat shows Resume).
         pausedWatch = session.$handoffPaused.dropFirst().sink { [weak self] paused in
             Task { @MainActor in if paused { self?.hide() } }
         }
-        show()
+        if !Self.tucksAway(session.phase, asking: session.pendingConfirmation != nil) { show() }
     }
 
     /// Close (✕, Cancel or Close): before Start the task is cancelled, a waiting
@@ -237,8 +240,28 @@ final class AgentIslandController {
             scheduleHide(after: answered ? Self.answerLifetime : Self.doneLifetime)
         case .undone: scheduleHide(after: Self.doneLifetime)
         case .failed: scheduleHide(after: Self.failedLifetime)
-        default: show()
+        default:
+            if Self.tucksAway(phase, asking: session?.pendingConfirmation != nil) { tuck() } else { show() }
         }
+    }
+
+    /// While Bibbles looks, plans and clicks, the island stays out of the way: it hung over the
+    /// top of the screen, where apps keep their toolbars (Excel's ribbon, Conditional Formatting
+    /// and its menu), so only the plain notch shows. It comes back when the user is needed
+    /// (a question, a preview, a code) and with the result. Esc still stops the task.
+    static func tucksAway(_ phase: ScreenAgentSession.Phase, asking: Bool) -> Bool {
+        guard !asking else { return false }
+        switch phase {
+        case .looking, .planning, .running, .stopping, .undoing: return true
+        default: return false
+        }
+    }
+
+    /// Gone at once (no fade): a click may come right after.
+    private func tuck() {
+        guard panel.isVisible else { return }
+        panel.alphaValue = 0
+        panel.orderOut(nil)
     }
 
     private func scheduleHide(after seconds: UInt64) {
