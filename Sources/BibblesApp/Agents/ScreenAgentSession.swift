@@ -114,6 +114,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private(set) var oneStep = false
     /// One step per look: the last step run, to catch the same click twice in a row.
     private var lastOneStep: String?
+    /// The click held back last round (the same click twice in a row); asked for again, Bibbles stops.
+    private var heldClick: String?
     private var roundLimit: Int { oneStep ? Self.oneStepRounds : Self.maxRounds }
     private var stepLimit: Int { oneStep ? Self.oneStepTotalSteps : Self.maxTotalSteps }
     /// Why Bibbles stopped by itself (shown while testing): a limit hit, or a repeat.
@@ -235,6 +237,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         repeatWarnings = 0
         oneStep = false
         lastOneStep = nil
+        heldClick = nil
         stopReason = nil
         apiOnly = ConnectedAppRouting.isAPIOnly(request.text, among: ConnectedAppsStore.shared.connectedApps)
             && !ScreenAgentDetector.isDetailsFill(request.text)
@@ -346,6 +349,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     Diagnostics.log("screen_agent", ["event": "oneStep", "app": app.bundleIdentifier ?? "?",
                                                      "controls": snapshot.controls.count])
                 }
+                // One step per look: the screen only, so the description doesn't offer scripting.
+                if self.oneStep { snapshot.scriptable = false }
                 self.log.filesScanned += snapshot.fields.count + snapshot.controls.count
                 let plan: ScreenPlan
                 var dropped: [AgentDroppedStep] = []
@@ -468,7 +473,17 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     // One step per look: only the first step runs; Bibbles looks again after it.
                     var thisPlan = self.oneStep ? ScreenOneStep.first(of: parsedPlan) : parsedPlan
                     if self.oneStep {
+                        if ScreenOneStep.hasScript(parsedPlan) { self.history.append(ScreenOneStep.scriptsOffLine) }
+                        if let heldClick = self.heldClick, let step = thisPlan.steps.first, step.repeatKey == heldClick {
+                            self.result.stopped = true
+                            self.stopReason = ScreenOneStep.stuckLine(Self.stepName(step))
+                            Diagnostics.log("screen_agent", ["event": "stuckOnClick", "round": self.round])
+                            self.finish()
+                            return
+                        }
+                        self.heldClick = nil
                         if let held = ScreenOneStep.holdingRepeatedClick(thisPlan, lastStep: self.lastOneStep) {
+                            self.heldClick = thisPlan.steps.first?.repeatKey
                             thisPlan = held
                             self.history.append(ScreenOneStep.repeatedClickLine)
                             Diagnostics.log("screen_agent", ["event": "heldRepeatedClick", "round": self.round])

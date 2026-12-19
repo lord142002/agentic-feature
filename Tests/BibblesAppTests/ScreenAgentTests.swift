@@ -1663,6 +1663,12 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(held?.steps, [.wait(1_000)])
         XCTAssertEqual(held?.done, false)
         XCTAssertNil(ScreenOneStep.holdingRepeatedClick(again, lastStep: "wait 1000"))
+        // No scripts in these apps: a script is skipped for the screen step after it, or Bibbles looks again.
+        let script = ScreenStep.script(.run(app: "Microsoft Excel", code: "get name of active sheet", about: "read"))
+        let mixed = ScreenOneStep.first(of: ScreenPlan(summary: "", steps: [script, .click(x: 1, y: 2, label: "Home", final: false)]))
+        XCTAssertEqual(mixed.steps, [.click(x: 1, y: 2, label: "Home", final: false)])
+        XCTAssertFalse(mixed.done)
+        XCTAssertEqual(ScreenOneStep.first(of: ScreenPlan(summary: "", steps: [script])).steps, [.wait(300)])
     }
 
     func testScriptStepsAreRead() {

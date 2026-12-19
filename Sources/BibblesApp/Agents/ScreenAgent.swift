@@ -3216,19 +3216,40 @@ enum ScreenOneStep {
         + "list the first click opened. Look at this screenshot: if it's open, choose from it now."
 
     /// Only the first step runs; the rest is planned again from the next screenshot.
+    /// No scripts here either: in Excel they failed or changed nothing for a minute at the start of every
+    /// run (each one a paid look), so these apps are worked on the screen, as a person would.
     static func first(of plan: ScreenPlan) -> ScreenPlan {
-        guard plan.steps.count > 1 else { return plan }
+        let steps = plan.steps.filter { if case .script = $0 { return false } else { return true } }
         var one = plan
-        one.steps = [plan.steps[0]]
+        if steps.isEmpty, !plan.steps.isEmpty {
+            one.steps = [.wait(300)]   // only scripts: look again and do it on the screen
+            one.done = false
+            return one
+        }
+        guard steps.count > 1 || steps.count != plan.steps.count else { return plan }
+        one.steps = Array(steps.prefix(1))
         one.done = false
         return one
+    }
+
+    static func hasScript(_ plan: ScreenPlan) -> Bool {
+        plan.steps.contains { if case .script = $0 { return true } else { return false } }
+    }
+
+    static let scriptsOffLine = "Scripts are off in this app: do it on the screen (clicks, keys, typing), one step at a time."
+
+    /// The same click again right after it was held once: Bibbles is stuck, so it stops instead of paying for more looks.
+    static func stuckLine(_ step: String) -> String {
+        "kept repeating the same step (\(step)) and the screen didn't move on: stopped to save your credits"
     }
 
     static let note = """
 
         ONE STEP AT A TIME: in this app Bibbles can't read most buttons by name, so work like a person watching the \
-        screen. Give exactly ONE step per answer, with "done": false: a click at its place on the screenshot (x and y, \
-        the centre of the thing), a key, typing, or a script. Bibbles runs it and shows you the new screenshot. On \
+        screen. No script or script_terms steps here: only screen steps. A menu item with ▸ (Highlight Cells Rules ▸) \
+        opens a sub-menu beside it: once that sub-menu shows, click the option IN the sub-menu (Greater Than…), never \
+        the ▸ item again. Give exactly ONE step per answer, with "done": false: a click at its place on the \
+        screenshot (x and y, the centre of the thing), a key, or typing. Bibbles runs it and shows you the new screenshot. On \
         that screenshot, first check your last step worked (the menu opened, the right item is highlighted, the box \
         shows the right value, the window closed); if it didn't, try another way, never the same step again. A \
         menu, list or dialog your last step opened is where the next step happens: click the option in it, never \
