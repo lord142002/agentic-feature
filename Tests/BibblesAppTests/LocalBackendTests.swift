@@ -328,6 +328,49 @@ final class LocalBackendTests: XCTestCase {
         XCTAssertEqual((body["input"] as? String)?.count, 2_000)
     }
 
+    func testSpeechFallsBackToTheOpenAIKeyWhenOpenRouterRefuses() async throws {
+        LocalMode.testOverride = true
+        useKeys([.openrouter, .openai])
+        SpeechRoute.reset()
+        defer { SpeechRoute.reset() }
+        let pcm = Data(repeating: 1, count: 4_800)
+        StubURLProtocol.reply = { request in
+            request.url?.host == "openrouter.ai"
+                ? .init(status: 402, body: Data(#"{"error":{"message":"Insufficient credits"}}"#.utf8))
+                : .init(body: pcm)
+        }
+        let session = StubURLProtocol.session()
+        let first = try await WorkerAPI.speechPCM(text: "I'll open Highlight Cells Rules.", voice: "Kore", session: session)
+        XCTAssertEqual(first, pcm)
+        XCTAssertEqual(StubURLProtocol.requests.map { $0.url?.host }, ["openrouter.ai", "api.openai.com"])
+        let openAI = StubURLProtocol.requests[1]
+        XCTAssertEqual(openAI.url?.absoluteString, "https://api.openai.com/v1/audio/speech")
+        XCTAssertEqual(openAI.value(forHTTPHeaderField: "Authorization"), "Bearer test-openai-key")
+        let body = StubURLProtocol.json(of: openAI)
+        XCTAssertEqual(body["model"] as? String, "gpt-4o-mini-tts")
+        XCTAssertEqual(body["response_format"] as? String, "pcm")
+        XCTAssertEqual(body["input"] as? String, "I'll open Highlight Cells Rules.")
+        // The next line goes straight to the OpenAI key (no refusal to wait for first).
+        _ = try await WorkerAPI.speechPCM(text: "I'll enter 50 and click OK.", voice: "Kore", session: session)
+        XCTAssertEqual(StubURLProtocol.requests.map { $0.url?.host }, ["openrouter.ai", "api.openai.com", "api.openai.com"])
+        // The refusal is in the cost log, with its reason.
+        XCTAssertTrue(LocalCostLog.shared.entries.contains { $0.feature == "spoken answer FAILED" && $0.model.contains("402") })
+    }
+
+    func testSpeechWithoutAnOpenAIKeyStaysOnOpenRouter() async throws {
+        LocalMode.testOverride = true
+        useKeys([.openrouter])
+        SpeechRoute.reset()
+        StubURLProtocol.reply = { _ in .init(status: 402, body: Data("{}".utf8)) }
+        do {
+            _ = try await WorkerAPI.speechPCM(text: "Hi", voice: "Kore", session: StubURLProtocol.session())
+            XCTFail("OpenRouter refused and there is no OpenAI key")
+        } catch {
+            XCTAssertEqual(StubURLProtocol.requests.map { $0.url?.host }, ["openrouter.ai"])
+        }
+        XCTAssertFalse(SpeechRoute.openRouterResting)
+    }
+
     func testTranscriptionMatchesTheWorkerContract() throws {
         let wav = Data(repeating: 7, count: 64)
         let request = try LocalBackend.transcriptionRequest(wav: wav, language: "hi", seconds: 4, key: "k")

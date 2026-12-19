@@ -348,18 +348,85 @@ struct LocalBackend: Backend {
         return request
     }
 
-    /// Raw 24 kHz, 16-bit mono PCM, the same as the Worker returns.
+    /// Raw 24 kHz, 16-bit mono PCM, the same as the Worker returns. OpenRouter first (the Gemini voice
+    /// chosen in Settings). Refused there (out of credit is http 402) or down, the OpenAI key says it
+    /// instead, and OpenRouter rests for speech a while, so each line doesn't wait for a refusal first.
+    /// A failure is written in the cost log and the diagnostics log (provider and status, never the words).
     func speechPCM(text: String, voice: String, session: URLSession) async throws -> Data {
+        let openAIKey = DeveloperKeychain.read(.openai).flatMap { $0.isEmpty ? nil : $0 }
+        if openAIKey == nil || (DeveloperKeychain.has(.openrouter) && !SpeechRoute.openRouterResting) {
+            do {
+                return try await Self.openRouterSpeech(text: text, voice: voice, session: session)
+            } catch {
+                guard !Self.isCancellation(error) else { throw error }
+                Self.logSpeechFailure(error, provider: "OpenRouter")
+                guard openAIKey != nil else { throw error }
+                SpeechRoute.restOpenRouter()
+            }
+        }
+        guard let openAIKey else { throw LocalBackendError.missingKey(.openrouter) }
+        do {
+            return try await Self.openAISpeech(text: text, key: openAIKey, session: session)
+        } catch {
+            if !Self.isCancellation(error) { Self.logSpeechFailure(error, provider: "OpenAI") }
+            throw error
+        }
+    }
+
+    static func openRouterSpeech(text: String, voice: String, session: URLSession) async throws -> Data {
         let started = Date()
-        let data = try await Self.send(Self.speechRequest(text: text, voice: voice, key: Self.key(.openrouter)),
-                                       provider: "OpenRouter", slot: .openrouter, session: session)
+        let data = try await send(speechRequest(text: text, voice: voice, key: key(.openrouter)),
+                                  provider: "OpenRouter", slot: .openrouter, session: session)
         guard data.count > 64 else { throw LocalBackendError.invalidResponse("OpenRouter") }
-        let characters = min(text.count, Self.maxSpeechCharacters)
+        let characters = min(text.count, maxSpeechCharacters)
         // About 4 characters per input token; output is billed as audio.
         LocalCostLog.shared.record(feature: "spoken answer", model: ModelCatalog.textToSpeech,
                                    cost: Double(characters) / 4 * ModelCatalog.textToSpeechInputPerMillion / 1_000_000,
                                    started: started)
         return data
+    }
+
+    static func openAISpeech(text: String, key: String, session: URLSession) async throws -> Data {
+        let started = Date()
+        let data = try await send(openAISpeechRequest(text: text, key: key), provider: "OpenAI", slot: .openai, session: session)
+        guard data.count > 64 else { throw LocalBackendError.invalidResponse("OpenAI") }
+        let characters = min(text.count, maxSpeechCharacters)
+        LocalCostLog.shared.record(feature: "spoken answer", model: OpenAISpeech.model + " (OpenAI key)",
+                                   cost: Double(characters) / OpenAISpeech.charactersPerMinute * OpenAISpeech.perMinute,
+                                   started: started)
+        return data
+    }
+
+    /// OpenAI's speech endpoint: "pcm" is raw 24 kHz, 16-bit mono, the same as OpenRouter's.
+    static func openAISpeechRequest(text: String, key: String) throws -> URLRequest {
+        var request = URLRequest(url: OpenAISpeech.url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = timeout
+        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: Any] = [
+            "model": OpenAISpeech.model,
+            "input": String(text.prefix(maxSpeechCharacters)),
+            "voice": OpenAISpeech.voice,
+            "instructions": OpenAISpeech.instructions,
+            "response_format": "pcm"
+        ]
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return request
+    }
+
+    static func isCancellation(_ error: Error) -> Bool {
+        error is CancellationError || (error as? URLError)?.code == .cancelled
+    }
+
+    /// "OpenRouter refused the request (out of credit, http 402)." in the cost log's Model column.
+    static func logSpeechFailure(_ error: Error, provider: String) {
+        let reason = (error as? LocalizedError)?.errorDescription ?? String(describing: type(of: error))
+        LocalCostLog.shared.record(feature: "spoken answer FAILED", model: String(reason.prefix(120)), cost: nil, started: Date())
+        var fields: [String: Any] = ["provider": provider, "error": String(describing: type(of: error))]
+        if case let .provider(_, status, _)? = error as? LocalBackendError { fields["status"] = status }
+        if let url = error as? URLError { fields["url"] = url.code.rawValue }
+        Diagnostics.log("speech_failed", fields)
     }
 
     static func speechRequest(text: String, voice: String, key: String) throws -> URLRequest {
@@ -548,6 +615,43 @@ struct LocalUsageCache {
 
 /// Estimated cost of each Local mode request (tokens × the ModelCatalog price
 /// table). In memory only; never user text.
+/// Spoken answers with the OpenAI key (when OpenRouter refuses). Pinned 20 Dec 2026: OpenAI's text to speech
+/// guide calls gpt-4o-mini-tts its newest speech model; about $0.015 a minute of speech.
+enum OpenAISpeech {
+    static let url = URL(string: "https://api.openai.com/v1/audio/speech")!
+    static let model = "gpt-4o-mini-tts"
+    static let voice = "coral"
+    static let instructions = "Speak in a warm, friendly, upbeat tone, at a brisk natural pace."
+    static let perMinute = 0.015
+    /// About 15 characters a second of speech.
+    static let charactersPerMinute = 900.0
+}
+
+/// After OpenRouter refuses a spoken answer, speech goes straight to the OpenAI key for 10 minutes.
+enum SpeechRoute {
+    static let rest: TimeInterval = 600
+    private static let lock = NSLock()
+    private static var restingUntil = Date.distantPast
+
+    static var openRouterResting: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return restingUntil > Date()
+    }
+
+    static func restOpenRouter() {
+        lock.lock()
+        restingUntil = Date().addingTimeInterval(rest)
+        lock.unlock()
+    }
+
+    static func reset() {
+        lock.lock()
+        restingUntil = .distantPast
+        lock.unlock()
+    }
+}
+
 final class LocalCostLog {
     static let shared = LocalCostLog()
 
