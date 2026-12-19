@@ -349,7 +349,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     let started = Date()
                     // Jev sizes the task once; the size picks the planner.
                     if AgentSize.isOn, self.sizing == nil {
-                        if let pendingSizing { self.sizing = await pendingSizing.value } else { self.sizing = await AgentSizer.size(for: text) }
+                        let sized: AgentSizing
+                        if let pendingSizing { sized = await pendingSizing.value } else { sized = await AgentSizer.size(for: text) }
+                        // Excel, Word…: never the small model, however short the request sounds.
+                        self.sizing = sized.raised(inApp: app.bundleIdentifier)
                         try Task.checkCancellation()
                     }
                     if let pendingActions {

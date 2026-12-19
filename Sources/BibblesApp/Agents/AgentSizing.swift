@@ -60,8 +60,20 @@ enum AgentSize: String, CaseIterable, Codable {
             + "post an image with a caption, find a file by what is inside it and open it.",
         "hard": "Many steps, several apps or websites, comparing or researching, building a table or document from what was "
             + "found, long forms, or anything where one mistake spoils the result: compare prices on several sites, "
-            + "research and make a table, move information between apps."
+            + "research and make a table, move information between apps. In a spreadsheet or document app (Excel, "
+            + "Numbers, Word, Pages, PowerPoint, Keynote): making a table, a budget, formulas, totals, sorting or a chart."
     ]
+
+    /// Office apps (spreadsheets, documents, slides): their grids and toolbars are hard to work in, so a
+    /// task there is never small, however short it sounds ("type Name in A1").
+    static let officeApps: Set<String> = ["com.microsoft.Excel", "com.microsoft.Word", "com.microsoft.Powerpoint",
+                                          "com.apple.iWork.Numbers", "com.apple.iWork.Pages", "com.apple.iWork.Keynote"]
+
+    /// The size to plan with in this app: at least medium in an office app.
+    static func atLeast(_ size: AgentSize, inApp bundleID: String?) -> AgentSize {
+        guard size == .small, let bundleID, officeApps.contains(bundleID) else { return size }
+        return .medium
+    }
 
     /// Off: the models picked in Settings → Developer → Models, as before.
     static let enabledKey = "bibbles.dev.agentSizing"
@@ -70,16 +82,30 @@ enum AgentSize: String, CaseIterable, Codable {
 
 /// The size Jev gave a request, and how it was decided (shown when the task is done).
 struct AgentSizing: Equatable {
-    let size: AgentSize
+    var size: AgentSize
     /// "Jev" or "default (…)".
     let source: String
     /// How sure Jev was of the size (nil when Jev didn't answer).
     var probability: Double? = nil
 
     /// "small (Jev 64%)" or "medium (default (no answer))": the cost log's line for it.
+    /// Jev said small, but the app made it medium.
+    var raisedForApp = false
+
     var logLabel: String {
-        guard let probability else { return size.rawValue + " (" + source + ")" }
-        return "\(size.rawValue) (Jev \(Int((probability * 100).rounded()))%)"
+        let raised = raisedForApp ? ", raised for the app" : ""
+        guard let probability else { return size.rawValue + " (" + source + raised + ")" }
+        return "\(size.rawValue) (Jev \(Int((probability * 100).rounded()))%\(raised))"
+    }
+
+    /// At least medium in an office app (Excel, Word…).
+    func raised(inApp bundleID: String?) -> AgentSizing {
+        let size = AgentSize.atLeast(self.size, inApp: bundleID)
+        guard size != self.size else { return self }
+        var copy = self
+        copy.size = size
+        copy.raisedForApp = true
+        return copy
     }
 
     /// "Haiku 5.5 · small task", what the card and the notch show.

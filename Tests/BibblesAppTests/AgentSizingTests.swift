@@ -35,6 +35,19 @@ final class AgentSizingTests: XCTestCase {
         XCTAssertNil(AgentSizer.parse(Data("nope".utf8)))
     }
 
+    func testOfficeAppsNeverGetTheSmallModel() {
+        let small = AgentSizing(size: .small, source: "Jev", probability: 0.8)
+        let inExcel = small.raised(inApp: "com.microsoft.Excel")
+        XCTAssertEqual(inExcel.size, .medium)
+        XCTAssertEqual(inExcel.logLabel, "medium (Jev 80%, raised for the app)")
+        XCTAssertEqual(small.raised(inApp: "com.apple.iWork.Numbers").size, .medium)
+        XCTAssertEqual(small.raised(inApp: "com.apple.Safari"), small, "other apps keep Jev's size")
+        XCTAssertEqual(small.raised(inApp: nil), small)
+        let hard = AgentSizing(size: .hard, source: "Jev", probability: 0.7)
+        XCTAssertEqual(hard.raised(inApp: "com.microsoft.Excel"), hard, "never lowered")
+        XCTAssertTrue(AgentSize.criteria["hard"]?.contains("Excel") == true)
+    }
+
     func testJevIsAskedOneQuestionWithTheThreeSizes() {
         let body = AgentSizer.body(text: "send a mail to myself")
         let size = (body["questions"] as? [String: Any])?["size"] as? [String: Any]
