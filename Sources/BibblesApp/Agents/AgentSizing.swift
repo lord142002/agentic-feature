@@ -131,8 +131,13 @@ enum AgentSizer {
     /// No answer from Jev: medium (a small task on a stronger model still works).
     static let fallback = AgentSize.medium
 
+    /// Every agent task is medium (the model picked in Settings → Developer → Medium tasks): Jev isn't
+    /// asked, so no task goes to the hard model, and the wait for Jev is gone too.
+    static let mediumOnly = true
+
     static func size(for text: String, session: URLSession = .shared) async -> AgentSizing {
         guard AgentSize.isOn else { return AgentSizing(size: fallback, source: "off") }
+        if mediumOnly { return AgentSizing(size: .medium, source: "medium only") }
         guard LocalMode.isOn, let key = DeveloperKeychain.read(.openrouter), !key.isEmpty else {
             return AgentSizing(size: fallback, source: "default (no OpenRouter key)")
         }

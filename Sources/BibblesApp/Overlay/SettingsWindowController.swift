@@ -2311,7 +2311,7 @@ private struct DeveloperPage: View {
             SectionLabel(text: "Models (local testing)")
             Card {
                 SettingRow(title: "Jev picks the agent model",
-                           detail: "Jev sizes each agent task: small → Haiku 5.5, medium → the model below, hard → Sonnet 5.5, "
+                           detail: "Every agent task now runs as medium, on the model below (Jev isn't asked). Before: small → Haiku 5.5, medium → the model below, hard → Sonnet 5.5, "
                                + "with thinking off (GPT-6.1 Sol can't turn it off: it thinks at low). A plan the model can't make goes one size up. Off: the agent planner "
                                + "and screen agent models below.") {
                     Toggle("", isOn: $agentSizing).toggleStyle(.switch).labelsHidden()

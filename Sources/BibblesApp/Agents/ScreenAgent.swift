@@ -3471,6 +3471,12 @@ final class ScreenExecutor {
     private var lastFailedActionKind: String?
     /// Steps this run may still take (what's left of the task's step limit).
     var stepBudget = Int.max
+    /// One step per look (Excel, Word…): clicks land where they are on the screen, with the mouse, never
+    /// "pressed" through Accessibility. Pressing Office's ribbon and menu items by name opened and closed
+    /// their menus (Conditional Formatting ▸ Highlight Cells Rules), so Bibbles kept clicking the same button.
+    var clicksByPlace = false
+    /// Menus and their items: always a real click (pressing a menu item that opens a submenu closes the menu).
+    static let menuRoles: Set<String> = ["AXMenuItem", "AXMenuButton", "AXMenuBarItem", "AXMenu", "AXPopUpButton"]
 
     /// Asks before a final action (Send, Buy, Delete…); tests replace it.
     /// The session sets this: the question waits in the agent card (the robot shows a red 1).
@@ -3825,14 +3831,15 @@ final class ScreenExecutor {
             if ScreenAX.textRoles.contains(role) {
                 AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
                 ScreenAX.click(at: middle)
-            } else if role == "AXRow" || role == "AXCell" || !ScreenAX.press(element) {
+            } else if role == "AXRow" || role == "AXCell" || clicksByPlace || Self.menuRoles.contains(role)
+                        || !ScreenAX.press(element) {
                 // Rows are selected by a real click; pressing them does nothing in most apps.
                 ScreenAX.click(at: middle)
             }
             try? await Task.sleep(nanoseconds: 150_000_000)
         case .click(let point, let label, let isFinalStep):
             // By name first: a real "Reply" button or "Message body" box is exact.
-            if !label.isEmpty,
+            if !label.isEmpty, !clicksByPlace,
                let found = await ScreenAX.findControl(label, roles: ScreenAX.controlRoles.union(ScreenAX.textRoles), in: app,
                                                       timeout: 1.5, near: point) {
                 let name = found.control.title
@@ -3845,6 +3852,8 @@ final class ScreenExecutor {
                 if ScreenAX.textRoles.contains(found.control.role) {
                     AXUIElementSetAttributeValue(found.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
                     if let middle = ScreenAX.center(of: found.element) { ScreenAX.click(at: middle) }
+                } else if Self.menuRoles.contains(found.control.role), let middle = ScreenAX.center(of: found.element) {
+                    ScreenAX.click(at: middle)
                 } else if !ScreenAX.press(found.element) {
                     guard let middle = ScreenAX.center(of: found.element) else { return "couldn't press “\(name)”" }
                     ScreenAX.click(at: middle)

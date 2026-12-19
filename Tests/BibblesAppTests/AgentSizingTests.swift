@@ -42,6 +42,12 @@ final class AgentSizingTests: XCTestCase {
         XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt6Luna), "none")
     }
 
+    func testEveryTaskIsMedium() async {
+        XCTAssertTrue(AgentSizer.mediumOnly)
+        let sizing = await AgentSizer.size(for: "compare prices on five sites and make a table")
+        if AgentSize.isOn { XCTAssertEqual(sizing.size, .medium) }
+    }
+
     func testJevsSizeIsUsedAsGivenEvenWhenUnsure() {
         XCTAssertEqual(AgentSizer.parse(reply("small", 0.9))?.size, .small)
         XCTAssertEqual(AgentSizer.parse(reply("small", 0.4))?.size, .small)

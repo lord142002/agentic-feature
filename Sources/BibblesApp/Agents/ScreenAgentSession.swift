@@ -671,6 +671,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private func prepareExecutor() -> ScreenExecutor {
         let executor = self.executor ?? ScreenExecutor(inserter: inserter)
         executor.stepBudget = max(0, stepLimit - totalStepsDone)
+        executor.clicksByPlace = oneStep
         executor.confirm = { [weak self] action, app in
             guard let self else { return false }
             return await self.askUser(action, in: app)
