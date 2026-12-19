@@ -25,6 +25,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     static let handoffWatchLimit: TimeInterval = 30 * 60
 
     static let maxRounds = 15
+    /// One step per look (Office and apps whose buttons can't be read): more, smaller rounds.
+    static let oneStepRounds = 40
+    static let oneStepTotalSteps = 60
     static let maxDuration: TimeInterval = 10 * 60
     /// Total steps across all rounds before the agent stops (borrowed from Hermes' iteration budget).
     static let maxTotalSteps = 40
@@ -107,6 +110,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private var lastLook: (steps: [String], screen: String)?
     /// Repeats already told to the planner since the last progress.
     private var repeatWarnings = 0
+    /// This task works one step per look, checking the screenshot after each (like a person).
+    private(set) var oneStep = false
+    private var roundLimit: Int { oneStep ? Self.oneStepRounds : Self.maxRounds }
+    private var stepLimit: Int { oneStep ? Self.oneStepTotalSteps : Self.maxTotalSteps }
     /// Why Bibbles stopped by itself (shown while testing): a limit hit, or a repeat.
     private var stopReason: String?
     /// Told to the planner when it plans the same steps again on an unchanged screen.
@@ -224,6 +231,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         usedMemory = false
         lastLook = nil
         repeatWarnings = 0
+        oneStep = false
         stopReason = nil
         apiOnly = ConnectedAppRouting.isAPIOnly(request.text, among: ConnectedAppsStore.shared.connectedApps)
             && !ScreenAgentDetector.isDetailsFill(request.text)
@@ -327,6 +335,12 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     }
                 }
                 let details = MyDetailsStore.load()
+                if !self.oneStep, !apiOnly, ScreenOneStep.applies(bundleID: app.bundleIdentifier, isBrowser: snapshot.isBrowser,
+                                                                  controls: snapshot.controls.count) {
+                    self.oneStep = true
+                    Diagnostics.log("screen_agent", ["event": "oneStep", "app": app.bundleIdentifier ?? "?",
+                                                     "controls": snapshot.controls.count])
+                }
                 self.log.filesScanned += snapshot.fields.count + snapshot.controls.count
                 let plan: ScreenPlan
                 var dropped: [AgentDroppedStep] = []
@@ -391,7 +405,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     let models = sizing?.size.models ?? [ModelCatalog.selected(.screenAgent), ModelCatalog.selected(.agentBackup)]
                     let userMessage = ScreenAgentPrompt.user(request: text,
                                                              snapshot: snapshot.describe(details: details)
-                                                                + (apiOnly ? ScreenAgentPrompt.apiOnlyNote : ""),
+                                                                + (apiOnly ? ScreenAgentPrompt.apiOnlyNote : "")
+                                                                + (self.oneStep ? ScreenOneStep.note : ""),
                                                              history: self.history, checklist: self.checklist)
                     let system = ScreenAgentPrompt.system(replyLanguage: ToolGate.replyLanguageRule)
                         + ScreenAgentPrompt.connectedApps(ConnectedAppsStore.shared.connectedApps, request: text)
@@ -445,7 +460,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                         self.planRound()
                         return
                     }
-                    plan = parsedPlan
+                    // One step per look: only the first step runs; Bibbles looks again after it.
+                    plan = self.oneStep ? ScreenOneStep.first(of: parsedPlan) : parsedPlan
                     if isFirst { self.firstPlan = parsedPlan }
                     dropped = parsed.dropped
                     self.log.planMilliseconds = (self.log.planMilliseconds ?? 0) + Int(Date().timeIntervalSince(started) * 1000)
@@ -472,9 +488,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     self.history.append(Self.repeatLine)
                     self.lookCarefully = true
                     self.round += 1
-                    if self.round > Self.maxRounds {
+                    if self.round > self.roundLimit {
                         self.result.stopped = true
-                        self.stopReason = "reached the \(Self.maxRounds)-round limit while repeating (round \(Self.maxRounds))"
+                        self.stopReason = "reached the \(self.roundLimit)-round limit while repeating (round \(self.roundLimit))"
                         self.finish()
                         return
                     }
@@ -500,7 +516,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 } ?? false
                 // A step was skipped: the task isn't done, ask again (it reads why in "Already done").
                 let retryAfterSkip = !preview.dropped.isEmpty && self.skipRetries < Self.maxSkipRetries
-                    && self.round < Self.maxRounds
+                    && self.round < self.roundLimit
                 if retryAfterSkip, plan.done || preview.isEmpty { self.skipRetries += 1 }
                 self.planDone = plan.done && !lookAtNewApp && !preview.looksAgain && !retryAfterSkip
                 self.lookCarefully = lookAtNewApp || !preview.dropped.isEmpty || preview.looksAgain
@@ -640,7 +656,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// The executor for this round: the step budget left, and its questions asked in the agent card.
     private func prepareExecutor() -> ScreenExecutor {
         let executor = self.executor ?? ScreenExecutor(inserter: inserter)
-        executor.stepBudget = max(0, Self.maxTotalSteps - totalStepsDone)
+        executor.stepBudget = max(0, stepLimit - totalStepsDone)
         executor.confirm = { [weak self] action, app in
             guard let self else { return false }
             return await self.askUser(action, in: app)
@@ -668,17 +684,17 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             self.planDone = false
             self.history.append("Typing opened a list of suggestions that Bibbles couldn't pick from: click the right one first")
         }
-        let outOfBudget = self.totalStepsDone >= Self.maxTotalSteps
-        if roundResult.stopped || roundResult.firstError != nil || self.planDone || self.round >= Self.maxRounds || outOfTime || outOfBudget {
-            if !self.planDone, self.round >= Self.maxRounds || outOfTime {
+        let outOfBudget = self.totalStepsDone >= self.stepLimit
+        if roundResult.stopped || roundResult.firstError != nil || self.planDone || self.round >= self.roundLimit || outOfTime || outOfBudget {
+            if !self.planDone, self.round >= self.roundLimit || outOfTime {
                 self.result.stopped = true
                 self.stopReason = outOfTime ? "reached the \(Int(Self.maxDuration / 60))-minute limit (round \(self.round))"
-                    : "reached the \(Self.maxRounds)-round limit (round \(self.round))"
+                    : "reached the \(self.roundLimit)-round limit (round \(self.round))"
             }
             if outOfBudget, !self.planDone {
                 self.result.stopped = true
                 if self.result.firstError == nil {
-                    self.result.firstError = "reached the \(Self.maxTotalSteps)-step limit (round \(self.round))"
+                    self.result.firstError = "reached the \(self.stepLimit)-step limit (round \(self.round))"
                 }
             }
             if self.planDone, !self.result.stopped, self.result.firstError == nil {
@@ -702,7 +718,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// (Ask before starting is off), a screen to work on, and not a repeat of the last look
     /// (that check compares whole plans, so its round waits for the whole reply).
     private func mayStream(screen: String) -> Bool {
-        guard Self.streamsRounds, !apiOnly, !AgentSettings.askBeforeStart else { return false }
+        guard Self.streamsRounds, !apiOnly, !oneStep, !AgentSettings.askBeforeStart else { return false }
         if let last = lastLook, last.screen == screen { return false }
         return true
     }
@@ -964,7 +980,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
 
     /// Tasks of several parts or plan items, planned by the AI, with time and looks left.
     private var shouldCheck: Bool {
-        checks < 2 && !madeOnMac && !apiOnly && (sizing.map { $0.size == .hard } ?? true) && (checklist.items.count >= 2 || round > 1) && round < Self.maxRounds
+        checks < 2 && !madeOnMac && !apiOnly && (sizing.map { $0.size == .hard } ?? true) && (checklist.items.count >= 2 || round > 1) && round < roundLimit
             && Date().timeIntervalSince(startedAt) < Self.maxDuration - 30
     }
 

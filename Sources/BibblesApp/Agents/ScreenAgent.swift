@@ -3177,6 +3177,44 @@ enum ScreenCopiedText {
     }
 }
 
+// MARK: - One step at a time
+
+/// Apps whose buttons Accessibility can't name (Office's ribbon and dialogs, apps that list almost
+/// nothing): planning many steps from one look goes wrong there, so Bibbles works like a person
+/// watching the screen: one step, a new screenshot, check it, the next step.
+enum ScreenOneStep {
+    static let officeApps: Set<String> = ["com.microsoft.Excel", "com.microsoft.Word", "com.microsoft.Powerpoint",
+                                          "com.microsoft.Outlook", "com.microsoft.onenote.mac"]
+    /// Fewer named controls than this (outside browsers): the app can't be read by name.
+    static let fewControls = 8
+
+    static func applies(bundleID: String?, isBrowser: Bool, controls: Int) -> Bool {
+        if officeApps.contains(bundleID ?? "") { return true }
+        return !isBrowser && controls < fewControls
+    }
+
+    /// Only the first step runs; the rest is planned again from the next screenshot.
+    static func first(of plan: ScreenPlan) -> ScreenPlan {
+        guard plan.steps.count > 1 else { return plan }
+        var one = plan
+        one.steps = [plan.steps[0]]
+        one.done = false
+        return one
+    }
+
+    static let note = """
+
+        ONE STEP AT A TIME: in this app Bibbles can't read most buttons by name, so work like a person watching the \
+        screen. Give exactly ONE step per answer, with "done": false: a click at its place on the screenshot (x and y, \
+        the centre of the thing), a key, typing, or a script. Bibbles runs it and shows you the new screenshot. On \
+        that screenshot, first check your last step worked (the menu opened, the right item is highlighted, the box \
+        shows the right value, the window closed); if it didn't, try another way, never the same step again. To \
+        type into a box that already has text (the Name Box, a value box), click it first: Bibbles replaces what \
+        is in it. Say what you do now in "summary" ("I'll open Highlight Cells Rules."). When the screenshot shows \
+        the whole task finished, answer "done": true with no steps, and the result in "answer".
+        """
+}
+
 // MARK: - Prompt
 
 enum ScreenAgentPrompt {
@@ -3850,6 +3888,16 @@ final class ScreenExecutor {
                 break
             }
             lastTextElement = target
+            // A one-line box (the Name Box, a value or search box) gets the new text in place of the old,
+            // as a person selects it first; text areas (messages, documents) keep theirs.
+            if ["AXTextField", "AXComboBox", "AXSearchField"].contains(ScreenAX.string(target, kAXRoleAttribute) ?? ""),
+               let current = ScreenAX.string(target, kAXValueAttribute), !current.isEmpty {
+                var whole = CFRange(location: 0, length: (current as NSString).length)
+                if let range = AXValueCreate(.cfRange, &whole) {
+                    AXUIElementSetAttributeValue(target, kAXSelectedTextRangeAttribute as CFString, range)
+                    try? await Task.sleep(nanoseconds: 80_000_000)
+                }
+            }
             let isSearchBox = ScreenSuggestion.worthPicking(text) && ScreenAX.string(target, kAXRoleAttribute) != "AXTextArea"
             let before = isSearchBox ? Set(ScreenAX.suggestions(near: target).map(\.key)) : []
             do { try inserter.paste(text, restoringClipboard: true) } catch { return "couldn't type the text" }

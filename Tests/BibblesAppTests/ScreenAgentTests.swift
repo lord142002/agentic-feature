@@ -1645,6 +1645,20 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertTrue(ScreenAgentSession.checkLine.hasPrefix("CHECK before finishing"))
     }
 
+    func testOfficeAppsGoOneStepAtATime() {
+        XCTAssertTrue(ScreenOneStep.applies(bundleID: "com.microsoft.Excel", isBrowser: false, controls: 200))
+        XCTAssertTrue(ScreenOneStep.applies(bundleID: "com.example.canvas", isBrowser: false, controls: 3))
+        XCTAssertFalse(ScreenOneStep.applies(bundleID: "com.apple.Notes", isBrowser: false, controls: 60))
+        XCTAssertFalse(ScreenOneStep.applies(bundleID: "com.google.Chrome", isBrowser: true, controls: 2))
+        let plan = ScreenPlan(summary: "Format", steps: [.click(x: 1, y: 2, label: "Home", final: false),
+                                                         .click(x: 3, y: 4, label: "Conditional Formatting", final: false)])
+        let one = ScreenOneStep.first(of: plan)
+        XCTAssertEqual(one.steps.count, 1)
+        XCTAssertFalse(one.done)
+        let finished = ScreenPlan(summary: "Done", steps: [])
+        XCTAssertTrue(ScreenOneStep.first(of: finished).done)
+    }
+
     func testScriptStepsAreRead() {
         let raw = #"{"summary":"Read the sheet","done":false,"steps":[{"action":"applescript","app":"Microsoft Excel","about":"Read the header row","code":"tell application \"Microsoft Excel\" to get value of row 1 of used range of active sheet"},{"action":"script_terms","app":"Microsoft Excel","query":"format condition"}]}"#
         XCTAssertEqual(ScreenPlanParser.parse(raw).plan?.steps, [
