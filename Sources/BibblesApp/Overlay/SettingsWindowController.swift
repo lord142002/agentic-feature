@@ -2151,6 +2151,7 @@ private struct DeveloperPage: View {
     /// Jev sizes each agent task and the size picks the planner.
     @AppStorage(AgentSize.enabledKey) private var agentSizing = true
     @AppStorage(AgentSize.mediumModelKey) private var agentMediumModel = AgentSize.mediumSol62
+    @AppStorage(AgentNarration.key) private var agentNarration = true
     @AppStorage(LiveVoiceModel.key) private var liveVoiceModel = LiveVoiceModel.gemini
 
     var body: some View {
@@ -2331,6 +2332,13 @@ private struct DeveloperPage: View {
                     .frame(width: 240)
                     .disabled(!agentSizing)
                     .accessibilityLabel("Model for medium tasks")
+                }
+                RowDivider()
+                SettingRow(title: "Say each step out loud",
+                           detail: "While Bibbles works on the screen it says what it does next (\"I'll open Highlight Cells Rules.\"), as the notch shows it, and the result at the end. "
+                               + "Uses Bibbles' voice (OpenRouter text to speech, a fraction of a cent a line). Off: the notch still shows each step.") {
+                    Toggle("", isOn: $agentNarration).toggleStyle(.switch).labelsHidden()
+                        .accessibilityLabel("Say each step out loud")
                 }
                 RowDivider()
                 ForEach(Array(ModelFeature.allCases.enumerated()), id: \.element) { index, feature in

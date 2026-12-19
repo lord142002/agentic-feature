@@ -151,6 +151,8 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     private weak var activeScreenSession: ScreenAgentSession?
     private weak var activeFilesSession: FilesAgentSession?
     private weak var activeAppsSession: AppsAgentSession?
+    /// Says each step of a screen task out loud as the notch shows it ("I'll open Highlight Cells Rules.").
+    private var narrationWatch: AnyCancellable?
     /// The robot's mic is listening: the next thing said is an agent task (no router).
     private var robotVoiceStarted: Date?
     /// The mic is open only for a code the page asks for (nothing else is acted on).
@@ -2718,10 +2720,20 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             if answered, self.voiceRepliesEnabled || speak, let answer = session?.answer {
                 // A question's answer is said in full (the comment itself, not only the post).
                 self.voiceReply.speak(AgentSpeech.answer(answer))
-            } else if speak {
+            } else if speak || AgentNarration.isOn {
+                // Narrated steps end with the result, said out loud too.
                 self.voiceReply.speak(AgentSpeech.short(card?.headline ?? summary))
             }
             // The island in the notch shows the result (with Undo): no second card.
+        }
+        // Each step in Bibbles' own words, said as the notch bar shows it (the newest line cuts in).
+        narrationWatch = session.$planSummary.removeDuplicates().sink { [weak self, weak session] line in
+            Task { @MainActor in
+                guard let self, let session, AgentNarration.isOn, AgentNarration.speaks(during: session.phase) else { return }
+                let spoken = AgentSpeech.short(line.replacingOccurrences(of: " · ", with: ". "))
+                guard !spoken.isEmpty else { return }
+                self.voiceReply.speak(spoken)
+            }
         }
         // Asked by voice: say when it waits, so "continue" can be said back.
         session.onWaiting = { [weak self, weak session] in

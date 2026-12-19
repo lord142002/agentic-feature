@@ -1180,10 +1180,20 @@ enum ScreenSuggestion {
         return score(candidate, typed: typed) == 2 && text.count > wanted.count
     }
 
-    /// Only short single-line search words, never an email address or a message.
+    /// Only short single-line search words, never an email address or a message. Never a number,
+    /// a cell or range ("D2:D7", "Sheet2!D2:D7") or a formula either: typed into the Name Box or a
+    /// value box, there's no list to pick from, and waiting for one cost about 5 s and a careful look.
     static func worthPicking(_ typed: String) -> Bool {
         let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (2...60).contains(text.count) && !text.contains("\n") && !text.contains("@")
+        return (2...60).contains(text.count) && !text.contains("\n") && !text.contains("@") && !isCellOrNumber(text)
+    }
+
+    /// "50000", "-1.5%", "$1,200", "D2:D7", "$A$1", "Sheet2!D2:D7", "=SUM(A1:A9)".
+    static func isCellOrNumber(_ text: String) -> Bool {
+        if text.hasPrefix("=") { return true }
+        if !text.contains(where: \.isLetter) { return true }
+        let reference = text.split(separator: "!").last.map(String.init) ?? text
+        return reference.range(of: #"^\$?[A-Za-z]{1,3}\$?[0-9]+(:\$?[A-Za-z]{1,3}\$?[0-9]+)?$"#, options: .regularExpression) != nil
     }
 
     /// A suggestion sits just under the box (screen coordinates, top-left origin), not far off.
@@ -3224,10 +3234,14 @@ enum ScreenOneStep {
         return !isBrowser && controls < fewControls
     }
 
-    /// Before the next screenshot: menus and lists (Excel's ribbon menus) take a moment to appear,
-    /// and a screenshot taken too soon shows them closed, so the planner clicked the button again,
-    /// which closed the menu it had opened.
-    static let settleNanoseconds: UInt64 = 1_000_000_000
+    /// Before the next screenshot: menus and lists take a moment to appear. Excel's Conditional
+    /// Formatting menu showed 0.1 s after the click (a recording, 20 Dec), and every click already
+    /// waits 0.45 s after it, so half a second more is plenty.
+    static let settleNanoseconds: UInt64 = 500_000_000
+
+    /// Steps run from one look: a second only when its target is already on the screenshot and the
+    /// first can't move it (type 50, then click OK; pick Green Fill in an open list, then click OK).
+    static let maxStepsPerLook = 2
 
     /// The same click as the last step (Conditional Formatting again): a second click closes what the
     /// first one opened. Once, Bibbles waits and looks again instead; asked for again, it stops.
@@ -3246,7 +3260,7 @@ enum ScreenOneStep {
     static let repeatedClickLine = "Bibbles didn't click the same place twice in a row: a second click closes the menu or "
         + "list the first click opened. Look at this screenshot: if it's open, choose from it now."
 
-    /// Only the first step runs; the rest is planned again from the next screenshot.
+    /// Only the first steps run (at most `maxStepsPerLook`); the rest is planned again from the next screenshot.
     /// No scripts here either: in Excel they failed or changed nothing for a minute at the start of every
     /// run (each one a paid look), so these apps are worked on the screen, as a person would.
     static func first(of plan: ScreenPlan) -> ScreenPlan {
@@ -3257,8 +3271,8 @@ enum ScreenOneStep {
             one.done = false
             return one
         }
-        guard steps.count > 1 || steps.count != plan.steps.count else { return plan }
-        one.steps = Array(steps.prefix(1))
+        guard steps.count > maxStepsPerLook || steps.count != plan.steps.count else { return plan }
+        one.steps = Array(steps.prefix(maxStepsPerLook))
         one.done = false
         return one
     }
@@ -3279,14 +3293,18 @@ enum ScreenOneStep {
         ONE STEP AT A TIME: in this app Bibbles can't read most buttons by name, so work like a person watching the \
         screen. No script or script_terms steps here: only screen steps. A menu item with ▸ (Highlight Cells Rules ▸) \
         opens a sub-menu beside it: once that sub-menu shows, click the option IN the sub-menu (Greater Than…), never \
-        the ▸ item again. Give exactly ONE step per answer, with "done": false: a click at its place on the \
-        screenshot (x and y, the centre of the thing), a key, or typing. Bibbles runs it and shows you the new screenshot. On \
+        the ▸ item again. Give ONE step per answer, with "done": false: a click at its place on the \
+        screenshot (x and y, the centre of the thing), a key, or typing. You may add a SECOND step only when its target \
+        is already on this screenshot and the first step can't move or cover it: type a value, then press return or \
+        click OK; pick an option in a list that is already open, then click OK. Never a second step after a click that \
+        opens a menu, sub-menu, list or dialog. Bibbles runs them and shows you the new screenshot. On \
         that screenshot, first check your last step worked (the menu opened, the right item is highlighted, the box \
         shows the right value, the window closed); if it didn't, try another way, never the same step again. A \
         menu, list or dialog your last step opened is where the next step happens: click the option in it, never \
         press escape on it and never click the button that opened it again (that closes it). To \
         type into a box that already has text (the Name Box, a value box), click it first: Bibbles replaces what \
-        is in it. Say what you do now in "summary" ("I'll open Highlight Cells Rules."). When the screenshot shows \
+        is in it. Say what you do now in "summary", short and in the first person: Bibbles says it out loud \
+        ("I'll open Highlight Cells Rules.", "I'll enter 50 and click OK."). When the screenshot shows \
         the whole task finished, answer "done": true with no steps, and the result in "answer".
         """
 }
@@ -3880,6 +3898,8 @@ final class ScreenExecutor {
                 guard await confirm("Click “\(label)”", app) else { return "you stopped before “\(label)”" }
             }
             let role = ScreenAX.string(element, kAXRoleAttribute) ?? ""
+            // Bibbles' pointer flies there first, so each press shows where it happens.
+            await AgentPointerController.shared.fly(to: middle)
             if ScreenAX.textRoles.contains(role) {
                 AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
                 ScreenAX.click(at: middle)
@@ -3901,6 +3921,7 @@ final class ScreenExecutor {
                 if isFinalStep || ScreenSafety.blockedWord(in: name) != nil {
                     guard await confirm("Click “\(name)”", app) else { return "you stopped before “\(name)”" }
                 }
+                if let middle = ScreenAX.center(of: found.element) { await AgentPointerController.shared.fly(to: middle) }
                 if ScreenAX.textRoles.contains(found.control.role) {
                     AXUIElementSetAttributeValue(found.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
                     if let middle = ScreenAX.center(of: found.element) { ScreenAX.click(at: middle) }
@@ -3929,6 +3950,7 @@ final class ScreenExecutor {
                 ScreenAX.scrollIntoView(web.element)
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 if let now = ScreenAX.center(of: web.element), ScreenWebElements.isOnTop(web.element, at: now) {
+                    await AgentPointerController.shared.fly(to: now)
                     ScreenAX.click(at: now)          // a real click, where it is now
                 } else if !ScreenAX.press(web.element) {
                     guard let now = ScreenAX.center(of: web.element) else { return "couldn't click “\(name)”: it's gone from the page" }
@@ -3946,6 +3968,7 @@ final class ScreenExecutor {
                 let name = [underneath, label].first { !$0.isEmpty } ?? "this"
                 guard await confirm("Click “\(name)”", app) else { return "you stopped before “\(name)”" }
             }
+            await AgentPointerController.shared.fly(to: point)
             ScreenAX.click(at: point)
             try? await Task.sleep(nanoseconds: 450_000_000)
         case .type(let text):

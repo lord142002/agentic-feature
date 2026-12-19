@@ -488,7 +488,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                             self.history.append(ScreenOneStep.repeatedClickLine)
                             Diagnostics.log("screen_agent", ["event": "heldRepeatedClick", "round": self.round])
                         }
-                        self.lastOneStep = thisPlan.steps.first
+                        // The step that runs last this look (a look may run two: type 50, then OK).
+                        self.lastOneStep = thisPlan.steps.last
                     }
                     plan = thisPlan
                     if isFirst { self.firstPlan = parsedPlan }

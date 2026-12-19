@@ -32,6 +32,8 @@ final class AgentIslandController {
     private var hideWork: Task<Void, Never>?
     private var hovering = false
     private var contentHeight: CGFloat = 120
+    /// While the island is tucked away: the slim "Bibbles is working" bar and the edge glow.
+    private let driving = AgentDrivingOverlay()
 
     init() {
         panel = IslandPanel(contentRect: NSRect(x: 0, y: 0, width: Self.islandWidth + 2 * Self.margin, height: 140),
@@ -83,7 +85,11 @@ final class AgentIslandController {
         pausedWatch = session.$handoffPaused.dropFirst().sink { [weak self] paused in
             Task { @MainActor in if paused { self?.hide() } }
         }
-        if !Self.tucksAway(session.phase, asking: session.pendingConfirmation != nil) { show() }
+        if Self.tucksAway(session.phase, asking: session.pendingConfirmation != nil) {
+            driving.show(for: session)
+        } else {
+            show()
+        }
     }
 
     /// Close (✕, Cancel or Close): before Start the task is cancelled, a waiting
@@ -140,6 +146,7 @@ final class AgentIslandController {
         panel.allowsKeyboard = false
         session = nil
         filesSession = nil
+        driving.hide(finished: true)
         let (topInset, notchWidth) = beginFollowing()
         host(AppsIslandView(session: apps, topInset: topInset, notchWidth: notchWidth,
                             onClose: { [weak self] in self?.close() },
@@ -162,6 +169,7 @@ final class AgentIslandController {
         panel.allowsKeyboard = false
         session = nil
         appsSession = nil
+        driving.hide(finished: true)
         let (topInset, notchWidth) = beginFollowing()
         host(FilesIslandView(session: files, topInset: topInset, notchWidth: notchWidth,
                              onClose: { [weak self] in self?.close() },
@@ -187,6 +195,7 @@ final class AgentIslandController {
         appsSession = nil
         filesSession = nil
         watch = nil
+        driving.hide(finished: true)
         askingForTask = true
         let (topInset, notchWidth) = beginFollowing()
         host(TaskBoxIslandView(entry: entry, topInset: topInset, notchWidth: notchWidth,
@@ -236,12 +245,27 @@ final class AgentIslandController {
         hideWork?.cancel()
         switch phase {
         case .done:
+            driving.hide(finished: true)
+            show()
             let answered = session?.answer?.isEmpty == false && session?.card?.status == .done
             scheduleHide(after: answered ? Self.answerLifetime : Self.doneLifetime)
-        case .undone: scheduleHide(after: Self.doneLifetime)
-        case .failed: scheduleHide(after: Self.failedLifetime)
+        case .undone:
+            driving.hide(finished: true)
+            show()
+            scheduleHide(after: Self.doneLifetime)
+        case .failed:
+            driving.hide(finished: true)
+            show()
+            scheduleHide(after: Self.failedLifetime)
         default:
-            if Self.tucksAway(phase, asking: session?.pendingConfirmation != nil) { tuck() } else { show() }
+            if let session, Self.tucksAway(phase, asking: session.pendingConfirmation != nil) {
+                tuck()
+                driving.show(for: session)
+                driving.phaseChanged(phase)
+            } else {
+                driving.hide(finished: false)
+                show()
+            }
         }
     }
 

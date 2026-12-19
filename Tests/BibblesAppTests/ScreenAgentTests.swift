@@ -1359,6 +1359,11 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertFalse(ScreenSuggestion.isNear(CGRect(x: 180, y: 700, width: 200, height: 24), box: box))
 
         XCTAssertTrue(ScreenSuggestion.worthPicking("New Delhi"))
+        XCTAssertTrue(ScreenSuggestion.worthPicking("Pune"))
+        // A number, a cell or range, or a formula has no list to pick from: no wait for one.
+        for typed in ["50000", "-1.5%", "$1,200", "D2:D7", "$A$1", "Sheet2!D2:D7", "=SUM(A1:A9)", "AB12"] {
+            XCTAssertFalse(ScreenSuggestion.worthPicking(typed), typed)
+        }
         XCTAssertFalse(ScreenSuggestion.worthPicking("bob@example.com"))
         XCTAssertFalse(ScreenSuggestion.worthPicking("Hi Bob,\nsee you soon"))
     }
@@ -1650,11 +1655,17 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertTrue(ScreenOneStep.applies(bundleID: "com.example.canvas", isBrowser: false, controls: 3))
         XCTAssertFalse(ScreenOneStep.applies(bundleID: "com.apple.Notes", isBrowser: false, controls: 60))
         XCTAssertFalse(ScreenOneStep.applies(bundleID: "com.google.Chrome", isBrowser: true, controls: 2))
-        let plan = ScreenPlan(summary: "Format", steps: [.click(x: 1, y: 2, label: "Home", final: false),
-                                                         .click(x: 3, y: 4, label: "Conditional Formatting", final: false)])
+        // At most two steps from one look (type 50, then OK); the rest is planned from the next screenshot.
+        let plan = ScreenPlan(summary: "Format", steps: [.click(x: 0.1, y: 0.2, label: "Home", final: false),
+                                                         .click(x: 0.3, y: 0.4, label: "Conditional Formatting", final: false),
+                                                         .click(x: 0.3, y: 0.45, label: "Highlight Cells Rules", final: false)])
         let one = ScreenOneStep.first(of: plan)
-        XCTAssertEqual(one.steps.count, 1)
+        XCTAssertEqual(one.steps.count, ScreenOneStep.maxStepsPerLook)
+        XCTAssertEqual(one.steps.count, 2)
         XCTAssertFalse(one.done)
+        let typeThenOK = ScreenPlan(summary: "I'll enter 50 and click OK.",
+                                    steps: [.type("50"), .click(x: 0.6, y: 0.5, label: "OK", final: false)])
+        XCTAssertEqual(ScreenOneStep.first(of: typeThenOK).steps, typeThenOK.steps)
         let finished = ScreenPlan(summary: "Done", steps: [])
         XCTAssertTrue(ScreenOneStep.first(of: finished).done)
         // The same click again (it would close the menu the first one opened): wait and look once.
@@ -1669,6 +1680,23 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertNil(ScreenOneStep.holdingRepeatedClick(highlight, lastStep: conditional))
         let greaterThan = ScreenPlan(summary: "", steps: [.click(x: 0.80, y: 0.152, label: "Greater Than…", final: false)])
         XCTAssertNil(ScreenOneStep.holdingRepeatedClick(greaterThan, lastStep: highlight.steps[0]))
+    }
+
+    func testBibblesPointerFliesQuickly() {
+        let from = CGPoint(x: 100, y: 100)
+        XCTAssertEqual(AgentPointerController.flightDuration(from: nil, to: from), 0)
+        XCTAssertEqual(AgentPointerController.flightDuration(from: from, to: from), 0)
+        XCTAssertEqual(AgentPointerController.flightDuration(from: from, to: CGPoint(x: 120, y: 100)), 0.06, accuracy: 0.001)
+        let across = AgentPointerController.flightDuration(from: from, to: CGPoint(x: 1_400, y: 800))
+        XCTAssertGreaterThan(across, 0.3)
+        XCTAssertLessThanOrEqual(across, 0.34)
+    }
+
+    func testStepsAreSaidOnlyWhileBibblesWorks() {
+        XCTAssertTrue(AgentNarration.speaks(during: .looking))
+        XCTAssertTrue(AgentNarration.speaks(during: .running(done: 0, total: 1)))
+        XCTAssertFalse(AgentNarration.speaks(during: .preview))
+        XCTAssertFalse(AgentNarration.speaks(during: .done))
     }
 
     func testOnlyClicksOnTheSameSpotRepeat() {
