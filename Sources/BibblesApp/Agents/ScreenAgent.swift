@@ -3193,6 +3193,28 @@ enum ScreenOneStep {
         return !isBrowser && controls < fewControls
     }
 
+    /// Before the next screenshot: menus and lists (Excel's ribbon menus) take a moment to appear,
+    /// and a screenshot taken too soon shows them closed, so the planner clicked the button again,
+    /// which closed the menu it had opened.
+    static let settleNanoseconds: UInt64 = 1_000_000_000
+
+    /// The same click as the last step (Conditional Formatting again): a second click closes what the
+    /// first one opened. Once, Bibbles waits and looks again instead; asked a second time, it clicks.
+    static func holdingRepeatedClick(_ plan: ScreenPlan, lastStep: String?) -> ScreenPlan? {
+        guard let first = plan.steps.first, let lastStep, first.repeatKey == lastStep else { return nil }
+        switch first {
+        case .click, .clickItem: break
+        default: return nil
+        }
+        var held = plan
+        held.steps = [.wait(1_000)]
+        held.done = false
+        return held
+    }
+
+    static let repeatedClickLine = "Bibbles didn't click the same place twice in a row: a second click closes the menu or "
+        + "list the first click opened. Look at this screenshot: if it's open, choose from it now."
+
     /// Only the first step runs; the rest is planned again from the next screenshot.
     static func first(of plan: ScreenPlan) -> ScreenPlan {
         guard plan.steps.count > 1 else { return plan }
@@ -3208,7 +3230,9 @@ enum ScreenOneStep {
         screen. Give exactly ONE step per answer, with "done": false: a click at its place on the screenshot (x and y, \
         the centre of the thing), a key, typing, or a script. Bibbles runs it and shows you the new screenshot. On \
         that screenshot, first check your last step worked (the menu opened, the right item is highlighted, the box \
-        shows the right value, the window closed); if it didn't, try another way, never the same step again. To \
+        shows the right value, the window closed); if it didn't, try another way, never the same step again. A \
+        menu, list or dialog your last step opened is where the next step happens: click the option in it, never \
+        press escape on it and never click the button that opened it again (that closes it). To \
         type into a box that already has text (the Name Box, a value box), click it first: Bibbles replaces what \
         is in it. Say what you do now in "summary" ("I'll open Highlight Cells Rules."). When the screenshot shows \
         the whole task finished, answer "done": true with no steps, and the result in "answer".
@@ -3254,7 +3278,7 @@ enum ScreenAgentPrompt {
         - menu {"path":["File","Export as PDF…"]}: a menu bar path exactly as listed. In Microsoft Office (Excel, Word, PowerPoint), when you use the screen, take the shortest way a skilled person would, through the ribbon you see on the screenshot (click its buttons and drop-down items by sight, one opening per answer) or the menu bar: e.g. Excel sorting ["Data","Sort…"], a chart ["Insert","Chart",…], cell format ["Format","Cells…"]. For Excel conditional formatting use the ready-made rules, never New Rule: Home ribbon ▸ Conditional Formatting ▸ Highlight Cells Rules ▸ Greater Than… / Less Than… / Between… / Equal To… (or Top/Bottom Rules); its window already says "Cell Value greater than": only select all in the value box and type the number, then choose the "Format with" colour (e.g. "Green Fill with Dark Green Text", "Light Red Fill with Dark Red Text") and press OK. One rule per window; for two rules open it twice. Select the cells first. A menu item that opens a window ends your answer: set "done": false and fill the window on your next look.
         EXCEL AND SHEETS ON SCREEN: select a range by clicking the Name Box (top left, left of the formula bar, it shows the current cell such as D6), typing the range ("D6:D24", data cells only, never the header) and pressing return; check the status bar's Count before going on. When you finish formatting a range, click an empty cell outside it so the user sees the result.
         CHECK AS YOU GO, like a careful person: after typing into a box in a window (a value, a name, a number), look at the box on the next screenshot before pressing OK; if it shows something else (an old "0", the text twice), select all in it (cmd+a) and type again. A "the box shows …" line in "Already done" means the typing didn't take: fix it first.
-        CLEAR THE WAY FIRST: if something that isn't part of the task covers the work or takes the keys (macOS's screenshot toolbar, a tooltip, a notification, an open menu from before), close it first (key escape, or its close button), then go on.
+        CLEAR THE WAY FIRST: if something that isn't part of the task covers the work or takes the keys (macOS's screenshot toolbar, a tooltip, a notification, an open menu left from before the task), close it first (key escape, or its close button), then go on. A menu, list or dialog that YOUR last step opened is not in the way: choose from it.
         - press {"target":"Save"}: a button listed in the description.
         - fill {"field":"Email","value":"{{email}}"}: a listed field; value is a placeholder or words the user said.
         - toggle {"target":"Remember me","on":false}; choose {"target":"Country","option":"India"}: picks an option of a pop-up; "target" is the pop-up as listed (its name, or the option it shows now) and "option" one of its listed options, word for word. Never click an option's text instead: it isn't on screen until the pop-up opens.

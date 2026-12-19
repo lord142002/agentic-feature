@@ -1657,6 +1657,12 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertFalse(one.done)
         let finished = ScreenPlan(summary: "Done", steps: [])
         XCTAssertTrue(ScreenOneStep.first(of: finished).done)
+        // The same click again (it would close the menu the first one opened): wait and look once.
+        let again = ScreenPlan(summary: "", steps: [.click(x: 1, y: 2, label: "Home", final: false)])
+        let held = ScreenOneStep.holdingRepeatedClick(again, lastStep: again.steps[0].repeatKey)
+        XCTAssertEqual(held?.steps, [.wait(1_000)])
+        XCTAssertEqual(held?.done, false)
+        XCTAssertNil(ScreenOneStep.holdingRepeatedClick(again, lastStep: "wait 1000"))
     }
 
     func testScriptStepsAreRead() {

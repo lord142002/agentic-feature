@@ -112,6 +112,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private var repeatWarnings = 0
     /// This task works one step per look, checking the screenshot after each (like a person).
     private(set) var oneStep = false
+    /// One step per look: the last step run, to catch the same click twice in a row.
+    private var lastOneStep: String?
     private var roundLimit: Int { oneStep ? Self.oneStepRounds : Self.maxRounds }
     private var stepLimit: Int { oneStep ? Self.oneStepTotalSteps : Self.maxTotalSteps }
     /// Why Bibbles stopped by itself (shown while testing): a limit hit, or a repeat.
@@ -232,6 +234,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         lastLook = nil
         repeatWarnings = 0
         oneStep = false
+        lastOneStep = nil
         stopReason = nil
         apiOnly = ConnectedAppRouting.isAPIOnly(request.text, among: ConnectedAppsStore.shared.connectedApps)
             && !ScreenAgentDetector.isDetailsFill(request.text)
@@ -306,6 +309,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 let apiOnly = self.apiOnly
                 let wantsScreenshot = !apiOnly
                     && !(isFirst && (ScreenQuickPlan.isOpenRequest(text) || ScreenAgentDetector.isDetailsFill(text)))
+                // One step per look: the menu the last click opened has time to appear on the screenshot.
+                if !isFirst, self.oneStep { try? await Task.sleep(nanoseconds: ScreenOneStep.settleNanoseconds) }
                 let shotCenter = Self.windowCenter(of: app) ?? NSEvent.mouseLocation
                 let pendingShot = wantsScreenshot ? Task.detached(priority: .userInitiated) { await Self.capture(center: shotCenter) } : nil
                 var snapshot = apiOnly ? ScreenSnapshot(appName: app.localizedName ?? "this app", menus: [], controls: [], fields: [])
@@ -461,7 +466,16 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                         return
                     }
                     // One step per look: only the first step runs; Bibbles looks again after it.
-                    plan = self.oneStep ? ScreenOneStep.first(of: parsedPlan) : parsedPlan
+                    var thisPlan = self.oneStep ? ScreenOneStep.first(of: parsedPlan) : parsedPlan
+                    if self.oneStep {
+                        if let held = ScreenOneStep.holdingRepeatedClick(thisPlan, lastStep: self.lastOneStep) {
+                            thisPlan = held
+                            self.history.append(ScreenOneStep.repeatedClickLine)
+                            Diagnostics.log("screen_agent", ["event": "heldRepeatedClick", "round": self.round])
+                        }
+                        self.lastOneStep = thisPlan.steps.first?.repeatKey
+                    }
+                    plan = thisPlan
                     if isFirst { self.firstPlan = parsedPlan }
                     dropped = parsed.dropped
                     self.log.planMilliseconds = (self.log.planMilliseconds ?? 0) + Int(Date().timeIntervalSince(started) * 1000)
