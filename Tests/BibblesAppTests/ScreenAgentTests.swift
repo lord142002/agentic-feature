@@ -1658,11 +1658,31 @@ final class ScreenAgentTests: XCTestCase {
         let finished = ScreenPlan(summary: "Done", steps: [])
         XCTAssertTrue(ScreenOneStep.first(of: finished).done)
         // The same click again (it would close the menu the first one opened): wait and look once.
-        let again = ScreenPlan(summary: "", steps: [.click(x: 1, y: 2, label: "Home", final: false)])
-        let held = ScreenOneStep.holdingRepeatedClick(again, lastStep: again.steps[0].repeatKey)
+        let conditional = ScreenStep.click(x: 0.624, y: 0.142, label: "Conditional Formatting", final: false)
+        let again = ScreenPlan(summary: "", steps: [.click(x: 0.627, y: 0.139, label: "Conditional Formatting", final: false)])
+        let held = ScreenOneStep.holdingRepeatedClick(again, lastStep: conditional)
         XCTAssertEqual(held?.steps, [.wait(1_000)])
         XCTAssertEqual(held?.done, false)
-        XCTAssertNil(ScreenOneStep.holdingRepeatedClick(again, lastStep: "wait 1000"))
+        XCTAssertNil(ScreenOneStep.holdingRepeatedClick(again, lastStep: .wait(1_000)))
+        // The menu's first item opens just under that label: clicking it is the next step, not a repeat.
+        let highlight = ScreenPlan(summary: "", steps: [.click(x: 0.625, y: 0.152, label: "Highlight Cells Rules…", final: false)])
+        XCTAssertNil(ScreenOneStep.holdingRepeatedClick(highlight, lastStep: conditional))
+        let greaterThan = ScreenPlan(summary: "", steps: [.click(x: 0.80, y: 0.152, label: "Greater Than…", final: false)])
+        XCTAssertNil(ScreenOneStep.holdingRepeatedClick(greaterThan, lastStep: highlight.steps[0]))
+    }
+
+    func testOnlyClicksOnTheSameSpotRepeat() {
+        // Points are 0…1: two clicks far apart are never "the same click" (they all used to look alike).
+        let topLeft = ScreenStep.click(x: 0.10, y: 0.10, label: "", final: false)
+        let bottomRight = ScreenStep.click(x: 0.90, y: 0.90, label: "", final: false)
+        XCTAssertFalse(topLeft.repeats(bottomRight))
+        XCTAssertNotEqual(topLeft.repeatKey, bottomRight.repeatKey)
+        XCTAssertTrue(topLeft.repeats(.click(x: 0.105, y: 0.095, label: "OK", final: false)))
+        XCTAssertFalse(topLeft.repeats(.click(x: 0.10, y: 0.13, label: "", final: false)))
+        XCTAssertTrue(ScreenStep.clickItem(4, label: "Bold", final: false).repeats(.clickItem(4, label: "", final: false)))
+        XCTAssertTrue(ScreenStep.same([topLeft, .key("return", final: false)], [topLeft, .key("return", final: false)]))
+        XCTAssertFalse(ScreenStep.same([topLeft], [bottomRight]))
+        XCTAssertFalse(ScreenStep.same([topLeft], [topLeft, topLeft]))
         // No scripts in these apps: a script is skipped for the screen step after it, or Bibbles looks again.
         let script = ScreenStep.script(.run(app: "Microsoft Excel", code: "get name of active sheet", about: "read"))
         let mixed = ScreenOneStep.first(of: ScreenPlan(summary: "", steps: [script, .click(x: 1, y: 2, label: "Home", final: false)]))

@@ -107,15 +107,15 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// Times the AI was asked again because a step of its plan was skipped.
     private var skipRetries = 0
     /// The last plan's steps and the screen they were planned on, to spot a repeat with no progress.
-    private var lastLook: (steps: [String], screen: String)?
+    private var lastLook: (steps: [ScreenStep], screen: String)?
     /// Repeats already told to the planner since the last progress.
     private var repeatWarnings = 0
     /// This task works one step per look, checking the screenshot after each (like a person).
     private(set) var oneStep = false
     /// One step per look: the last step run, to catch the same click twice in a row.
-    private var lastOneStep: String?
+    private var lastOneStep: ScreenStep?
     /// The click held back last round (the same click twice in a row); asked for again, Bibbles stops.
-    private var heldClick: String?
+    private var heldClick: ScreenStep?
     private var roundLimit: Int { oneStep ? Self.oneStepRounds : Self.maxRounds }
     private var stepLimit: Int { oneStep ? Self.oneStepTotalSteps : Self.maxTotalSteps }
     /// Why Bibbles stopped by itself (shown while testing): a limit hit, or a repeat.
@@ -474,7 +474,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     var thisPlan = self.oneStep ? ScreenOneStep.first(of: parsedPlan) : parsedPlan
                     if self.oneStep {
                         if ScreenOneStep.hasScript(parsedPlan) { self.history.append(ScreenOneStep.scriptsOffLine) }
-                        if let heldClick = self.heldClick, let step = thisPlan.steps.first, step.repeatKey == heldClick {
+                        if let heldClick = self.heldClick, let step = thisPlan.steps.first, step.repeats(heldClick) {
                             self.result.stopped = true
                             self.stopReason = ScreenOneStep.stuckLine(Self.stepName(step))
                             Diagnostics.log("screen_agent", ["event": "stuckOnClick", "round": self.round])
@@ -483,12 +483,12 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                         }
                         self.heldClick = nil
                         if let held = ScreenOneStep.holdingRepeatedClick(thisPlan, lastStep: self.lastOneStep) {
-                            self.heldClick = thisPlan.steps.first?.repeatKey
+                            self.heldClick = thisPlan.steps.first
                             thisPlan = held
                             self.history.append(ScreenOneStep.repeatedClickLine)
                             Diagnostics.log("screen_agent", ["event": "heldRepeatedClick", "round": self.round])
                         }
-                        self.lastOneStep = thisPlan.steps.first?.repeatKey
+                        self.lastOneStep = thisPlan.steps.first
                     }
                     plan = thisPlan
                     if isFirst { self.firstPlan = parsedPlan }
@@ -501,8 +501,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 // The same steps again on a screen that didn't change: the last ones did nothing.
                 // Once, the planner is told and tries another way; a second time, Bibbles stops (each look costs).
                 let screenNow = snapshot.describe(details: details)
-                let stepsNow = plan.steps.map(\.repeatKey)
-                if !stepsNow.isEmpty, let last = self.lastLook, last.steps == stepsNow, last.screen == screenNow {
+                let stepsNow = plan.steps
+                if !stepsNow.isEmpty, let last = self.lastLook, ScreenStep.same(last.steps, stepsNow), last.screen == screenNow {
                     if self.repeatWarnings >= 1 {
                         let count = stepsNow.count
                         let first = plan.steps.first.map(Self.stepName) ?? ""
@@ -526,7 +526,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     self.planRound()
                     return
                 }
-                if let last = self.lastLook, last.steps != stepsNow || last.screen != screenNow { self.repeatWarnings = 0 }
+                if let last = self.lastLook, !ScreenStep.same(last.steps, stepsNow) || last.screen != screenNow { self.repeatWarnings = 0 }
                 self.lastLook = (stepsNow, screenNow)
                 var preview = ScreenPlanValidator.preview(plan, snapshot: snapshot, request: text, details: details, dropped: dropped,
                                                           knownFiles: self.knownFiles)

@@ -81,15 +81,46 @@ enum ScreenStep: Equatable {
 
 /// A point on the screenshot (0…1 from the top left).
 extension ScreenStep {
-    /// What a step does, for spotting a plan that repeats the last one: a click is the same
-    /// click when it lands within 25 points (0-1000), whatever its label says.
+    /// What a step does, for spotting a plan that repeats the last one. Points are 0…1 here
+    /// (the planner's 0-1000 divided by 1000): a click's key is the 1% square of the screen it lands in.
     var repeatKey: String {
         switch self {
-        case let .click(x, y, _, _): return "click \(Int(x / 25)),\(Int(y / 25))"
+        case let .click(x, y, _, _): return "click \(Self.spot(x)),\(Self.spot(y))"
         case let .clickItem(number, _, _): return "item \(number)"
-        case let .drag(x, y, toX, toY, _, _): return "drag \(Int(x / 25)),\(Int(y / 25)) \(Int(toX / 25)),\(Int(toY / 25))"
+        case let .drag(x, y, toX, toY, _, _): return "drag \(Self.spot(x)),\(Self.spot(y)) \(Self.spot(toX)),\(Self.spot(toY))"
         default: return String(describing: self)
         }
+    }
+
+    /// The 1% band of the screen a point (0…1) is in.
+    static func spot(_ value: Double) -> Int { Int((value * 100).rounded(.down)) }
+
+    /// How close two points (0…1) are to be the same spot: about 1% of the screen each way.
+    static let sameSpot = 0.012
+
+    /// The same step as `other` again. A click repeats when it lands within about 1% of the screen
+    /// each way and doesn't name something else: Excel's "Highlight Cells Rules" opens right where
+    /// the "Conditional Formatting" label was, a hair lower, and clicking it is progress, not a repeat.
+    func repeats(_ other: ScreenStep) -> Bool {
+        func near(_ a: Double, _ b: Double) -> Bool { abs(a - b) <= Self.sameSpot }
+        switch (self, other) {
+        case let (.click(x, y, label, _), .click(otherX, otherY, otherLabel, _)):
+            let (one, two) = (Self.target(label), Self.target(otherLabel))
+            return near(x, otherX) && near(y, otherY) && (one.isEmpty || two.isEmpty || one == two)
+        case let (.drag(x, y, toX, toY, _, _), .drag(otherX, otherY, otherToX, otherToY, _, _)):
+            return near(x, otherX) && near(y, otherY) && near(toX, otherToX) && near(toY, otherToY)
+        default:
+            return repeatKey == other.repeatKey
+        }
+    }
+
+    /// The same steps as `other`, one for one.
+    static func same(_ steps: [ScreenStep], _ other: [ScreenStep]) -> Bool {
+        steps.count == other.count && zip(steps, other).allSatisfy { $0.repeats($1) }
+    }
+
+    private static func target(_ label: String) -> String {
+        ToolGateText.fold(label.replacingOccurrences(of: "…", with: "").replacingOccurrences(of: "...", with: ""))
     }
 
     /// Steps that need no look at the screen: connected-app actions, facts, web search,
@@ -3199,9 +3230,9 @@ enum ScreenOneStep {
     static let settleNanoseconds: UInt64 = 1_000_000_000
 
     /// The same click as the last step (Conditional Formatting again): a second click closes what the
-    /// first one opened. Once, Bibbles waits and looks again instead; asked a second time, it clicks.
-    static func holdingRepeatedClick(_ plan: ScreenPlan, lastStep: String?) -> ScreenPlan? {
-        guard let first = plan.steps.first, let lastStep, first.repeatKey == lastStep else { return nil }
+    /// first one opened. Once, Bibbles waits and looks again instead; asked for again, it stops.
+    static func holdingRepeatedClick(_ plan: ScreenPlan, lastStep: ScreenStep?) -> ScreenPlan? {
+        guard let first = plan.steps.first, let lastStep, first.repeats(lastStep) else { return nil }
         switch first {
         case .click, .clickItem: break
         default: return nil
