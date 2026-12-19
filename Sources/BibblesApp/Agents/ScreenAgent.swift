@@ -1663,6 +1663,8 @@ struct ScreenSnapshot {
     /// In a web browser the work is on the page: only the few menu items a task
     /// may need are sent (the full menu bar is ~2,000 words on every look).
     var isBrowser = false
+    /// Menu bar lines described to the planner (Office apps: more, their commands live there).
+    var menuLimit = 250
 
     static let browserIDs: Set<String> = ["com.apple.Safari", "com.apple.SafariTechnologyPreview", "com.google.Chrome",
                                           "org.mozilla.firefox", "com.microsoft.edgemac", "com.brave.Browser",
@@ -1734,7 +1736,7 @@ struct ScreenSnapshot {
     /// What the planner sees: titles and field labels only. Field contents
     /// are never sent ("has text" / "empty").
     func describe(details: MyDetails) -> String {
-        let menuLines = (isBrowser ? Self.browserMenus(menus) : menus).prefix(250).map { $0.path.joined(separator: " > ") + ($0.enabled ? "" : " (greyed out)") }
+        let menuLines = (isBrowser ? Self.browserMenus(menus) : menus).prefix(menuLimit).map { $0.path.joined(separator: " > ") + ($0.enabled ? "" : " (greyed out)") }
         let shownControls = self.shownControls
         let controlLines = shownControls.enumerated().map { index, control -> String in
             var line = "[\(index + 1)] \(ScreenAX.kind(control.role)): \(control.title)" + position(control.center)
@@ -1851,8 +1853,10 @@ enum ScreenAX {
     static func snapshot(of app: NSRunningApplication) async -> ScreenSnapshot {
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-        let deadline = Date().addingTimeInterval(1.2)
-        let menuItems = menus(of: appElement, deadline: deadline)
+        // Office apps: commands go through the menu bar (their ribbon is hard to read), and it is long.
+        let isDocumentApp = documentApps.contains(app.bundleIdentifier ?? "")
+        let deadline = Date().addingTimeInterval(isDocumentApp ? 2.0 : 1.2)
+        let menuItems = menus(of: appElement, deadline: deadline, limit: isDocumentApp ? 900 : 400)
         let isBrowser = browserBundles.contains(app.bundleIdentifier ?? "")
         var found = controls(of: app, deadline: Date().addingTimeInterval(2.5), webPickers: isBrowser).map(\.control)
         // A browser that was just asked builds its page tree a moment later: look once more.
@@ -1863,23 +1867,25 @@ enum ScreenAX {
         let fields = FormFieldScanner().fields(in: app, limit: 40)
         var centers: [Int: CGPoint] = [:]
         for field in fields { centers[field.id] = center(of: field.element) }
-        return ScreenSnapshot(appName: app.localizedName ?? "this app", menus: menuItems, controls: found, fields: fields,
-                              fieldCenters: centers, primaryHeight: ScreenGeometry.primaryHeight)
+        var snapshot = ScreenSnapshot(appName: app.localizedName ?? "this app", menus: menuItems, controls: found, fields: fields,
+                                      fieldCenters: centers, primaryHeight: ScreenGeometry.primaryHeight)
+        if isDocumentApp { snapshot.menuLimit = 600 }
+        return snapshot
     }
 
-    static func menus(of appElement: AXUIElement, deadline: Date) -> [(path: [String], enabled: Bool)] {
+    static func menus(of appElement: AXUIElement, deadline: Date, limit: Int = 400) -> [(path: [String], enabled: Bool)] {
         guard let bar = element(appElement, kAXMenuBarAttribute) else { return [] }
         var result: [(path: [String], enabled: Bool)] = []
         // The first item is the Apple menu.
         for top in children(bar).dropFirst() where Date() < deadline {
             let topTitle = title(top)
             guard !topTitle.isEmpty, let menu = children(top).first else { continue }
-            for item in children(menu) where result.count < 400 {
+            for item in children(menu) where result.count < limit {
                 let itemTitle = title(item)
                 guard !itemTitle.isEmpty else { continue }
                 let enabled = (value(item, kAXEnabledAttribute) as? Bool) ?? true
                 if let submenu = children(item).first, string(submenu, kAXRoleAttribute) == "AXMenu" {
-                    for sub in children(submenu) where result.count < 400 {
+                    for sub in children(submenu) where result.count < limit {
                         let subTitle = title(sub)
                         if !subTitle.isEmpty { result.append(([topTitle, itemTitle, subTitle], (value(sub, kAXEnabledAttribute) as? Bool) ?? true)) }
                     }
@@ -3133,7 +3139,7 @@ enum ScreenAgentPrompt {
         "answer": when the request asks something about the screen ("tell me", "which", "what", "how many", "show me … and say"), put the answer, read from the screen right now, in the user's language, on your answer with "done": true ("Your favorites: hello and Meeting Notes."). Start with exactly what was asked, quoted word for word when it is text someone wrote, with who wrote it ("Latest comment, from rahul_22: \"Great shot!\""); add at most one short sentence of context after it; under 300 characters. It is shown highlighted and read aloud. Never a plan or a summary of what you did; null when nothing was asked.
         "working_on": the number (from 1) of the checklist item these steps work on. Move it on only once the earlier items are really done. When a step went wrong or was skipped, stay on that item and try another way (keys instead of clicks, a direct web address, a menu) before going on; never mark something done that you didn't see done.
         Step actions (no others):
-        - menu {"path":["File","Export as PDF…"]}: a menu bar path exactly as listed.
+        - menu {"path":["File","Export as PDF…"]}: a menu bar path exactly as listed. In Microsoft Office (Excel, Word, PowerPoint) give every command through the menu bar, never the ribbon (its buttons and drop-downs can't be read or clicked reliably): e.g. Excel conditional formatting is menu ["Format","Conditional Formatting…"] (then New Rule in the window that opens), sorting ["Data","Sort…"], a chart ["Insert","Chart",…], cell format ["Format","Cells…"]. Select the cells first. A menu item that opens a window ends your answer: set "done": false and fill the window on your next look.
         - press {"target":"Save"}: a button listed in the description.
         - fill {"field":"Email","value":"{{email}}"}: a listed field; value is a placeholder or words the user said.
         - toggle {"target":"Remember me","on":false}; choose {"target":"Country","option":"India"}.
