@@ -417,7 +417,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                             strictSchema: ScreenPlanParser.strictSchema,
                             maxTokens: 4_000, timeLimit: 45, image: capture?.jpeg,
                             careful: careful || message != userMessage,
-                            effort: sizing.map { careful || message != userMessage ? $0.size.thinking : "low" },
+                            effort: sizing.map { $0.size.thinking },
                             session: .shared) { raw -> ScreenParseResult? in
                             let candidate = ScreenPlanParser.parse(raw)
                             return candidate.isValid ? candidate : nil
@@ -428,7 +428,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     // Streamed: the first steps run while the planner is still writing the next ones.
                     if self.mayStream(screen: snapshot.describe(details: details)), let first = models.first {
                         switch try await self.planStreamed(model: first, system: system, user: userMessage, image: capture?.jpeg,
-                                                           careful: careful, effort: sizing.map { careful ? $0.size.thinking : "low" },
+                                                           careful: careful, effort: sizing.map { $0.size.thinking },
                                                            app: app, snapshot: snapshot, details: details) {
                         case .reply(let streamedReply, let streamedParse):
                             answer = (streamedReply, streamedParse)

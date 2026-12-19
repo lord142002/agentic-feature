@@ -2312,18 +2312,18 @@ private struct DeveloperPage: View {
             Card {
                 SettingRow(title: "Jev picks the agent model",
                            detail: "Jev sizes each agent task: small → Haiku 5.5, medium → the model below, hard → Sonnet 5.5, "
-                               + "thinking at medium. A plan the model can't make goes one size up. Off: the agent planner "
+                               + "with thinking off (GPT-6.1 Sol can't turn it off: it thinks at low). A plan the model can't make goes one size up. Off: the agent planner "
                                + "and screen agent models below.") {
                     Toggle("", isOn: $agentSizing).toggleStyle(.switch).labelsHidden()
                         .accessibilityLabel("Jev picks the agent model")
                 }
                 RowDivider()
                 SettingRow(title: "Medium tasks",
-                           detail: "The model for tasks Jev calls medium. GPT-6.1 Sol and GPT-6.1 Terra think at medium; Sonnet 5.5 at low.") {
+                           detail: "The model for tasks Jev calls medium. Terra and Sonnet 5.5 answer with no thinking; Sol must think, at low.") {
                     Picker("", selection: $agentMediumModel) {
-                        Text("GPT-6.1 Sol · medium thinking").tag(AgentSize.mediumSol)
-                        Text("GPT-6.1 Terra · medium thinking").tag(AgentSize.mediumTerra)
-                        Text("Sonnet 5.5 · low thinking").tag(AgentSize.mediumSonnetLow)
+                        Text("GPT-6.1 Sol · low thinking").tag(AgentSize.mediumSol)
+                        Text("GPT-6.1 Terra · no thinking").tag(AgentSize.mediumTerra)
+                        Text("Sonnet 5.5 · no thinking").tag(AgentSize.mediumSonnetLow)
                     }
                     .labelsHidden()
                     .frame(width: 240)

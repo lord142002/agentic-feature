@@ -13,17 +13,17 @@ final class AgentSizingTests: XCTestCase {
         XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt61Sol.id, ModelCatalog.sonnet55.id])
         XCTAssertEqual(AgentSize.medium.model.id, ModelCatalog.gpt61Sol.id)
         XCTAssertEqual(AgentSize.hard.models.first?.id, ModelCatalog.sonnet55.id)
-        XCTAssertEqual(AgentSize.allCases.map(\.thinking), ["medium", "medium", "medium"])
+        XCTAssertEqual(AgentSize.allCases.map(\.thinking), ["none", "none", "none"])
+        XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt61Sol), "low", "Sol can't turn thinking off")
+        XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt61Terra), "none")
     }
 
-    func testMediumCanUseSonnetAtLowThinking() {
+    func testMediumCanUseSonnet() {
         let defaults = UserDefaults.standard
         defaults.set(AgentSize.mediumSonnetLow, forKey: AgentSize.mediumModelKey)
         defer { defaults.removeObject(forKey: AgentSize.mediumModelKey) }
         XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.sonnet55.id, ModelCatalog.gpt61Sol.id])
-        XCTAssertEqual(AgentSize.medium.thinking, "low")
-        XCTAssertEqual(AgentSize.small.thinking, "medium")
-        XCTAssertEqual(AgentSize.hard.thinking, "medium")
+        XCTAssertEqual(AgentSize.medium.thinking, "none")
     }
 
     func testMediumCanStillUseTerra() {
@@ -31,7 +31,7 @@ final class AgentSizingTests: XCTestCase {
         defaults.set(AgentSize.mediumTerra, forKey: AgentSize.mediumModelKey)
         defer { defaults.removeObject(forKey: AgentSize.mediumModelKey) }
         XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt61Terra.id, ModelCatalog.sonnet55.id])
-        XCTAssertEqual(AgentSize.medium.thinking, "medium")
+        XCTAssertEqual(AgentSize.medium.thinking, "none")
     }
 
     func testJevsSizeIsUsedAsGivenEvenWhenUnsure() {
@@ -65,9 +65,11 @@ final class AgentSizingTests: XCTestCase {
     }
 
     func testTheModelNoteNamesModelAndSize() {
-        XCTAssertEqual(AgentSizing.note(model: ModelCatalog.haiku55, size: .small, backup: false), "Haiku 5.5 · small task · medium thinking")
+        XCTAssertEqual(AgentSizing.note(model: ModelCatalog.haiku55, size: .small, backup: false), "Haiku 5.5 · small task · no thinking")
         XCTAssertEqual(AgentSizing.note(model: ModelCatalog.gpt61Terra, size: .small, backup: true),
-                       "GPT-6.1 Terra · small task · medium thinking (stepped up)")
+                       "GPT-6.1 Terra · small task · no thinking (stepped up)")
+        XCTAssertEqual(AgentSizing.note(model: ModelCatalog.gpt61Sol, size: .medium, backup: false),
+                       "GPT-6.1 Sol · medium task · low thinking")
     }
 
     func testMediumThinkingIsSentToEveryProvider() throws {
@@ -77,6 +79,19 @@ final class AgentSizingTests: XCTestCase {
         let sonnet = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.sonnet55, system: "S", user: "U",
                                                                         careful: false, effort: "medium"))
         XCTAssertEqual((sonnet["output_config"] as? [String: Any])?["effort"] as? String, "medium")
+    }
+
+    func testNoThinkingIsSentToEveryProvider() throws {
+        func body(_ model: ModelChoice) throws -> [String: Any] {
+            StubURLProtocol.json(of: try AgentPlanner.request(model: model, system: "S", user: "U", effort: "none"))
+        }
+        XCTAssertEqual((try body(ModelCatalog.gpt61Terra)["reasoning"] as? [String: Any])?["effort"] as? String, "none")
+        XCTAssertEqual((try body(ModelCatalog.gpt61Sol)["reasoning"] as? [String: Any])?["effort"] as? String, "low")
+        let haiku = try body(ModelCatalog.haiku55)
+        XCTAssertEqual((haiku["thinking"] as? [String: Any])?["type"] as? String, "disabled")
+        XCTAssertEqual((haiku["output_config"] as? [String: Any])?["effort"] as? String, "low")
+        let sonnet = try body(ModelCatalog.sonnet55)
+        XCTAssertEqual((sonnet["thinking"] as? [String: Any])?["type"] as? String, "between_tools")
     }
 }
 #endif

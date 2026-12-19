@@ -2,7 +2,7 @@
 import Foundation
 
 /// How big an agent task is. Jev decides it from the request before planning,
-/// and the size picks the planner model. Every size thinks at "medium".
+/// and the size picks the planner model. No size thinks: a look at the screen needs a quick answer.
 enum AgentSize: String, CaseIterable, Codable {
     case small, medium, hard
 
@@ -15,10 +15,10 @@ enum AgentSize: String, CaseIterable, Codable {
         }
     }
 
-    /// Thinking level: medium for every size, except medium tasks on Sonnet 5.5 (low).
-    var thinking: String {
-        self == .medium && AgentSize.mediumUsesSonnet ? "low" : "medium"
-    }
+    /// Thinking level: "none" for every agent task (screen, apps, connected apps): each look waits on
+    /// the answer, and thinking made each one seconds slower. A model that can't stop thinking
+    /// (GPT-6.1 Sol) thinks as little as it can ("low"): see `AgentPlanner.effort(_:for:)`.
+    var thinking: String { "none" }
 
     /// Settings → Developer: the model for medium tasks.
     static let mediumModelKey = "bibbles.dev.agentMediumModel"
@@ -119,7 +119,7 @@ struct AgentSizing: Equatable {
 
     /// "Haiku 5.5 · small task", what the card and the notch show.
     static func note(model: ModelChoice, size: AgentSize, backup: Bool) -> String {
-        model.name + " · \(size.rawValue) task · \(size.thinking) thinking" + (backup ? " (stepped up)" : "")
+        model.name + " · \(size.rawValue) task · " + AgentPlanner.thinkingLabel(size.thinking, for: model) + (backup ? " (stepped up)" : "")
     }
 }
 

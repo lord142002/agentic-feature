@@ -704,7 +704,8 @@ enum AgentPlanner {
                         maxTokens: Int = maxOutputTokens, image: Data? = nil, careful: Bool = true,
                         effort: String? = nil, stream: Bool = false) throws -> URLRequest {
         // Thinking counts toward the limit: a set level gets room for it.
-        let maxTokens = effort == nil ? maxTokens : maxTokens + 3_000
+        let effort = effort.map { Self.effort($0, for: model) }
+        let maxTokens = effort == nil || effort == "none" ? maxTokens : maxTokens + 3_000
         switch model.provider {
         case .openrouter:
             // A screenshot, when there is one, goes with the text as a data URL.
@@ -763,7 +764,11 @@ enum AgentPlanner {
             } else {
                 // Sonnet 5.5 thinks at "high" by default, billed as output: a plan needs less,
                 // and a routine look (same screen, last part went fine) less still: faster.
-                body["output_config"] = ["effort": effort ?? (careful ? "medium" : "low")]
+                body["output_config"] = ["effort": effort == "none" ? "low" : effort ?? (careful ? "medium" : "low")]
+                if effort == "none" {
+                    // Thinking off: Haiku 5.5 takes "disabled"; Sonnet 5.5 refuses it and takes "between_tools".
+                    body["thinking"] = ["type": model.id == ModelCatalog.sonnet55.id ? "between_tools" : "disabled"]
+                }
             }
             if stream { body["stream"] = true }
             return try LocalBackend.anthropicRequest(body: body, key: LocalBackend.key(.anthropic), stream: stream)
@@ -773,7 +778,22 @@ enum AgentPlanner {
     /// OpenRouter thinking level: "low", and for a routine look on OpenAI models (which
     /// have a lower level) "minimal": the plan comes back sooner.
     static func reasoningEffort(for model: ModelChoice, careful: Bool) -> String {
-        !careful && model.id.hasPrefix("openai/") ? "minimal" : "low"
+        guard !careful, model.id.hasPrefix("openai/") else { return "low" }
+        return mustThink.contains(model.id) ? "low" : "minimal"
+    }
+
+    /// Models that can't turn thinking off (OpenRouter lists their reasoning as mandatory, "low" the least).
+    static let mustThink: Set<String> = [ModelCatalog.gpt61Sol.id]
+
+    /// The level sent for a model: "none" becomes "low" on a model that must think.
+    static func effort(_ effort: String, for model: ModelChoice) -> String {
+        effort == "none" && mustThink.contains(model.id) ? "low" : effort
+    }
+
+    /// "no thinking" / "low thinking": what the card and the notch show.
+    static func thinkingLabel(_ effort: String, for model: ModelChoice) -> String {
+        let sent = Self.effort(effort, for: model)
+        return sent == "none" ? "no thinking" : sent + " thinking"
     }
 
     /// Claude models through OpenRouter keep the instructions cached between looks
