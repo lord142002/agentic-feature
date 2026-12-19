@@ -384,6 +384,36 @@ final class ScreenAgentTests: XCTestCase {
     }
 
     @MainActor
+    func testAnOptionReadFromThePopUpIsTheWayToDoTheTask() {
+        // Excel's New Formatting Rule: the rule type is picked from a pop-up the user never named.
+        let rule = ScreenControl(role: "AXPopUpButton", title: "Only format top or bottom ranked values", isOn: nil,
+                                 options: ["Format all cells based on their values", "Format only cells that contain",
+                                           "Only format top or bottom ranked values"])
+        let unread = ScreenControl(role: "AXPopUpButton", title: "Format with", isOn: nil, options: [])
+        let plan = ScreenPlan(summary: "", steps: [
+            .choose("Only format top or bottom ranked values", option: "Format only cells that contain"),
+            .choose("Format with", option: "Green Fill with Dark Green Text")
+        ])
+        let request = "apply conditional formatting to the gst column, green above 50 and red below 50"
+        let inExcel = ScreenPlanValidator.preview(plan, snapshot: snapshot(controls: [rule, unread]), request: request, details: me)
+        XCTAssertEqual(inExcel.lines.map(\.text), ["Choose “Format only cells that contain” in “Only format top or bottom ranked values”",
+                                                   "Choose “Green Fill with Dark Green Text” in “Format with”"])
+        XCTAssertTrue(inExcel.dropped.isEmpty)
+
+        // On a web page an option nobody can check still needs the user's words (orders, payments, shipping).
+        var page = snapshot(controls: [rule, unread])
+        page.isBrowser = true
+        let onPage = ScreenPlanValidator.preview(plan, snapshot: page, request: request, details: me)
+        XCTAssertEqual(onPage.lines.count, 1, "the listed option is fine, the unread one isn't")
+
+        // A listed option with a final-action word asks first.
+        let action = ScreenControl(role: "AXPopUpButton", title: "Action", isOn: nil, options: ["Keep", "Submit"])
+        let risky = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: [.choose("Action", option: "Submit")]),
+                                                snapshot: snapshot(controls: [action]), request: "finish it", details: me)
+        XCTAssertEqual(risky.lines.first?.asksFirst, true)
+    }
+
+    @MainActor
     func testDarkModeIsAMacActionAndCanBeUndone() {
         let plan = ScreenPlan(summary: "", steps: [.mac(AgentToolCall(name: "set_dark_mode", input: ["mode": .string("on")]))])
         let preview = ScreenPlanValidator.preview(plan, snapshot: snapshot(), request: "go to settings and turn on dark mode", details: me)

@@ -2632,8 +2632,16 @@ enum ScreenPlanValidator {
             case .choose(let title, let option):
                 let saidOrSaved = requestFolded.contains(ToolGateText.fold(option))
                     || MyDetails.Key.allCases.contains { ToolGateText.fold(details.value($0)) == ToolGateText.fold(option) }
-                guard saidOrSaved else { drop(index, "“\(option)” wasn't in your request or your details"); continue }
-                guard let popUp = control(title, roles: ["AXPopUpButton", "AXMenuButton"]) else {
+                if ScreenSafety.neverWord(in: option) != nil { drop(index, "Bibbles never chooses “\(option)”"); continue }
+                let found = control(title, roles: ["AXPopUpButton", "AXMenuButton"])
+                // An option read from the pop-up on screen is the way to do what was asked (Excel's "Format
+                // only cells that contain"); one the AI made up, or that nobody can check, needs the user's words.
+                let listed = found?.options.contains { ScreenAX.normalized($0) == ScreenAX.normalized(option) } ?? false
+                // A pop-up in an app's own window that doesn't list its options until it opens: the executor
+                // finds the option when it opens it, or stops. Never on a web page (orders, payments, shipping).
+                let unread = (found.map { $0.options.isEmpty } ?? false) && !snapshot.isBrowser
+                guard saidOrSaved || listed || unread else { drop(index, "“\(option)” wasn't in your request or your details"); continue }
+                guard let popUp = found else {
                     // A pop-up in the sheet a menu command opens (Format: PDF, PNG…).
                     if opensDialog {
                         add(.choose(title, option: option), "Choose “\(option)” in “\(title)”")
@@ -2647,7 +2655,8 @@ enum ScreenPlanValidator {
                 if !popUp.options.isEmpty, !popUp.options.contains(where: { ScreenAX.normalized($0) == ScreenAX.normalized(option) }) {
                     drop(index, "“\(title)” has no option “\(option)”"); continue
                 }
-                add(.choose(popUp.title, option: option), "Choose “\(option)” in “\(popUp.title)”")
+                add(.choose(popUp.title, option: option), "Choose “\(option)” in “\(popUp.title)”",
+                    asksFirst: !saidOrSaved && ScreenSafety.blockedWord(in: option) != nil)
             case .fill(let label, let value):
                 if MyDetailsMatcher.isNeverFill(label) { drop(index, "Bibbles never fills “\(label)”"); continue }
                 let key = ScreenAX.normalized(label)
@@ -3142,7 +3151,7 @@ enum ScreenAgentPrompt {
         - menu {"path":["File","Export as PDF…"]}: a menu bar path exactly as listed. In Microsoft Office (Excel, Word, PowerPoint) give every command through the menu bar, never the ribbon (its buttons and drop-downs can't be read or clicked reliably): e.g. Excel conditional formatting is menu ["Format","Conditional Formatting…"] (then New Rule in the window that opens), sorting ["Data","Sort…"], a chart ["Insert","Chart",…], cell format ["Format","Cells…"]. Select the cells first. A menu item that opens a window ends your answer: set "done": false and fill the window on your next look.
         - press {"target":"Save"}: a button listed in the description.
         - fill {"field":"Email","value":"{{email}}"}: a listed field; value is a placeholder or words the user said.
-        - toggle {"target":"Remember me","on":false}; choose {"target":"Country","option":"India"}.
+        - toggle {"target":"Remember me","on":false}; choose {"target":"Country","option":"India"}: picks an option of a pop-up; "target" is the pop-up as listed (its name, or the option it shows now) and "option" one of its listed options, word for word. Never click an option's text instead: it isn't on screen until the pop-up opens.
         - save {"folder":"Desktop","name":"holi final"}: in an open save/export sheet; folder and name only when the user said them.
         - click {"x":512,"y":300,"label":"Search box"}: a point on the SCREENSHOT, x and y from 0 to 1000 (top-left is 0,0). Use it for things the description doesn't list (web pages, canvases). Aim at the centre of the target.
         - type {"text":"Hello Sam, …"}: types text where the cursor is (click the field first, with a label naming it, e.g. "Message body"). You may write new text (an email, a message, a search) when the user asked for it. Don't sign it with the user's name unless they asked. In a sheet that is already open (Excel, Numbers): click the cell (or press cmd+up/arrows to reach it), type its value, then key "tab" (next column) or "return" (next row); the selected cell takes typing without a text box. One cell per type step.
@@ -3621,12 +3630,17 @@ final class ScreenExecutor {
             case .unverifiable: break
             }
         case .choose(let title, let option):
+            // An option with a final-action word (Delete, Buy…) asks first; a never-press one is never chosen.
+            if let stopped = await askFirstIfFinal(option, verb: "Choose", in: app) { return stopped }
             guard let found = await ScreenAX.findControl(title, roles: ["AXPopUpButton", "AXMenuButton"], in: app, timeout: 2),
                   ScreenAX.press(found.element) else { return "couldn't open “\(title)”" }
             try? await Task.sleep(nanoseconds: 350_000_000)
             let items = ScreenAX.children(found.element).flatMap(ScreenAX.children)
             guard let item = items.first(where: { ScreenAX.normalized(ScreenAX.title($0)) == ScreenAX.normalized(option) }),
-                  ScreenAX.press(item) else { return "couldn't choose “\(option)”" }
+                  ScreenAX.press(item) else {
+                ScreenAX.postKey(53)   // Escape: close the list it opened
+                return "couldn't choose “\(option)”"
+            }
         case .mailto(let url):
             let opener = NSWorkspace.shared.urlForApplication(toOpen: url)?.standardizedFileURL
             guard opener != nil else { return "there's no mail app set up on this Mac" }
