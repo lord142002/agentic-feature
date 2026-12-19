@@ -2319,10 +2319,11 @@ private struct DeveloperPage: View {
                 }
                 RowDivider()
                 SettingRow(title: "Medium tasks",
-                           detail: "The model for tasks Jev calls medium. Terra and Sonnet 5.5 answer with no thinking; Sol must think, at low.") {
+                           detail: "The model for tasks Jev calls medium. Terra, Luna and Sonnet 5.5 answer with no thinking; Sol must think, at low. Luna is the quickest and cheapest.") {
                     Picker("", selection: $agentMediumModel) {
                         Text("GPT-6.1 Sol · low thinking").tag(AgentSize.mediumSol)
                         Text("GPT-6.1 Terra · no thinking").tag(AgentSize.mediumTerra)
+                        Text("GPT-6 Luna · no thinking").tag(AgentSize.mediumLuna)
                         Text("Sonnet 5.5 · no thinking").tag(AgentSize.mediumSonnetLow)
                     }
                     .labelsHidden()

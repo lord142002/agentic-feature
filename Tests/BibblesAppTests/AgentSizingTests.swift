@@ -34,6 +34,14 @@ final class AgentSizingTests: XCTestCase {
         XCTAssertEqual(AgentSize.medium.thinking, "none")
     }
 
+    func testMediumCanUseLuna() {
+        let defaults = UserDefaults.standard
+        defaults.set(AgentSize.mediumLuna, forKey: AgentSize.mediumModelKey)
+        defer { defaults.removeObject(forKey: AgentSize.mediumModelKey) }
+        XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt6Luna.id, ModelCatalog.gpt61Sol.id])
+        XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt6Luna), "none")
+    }
+
     func testJevsSizeIsUsedAsGivenEvenWhenUnsure() {
         XCTAssertEqual(AgentSizer.parse(reply("small", 0.9))?.size, .small)
         XCTAssertEqual(AgentSizer.parse(reply("small", 0.4))?.size, .small)

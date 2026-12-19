@@ -24,6 +24,7 @@ enum AgentSize: String, CaseIterable, Codable {
     static let mediumModelKey = "bibbles.dev.agentMediumModel"
     static let mediumSol = "sol"
     static let mediumTerra = "terra"
+    static let mediumLuna = "luna"
     static let mediumSonnetLow = "sonnetLow"
     /// Medium tasks on Sonnet 5.5 at low thinking instead of GPT-6.1 Sol at medium.
     static var mediumUsesSonnet: Bool {
@@ -35,6 +36,7 @@ enum AgentSize: String, CaseIterable, Codable {
         switch UserDefaults.standard.string(forKey: mediumModelKey) {
         case mediumSonnetLow: return [ModelCatalog.sonnet55, ModelCatalog.gpt61Sol]
         case mediumTerra: return [ModelCatalog.gpt61Terra, ModelCatalog.sonnet55]
+        case mediumLuna: return [ModelCatalog.gpt6Luna, ModelCatalog.gpt61Sol]
         default: return [ModelCatalog.gpt61Sol, ModelCatalog.sonnet55]
         }
     }
