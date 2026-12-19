@@ -2280,6 +2280,38 @@ enum ScreenAX {
 
     /// The element with the keyboard focus when it takes text (a field, a
     /// text area, or an editable part of a web page such as Gmail's reply box).
+    /// Where typed keys go straight into the content, as they do for a person: a spreadsheet's selected
+    /// cell, a table, a document's page. No text box is open there until the first key.
+    nonisolated static let keyboardSurfaceRoles: Set<String> = ["AXTable", "AXGrid", "AXCell", "AXLayoutArea", "AXLayoutItem"]
+    /// Focus on these means keys could press or pick something: never typed into.
+    nonisolated static let pressableRoles: Set<String> = ["AXButton", "AXMenuButton", "AXPopUpButton", "AXCheckBox", "AXRadioButton",
+                                                          "AXLink", "AXMenuItem", "AXMenuBarItem", "AXMenu", "AXMenuBar",
+                                                          "AXTabGroup", "AXDisclosureTriangle", "AXSlider", "AXIncrementor"]
+    /// Spreadsheet, document and slide apps whose page takes typed keys whatever it reports.
+    nonisolated static let documentApps: Set<String> = ["com.microsoft.Excel", "com.microsoft.Word", "com.microsoft.Powerpoint",
+                                                        "com.apple.iWork.Numbers", "com.apple.iWork.Pages", "com.apple.iWork.Keynote"]
+
+    /// The keyboard focus is on the content itself (a cell, a table, a page), not on a text box: typing
+    /// with keys goes where a person's typing would. Never in a browser (there a box that didn't open
+    /// is the real danger) and never with a button, link or menu in focus.
+    /// - Returns: nil when keys may be typed; otherwise the focused role (for the log, no text).
+    static func refusesTypedKeys(in app: NSRunningApplication) -> String? {
+        guard !ScreenSnapshot.browserIDs.contains(app.bundleIdentifier ?? "") else { return "browser" }
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        guard let focused = element(appElement, kAXFocusedUIElementAttribute) else { return "nothing focused" }
+        let role = string(focused, kAXRoleAttribute) ?? "?"
+        if pressableRoles.contains(role) { return role }
+        // The focused element or one just above it is a grid, a table or a page.
+        var item: AXUIElement? = focused
+        for _ in 0..<4 {
+            guard let current = item else { break }
+            if keyboardSurfaceRoles.contains(string(current, kAXRoleAttribute) ?? "") { return nil }
+            item = element(current, kAXParentAttribute)
+        }
+        if documentApps.contains(app.bundleIdentifier ?? "") { return nil }
+        return role
+    }
+
     static func focusedEditable(in app: NSRunningApplication) -> AXUIElement? {
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         guard let focused = element(appElement, kAXFocusedUIElementAttribute) else { return nil }
@@ -3107,7 +3139,7 @@ enum ScreenAgentPrompt {
         - toggle {"target":"Remember me","on":false}; choose {"target":"Country","option":"India"}.
         - save {"folder":"Desktop","name":"holi final"}: in an open save/export sheet; folder and name only when the user said them.
         - click {"x":512,"y":300,"label":"Search box"}: a point on the SCREENSHOT, x and y from 0 to 1000 (top-left is 0,0). Use it for things the description doesn't list (web pages, canvases). Aim at the centre of the target.
-        - type {"text":"Hello Sam, …"}: types text where the cursor is (click the field first, with a label naming it, e.g. "Message body"). You may write new text (an email, a message, a search) when the user asked for it. Don't sign it with the user's name unless they asked.
+        - type {"text":"Hello Sam, …"}: types text where the cursor is (click the field first, with a label naming it, e.g. "Message body"). You may write new text (an email, a message, a search) when the user asked for it. Don't sign it with the user's name unless they asked. In a sheet that is already open (Excel, Numbers): click the cell (or press cmd+up/arrows to reach it), type its value, then key "tab" (next column) or "return" (next row); the selected cell takes typing without a text box. One cell per type step.
         - click {"element":7,"label":"Reply"}: the item numbered [7] in the description. Use this for anything listed with a number: it is exact. Use x/y only for things the description doesn't list. Search boxes on websites (From, To, a city, an airport) only take a place once its suggestion is picked: Bibbles clicks the matching suggestion right after typing; if the next screenshot still shows the list open or the box still empty, click the right suggestion yourself before going on. A click that OPENS something to choose from (a calendar or date picker, a dropdown, a travellers/class pop-up) ends your answer: set "done": false and choose from it in your next answer, when you can see it; never guess where a date or option will be. In a calendar, click the day by its element number (cells are listed as "cell: Wed Dec 16 2026" or "cell: 16") or its centre on the screenshot, after checking the month shown is the right one (use the next-month arrow if not). The screenshot has faint pink guide lines every 100, numbered on its top and left edges: use them to read x and y exactly, and click the centre of the thing itself, never its row's edge or a nearby tab.
         Always give click steps a "label" with the button's or field's visible name ("Reply", "Send", "Message body"): Bibbles presses it by that name when it can, which is exact.
         - key {"keys":"return"}: one key or shortcut: return, tab, escape, space, delete, arrows, pageup, pagedown, letters, digits, with cmd/shift/option/ctrl (e.g. "cmd+l", "cmd+n" for a new note or document). "keys" is always ONE text like "cmd+shift+n", never a list and never inside "notes" ("notes" is only for play).
@@ -3714,10 +3746,13 @@ final class ScreenExecutor {
                 try? await Task.sleep(nanoseconds: 300_000_000)
             }
             guard let target else {
-                // Apps typed into straight from the keyboard (Calculator, games):
-                // a window with no text box anywhere takes the keys themselves.
-                // A window that has one means the right box didn't open: stop.
-                guard !ScreenAX.hasTextBox(in: app), text.count <= 200 else {
+                // Apps typed into straight from the keyboard: a window with no text box anywhere
+                // (Calculator, games), or the focus on the content itself (a spreadsheet's cell, a
+                // table, a document's page). Otherwise the right box didn't open: stop.
+                let refused = ScreenAX.hasTextBox(in: app) ? ScreenAX.refusesTypedKeys(in: app) : nil
+                guard refused == nil, text.count <= 500 else {
+                    // The role only (never the text): which apps still need a way in.
+                    Diagnostics.log("screen", ["typeRefused": refused ?? "too long", "app": app.bundleIdentifier ?? "?"])
                     return "the cursor isn't in a text box, so nothing was typed (the box may not have opened)"
                 }
                 _ = app.activate(options: [])
