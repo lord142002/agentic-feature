@@ -1645,6 +1645,19 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertTrue(ScreenAgentSession.checkLine.hasPrefix("CHECK before finishing"))
     }
 
+    func testScriptStepsAreRead() {
+        let raw = #"{"summary":"Read the sheet","done":false,"steps":[{"action":"applescript","app":"Microsoft Excel","about":"Read the header row","code":"tell application \"Microsoft Excel\" to get value of row 1 of used range of active sheet"},{"action":"script_terms","app":"Microsoft Excel","query":"format condition"}]}"#
+        XCTAssertEqual(ScreenPlanParser.parse(raw).plan?.steps, [
+            .script(.run(app: "Microsoft Excel",
+                         code: #"tell application "Microsoft Excel" to get value of row 1 of used range of active sheet"#,
+                         about: "Read the header row")),
+            .script(.terms(app: "Microsoft Excel", query: "format condition"))
+        ])
+        XCTAssertTrue(ScreenPlanParser.parse(raw).plan?.steps.allSatisfy(\.worksWithoutScreen) == true)
+        XCTAssertNil(ScreenPlanParser.step(from: ["action": "script", "app": "Excel"]))
+        XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("READ IT BACK"))
+    }
+
     func testConnectedAppStepsAreRead() {
         let raw = #"{"summary":"Find Notion actions","done":false,"steps":[{"action":"find_app_action","app":"Notion","query":"create page"}]}"#
         XCTAssertEqual(ScreenPlanParser.parse(raw).plan?.steps, [.findAppAction(app: "Notion", query: "create page")])

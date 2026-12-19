@@ -75,6 +75,8 @@ enum ScreenStep: Equatable {
     case findAppAction(app: String, query: String)
     /// One action in a connected app, through its API ("NOTION_CREATE_NOTION_PAGE", arguments as JSON).
     case appAction(tool: String, arguments: String)
+    /// The app's own scripting (AppleScript): read, change, read back, without clicks.
+    case script(ScreenScriptStep)
 }
 
 /// A point on the screenshot (0…1 from the top left).
@@ -94,7 +96,7 @@ extension ScreenStep {
     /// the off-screen file tools, and notes and tables Bibbles makes itself.
     var worksWithoutScreen: Bool {
         switch self {
-        case .findAppAction, .appAction, .remember, .lookUp, .file, .newNote, .makeTable, .wait: return true
+        case .findAppAction, .appAction, .remember, .lookUp, .file, .newNote, .makeTable, .wait, .script: return true
         default: return false
         }
     }
@@ -302,7 +304,8 @@ enum ScreenPlanParser {
                 "files": ["type": "array", "items": ["type": "string"]], "to": ["type": "string"], "copy": ["type": "boolean"],
                 "new_name": ["type": "string"], "kind": ["type": "string"], "expression": ["type": "string"],
                 "max_size": ["type": "integer"], "query": ["type": "string"],
-                "app_tool": ["type": "string"], "arguments": ["type": "object"], "arguments_json": ["type": "string"]
+                "app_tool": ["type": "string"], "arguments": ["type": "object"], "arguments_json": ["type": "string"],
+                "code": ["type": "string"], "about": ["type": "string"]
             ]
         ]
         return [
@@ -356,7 +359,8 @@ enum ScreenPlanParser {
             "files": ["type": ["array", "null"], "items": ["type": "string"]], "to": nullable("string"), "copy": nullable("boolean"),
             "new_name": nullable("string"), "kind": nullable("string"), "expression": nullable("string"),
             "max_size": nullable("integer"),
-            "app_tool": nullable("string"), "arguments_json": nullable("string")
+            "app_tool": nullable("string"), "arguments_json": nullable("string"),
+            "code": nullable("string"), "about": nullable("string"), "query": nullable("string")
         ]
         let step: [String: Any] = ["type": "object", "additionalProperties": false, "required": Array(stepProperties.keys).sorted(),
                                    "properties": stepProperties]
@@ -453,7 +457,7 @@ enum ScreenPlanParser {
     static let actions = ["menu", "press", "fill", "toggle", "choose", "mac", "save", "click", "type", "key", "play", "wait", "drag",
                           "scroll", "switch_app", "remember", "attach", "open_file", "compose_email", "new_note", "copy_to_note", "look_up", "make_table",
                           "list_files", "read_file", "write_file", "make_folder", "move_files", "copy_files", "rename_file",
-                          "convert_images", "calculate", "find_app_action", "app_action", "save_screenshot"]
+                          "convert_images", "calculate", "find_app_action", "app_action", "save_screenshot", "script", "script_terms"]
     /// Small, unambiguous slips a model makes, mapped to Bibbles' own names.
     static let actionAliases = ["tap": "click", "left_click": "click", "mouse_click": "click", "double_click": "click",
                                 "type_text": "type", "input": "type", "write": "type", "keypress": "key", "press_key": "key",
@@ -468,6 +472,9 @@ enum ScreenPlanParser {
                                 "copy_to_notes": "copy_to_note", "paste_into_note": "copy_to_note",
                                 "find_app_actions": "find_app_action", "app_tools": "find_app_action", "list_app_actions": "find_app_action",
                                 "run_app_action": "app_action", "use_app": "app_action", "app_tool": "app_action",
+                                "applescript": "script", "run_script": "script", "app_script": "script", "osascript": "script",
+                                "run_applescript": "script", "script_dictionary": "script_terms", "dictionary": "script_terms",
+                                "sdef": "script_terms", "app_dictionary": "script_terms", "scripting_terms": "script_terms",
                                 "web_search": "look_up", "search_web": "look_up", "lookup": "look_up", "research": "look_up",
                                 "make_sheet": "make_table", "create_table": "make_table", "create_spreadsheet": "make_table",
                                 "write_table": "make_table", "new_table": "make_table", "make_spreadsheet": "make_table",
@@ -626,7 +633,8 @@ enum ScreenPlanParser {
                                        "new_note": "the note's text", "copy_to_note": "nothing",
                                        "look_up": "what to search for", "make_table": "rows",
                                        "find_app_action": "a connected app and what to do", "app_action": "an app action name from find_app_action",
-                                       "save_screenshot": "nothing, or the box corners x, y, to_x, to_y from 0 to 1000"]
+                                       "save_screenshot": "nothing, or the box corners x, y, to_x, to_y from 0 to 1000",
+                                       "script": "the AppleScript in \"code\" (and the app)", "script_terms": "the app and words to look up"]
         if name == "key", let keys = object["keys"] as? String {
             return ScreenKeys.isBlocked(keys) ? "“\(keys.prefix(30))” is never pressed (it quits or forces something)"
                 : "“\(keys.prefix(30))” isn't a key Bibbles knows"
@@ -791,6 +799,14 @@ enum ScreenPlanParser {
                 return .saveScreenshot(x: x, y: y, toX: toX, toY: toY, name: text("name"), folder: text("folder"))
             }
             return .saveScreenshot(x: nil, y: nil, toX: nil, toY: nil, name: text("name"), folder: text("folder"))
+        case "script":
+            let code = ["code", "script", "applescript", "source"].lazy.compactMap { object[$0] as? String }
+                .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            guard let code else { return nil }
+            return .script(.run(app: text("app") ?? "", code: String(code.prefix(ScreenScriptGuard.maxLength + 1)),
+                                about: text("about") ?? text("purpose") ?? text("label") ?? ""))
+        case "script_terms":
+            return .script(.terms(app: text("app") ?? "", query: text("query") ?? text("words") ?? text("text") ?? ""))
         case "find_app_action":
             guard let app = text("app") ?? text("name"), let query = text("query") ?? text("text") ?? text("target") else { return nil }
             return .findAppAction(app: app, query: query)
@@ -1665,6 +1681,8 @@ struct ScreenSnapshot {
     var isBrowser = false
     /// Menu bar lines described to the planner (Office apps: more, their commands live there).
     var menuLimit = 250
+    /// The app can be scripted (AppleScript): the planner reads and changes it with script steps first.
+    var scriptable = false
 
     static let browserIDs: Set<String> = ["com.apple.Safari", "com.apple.SafariTechnologyPreview", "com.google.Chrome",
                                           "org.mozilla.firefox", "com.microsoft.edgemac", "com.brave.Browser",
@@ -1758,8 +1776,9 @@ struct ScreenSnapshot {
             ? "([n] is the item's number for click {\"element\": n}. \"@ x,y\" is where it is on the screenshot, 0-1000; items without it are off screen: scroll to them or press them by name."
                 + (isBrowser ? " Only the first few off-screen items of this page are listed: scroll to see the rest." : "") + ")"
             : "([n] is the item's number for click {\"element\": n}.)"
+        let scripting = scriptable ? " (scriptable with AppleScript: do its work with script steps first)" : ""
         return """
-        App: \(appName)
+        App: \(appName)\(scripting)
         Menus:
         \(menuLines.joined(separator: "\n"))
         Window controls:
@@ -1870,6 +1889,10 @@ enum ScreenAX {
         var snapshot = ScreenSnapshot(appName: app.localizedName ?? "this app", menus: menuItems, controls: found, fields: fields,
                                       fieldCenters: centers, primaryHeight: ScreenGeometry.primaryHeight)
         if isDocumentApp { snapshot.menuLimit = 600 }
+        if let bundle = app.bundleURL, !ScreenApps.isNeverSwitch(app.localizedName ?? ""),
+           !ScreenScriptGuard.neverScripted.contains(ScreenScriptGuard.normalized(app.localizedName ?? "")) {
+            snapshot.scriptable = ScreenScriptableApps.isScriptable(bundlePath: bundle.path)
+        }
         return snapshot
     }
 
@@ -2398,11 +2421,13 @@ enum ScreenAction {
     case findAppAction(ConnectedApp, query: String)
     /// One connected-app action through its API; `asksFirst` for sending, deleting, sharing…
     case appAction(tool: String, arguments: String, asksFirst: Bool)
+    /// A checked script for one app, or a look at its scripting dictionary.
+    case script(ScreenScriptTask)
 
     /// Done without the screen: the user's app needn't come to the front.
     var isOffScreen: Bool {
         switch self {
-        case .file, .lookUp, .remember, .findAppAction, .appAction: return true
+        case .file, .lookUp, .remember, .findAppAction, .appAction, .script: return true
         default: return false
         }
     }
@@ -2456,6 +2481,7 @@ enum ScreenAction {
         case .findAppAction: return "findAppAction"
         case .saveScreenshot: return "saveScreenshot"
         case .appAction: return "appAction"
+        case .script: return "script"
         }
     }
 }
@@ -2555,6 +2581,7 @@ enum ScreenPlanValidator {
             }
             switch action {
             case .fill, .type, .wait, .remember, .toggle, .choose, .file: break
+            case .script(let task) where !task.changes: break
             default: screenChanged = true
             }
             // A final action (Send…) never follows a skipped step: it could send an empty or wrong message.
@@ -2594,7 +2621,7 @@ enum ScreenPlanValidator {
             if waitsForData {
                 let isData: Bool
                 switch step {
-                case .lookUp, .findAppAction, .appAction: isData = true
+                case .lookUp, .findAppAction, .appAction, .script: isData = true
                 case .file(let fileStep): isData = fileStep.givesData
                 default: isData = false
                 }
@@ -2836,6 +2863,36 @@ enum ScreenPlanValidator {
                     drop(index, "\(app.name) isn't connected: use the screen instead"); continue
                 }
                 add(.findAppAction(app, query: query), "Find \(app.name) actions: “\(query)”")
+                waitsForData = true
+            case .script(let planned):
+                let name = planned.app.isEmpty ? snapshot.appName : planned.app
+                guard let target = ScreenApps.find(name), let bundle = target.bundleURL else {
+                    drop(index, "there's no app called “\(name)” on this Mac"); continue
+                }
+                if ScreenApps.isNeverSwitch(target.name) || ScreenScriptGuard.neverScripted.contains(ScreenScriptGuard.normalized(target.name)) {
+                    drop(index, "Bibbles never scripts \(target.name): use screen steps or the file tools"); continue
+                }
+                guard ScreenScriptableApps.isScriptable(bundlePath: bundle.path) else {
+                    drop(index, "\(target.name) has no scripting: do it with screen steps"); continue
+                }
+                switch planned {
+                case .terms(_, let query):
+                    add(.script(ScreenScriptTask(appName: target.name, bundlePath: bundle.path, kind: .terms(query: query))),
+                        "Look up \(target.name)'s scripting words" + (query.isEmpty ? "" : ": “\(query)”"))
+                case .run(_, let code, let about):
+                    let names = [target.name, name, Bundle(url: bundle)?.bundleIdentifier ?? "", bundle.deletingPathExtension().lastPathComponent]
+                    switch ScreenScriptGuard.check(code, allowed: names.filter { !$0.isEmpty }) {
+                    case .blocked(let reason):
+                        drop(index, reason)
+                        continue
+                    case .runs(let changes, let asksFirst):
+                        let task = ScreenScriptTask(appName: target.name, bundlePath: bundle.path, kind: .run(code: code, about: about),
+                                                    changes: changes, asksFirst: asksFirst)
+                        let what = about.isEmpty ? (changes ? "change" : "read") : about
+                        add(.script(task), (changes ? "In \(target.name): " : "Read from \(target.name): ") + what, asksFirst: asksFirst)
+                    }
+                }
+                // Its result is planned with on the next look: nothing after it in this answer.
                 waitsForData = true
             case .appAction(let tool, let arguments):
                 guard let app = ConnectedApp.owner(ofTool: tool), ConnectedAppsStore.shared.isConnected(app.slug) else {
@@ -3148,7 +3205,10 @@ enum ScreenAgentPrompt {
         "answer": when the request asks something about the screen ("tell me", "which", "what", "how many", "show me … and say"), put the answer, read from the screen right now, in the user's language, on your answer with "done": true ("Your favorites: hello and Meeting Notes."). Start with exactly what was asked, quoted word for word when it is text someone wrote, with who wrote it ("Latest comment, from rahul_22: \"Great shot!\""); add at most one short sentence of context after it; under 300 characters. It is shown highlighted and read aloud. Never a plan or a summary of what you did; null when nothing was asked.
         "working_on": the number (from 1) of the checklist item these steps work on. Move it on only once the earlier items are really done. When a step went wrong or was skipped, stay on that item and try another way (keys instead of clicks, a direct web address, a menu) before going on; never mark something done that you didn't see done.
         Step actions (no others):
-        - menu {"path":["File","Export as PDF…"]}: a menu bar path exactly as listed. In Microsoft Office (Excel, Word, PowerPoint) give every command through the menu bar, never the ribbon (its buttons and drop-downs can't be read or clicked reliably): e.g. Excel conditional formatting is menu ["Format","Conditional Formatting…"] (then New Rule in the window that opens), sorting ["Data","Sort…"], a chart ["Insert","Chart",…], cell format ["Format","Cells…"]. Select the cells first. A menu item that opens a window ends your answer: set "done": false and fill the window on your next look.
+        HOW TO DO A TASK, like an expert: pick the most direct way, in this order. (1) Connected app actions and the off-screen file tools below, when they fit (never edit a document's file while it is open in its app: the app would overwrite it). (2) When the description says the app is "scriptable with AppleScript" (Excel, Numbers, Pages, Keynote, Word, PowerPoint, Notes, Reminders, Calendar, Mail, Music, Photos, Safari…), do its work with script steps: no clicks, exact, and the user can keep working. First READ what is there (the sheet's used range and header row, which column holds what, whether the values are numbers or text), then CHANGE it in one script, then READ IT BACK to check (the rules, values or formats are really there, and a count of what changed). (3) Screen steps (menu, press, click, type…) only for what scripting can't do, when the app isn't scriptable, or when a script failed twice or says Automation is off. Notice edge cases and say them in "answer": values exactly at a limit ("above 50" leaves 50 out), text that looks like numbers, empty cells, a column that isn't there. Don't save, close or print a document unless the user asked. Finish with an "answer" that leads with the result and its counts ("The GST column (D6:D24) is green above 50 and red below: 12 green, 7 red; the one at exactly 50 is left as it is. Not saved.").
+        - script {"app":"Microsoft Excel","about":"Read the header row and used range","code":"tell application \\\"Microsoft Excel\\\"\\n  set r to used range of active sheet\\n  return {get address of r, value of row 1 of r}\\nend tell"}: runs AppleScript for ONE app (its own words, the app named in quotes), with no clicks; "about" says what it does in a few words. What it returns (or its error) is in "Already done" on the next look, so make it the LAST step of your answer with "done": false. Return what you need to check (addresses, values, counts). Bibbles never runs shell commands, keystrokes, other apps, raw «event» codes, quit, or reads files or the clipboard in a script; scripts that save, send, close, print or delete ask the user first.
+        - script_terms {"app":"Microsoft Excel","query":"format condition"}: the app's own scripting words (classes, properties, commands, values) that match, on the next look. Use it before a script when you're not sure of the exact words, or after a script failed with an unknown word.
+        - menu {"path":["File","Export as PDF…"]}: a menu bar path exactly as listed. In Microsoft Office (Excel, Word, PowerPoint), when you use the screen, give every command through the menu bar, never the ribbon (its buttons and drop-downs can't be read or clicked reliably): e.g. Excel conditional formatting is menu ["Format","Conditional Formatting…"] (then New Rule in the window that opens), sorting ["Data","Sort…"], a chart ["Insert","Chart",…], cell format ["Format","Cells…"]. Select the cells first. A menu item that opens a window ends your answer: set "done": false and fill the window on your next look.
         - press {"target":"Save"}: a button listed in the description.
         - fill {"field":"Email","value":"{{email}}"}: a listed field; value is a placeholder or words the user said.
         - toggle {"target":"Remember me","on":false}; choose {"target":"Country","option":"India"}: picks an option of a pop-up; "target" is the pop-up as listed (its name, or the option it shows now) and "option" one of its listed options, word for word. Never click an option's text instead: it isn't on screen until the pop-up opens.
@@ -3866,6 +3926,35 @@ final class ScreenExecutor {
                 result.connectedApp = connectedApp
                 result.foundOnWeb.append("Connected app \(connectedApp.name), actions for “\(query)” (use these names exactly):\n" + lines)
             case .failure(let problem): return problem.message
+            }
+        case .script(let task):
+            switch task.kind {
+            case .terms(let query):
+                guard let data = await ScreenScriptRunner.dictionary(bundlePath: task.bundlePath) else {
+                    result.foundOnWeb.append("\(task.appName)'s scripting dictionary couldn't be read: write the script from what you know, or use the screen.")
+                    return nil
+                }
+                let entries = ScreenScriptTerms.entries(fromSdef: data)
+                result.foundOnWeb.append("\(task.appName) scripting words for “\(query)” (use these exact names):\n"
+                    + ScreenScriptTerms.summary(entries, query: query))
+            case .run(let code, let about):
+                if task.asksFirst {
+                    guard await confirm("\(task.appName): " + (about.isEmpty ? "run a script that saves, sends or deletes" : about), app) else {
+                        return "you stopped before the script in \(task.appName)"
+                    }
+                }
+                let output = await ScreenScriptRunner.run(code)
+                Diagnostics.log("screen_agent", ["event": "script", "app": task.appName, "status": Int(output.status),
+                                                 "changes": task.changes])
+                if output.status == 0 {
+                    result.foundOnWeb.append("Script in \(task.appName)" + (about.isEmpty ? "" : " (\(about))") + " worked. It returned: "
+                        + ScreenScriptOutcome.result(output.out))
+                } else {
+                    // The planner sees the error and fixes the script (or uses the screen).
+                    result.foundOnWeb.append("Script in \(task.appName)" + (about.isEmpty ? "" : " (\(about))") + " FAILED: "
+                        + ScreenScriptOutcome.problem(output.err, app: task.appName)
+                        + "\nFix it (script_terms gives the app's exact words) and try once more, or do it with screen steps.")
+                }
             }
         case .appAction(let tool, let arguments, let asksFirst):
             let appName = ConnectedApp.owner(ofTool: tool)?.name ?? "the app"

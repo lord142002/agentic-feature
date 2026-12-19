@@ -31,6 +31,14 @@ final class LiveActions {
         match the request (places, date, item); if not, fill the site's form. To see more of a page, scroll. \
         Read the important results to the user in one or two short sentences. Never log in, book or pay: \
         stop before that and tell the user.
+        - In an app with AppleScript (Excel, Numbers, Pages, Keynote, Word, PowerPoint, Notes, Reminders, Calendar, \
+        Mail, Music, Photos…), do its work with app_script, like an expert, never by clicking through its menus: \
+        first a script that READS what is there (the used range and header row, which column holds what, whether \
+        values are numbers), then ONE script that makes the change, then one that READS IT BACK to check. Use \
+        script_terms when you're not sure of the app's exact words, or after an error. Click only for what \
+        scripting can't do, or after a script failed twice or says Automation is off. Don't save or close \
+        documents unless asked. Then say the result with counts and any edge case, for example "Done: 12 green, \
+        7 red; the cell at exactly 50 is left as it is."
         - For music, volume, brightness, dark mode, locking the Mac, reminders, calendar events, opening a \
         folder, finding files, making a folder or renaming one, call that tool directly; never click through \
         apps or System Settings for them. Times are the user's local time with its UTC offset.
@@ -129,6 +137,14 @@ final class LiveActions {
         Tool(name: "arrange_windows", description: "Put apps' windows in places on the screen in one step, "
              + "opening any app that isn't open. Positions: left, right, top, bottom, full, center, left_third, middle_third, "
              + "right_third, left_two_thirds, right_two_thirds, top_left, top_right, bottom_left, bottom_right.", fields: []),
+        Tool(name: "app_script", description: "Run AppleScript for one app (its own words, no clicks) and get what it "
+             + "returns, or its error. Never shell commands, keystrokes or other apps; saving, sending or deleting asks the user first.",
+             fields: [("app", "The app, for example Microsoft Excel."),
+                      ("code", "The AppleScript, starting with tell application \"Microsoft Excel\"."),
+                      ("about", "What it does in a few words, for example Read the header row.")]),
+        Tool(name: "script_terms", description: "The app's own AppleScript words (classes, properties, commands) that match.",
+             fields: [("app", "The app, for example Microsoft Excel."),
+                      ("query", "Words to look up, for example format condition.")]),
         Tool(name: "act", description: "Run up to 8 predictable steps in order (click, type_text, press_keys, scroll). "
              + "Stops at the first failure and before anything that needs the user's confirmation.", fields: []),
     ]
@@ -347,6 +363,11 @@ final class LiveActions {
         if name == "undo_files" { return await undoFiles() }
         guard let app = Self.frontApp() else { return ["error": "No app window is in front. Use open_app first."] }
         if name == "do_steps" { return await doSteps(args["steps"], in: app) }
+        if name == "app_script" || name == "script_terms" {
+            var step: [String: Any] = ["action": name == "app_script" ? "script" : "script_terms"]
+            for key in ["app", "code", "about", "query"] { if let value = args[key] as? String { step[key] = value } }
+            return await doSteps([step], in: app)
+        }
         if name == "draw" { return draw(args["strokes"], in: app) }
         switch name {
         case "get_screen":
