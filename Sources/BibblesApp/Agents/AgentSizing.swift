@@ -10,7 +10,7 @@ enum AgentSize: String, CaseIterable, Codable {
     var model: ModelChoice {
         switch self {
         case .small: return ModelCatalog.haiku55
-        case .medium: return AgentSize.mediumUsesSonnet ? ModelCatalog.sonnet55 : ModelCatalog.gpt61Terra
+        case .medium: return AgentSize.mediumModels[0]
         case .hard: return ModelCatalog.sonnet55
         }
     }
@@ -22,11 +22,21 @@ enum AgentSize: String, CaseIterable, Codable {
 
     /// Settings → Developer: the model for medium tasks.
     static let mediumModelKey = "bibbles.dev.agentMediumModel"
+    static let mediumSol = "sol"
     static let mediumTerra = "terra"
     static let mediumSonnetLow = "sonnetLow"
-    /// Medium tasks on Sonnet 5.5 at low thinking instead of GPT-6.1 Terra at medium.
+    /// Medium tasks on Sonnet 5.5 at low thinking instead of GPT-6.1 Sol at medium.
     static var mediumUsesSonnet: Bool {
         UserDefaults.standard.string(forKey: mediumModelKey) == mediumSonnetLow
+    }
+
+    /// Medium tasks: GPT-6.1 Sol at medium thinking unless another model was picked; then the backup.
+    private static var mediumModels: [ModelChoice] {
+        switch UserDefaults.standard.string(forKey: mediumModelKey) {
+        case mediumSonnetLow: return [ModelCatalog.sonnet55, ModelCatalog.gpt61Sol]
+        case mediumTerra: return [ModelCatalog.gpt61Terra, ModelCatalog.sonnet55]
+        default: return [ModelCatalog.gpt61Sol, ModelCatalog.sonnet55]
+        }
     }
 
     /// Planner first, then the backup: the next size up (a plan the small model
@@ -34,8 +44,7 @@ enum AgentSize: String, CaseIterable, Codable {
     var models: [ModelChoice] {
         switch self {
         case .small: return [ModelCatalog.haiku55, ModelCatalog.gpt61Terra]
-        case .medium: return AgentSize.mediumUsesSonnet ? [ModelCatalog.sonnet55, ModelCatalog.gpt61Sol]
-                                                         : [ModelCatalog.gpt61Terra, ModelCatalog.sonnet55]
+        case .medium: return AgentSize.mediumModels
         case .hard: return [ModelCatalog.sonnet55, ModelCatalog.gpt61Sol]
         }
     }

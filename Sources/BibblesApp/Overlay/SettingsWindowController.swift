@@ -2150,7 +2150,7 @@ private struct DeveloperPage: View {
     @State private var detailsDraft = MyDetailsStore.load()
     /// Jev sizes each agent task and the size picks the planner.
     @AppStorage(AgentSize.enabledKey) private var agentSizing = true
-    @AppStorage(AgentSize.mediumModelKey) private var agentMediumModel = AgentSize.mediumTerra
+    @AppStorage(AgentSize.mediumModelKey) private var agentMediumModel = AgentSize.mediumSol
     @AppStorage(LiveVoiceModel.key) private var liveVoiceModel = LiveVoiceModel.gemini
 
     var body: some View {
@@ -2319,8 +2319,9 @@ private struct DeveloperPage: View {
                 }
                 RowDivider()
                 SettingRow(title: "Medium tasks",
-                           detail: "The model for tasks Jev calls medium. Sonnet 5.5 thinks at low; GPT-6.1 Terra at medium.") {
+                           detail: "The model for tasks Jev calls medium. GPT-6.1 Sol and GPT-6.1 Terra think at medium; Sonnet 5.5 at low.") {
                     Picker("", selection: $agentMediumModel) {
+                        Text("GPT-6.1 Sol · medium thinking").tag(AgentSize.mediumSol)
                         Text("GPT-6.1 Terra · medium thinking").tag(AgentSize.mediumTerra)
                         Text("Sonnet 5.5 · low thinking").tag(AgentSize.mediumSonnetLow)
                     }

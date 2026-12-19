@@ -10,7 +10,8 @@ final class AgentSizingTests: XCTestCase {
 
     func testEachSizeHasItsModelAndStepsUp() {
         XCTAssertEqual(AgentSize.small.models.map(\.id), [ModelCatalog.haiku55.id, ModelCatalog.gpt61Terra.id])
-        XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt61Terra.id, ModelCatalog.sonnet55.id])
+        XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt61Sol.id, ModelCatalog.sonnet55.id])
+        XCTAssertEqual(AgentSize.medium.model.id, ModelCatalog.gpt61Sol.id)
         XCTAssertEqual(AgentSize.hard.models.first?.id, ModelCatalog.sonnet55.id)
         XCTAssertEqual(AgentSize.allCases.map(\.thinking), ["medium", "medium", "medium"])
     }
@@ -23,6 +24,14 @@ final class AgentSizingTests: XCTestCase {
         XCTAssertEqual(AgentSize.medium.thinking, "low")
         XCTAssertEqual(AgentSize.small.thinking, "medium")
         XCTAssertEqual(AgentSize.hard.thinking, "medium")
+    }
+
+    func testMediumCanStillUseTerra() {
+        let defaults = UserDefaults.standard
+        defaults.set(AgentSize.mediumTerra, forKey: AgentSize.mediumModelKey)
+        defer { defaults.removeObject(forKey: AgentSize.mediumModelKey) }
+        XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt61Terra.id, ModelCatalog.sonnet55.id])
+        XCTAssertEqual(AgentSize.medium.thinking, "medium")
     }
 
     func testJevsSizeIsUsedAsGivenEvenWhenUnsure() {
