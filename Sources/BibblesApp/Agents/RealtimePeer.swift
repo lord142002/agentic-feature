@@ -110,7 +110,7 @@ enum RealtimeRuntime {
 /// same channel cannot overtake audio. Only SDP and setup cross the pipes.
 @MainActor
 final class RealtimePeer {
-    private static let factory: RTCPeerConnectionFactory = {
+    static let factory: RTCPeerConnectionFactory = {
         RTCInitializeSSL()
         return RTCPeerConnectionFactory(encoderFactory: RTCDefaultVideoEncoderFactory(),
                                         decoderFactory: RTCDefaultVideoDecoderFactory())

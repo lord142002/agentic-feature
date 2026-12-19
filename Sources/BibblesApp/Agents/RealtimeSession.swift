@@ -113,6 +113,7 @@ final class RealtimeSession: ObservableObject {
     @Published var managedGeminiShareScreen = true
     @Published private(set) var usingManagedGemini = false
     private var managedGemini: GeminiLiveAdapter?
+    private var gptLive: GPTLiveAdapter?
     @Published private(set) var cloudProvider: RealtimeProvider = .openrouter
     private enum NativeTurn { case idle, recording, awaiting, delivered }
     private var nativeTurn = NativeTurn.idle
@@ -267,6 +268,15 @@ final class RealtimeSession: ObservableObject {
         }
         // Live mode: the picked Live model (Gemini 3.8 Live straight from Google, or Qwen 3.8
         // Omni Flash Realtime from EmpirioLabs) hears, sees the screen and does the task itself.
+        if !dryRun && self.automaticCommands && !deviceVoiceOnly && LiveVoiceModel.usesGPTLive && !nativeAudioPreferred {
+            guard let key = DeveloperKeychain.read(.openai, refresh: true), !key.isEmpty else {
+                fail("Add an OpenAI key in Settings → Developer → API keys to use GPT-Live.")
+                return
+            }
+            guard prepareForCapture() else { fail("Finish dictation before starting Live."); return }
+            startGPTLive(key: key)
+            return
+        }
         if !dryRun && self.automaticCommands && !deviceVoiceOnly {
             let qwen = LiveVoiceModel.usesQwen && !nativeAudioPreferred
             guard let key = DeveloperKeychain.read(qwen ? .empirio : .google, refresh: true), !key.isEmpty else {
@@ -1239,9 +1249,61 @@ final class RealtimeSession: ObservableObject {
         onActivityChanged?()
     }
 
+    /// GPT-Live-1.2 listens and talks; GPT Sol (medium effort) does the task with the Live tools.
+    /// Microphone and speaker go through WebRTC (the system's default devices).
+    private func startGPTLive(key: String) {
+        let brand = "GPT-Live"
+        let actions = LiveActions()
+        replyCaption = ""
+        usingManagedGemini = true
+        desktopVoice = !managedGeminiShareScreen
+        targetName = desktopVoice ? "Microphone only" : "Window in front"
+        phase = .connecting
+        status = "Connecting to \(brand)…"
+        LiveCompanion.shared.thinking()
+        let id = UUID()
+        generation = id
+        let adapter = GPTLiveAdapter(feed: feed) { [weak self] event in
+            guard let self, self.generation == id else { return }
+            switch event {
+            case .ready:
+                self.connected = true
+                Diagnostics.log("realtime", ["liveDirectReady": brand])
+                self.phase = .listening
+                self.status = self.desktopVoice ? "\(brand) · Mic only" : "\(brand) · Listening · Say a task"
+                self.privacyStatus = self.desktopVoice ? nil : "Sharing the window in front with \(brand) · password boxes hidden"
+                self.onActivityChanged?()
+            case .caption(let text):
+                self.words = String((self.words + text).suffix(2400))
+                if text.hasPrefix("\n") { self.replyCaption = "" }
+                self.replyCaption = String((self.replyCaption + text).suffix(2400))
+                self.onCaption?()
+            case .microphone:
+                break
+            case .screenEnded(let message):
+                self.desktopVoice = true
+                self.targetName = "Microphone only"
+                self.privacyStatus = nil
+                self.status = message + " · Mic still live"
+            case .ended(let message):
+                self.stop(message, keepWords: true)
+            }
+        }
+        actions.escapeCapture = { [weak self] on in self?.escapeCapture(on) }
+        actions.onStep = { [weak self] step in
+            guard let self, self.generation == id else { return }
+            self.status = "\(brand) · " + step
+        }
+        gptLive = adapter
+        adapter.start(key: key, share: managedGeminiShareScreen, actions: actions)
+        onActivityChanged?()
+    }
+
     private func stop(_ message: String, keepWords: Bool = false) {
         managedGemini?.stop()
         managedGemini = nil
+        gptLive?.stop()
+        gptLive = nil
         usingManagedGemini = false
         generation = UUID()
         phase = .idle

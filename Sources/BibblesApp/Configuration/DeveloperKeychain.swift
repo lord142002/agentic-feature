@@ -14,7 +14,7 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
         case .openrouter: return "OpenRouter"
         case .anthropic: return "Anthropic"
         case .deepgram: return "Deepgram"
-        case .openai: return "OpenAI (optional)"
+        case .openai: return "OpenAI (GPT-Live, optional)"
         case .google: return "Google (Gemini Live)"
         case .empirio: return "EmpirioLabs (Live, optional)"
         case .composio: return "Composio (connected apps)"
@@ -27,7 +27,7 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
         case .openrouter: return "Light tasks, web search, speech to text, spoken answers, agent planner, screen agents."
         case .anthropic: return "Deep tasks, light backup, AI router, agent backup."
         case .deepgram: return "Backup speech to text."
-        case .openai: return "Optional, only to call OpenAI models directly."
+        case .openai: return "GPT-Live 1.2 with GPT Sol 6.2 in Live mode, when Live uses GPT-Live (Settings → Developer → Live). Also for calling OpenAI models directly."
         case .google: return "Gemini 3.8 Live in Live mode, straight from Google. Also for calling Google models directly."
         case .empirio: return "Qwen 3.8 Omni Flash Realtime, when Live uses Qwen (Settings → Developer → Live)."
         case .composio: return "Lets agents use apps you connect below (Notion, Gmail, Calendar…) through their own API, off-screen."
@@ -55,7 +55,11 @@ enum LiveVoiceModel {
     /// Qwen 3.8 Omni Flash Realtime through EmpirioLabs (the EmpirioLabs key).
     static let qwen = "qwen"
 
+    /// GPT-Live-1.2 talking, GPT Sol 6.2 (medium effort) doing the task, straight from OpenAI (the OpenAI key).
+    static let gptLive = "gptLive"
+
     static var usesQwen: Bool { UserDefaults.standard.string(forKey: key) == qwen }
+    static var usesGPTLive: Bool { UserDefaults.standard.string(forKey: key) == gptLive }
 }
 
 /// Provider keys, stored ONLY in this Mac's Keychain (one item per provider,
