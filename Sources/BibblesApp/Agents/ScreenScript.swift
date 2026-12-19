@@ -304,6 +304,31 @@ enum ScreenScriptOutcome {
         return text.count > limit ? String(text.prefix(limit)) + " … (cut: read less at once)" : text
     }
 }
+/// After typing into a box: does the box show what was typed? (A dialog's old "0" left in front of
+/// "50", or nothing at all.) Only short values are checked; text added to a longer text is fine.
+enum ScreenTypedCheck {
+    static func problem(typed: String, shown: String) -> String? {
+        let typed = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shown = shown.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.isEmpty, typed.count <= 60, !typed.contains("\n") else { return nil }
+        let ok: Bool
+        if let wanted = number(typed) {
+            ok = number(shown) == wanted || shown.lowercased().contains(typed.lowercased()) && number(shown) == nil
+        } else {
+            ok = shown.lowercased().contains(typed.lowercased())
+        }
+        guard !ok else { return nil }
+        let seen = shown.isEmpty ? "nothing" : "“" + (shown.count > 40 ? String(shown.prefix(40)) + "…" : shown) + "”"
+        return "After typing “\(typed)”, the box shows \(seen): select all in it (cmd+a) and type “\(typed)” again before going on."
+    }
+
+    private static func number(_ text: String) -> Double? {
+        let cleaned = text.replacingOccurrences(of: ",", with: "").replacingOccurrences(of: "$", with: "")
+            .replacingOccurrences(of: "₹", with: "").trimmingCharacters(in: .whitespaces)
+        return Double(cleaned)
+    }
+}
+
 /// Runs a checked script with osascript (or reads a dictionary with sdef), off the main thread,
 /// stopped after `timeout` seconds. macOS asks the user once per app ("Bibbles wants to control …").
 enum ScreenScriptRunner {

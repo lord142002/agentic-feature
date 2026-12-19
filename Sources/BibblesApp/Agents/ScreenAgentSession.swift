@@ -230,7 +230,31 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         startBundleID = app?.bundleIdentifier
         startedAt = Date()
         log = AgentLogEntry(route: "agent_screen", layer: layer)
+        if !apiOnly && planSummary.isEmpty { planSummary = Self.handsOffLine }
+        watchEscape(true)
         planRound()
+    }
+
+    /// Said as the agent starts working on the screen, until its first step says what it does.
+    static let handsOffLine = "Please keep your hands off the mouse while I work · Esc stops me"
+    private var escapeMonitor: Any?
+
+    /// Escape pressed by the user (not by Bibbles' own steps) stops the run, like the Stop button.
+    private func watchEscape(_ on: Bool) {
+        if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor) }
+        escapeMonitor = nil
+        guard on else { return }
+        escapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.keyCode == 53,
+                  event.cgEvent?.getIntegerValueField(.eventSourceUserData) != ScreenAX.postedMarker else { return }
+            Task { @MainActor in
+                guard let self else { return }
+                switch self.phase {
+                case .looking, .planning, .running: self.stop()
+                default: break
+                }
+            }
+        }
     }
 
     // MARK: Look and plan
@@ -1089,6 +1113,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     }
 
     private func finish() {
+        watchEscape(false)
         handoffWatch?.cancel()
         handoffCountdown = nil
         finishedAt = Date()
@@ -1239,6 +1264,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     }
 
     func cancel() {
+        watchEscape(false)
         answerConfirmation(false)
         streamed?.pipeline.stop("you stopped it")
         handoffWatch?.cancel()

@@ -1656,6 +1656,10 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertTrue(ScreenPlanParser.parse(raw).plan?.steps.allSatisfy(\.worksWithoutScreen) == true)
         XCTAssertNil(ScreenPlanParser.step(from: ["action": "script", "app": "Excel"]))
         XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("READ IT BACK"))
+        let system = ScreenAgentPrompt.system(replyLanguage: "")
+        XCTAssertTrue(system.contains("Highlight Cells Rules ▸ Greater Than…"))
+        XCTAssertTrue(system.contains("Name Box"))
+        XCTAssertTrue(system.contains("CLEAR THE WAY FIRST"))
     }
 
     func testConnectedAppStepsAreRead() {

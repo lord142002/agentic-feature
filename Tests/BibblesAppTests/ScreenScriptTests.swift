@@ -112,5 +112,16 @@ final class ScreenScriptTests: XCTestCase {
                                                   app: "Microsoft Excel").contains("screen steps"))
         XCTAssertEqual(ScreenScriptOutcome.result("  \n"), "(no result)")
     }
+
+    func testTypedValuesAreReadBack() {
+        XCTAssertNil(ScreenTypedCheck.problem(typed: "50", shown: "50"))
+        XCTAssertNil(ScreenTypedCheck.problem(typed: "50", shown: "50.00"))
+        XCTAssertNotNil(ScreenTypedCheck.problem(typed: "50", shown: "0"))
+        XCTAssertNotNil(ScreenTypedCheck.problem(typed: "50", shown: "500"))
+        XCTAssertTrue(ScreenTypedCheck.problem(typed: "50", shown: "")?.contains("shows nothing") == true)
+        XCTAssertNil(ScreenTypedCheck.problem(typed: "Hello Sam", shown: "Hi there. Hello Sam"))
+        XCTAssertNotNil(ScreenTypedCheck.problem(typed: "Budget 2027", shown: "Budget 20"))
+        XCTAssertNil(ScreenTypedCheck.problem(typed: "line one\nline two", shown: ""))
+    }
 }
 #endif

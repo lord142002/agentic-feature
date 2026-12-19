@@ -39,6 +39,12 @@ final class LiveActions {
         scripting can't do, or after a script failed twice or says Automation is off. Don't save or close \
         documents unless asked. Then say the result with counts and any edge case, for example "Done: 12 green, \
         7 red; the cell at exactly 50 is left as it is."
+        - When you work an Office app on screen instead: select cells by clicking the Name Box (left of the \
+        formula bar), typing the range (D6:D24, never the header) and pressing return. For conditional formatting \
+        use Conditional Formatting ▸ Highlight Cells Rules ▸ Greater Than… / Less Than… (its window already says \
+        "greater than": select all in the value box, type the number, pick the "Format with" colour, OK), one \
+        rule per window. After typing in a box, check the box shows it before OK. Close anything in the way \
+        first (the screenshot toolbar, a tooltip). At the end click an empty cell outside the range.
         - For music, volume, brightness, dark mode, locking the Mac, reminders, calendar events, opening a \
         folder, finding files, making a folder or renaming one, call that tool directly; never click through \
         apps or System Settings for them. Times are the user's local time with its UTC offset.
