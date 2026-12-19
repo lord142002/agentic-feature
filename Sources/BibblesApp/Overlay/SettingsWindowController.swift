@@ -2150,7 +2150,7 @@ private struct DeveloperPage: View {
     @State private var detailsDraft = MyDetailsStore.load()
     /// Jev sizes each agent task and the size picks the planner.
     @AppStorage(AgentSize.enabledKey) private var agentSizing = true
-    @AppStorage(AgentSize.mediumModelKey) private var agentMediumModel = AgentSize.mediumSol
+    @AppStorage(AgentSize.mediumModelKey) private var agentMediumModel = AgentSize.mediumSol62
     @AppStorage(LiveVoiceModel.key) private var liveVoiceModel = LiveVoiceModel.gemini
 
     var body: some View {
@@ -2312,15 +2312,16 @@ private struct DeveloperPage: View {
             Card {
                 SettingRow(title: "Jev picks the agent model",
                            detail: "Every agent task now runs as medium, on the model below (Jev isn't asked). Before: small → Haiku 5.5, medium → the model below, hard → Sonnet 5.5, "
-                               + "with thinking off (GPT-6.1 Sol can't turn it off: it thinks at low). A plan the model can't make goes one size up. Off: the agent planner "
+                               + "with thinking off (Sol can't turn it off: it thinks at low). A plan the model can't make goes one size up. Off: the agent planner "
                                + "and screen agent models below.") {
                     Toggle("", isOn: $agentSizing).toggleStyle(.switch).labelsHidden()
                         .accessibilityLabel("Jev picks the agent model")
                 }
                 RowDivider()
                 SettingRow(title: "Medium tasks",
-                           detail: "The model for tasks Jev calls medium. Terra, Luna and Sonnet 5.5 answer with no thinking; Sol must think, at low. Luna is the quickest and cheapest.") {
+                           detail: "The model for tasks Jev calls medium. GPT models use your OpenAI key when it is saved in Developer settings, else OpenRouter. Terra, Luna and Sonnet 5.5 answer with no thinking; Sol must think, at low. Luna is the quickest and cheapest.") {
                     Picker("", selection: $agentMediumModel) {
+                        Text("GPT-6.2 Sol · low thinking").tag(AgentSize.mediumSol62)
                         Text("GPT-6.1 Sol · low thinking").tag(AgentSize.mediumSol)
                         Text("GPT-6.1 Terra · no thinking").tag(AgentSize.mediumTerra)
                         Text("GPT-6 Luna · no thinking").tag(AgentSize.mediumLuna)

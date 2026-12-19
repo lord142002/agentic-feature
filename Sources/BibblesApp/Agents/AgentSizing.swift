@@ -17,27 +17,31 @@ enum AgentSize: String, CaseIterable, Codable {
 
     /// Thinking level: "none" for every agent task (screen, apps, connected apps): each look waits on
     /// the answer, and thinking made each one seconds slower. A model that can't stop thinking
-    /// (GPT-6.1 Sol) thinks as little as it can ("low"): see `AgentPlanner.effort(_:for:)`.
+    /// (GPT-6.2 and 6.1 Sol) thinks as little as it can ("low"): see `AgentPlanner.effort(_:for:)`.
     var thinking: String { "none" }
 
-    /// Settings → Developer: the model for medium tasks.
-    static let mediumModelKey = "bibbles.dev.agentMediumModel"
+    /// Settings → Developer: the model for medium tasks. A new key when GPT-6.2 Sol became the default
+    /// (20 Dec), so a choice saved before (Terra) doesn't keep it from being used; the picker still changes it.
+    static let mediumModelKey = "bibbles.dev.agentMediumModel.v2"
+    static let mediumSol62 = "sol62"
     static let mediumSol = "sol"
     static let mediumTerra = "terra"
     static let mediumLuna = "luna"
     static let mediumSonnetLow = "sonnetLow"
-    /// Medium tasks on Sonnet 5.5 at low thinking instead of GPT-6.1 Sol at medium.
+    /// Medium tasks on Sonnet 5.5 instead of GPT-6.2 Sol.
     static var mediumUsesSonnet: Bool {
         UserDefaults.standard.string(forKey: mediumModelKey) == mediumSonnetLow
     }
 
-    /// Medium tasks: GPT-6.1 Sol at medium thinking unless another model was picked; then the backup.
+    /// Medium tasks: GPT-6.2 Sol (low thinking) unless another model was picked; then the backup
+    /// (GPT-6.1 Sol if 6.2 can't answer).
     private static var mediumModels: [ModelChoice] {
         switch UserDefaults.standard.string(forKey: mediumModelKey) {
-        case mediumSonnetLow: return [ModelCatalog.sonnet55, ModelCatalog.gpt61Sol]
-        case mediumTerra: return [ModelCatalog.gpt61Terra, ModelCatalog.gpt61Sol]
-        case mediumLuna: return [ModelCatalog.gpt6Luna, ModelCatalog.gpt61Sol]
-        default: return [ModelCatalog.gpt61Sol, ModelCatalog.gpt6Luna]
+        case mediumSol: return [ModelCatalog.gpt61Sol, ModelCatalog.gpt62Sol]
+        case mediumSonnetLow: return [ModelCatalog.sonnet55, ModelCatalog.gpt62Sol]
+        case mediumTerra: return [ModelCatalog.gpt61Terra, ModelCatalog.gpt62Sol]
+        case mediumLuna: return [ModelCatalog.gpt6Luna, ModelCatalog.gpt62Sol]
+        default: return [ModelCatalog.gpt62Sol, ModelCatalog.gpt61Sol]
         }
     }
 

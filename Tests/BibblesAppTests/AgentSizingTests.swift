@@ -10,11 +10,12 @@ final class AgentSizingTests: XCTestCase {
 
     func testEachSizeHasItsModelAndStepsUp() {
         XCTAssertEqual(AgentSize.small.models.map(\.id), [ModelCatalog.haiku55.id, ModelCatalog.gpt61Terra.id])
-        XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt61Sol.id, ModelCatalog.gpt6Luna.id])
-        XCTAssertEqual(AgentSize.medium.model.id, ModelCatalog.gpt61Sol.id)
+        XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt62Sol.id, ModelCatalog.gpt61Sol.id])
+        XCTAssertEqual(AgentSize.medium.model.id, ModelCatalog.gpt62Sol.id)
         XCTAssertEqual(AgentSize.hard.models.first?.id, ModelCatalog.sonnet55.id)
         XCTAssertEqual(AgentSize.allCases.map(\.thinking), ["none", "none", "none"])
         XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt61Sol), "low", "Sol can't turn thinking off")
+        XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt62Sol), "low", "nor can 6.2 Sol")
         XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt61Terra), "none")
     }
 
@@ -22,7 +23,7 @@ final class AgentSizingTests: XCTestCase {
         let defaults = UserDefaults.standard
         defaults.set(AgentSize.mediumSonnetLow, forKey: AgentSize.mediumModelKey)
         defer { defaults.removeObject(forKey: AgentSize.mediumModelKey) }
-        XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.sonnet55.id, ModelCatalog.gpt61Sol.id])
+        XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.sonnet55.id, ModelCatalog.gpt62Sol.id])
         XCTAssertEqual(AgentSize.medium.thinking, "none")
     }
 
@@ -30,7 +31,7 @@ final class AgentSizingTests: XCTestCase {
         let defaults = UserDefaults.standard
         defaults.set(AgentSize.mediumTerra, forKey: AgentSize.mediumModelKey)
         defer { defaults.removeObject(forKey: AgentSize.mediumModelKey) }
-        XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt61Terra.id, ModelCatalog.gpt61Sol.id])
+        XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt61Terra.id, ModelCatalog.gpt62Sol.id])
         XCTAssertEqual(AgentSize.medium.thinking, "none")
     }
 
@@ -38,8 +39,23 @@ final class AgentSizingTests: XCTestCase {
         let defaults = UserDefaults.standard
         defaults.set(AgentSize.mediumLuna, forKey: AgentSize.mediumModelKey)
         defer { defaults.removeObject(forKey: AgentSize.mediumModelKey) }
-        XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt6Luna.id, ModelCatalog.gpt61Sol.id])
+        XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt6Luna.id, ModelCatalog.gpt62Sol.id])
         XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt6Luna), "none")
+    }
+
+    func testMediumCanStillUseSol61() {
+        let defaults = UserDefaults.standard
+        defaults.set(AgentSize.mediumSol, forKey: AgentSize.mediumModelKey)
+        defer { defaults.removeObject(forKey: AgentSize.mediumModelKey) }
+        XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt61Sol.id, ModelCatalog.gpt62Sol.id])
+    }
+
+    func testSolGoesToOpenAIByItsOwnName() {
+        XCTAssertEqual(AgentPlanner.openAIModelID(ModelCatalog.gpt62Sol), "gpt-6.2-sol")
+        XCTAssertEqual(AgentPlanner.openAIModelID(ModelCatalog.gpt61Sol), "gpt-6.1-sol")
+        XCTAssertEqual(AgentPlanner.reasoningEffort(for: ModelCatalog.gpt62Sol, careful: false), "low")
+        XCTAssertTrue(ModelCatalog.all.contains { $0.id == "openai/gpt-6.2-sol" })
+        XCTAssertTrue(AgentPlanner.loggedModel(ModelCatalog.gpt62Sol).hasPrefix("openai/gpt-6.2-sol"))
     }
 
     func testEveryTaskIsMedium() async {
@@ -84,6 +100,8 @@ final class AgentSizingTests: XCTestCase {
                        "GPT-6.1 Terra · small task · no thinking (stepped up)")
         XCTAssertEqual(AgentSizing.note(model: ModelCatalog.gpt61Sol, size: .medium, backup: false),
                        "GPT-6.1 Sol · medium task · low thinking")
+        XCTAssertEqual(AgentSizing.note(model: ModelCatalog.gpt62Sol, size: .medium, backup: false),
+                       "GPT-6.2 Sol · medium task · low thinking")
     }
 
     func testMediumThinkingIsSentToEveryProvider() throws {
@@ -101,6 +119,7 @@ final class AgentSizingTests: XCTestCase {
         }
         XCTAssertEqual(Self.gptEffort(try body(ModelCatalog.gpt61Terra)), "none")
         XCTAssertEqual(Self.gptEffort(try body(ModelCatalog.gpt61Sol)), "low")
+        XCTAssertEqual(Self.gptEffort(try body(ModelCatalog.gpt62Sol)), "low")
         let haiku = try body(ModelCatalog.haiku55)
         XCTAssertEqual((haiku["thinking"] as? [String: Any])?["type"] as? String, "disabled")
         XCTAssertEqual((haiku["output_config"] as? [String: Any])?["effort"] as? String, "low")

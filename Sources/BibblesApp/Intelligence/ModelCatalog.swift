@@ -87,6 +87,11 @@ enum ModelCatalog {
     static let gpt61Sol = ModelChoice(id: "openai/gpt-6.1-sol", provider: .openrouter,
                                       name: "GPT-6.1 Sol", inputPerMillion: 2.00, outputPerMillion: 10.00,
                                       acceptsTemperature: false)
+    /// Medium agent tasks: GPT-6.1 Sol's successor at the same price. It can't turn thinking off
+    /// (OpenRouter lists its reasoning as mandatory): "low" is the least.
+    static let gpt62Sol = ModelChoice(id: "openai/gpt-6.2-sol", provider: .openrouter,
+                                      name: "GPT-6.2 Sol", inputPerMillion: 2.00, outputPerMillion: 10.00,
+                                      acceptsTemperature: false)
     /// Moonshot's Kimi K3 (OpenRouter): a strong open-weight computer-use model (sees screenshots).
     /// Many hosts at different prices ($0.15-4.50 / M input); this is OpenRouter's listed price,
     /// and the cost log uses OpenRouter's own cost for each call instead.
@@ -104,7 +109,7 @@ enum ModelCatalog {
     static let textToSpeechOutputPerMillion = 6.00
     static let deepgramModel = "nova-3"
 
-    static let all: [ModelChoice] = [deepSeekFlash, haiku45, haiku55, sonnet55, gpt5Mini, gemini38Flash, jev, gpt61Sol, gpt61Terra, gpt6Luna, kimiK3]
+    static let all: [ModelChoice] = [deepSeekFlash, haiku45, haiku55, sonnet55, gpt5Mini, gemini38Flash, jev, gpt61Sol, gpt62Sol, gpt61Terra, gpt6Luna, kimiK3]
 
     // MARK: Choices
 

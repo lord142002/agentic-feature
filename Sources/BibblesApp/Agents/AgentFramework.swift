@@ -636,7 +636,7 @@ enum AgentPlanner {
                                       reportedCost: model.provider == .openrouter && !viaOpenAI(model) ? AgentPlannerReply.reportedCost(in: data) : nil)
         LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: schemaName.replacingOccurrences(of: "_", with: " ") + (careful ? "" : " (quick)")
                                                           + (backup ? " (backup)" : ""),
-                                                      model: model.id, inputTokens: usage.input, outputTokens: usage.output,
+                                                      model: loggedModel(model), inputTokens: usage.input, outputTokens: usage.output,
                                                       cost: reply.estimatedCost, milliseconds: reply.milliseconds))
         return reply
     }
@@ -670,7 +670,7 @@ enum AgentPlanner {
                                       inputTokens: usage?.input, outputTokens: usage?.output, usedBackup: false)
         LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: schemaName.replacingOccurrences(of: "_", with: " ")
                                                           + (careful ? "" : " (quick)") + " (streamed)",
-                                                      model: model.id, inputTokens: usage?.input, outputTokens: usage?.output,
+                                                      model: loggedModel(model), inputTokens: usage?.input, outputTokens: usage?.output,
                                                       cost: reply.estimatedCost, milliseconds: reply.milliseconds))
         return reply
     }
@@ -788,7 +788,7 @@ enum AgentPlanner {
         return [ModelCatalog.gpt61Terra.id, ModelCatalog.gpt6Luna.id].contains(model.id) ? "none" : "minimal"
     }
 
-    /// OpenAI models (GPT-6.1 Sol, Terra, GPT-6 Luna) go straight to OpenAI with the OpenAI key saved in
+    /// OpenAI models (GPT-6.2 and 6.1 Sol, Terra, GPT-6 Luna) go straight to OpenAI with the OpenAI key saved in
     /// Settings → Developer, when there is one, instead of through OpenRouter.
     static func viaOpenAI(_ model: ModelChoice) -> Bool {
         model.provider == .openrouter && model.id.hasPrefix("openai/") && !(DeveloperKeychain.read(.openai) ?? "").isEmpty
@@ -804,6 +804,16 @@ enum AgentPlanner {
 
     static let openAIChatURL = URL(string: "https://api.openai.com/v1/chat/completions")!
 
+    /// The model's name at OpenAI: "openai/gpt-6.2-sol" is "gpt-6.2-sol".
+    static func openAIModelID(_ model: ModelChoice) -> String {
+        model.id.hasPrefix("openai/") ? String(model.id.dropFirst("openai/".count)) : model.id
+    }
+
+    /// The cost log's model column: which key paid, so a call on the OpenAI key is told from OpenRouter.
+    static func loggedModel(_ model: ModelChoice) -> String {
+        viaOpenAI(model) ? model.id + " (OpenAI key)" : model.id
+    }
+
     /// The same request in OpenAI's own Chat Completions form: the model without "openai/",
     /// `max_completion_tokens`, `reasoning_effort`, and the usage in the last streamed chunk.
     static func openAIRequest(model: ModelChoice, system: String, user: String, schema: [String: Any], schemaName: String,
@@ -818,7 +828,7 @@ enum AgentPlanner {
             userContent = user
         }
         var body: [String: Any] = [
-            "model": String(model.id.dropFirst("openai/".count)),
+            "model": openAIModelID(model),
             "messages": [["role": "system", "content": system], ["role": "user", "content": userContent]],
             "max_completion_tokens": maxTokens,
             "reasoning_effort": Self.effort(effort, for: model),
@@ -840,7 +850,7 @@ enum AgentPlanner {
     }
 
     /// Models that can't turn thinking off (OpenRouter lists their reasoning as mandatory, "low" the least).
-    static let mustThink: Set<String> = [ModelCatalog.gpt61Sol.id]
+    static let mustThink: Set<String> = [ModelCatalog.gpt61Sol.id, ModelCatalog.gpt62Sol.id]
 
     /// The level sent for a model: "none" becomes "low" on a model that must think.
     static func effort(_ effort: String, for model: ModelChoice) -> String {
