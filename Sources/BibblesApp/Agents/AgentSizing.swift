@@ -35,9 +35,9 @@ enum AgentSize: String, CaseIterable, Codable {
     private static var mediumModels: [ModelChoice] {
         switch UserDefaults.standard.string(forKey: mediumModelKey) {
         case mediumSonnetLow: return [ModelCatalog.sonnet55, ModelCatalog.gpt61Sol]
-        case mediumTerra: return [ModelCatalog.gpt61Terra, ModelCatalog.sonnet55]
+        case mediumTerra: return [ModelCatalog.gpt61Terra, ModelCatalog.gpt61Sol]
         case mediumLuna: return [ModelCatalog.gpt6Luna, ModelCatalog.gpt61Sol]
-        default: return [ModelCatalog.gpt61Sol, ModelCatalog.sonnet55]
+        default: return [ModelCatalog.gpt61Sol, ModelCatalog.gpt6Luna]
         }
     }
 

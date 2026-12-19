@@ -624,8 +624,8 @@ enum AgentPlanner {
         let request = try request(model: model, system: system, user: user, schema: schema, schemaName: schemaName,
                                   strictSchema: strictSchema, maxTokens: maxTokens, image: image, careful: careful,
                                   effort: effort)
-        let provider = model.provider == .anthropic ? "Anthropic" : "OpenRouter"
-        let data = try await LocalBackend.send(request, provider: provider, slot: model.provider.keySlot, session: session)
+        let provider = providerName(model)
+        let data = try await LocalBackend.send(request, provider: provider, slot: keySlot(model), session: session)
         guard var text = ClaudeAPI.responseText(from: data), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw emptyReplyProblem(data, provider: provider)
         }
@@ -633,7 +633,7 @@ enum AgentPlanner {
         let usage = LocalCostLog.usage(in: data)
         let reply = AgentPlannerReply(text: text, model: model, milliseconds: Int(Date().timeIntervalSince(started) * 1000),
                                       inputTokens: usage.input, outputTokens: usage.output, usedBackup: backup,
-                                      reportedCost: model.provider == .openrouter ? AgentPlannerReply.reportedCost(in: data) : nil)
+                                      reportedCost: model.provider == .openrouter && !viaOpenAI(model) ? AgentPlannerReply.reportedCost(in: data) : nil)
         LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: schemaName.replacingOccurrences(of: "_", with: " ") + (careful ? "" : " (quick)")
                                                           + (backup ? " (backup)" : ""),
                                                       model: model.id, inputTokens: usage.input, outputTokens: usage.output,
@@ -653,9 +653,9 @@ enum AgentPlanner {
         let request = try request(model: model, system: system, user: user, schema: schema, schemaName: schemaName,
                                   strictSchema: strictSchema, maxTokens: maxTokens, image: image, careful: careful,
                                   effort: effort, stream: true)
-        let provider = model.provider == .anthropic ? "Anthropic" : "OpenRouter"
+        let provider = providerName(model)
         let prefix = prefills(model) ? "{" : ""
-        let result = try await LocalBackend.stream(request, provider: provider, slot: model.provider.keySlot, session: session) { text in
+        let result = try await LocalBackend.stream(request, provider: provider, slot: keySlot(model), session: session) { text in
             onText(prefix + text)
         }
         guard !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -706,6 +706,11 @@ enum AgentPlanner {
         // Thinking counts toward the limit: a set level gets room for it.
         let effort = effort.map { Self.effort($0, for: model) }
         let maxTokens = effort == nil || effort == "none" ? maxTokens : maxTokens + 3_000
+        if viaOpenAI(model) {
+            return try openAIRequest(model: model, system: system, user: user, schema: schema, schemaName: schemaName,
+                                     strictSchema: strictSchema, maxTokens: maxTokens, image: image,
+                                     effort: effort ?? reasoningEffort(for: model, careful: careful), stream: stream)
+        }
         switch model.provider {
         case .openrouter:
             // A screenshot, when there is one, goes with the text as a data URL.
@@ -779,7 +784,59 @@ enum AgentPlanner {
     /// have a lower level) "minimal": the plan comes back sooner.
     static func reasoningEffort(for model: ModelChoice, careful: Bool) -> String {
         guard !careful, model.id.hasPrefix("openai/") else { return "low" }
-        return mustThink.contains(model.id) ? "low" : "minimal"
+        if mustThink.contains(model.id) { return "low" }
+        return [ModelCatalog.gpt61Terra.id, ModelCatalog.gpt6Luna.id].contains(model.id) ? "none" : "minimal"
+    }
+
+    /// OpenAI models (GPT-6.1 Sol, Terra, GPT-6 Luna) go straight to OpenAI with the OpenAI key saved in
+    /// Settings → Developer, when there is one, instead of through OpenRouter.
+    static func viaOpenAI(_ model: ModelChoice) -> Bool {
+        model.provider == .openrouter && model.id.hasPrefix("openai/") && !(DeveloperKeychain.read(.openai) ?? "").isEmpty
+    }
+
+    static func providerName(_ model: ModelChoice) -> String {
+        model.provider == .anthropic ? "Anthropic" : viaOpenAI(model) ? "OpenAI" : "OpenRouter"
+    }
+
+    static func keySlot(_ model: ModelChoice) -> DeveloperKeySlot {
+        viaOpenAI(model) ? .openai : model.provider.keySlot
+    }
+
+    static let openAIChatURL = URL(string: "https://api.openai.com/v1/chat/completions")!
+
+    /// The same request in OpenAI's own Chat Completions form: the model without "openai/",
+    /// `max_completion_tokens`, `reasoning_effort`, and the usage in the last streamed chunk.
+    static func openAIRequest(model: ModelChoice, system: String, user: String, schema: [String: Any], schemaName: String,
+                              strictSchema: [String: Any]?, maxTokens: Int, image: Data?, effort: String,
+                              stream: Bool) throws -> URLRequest {
+        let userContent: Any
+        if let image {
+            userContent = [["type": "text", "text": user],
+                           ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + image.base64EncodedString(),
+                                                               "detail": "high"]]] as [[String: Any]]
+        } else {
+            userContent = user
+        }
+        var body: [String: Any] = [
+            "model": String(model.id.dropFirst("openai/".count)),
+            "messages": [["role": "system", "content": system], ["role": "user", "content": userContent]],
+            "max_completion_tokens": maxTokens,
+            "reasoning_effort": Self.effort(effort, for: model),
+            "response_format": ["type": "json_schema",
+                                "json_schema": strictSchema.map { ["name": schemaName, "strict": true, "schema": $0] as [String: Any] }
+                                    ?? ["name": schemaName, "strict": false, "schema": schema]]
+        ]
+        if stream {
+            body["stream"] = true
+            body["stream_options"] = ["include_usage": true]
+        }
+        var request = URLRequest(url: openAIChatURL)
+        request.httpMethod = "POST"
+        request.timeoutInterval = stream ? LocalBackend.streamTimeout : LocalBackend.timeout
+        request.setValue("Bearer " + (try LocalBackend.key(.openai)), forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return request
     }
 
     /// Models that can't turn thinking off (OpenRouter lists their reasoning as mandatory, "low" the least).

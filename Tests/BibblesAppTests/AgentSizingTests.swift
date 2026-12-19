@@ -10,7 +10,7 @@ final class AgentSizingTests: XCTestCase {
 
     func testEachSizeHasItsModelAndStepsUp() {
         XCTAssertEqual(AgentSize.small.models.map(\.id), [ModelCatalog.haiku55.id, ModelCatalog.gpt61Terra.id])
-        XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt61Sol.id, ModelCatalog.sonnet55.id])
+        XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt61Sol.id, ModelCatalog.gpt6Luna.id])
         XCTAssertEqual(AgentSize.medium.model.id, ModelCatalog.gpt61Sol.id)
         XCTAssertEqual(AgentSize.hard.models.first?.id, ModelCatalog.sonnet55.id)
         XCTAssertEqual(AgentSize.allCases.map(\.thinking), ["none", "none", "none"])
@@ -30,7 +30,7 @@ final class AgentSizingTests: XCTestCase {
         let defaults = UserDefaults.standard
         defaults.set(AgentSize.mediumTerra, forKey: AgentSize.mediumModelKey)
         defer { defaults.removeObject(forKey: AgentSize.mediumModelKey) }
-        XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt61Terra.id, ModelCatalog.sonnet55.id])
+        XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt61Terra.id, ModelCatalog.gpt61Sol.id])
         XCTAssertEqual(AgentSize.medium.thinking, "none")
     }
 
@@ -89,7 +89,7 @@ final class AgentSizingTests: XCTestCase {
     func testMediumThinkingIsSentToEveryProvider() throws {
         let terra = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.gpt61Terra, system: "S", user: "U",
                                                                        effort: "medium"))
-        XCTAssertEqual((terra["reasoning"] as? [String: Any])?["effort"] as? String, "medium")
+        XCTAssertEqual(Self.gptEffort(terra), "medium")
         let sonnet = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.sonnet55, system: "S", user: "U",
                                                                         careful: false, effort: "medium"))
         XCTAssertEqual((sonnet["output_config"] as? [String: Any])?["effort"] as? String, "medium")
@@ -99,13 +99,18 @@ final class AgentSizingTests: XCTestCase {
         func body(_ model: ModelChoice) throws -> [String: Any] {
             StubURLProtocol.json(of: try AgentPlanner.request(model: model, system: "S", user: "U", effort: "none"))
         }
-        XCTAssertEqual((try body(ModelCatalog.gpt61Terra)["reasoning"] as? [String: Any])?["effort"] as? String, "none")
-        XCTAssertEqual((try body(ModelCatalog.gpt61Sol)["reasoning"] as? [String: Any])?["effort"] as? String, "low")
+        XCTAssertEqual(Self.gptEffort(try body(ModelCatalog.gpt61Terra)), "none")
+        XCTAssertEqual(Self.gptEffort(try body(ModelCatalog.gpt61Sol)), "low")
         let haiku = try body(ModelCatalog.haiku55)
         XCTAssertEqual((haiku["thinking"] as? [String: Any])?["type"] as? String, "disabled")
         XCTAssertEqual((haiku["output_config"] as? [String: Any])?["effort"] as? String, "low")
         let sonnet = try body(ModelCatalog.sonnet55)
         XCTAssertEqual((sonnet["thinking"] as? [String: Any])?["type"] as? String, "between_tools")
+    }
+
+    /// OpenRouter's `reasoning.effort`, or OpenAI's own `reasoning_effort` when the OpenAI key is saved.
+    static func gptEffort(_ body: [String: Any]) -> String? {
+        (body["reasoning"] as? [String: Any])?["effort"] as? String ?? body["reasoning_effort"] as? String
     }
 }
 #endif
