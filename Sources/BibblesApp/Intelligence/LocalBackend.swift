@@ -384,7 +384,7 @@ struct LocalBackend: Backend {
         }
         guard let openAIKey else { throw failure ?? LocalBackendError.missingKey(.openrouter) }
         do {
-            return try await Self.openAISpeech(text: text, key: openAIKey, session: session)
+            return try await Self.openAISpeech(text: text, voice: voice, key: openAIKey, session: session)
         } catch {
             if !Self.isCancellation(error) { Self.logSpeechFailure(error, provider: "OpenAI") }
             throw error
@@ -437,9 +437,10 @@ struct LocalBackend: Backend {
         return data
     }
 
-    static func openAISpeech(text: String, key: String, session: URLSession) async throws -> Data {
+    static func openAISpeech(text: String, voice: String = "", key: String, session: URLSession) async throws -> Data {
         let started = Date()
-        let data = try await send(openAISpeechRequest(text: text, key: key), provider: "OpenAI", slot: .openai, session: session)
+        let data = try await send(openAISpeechRequest(text: text, voice: voice, key: key), provider: "OpenAI", slot: .openai,
+                                  session: session)
         guard data.count > 64 else { throw LocalBackendError.invalidResponse("OpenAI") }
         let characters = min(text.count, maxSpeechCharacters)
         LocalCostLog.shared.record(feature: "spoken answer", model: OpenAISpeech.model + " (OpenAI key)",
@@ -449,7 +450,7 @@ struct LocalBackend: Backend {
     }
 
     /// OpenAI's speech endpoint: "pcm" is raw 24 kHz, 16-bit mono, the same as OpenRouter's.
-    static func openAISpeechRequest(text: String, key: String) throws -> URLRequest {
+    static func openAISpeechRequest(text: String, voice: String = "", key: String) throws -> URLRequest {
         var request = URLRequest(url: OpenAISpeech.url)
         request.httpMethod = "POST"
         request.timeoutInterval = timeout
@@ -458,7 +459,7 @@ struct LocalBackend: Backend {
         let body: [String: Any] = [
             "model": OpenAISpeech.model,
             "input": String(text.prefix(maxSpeechCharacters)),
-            "voice": OpenAISpeech.voice,
+            "voice": OpenAISpeech.voice(like: voice),
             "instructions": OpenAISpeech.instructions,
             "response_format": "pcm"
         ]
@@ -672,6 +673,13 @@ enum OpenAISpeech {
     static let url = URL(string: "https://api.openai.com/v1/audio/speech")!
     static let model = "gpt-4o-mini-tts"
     static let voice = "coral"
+    /// OpenAI's nearest voice to the Gemini one chosen in Settings, so a line said by OpenAI (when Gemini
+    /// is resting) doesn't switch between a man's and a woman's voice mid-task (20 Dec).
+    static let likeGemini: [String: String] = ["Kore": "sage", "Puck": "ballad", "Zephyr": "shimmer", "Charon": "onyx",
+                                               "Aoede": "nova", "Sulafat": "coral", "Achird": "ash"]
+    static func voice(like gemini: String) -> String {
+        likeGemini[gemini.isEmpty ? OpenRouterSpeech.defaultEnglishVoice : gemini] ?? voice
+    }
     static let instructions = "Speak in a warm, friendly, upbeat tone, at a brisk natural pace."
     static let perMinute = 0.015
     /// About 15 characters a second of speech.

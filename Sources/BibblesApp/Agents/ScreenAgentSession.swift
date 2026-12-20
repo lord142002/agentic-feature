@@ -43,6 +43,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     @Published private(set) var phase: Phase = .looking
     @Published private(set) var preview = ScreenPreview()
     @Published private(set) var planSummary = ""
+    /// Bibbles has moved the pointer or typed in this task: from then on the violet frame shows
+    /// and the user is asked to keep hands off (never before, never for a task that doesn't).
+    @Published private(set) var takesControl = false
     @Published private(set) var resultSummary = ""
     @Published private(set) var canUndo = false
     /// True when the plan was made on the Mac with no AI call.
@@ -259,13 +262,20 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         startBundleID = app?.bundleIdentifier
         startedAt = Date()
         log = AgentLogEntry(route: "agent_screen", layer: layer)
-        if !apiOnly && planSummary.isEmpty { planSummary = Self.handsOffLine }
+        takesControl = false
         watchEscape(true)
         planRound()
     }
 
     /// Said as the agent starts working on the screen, until its first step says what it does.
     static let handsOffLine = "Please keep your hands off the mouse while I work · Esc stops me"
+
+    /// The first step that moves the pointer or types is about to run: say hands off, once a task.
+    private func noteControl(_ actions: [ScreenAction]) {
+        guard !takesControl, actions.contains(where: \.takesControl) else { return }
+        takesControl = true
+        planSummary = Self.handsOffLine
+    }
     private var escapeMonitor: Any?
 
     /// Escape pressed by the user (not by Bibbles' own steps) stops the run, like the Stop button.
@@ -700,6 +710,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         let actions = preview.actions
         let lines = preview.lines.map(\.text)
         phase = .running(done: 0, total: actions.count)
+        noteControl(actions)
         let roundStarted = Date()
         work = Task { [weak self] in
             let roundResult = await executor.run(actions, in: app) { done, total in
@@ -898,6 +909,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         live.run = Task { @MainActor [weak self] in
             let result = await executor.run(pipeline.actions, total: { pipeline.releasedActions.count }, in: app, mayRun: { action in
                 guard pipeline.mayRun else { return false }
+                self?.noteControl([action])
                 // Once the whole reply is in, its steps run as a whole plan does today.
                 guard !pipeline.replyIn, !action.isOffScreen else { return true }
                 // The next steps were written for the screen as it was: a new window, a sheet or another

@@ -192,7 +192,7 @@ final class VoiceReplyController: ObservableObject {
                         try await Task.sleep(nanoseconds: UInt64(max(seconds - elapsed, 0) * 1_000_000_000))
                         continue
                     }
-                    let wav = OpenRouterSpeech.wav(fromPCM: pcm, sampleRate: 24_000)
+                    let wav = OpenRouterSpeech.wav(fromPCM: Self.clean(pcm), sampleRate: 24_000)
                     let playback = try self.makePlayback(wav)
                     playback.enableRate = true
                     playback.rate = Self.playbackRate
@@ -286,11 +286,18 @@ final class VoiceReplyController: ObservableObject {
             for index in missing {
                 guard !Task.isCancelled else { break }
                 if let pcm = try? await synthesize(lines[index], voice), !Task.isCancelled {
-                    ThinkingCueCache.save(OpenRouterSpeech.wav(fromPCM: pcm, sampleRate: 24_000), line: index, voice: voice)
+                    ThinkingCueCache.save(OpenRouterSpeech.wav(fromPCM: Self.clean(pcm), sampleRate: 24_000), line: index, voice: voice)
                 }
             }
             self?.cueTask = nil
         }
+    }
+
+    /// Without the crackle some lines ended with, and without a pop at either end.
+    nonisolated static func clean(_ pcm: Data) -> Data {
+        let result = SpeechTail.cleaned(pcm)
+        if result.trimmedMilliseconds > 0 { Diagnostics.log("speech", ["trimmedTailMs": result.trimmedMilliseconds]) }
+        return result.pcm
     }
 
     /// The answer starts only after the thinking line has finished.
@@ -534,7 +541,8 @@ enum VoicePreviewCache {
 /// ~/Library/Application Support/Bibbles/ThinkingCues. Made once each.
 enum ThinkingCueCache {
     static let lines = ["Ok, let me think first.", "Give me a moment.", "Let me look at this properly."]
-    private static let version = "v1"
+    /// v2: remade cleaned, and in the chosen voice whichever service says them.
+    private static let version = "v2"
     private static let rotationKey = "bibbles.thinkingCueNext"
 
     static var folder: URL? {

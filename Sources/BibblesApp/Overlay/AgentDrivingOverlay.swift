@@ -1,5 +1,6 @@
 #if BIBBLES_DEVELOPER
 import AppKit
+import Combine
 import SwiftUI
 
 /// Saying each step out loud while the Screen agent works: its "summary" for the look
@@ -43,6 +44,8 @@ final class AgentDrivingOverlay {
     private var bar: NSPanel?
     private var glows: [NSPanel] = []
     private weak var session: ScreenAgentSession?
+    /// The frame comes in when the task first moves the pointer or types.
+    private var controlWatch: AnyCancellable?
     /// Shown, or on its way in: a hide that is still fading out is turned round by `show`.
     private var showing = false
 
@@ -55,11 +58,21 @@ final class AgentDrivingOverlay {
             bar?.orderOut(nil)
             bar = makeBar(for: session)
             showing = false
+            glows.forEach { $0.orderOut(nil) }
+            glows = []
+            controlWatch = session.$takesControl.removeDuplicates().dropFirst().sink { [weak self, weak session] takes in
+                Task { @MainActor in
+                    guard takes, let self, let session, self.session === session, self.showing, self.glows.isEmpty else { return }
+                    self.showGlow()
+                }
+            }
         }
         guard let bar, !showing else { return }
         showing = true
         if !bar.isVisible { placeBar(bar) }
         fadeIn(bar)
+        // Only while Bibbles has the pointer or keyboard (a drawing, a script, files: no frame).
+        guard session.takesControl else { return }
         // Fading out from a moment ago: bring the same frame back; otherwise draw it afresh
         // (on the screen the user is on now).
         if !glows.isEmpty, glows.allSatisfy(\.isVisible) {
@@ -84,6 +97,7 @@ final class AgentDrivingOverlay {
         glows.forEach { fadeOut($0) }
         if finished {
             AgentPointerController.shared.hide()
+            controlWatch = nil
             session = nil
         }
     }

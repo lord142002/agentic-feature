@@ -2590,6 +2590,18 @@ enum ScreenAction {
         }
     }
 
+    /// Moves the pointer or sends keys: the user's own mouse or typing could get in the way, so
+    /// only then does Bibbles ask for hands off and show the violet frame (20 Dec: drawing, scripts,
+    /// files and answers showed them too, with nothing to keep hands off).
+    var takesControl: Bool {
+        switch self {
+        case .click, .type, .key, .play, .drag, .scroll, .save, .attach, .composeEmail, .newNote, .copyToNote, .makeTable:
+            return true
+        default:
+            return false
+        }
+    }
+
     /// Ends the round: the next steps are planned for the app now in front.
     var changesApp: Bool {
         switch self {

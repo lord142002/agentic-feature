@@ -182,6 +182,16 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(parsed.dropped[2].reason, "“fly” isn't something Bibbles can do")
     }
 
+    func testOnlyPointerAndKeyStepsTakeControl() {
+        XCTAssertTrue(ScreenAction.click(.zero, label: "OK", final: false).takesControl)
+        XCTAssertTrue(ScreenAction.type("hello").takesControl)
+        XCTAssertTrue(ScreenAction.key("return", final: false).takesControl)
+        XCTAssertFalse(ScreenAction.draw(ScreenDrawing()).takesControl)
+        XCTAssertFalse(ScreenAction.wait(300).takesControl)
+        XCTAssertFalse(ScreenAction.remember("x").takesControl)
+        XCTAssertFalse(ScreenAction.lookUp("weather").takesControl)
+    }
+
     func testClearingTheDrawingNeedsNoAI() {
         for text in ["clear the drawing", "erase the drawing please", "Remove the drawings", "hatao drawing", "bibbles wipe the sketch"] {
             XCTAssertTrue(ScreenQuickPlan.isClearDrawing(text), text)
