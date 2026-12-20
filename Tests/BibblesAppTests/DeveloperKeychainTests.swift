@@ -134,6 +134,38 @@ final class DeveloperKeychainTests: XCTestCase {
         XCTAssertEqual(DeveloperKeyTestResult.network.text, "network")
     }
 
+    func testTheVertexKeyHasItsOwnRowAndTest() throws {
+        XCTAssertTrue(DeveloperKeySlot.allCases.contains(.vertex))
+        XCTAssertEqual(DeveloperKeySlot.vertex.placeholder, "AQ.…")
+        let request = DeveloperKeyTester.request(for: .vertex, key: "AQ.test")
+        XCTAssertEqual(request.url?.host, "aiplatform.googleapis.com")
+        XCTAssertEqual(request.url?.lastPathComponent, GoogleVertex.testModel + ":generateContent")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "x-goog-api-key"), "AQ.test")
+        XCTAssertEqual(DeveloperKeyTester.classifyVertex(status: 200, body: Data()), .ok("Vertex"))
+        XCTAssertTrue(DeveloperKeyTester.classifyVertex(status: 404, body: Data()).text.contains("key works on Vertex"))
+        XCTAssertTrue(GoogleVertex.isVertexKey(" AQ.abc"))
+        XCTAssertFalse(GoogleVertex.isVertexKey("AIzaabc"))
+    }
+
+    func testVertexPlansAreAskedAndReadInGooglesFormat() throws {
+        let body = GoogleVertex.planBody(system: "S", user: "U", image: Data([1, 2]), maxTokens: 7_000, thinking: "medium")
+        let parts = ((body["contents"] as? [[String: Any]])?.first?["parts"] as? [[String: Any]]) ?? []
+        XCTAssertEqual(parts.first?["text"] as? String, "U")
+        XCTAssertEqual((parts.last?["inlineData"] as? [String: Any])?["mimeType"] as? String, "image/jpeg")
+        let config = body["generationConfig"] as? [String: Any]
+        XCTAssertEqual((config?["thinkingConfig"] as? [String: Any])?["thinkingLevel"] as? String, "medium")
+        XCTAssertEqual(config?["responseMimeType"] as? String, "application/json")
+        let reply = Data(#"{"candidates":[{"content":{"parts":[{"text":"thinking…","thought":true},{"text":"{\"summary\":\"s\"}"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1200,"candidatesTokenCount":80,"thoughtsTokenCount":300}}"#.utf8)
+        XCTAssertEqual(GoogleVertex.text(in: reply), #"{"summary":"s"}"#)
+        XCTAssertEqual(GoogleVertex.usage(in: reply).input, 1200)
+        XCTAssertEqual(GoogleVertex.usage(in: reply).output, 380)
+        // The voice on Vertex: Vertex's address, the speaker's role.
+        let speech = try GeminiSpeech.request(text: "Hi", voice: "Kore", model: "gemini-3.8-flash-lite-tts", key: "AQ.k", vertex: true)
+        XCTAssertEqual(speech.url?.host, "aiplatform.googleapis.com")
+        let turn = (StubURLProtocol.json(of: speech)["contents"] as? [[String: Any]])?.first
+        XCTAssertEqual(turn?["role"] as? String, "user")
+    }
+
     func testAGoogleKeyNotAllowedForTheGeminiAPIIsNotCalledInvalid() {
         let blocked = Data(#"{"error":{"code":403,"message":"Requests to this API generativelanguage.googleapis.com method google.ai.generativelanguage.v1beta.ModelService.ListModels are blocked.","status":"PERMISSION_DENIED"}}"#.utf8)
         let result = DeveloperKeyTester.classify(slot: .google, status: 403, body: blocked)

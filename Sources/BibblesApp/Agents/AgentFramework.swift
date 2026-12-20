@@ -626,11 +626,13 @@ enum AgentPlanner {
                                   effort: effort)
         let provider = providerName(model)
         let data = try await LocalBackend.send(request, provider: provider, slot: keySlot(model), session: session)
-        guard var text = ClaudeAPI.responseText(from: data), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        let vertex = viaVertex(model)
+        guard var text = vertex ? GoogleVertex.text(in: data) : ClaudeAPI.responseText(from: data),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw emptyReplyProblem(data, provider: provider)
         }
         if prefills(model), !text.trimmingCharacters(in: .whitespaces).hasPrefix("{") { text = "{" + text }
-        let usage = LocalCostLog.usage(in: data)
+        let usage = vertex ? GoogleVertex.usage(in: data) : LocalCostLog.usage(in: data)
         let reply = AgentPlannerReply(text: text, model: model, milliseconds: Int(Date().timeIntervalSince(started) * 1000),
                                       inputTokens: usage.input, outputTokens: usage.output, usedBackup: backup,
                                       reportedCost: model.provider == .openrouter && !viaOpenAI(model) && !viaGemini(model)
@@ -650,6 +652,14 @@ enum AgentPlanner {
                             maxTokens: Int, image: Data?, careful: Bool, effort: String?,
                             onText: @MainActor (String) -> Void) async throws -> AgentPlannerReply {
         guard LocalMode.isOn else { throw AgentError.needsLocalMode }
+        // Vertex answers in Google's own stream format: ask for the whole reply, then hand it over at once.
+        if viaVertex(model) {
+            let reply = try await ask(model: model, system: system, user: user, backup: false, session: session, schema: schema,
+                                      schemaName: schemaName, strictSchema: strictSchema, maxTokens: maxTokens, image: image,
+                                      careful: careful, effort: effort)
+            await onText(reply.text)
+            return reply
+        }
         let started = Date()
         let request = try request(model: model, system: system, user: user, schema: schema, schemaName: schemaName,
                                   strictSchema: strictSchema, maxTokens: maxTokens, image: image, careful: careful,
@@ -682,8 +692,11 @@ enum AgentPlanner {
     static func emptyReplyProblem(_ data: Data, provider: String) -> LocalBackendError {
         let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         let reason = (object?["stop_reason"] as? String)
-            ?? ((object?["choices"] as? [[String: Any]])?.first?["finish_reason"] as? String) ?? ""
+            ?? ((object?["choices"] as? [[String: Any]])?.first?["finish_reason"] as? String)
+            ?? ((object?["candidates"] as? [[String: Any]])?.first?["finishReason"] as? String)?.lowercased() ?? ""
         switch reason {
+        case "safety", "prohibited_content":
+            return .provider(name: provider, status: 200, problem: "declined to answer")
         case "max_tokens", "length":
             return .provider(name: provider, status: 200, problem: "ran out of room before answering (it spent it thinking)")
         case "refusal", "content_filter":
@@ -707,6 +720,12 @@ enum AgentPlanner {
         // Thinking counts toward the limit: a set level gets room for it.
         let effort = effort.map { Self.effort($0, for: model) }
         let maxTokens = effort == nil || effort == "none" ? maxTokens : maxTokens + 3_000
+        if viaVertex(model) {
+            let body = GoogleVertex.planBody(system: system, user: user, image: image, maxTokens: maxTokens,
+                                             thinking: Self.effort(effort ?? reasoningEffort(for: model, careful: careful), for: model))
+            return try GoogleVertex.request(model: geminiModelID(model), body: body, key: LocalBackend.key(.vertex),
+                                            timeout: stream ? LocalBackend.streamTimeout : LocalBackend.timeout)
+        }
         if viaGemini(model) {
             return try geminiRequest(model: model, system: system, user: user, maxTokens: maxTokens, image: image,
                                      effort: effort ?? reasoningEffort(for: model, careful: careful), stream: stream)
@@ -804,15 +823,21 @@ enum AgentPlanner {
     /// (`AgentSize.geminiOnly`), always: with no Gemini key the call fails saying so, never OpenRouter.
     static func viaGemini(_ model: ModelChoice) -> Bool {
         model.provider == .openrouter && model.id.hasPrefix("google/")
-            && (AgentSize.geminiOnly || !(DeveloperKeychain.read(.google) ?? "").isEmpty)
+            && (AgentSize.geminiOnly || !(DeveloperKeychain.read(.google) ?? "").isEmpty || GoogleVertex.isOn)
+    }
+
+    /// A Google model while a Vertex key is saved: Google's own request format at Vertex AI, on that key.
+    static func viaVertex(_ model: ModelChoice) -> Bool {
+        viaGemini(model) && GoogleVertex.isOn
     }
 
     static func providerName(_ model: ModelChoice) -> String {
-        model.provider == .anthropic ? "Anthropic" : viaOpenAI(model) ? "OpenAI" : viaGemini(model) ? "Gemini" : "OpenRouter"
+        model.provider == .anthropic ? "Anthropic" : viaOpenAI(model) ? "OpenAI"
+            : viaVertex(model) ? "Vertex" : viaGemini(model) ? "Gemini" : "OpenRouter"
     }
 
     static func keySlot(_ model: ModelChoice) -> DeveloperKeySlot {
-        viaOpenAI(model) ? .openai : viaGemini(model) ? .google : model.provider.keySlot
+        viaOpenAI(model) ? .openai : viaVertex(model) ? .vertex : viaGemini(model) ? .google : model.provider.keySlot
     }
 
     /// Google's OpenAI-style door: the same chat format, with the Gemini key.
@@ -860,7 +885,8 @@ enum AgentPlanner {
 
     /// The cost log's model column: which key paid, so a call on the OpenAI key is told from OpenRouter.
     static func loggedModel(_ model: ModelChoice) -> String {
-        viaOpenAI(model) ? model.id + " (OpenAI key)" : viaGemini(model) ? model.id + " (Gemini key)" : model.id
+        viaOpenAI(model) ? model.id + " (OpenAI key)" : viaVertex(model) ? model.id + " (Vertex)"
+            : viaGemini(model) ? model.id + " (Gemini key)" : model.id
     }
 
     /// The same request in OpenAI's own Chat Completions form: the model without "openai/",

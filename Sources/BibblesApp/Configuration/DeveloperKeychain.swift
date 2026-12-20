@@ -5,7 +5,7 @@ import Security
 
 /// The developer's own provider keys for local testing. Developer builds only.
 enum DeveloperKeySlot: String, CaseIterable, Identifiable {
-    case openrouter, anthropic, deepgram, openai, google, empirio, composio
+    case openrouter, anthropic, deepgram, openai, google, vertex, empirio, composio
 
     var id: String { rawValue }
 
@@ -15,7 +15,8 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
         case .anthropic: return "Anthropic"
         case .deepgram: return "Deepgram"
         case .openai: return "OpenAI (GPT-Live, optional)"
-        case .google: return "Google (Gemini Live, voice)"
+        case .google: return "Google Gemini API (AIza key)"
+        case .vertex: return "Google Vertex AI (AQ. key)"
         case .empirio: return "EmpirioLabs (Live, optional)"
         case .composio: return "Composio (connected apps)"
         }
@@ -28,7 +29,8 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
         case .anthropic: return "Deep tasks, light backup, AI router, agent backup."
         case .deepgram: return "Backup speech to text."
         case .openai: return "GPT-Live 1.2 with GPT Sol 6.2 in Live mode, when Live uses GPT-Live (Settings → Developer → Live). Also for calling OpenAI models directly."
-        case .google: return "Gemini 3.8 Live in Live mode and Bibbles' voice (spoken answers and steps), straight from Google. Also for calling Google models directly."
+        case .google: return "Gemini 3.8 Live in Live mode, straight from Google. Also Bibbles' voice and Gemini task planning when no Vertex key is saved."
+        case .vertex: return "Gemini task planning (light and medium tasks) and Bibbles' voice on Vertex AI, billed to your Google Cloud project and its credits. Used before the Gemini API key when saved; Gemini Live still uses the AIza key."
         case .empirio: return "Qwen 3.8 Omni Flash Realtime, when Live uses Qwen (Settings → Developer → Live)."
         case .composio: return "Lets agents use apps you connect below (Notion, Gmail, Calendar…) through their own API, off-screen."
         }
@@ -41,6 +43,7 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
         case .deepgram: return "Deepgram key"
         case .openai: return "sk-…"
         case .google: return "AIza…"
+        case .vertex: return "AQ.…"
         case .empirio: return "EmpirioLabs key"
         case .composio: return "Composio project key"
         }
@@ -242,6 +245,8 @@ enum DeveloperKeyTester {
         case .google:
             request = URLRequest(url: URL(string: "https://generativelanguage.googleapis.com/v1beta/models")!)
             request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+        case .vertex:
+            request = GoogleVertex.testRequest(key: key) ?? URLRequest(url: URL(string: GoogleVertex.base)!)
         case .empirio:
             request = URLRequest(url: URL(string: "https://api.empiriolabs.ai/v1/models")!)
             request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
@@ -255,11 +260,29 @@ enum DeveloperKeyTester {
 
     static func test(_ slot: DeveloperKeySlot, session: URLSession = .shared) async -> DeveloperKeyTestResult {
         guard let key = DeveloperKeychain.read(slot), !key.isEmpty else { return .other("not set") }
+        // A Vertex key in the Gemini API row: it only works on Vertex.
+        if slot == .google, GoogleVertex.isVertexKey(key) {
+            return .other("this is a Vertex key (AQ.): paste it in the Vertex AI row")
+        }
         do {
             let (data, response) = try await session.data(for: request(for: slot, key: key))
-            return classify(slot: slot, status: (response as? HTTPURLResponse)?.statusCode ?? 0, body: data)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            // The Vertex row: one tiny answer from Vertex AI.
+            if slot == .vertex { return classifyVertex(status: status, body: data) }
+            return classify(slot: slot, status: status, body: data)
         } catch {
             return .network
+        }
+    }
+
+    /// A Vertex key's test: OK, or which problem (a model name Vertex doesn't have means the key itself works).
+    static func classifyVertex(status: Int, body: Data) -> DeveloperKeyTestResult {
+        switch status {
+        case 200..<300: return .ok("Vertex")
+        case 404: return .other("key works on Vertex, but it has no model “\(GoogleVertex.testModel)”")
+        default:
+            let result = classify(slot: .google, status: status, body: body)
+            return result == .invalidKey ? .other("Vertex refused the key (http \(status))") : result
         }
     }
 

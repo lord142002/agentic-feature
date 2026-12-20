@@ -354,13 +354,15 @@ struct LocalBackend: Backend {
     /// can say it, so each line doesn't wait for a refusal first. A failure is written in the cost log and
     /// the diagnostics log (provider and status, never the words).
     func speechPCM(text: String, voice: String, session: URLSession) async throws -> Data {
-        let googleKey = DeveloperKeychain.read(.google).flatMap { $0.isEmpty ? nil : $0 }
+        // The Vertex key first when saved (Google Cloud credits), else the Gemini API key.
+        let vertexKey = DeveloperKeychain.read(.vertex).flatMap { $0.isEmpty ? nil : $0 }
+        let googleKey = vertexKey ?? DeveloperKeychain.read(.google).flatMap { $0.isEmpty ? nil : $0 }
         let openAIKey = DeveloperKeychain.read(.openai).flatMap { $0.isEmpty ? nil : $0 }
         let hasOpenRouter = DeveloperKeychain.has(.openrouter)
         var failure: Error?
         if let googleKey, !(SpeechRoute.isResting(.gemini) && (hasOpenRouter || openAIKey != nil)) {
             do {
-                return try await Self.geminiSpeech(text: text, voice: voice, key: googleKey, session: session)
+                return try await Self.geminiSpeech(text: text, voice: voice, key: googleKey, vertex: vertexKey != nil, session: session)
             } catch {
                 guard !Self.isCancellation(error) else { throw error }
                 Self.logSpeechFailure(error, provider: "Gemini")
@@ -389,22 +391,24 @@ struct LocalBackend: Backend {
         }
     }
 
-    static func geminiSpeech(text: String, voice: String, key: String, session: URLSession) async throws -> Data {
+    static func geminiSpeech(text: String, voice: String, key: String, vertex: Bool = false,
+                             session: URLSession) async throws -> Data {
         let started = Date()
-        let model = try await geminiSpeechModel(key: key, session: session)
+        // A Vertex key can't list Google's models: the speech model is named outright.
+        let model = vertex ? GeminiSpeech.preferred : try await geminiSpeechModel(key: key, session: session)
         let spoken = String(text.prefix(maxSpeechCharacters))
         let reply: Data
         do {
             reply = try await send(GeminiSpeech.request(text: spoken, voice: voice.isEmpty ? OpenRouterSpeech.defaultEnglishVoice : voice,
-                                                        model: model, key: key),
-                                   provider: "Gemini", slot: .google, session: session)
+                                                        model: model, key: key, vertex: vertex),
+                                   provider: vertex ? "Vertex" : "Gemini", slot: vertex ? .vertex : .google, session: session)
         } catch {
             // The model is gone (renamed): look it up again next time.
             if case let .provider(_, status, _)? = error as? LocalBackendError, status == 404 { GeminiSpeech.remember(nil) }
             throw error
         }
         guard let pcm = GeminiSpeech.audio(in: reply), pcm.count > 64 else { throw LocalBackendError.invalidResponse("Gemini") }
-        LocalCostLog.shared.record(feature: "spoken answer", model: model + " (Gemini key)",
+        LocalCostLog.shared.record(feature: "spoken answer", model: model + (vertex ? " (Vertex)" : " (Gemini key)"),
                                    cost: GeminiSpeech.estimatedCost(characters: spoken.count), started: started)
         return pcm
     }
@@ -701,6 +705,72 @@ enum SpeechRoute {
     }
 }
 
+/// Google's Vertex AI with an API key (express mode): keys that start with "AQ." work there, not on the
+/// Gemini API (AI Studio). It has its own row in Developer settings; task planning and the voice go to Vertex
+/// when one is saved (asked for, 20 Dec: the $300 Google Cloud credit). Gemini Live still uses the AIza key.
+enum GoogleVertex {
+    static let base = "https://aiplatform.googleapis.com/v1/publishers/google/models/"
+
+    static func isVertexKey(_ key: String?) -> Bool {
+        (key ?? "").trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("AQ.")
+    }
+
+    /// A Vertex key is saved (Settings → Developer → Google Vertex AI).
+    static var isOn: Bool { !(DeveloperKeychain.read(.vertex) ?? "").isEmpty }
+
+    static func request(model: String, body: [String: Any], key: String, timeout: TimeInterval) throws -> URLRequest {
+        var request = URLRequest(url: URL(string: base + model + ":generateContent")!)
+        request.httpMethod = "POST"
+        request.timeoutInterval = timeout
+        // The key goes in a header, never in the address.
+        request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return request
+    }
+
+    /// A planning call in Google's own format: the instructions, the request and the screenshot, JSON back,
+    /// and how much to think ("low", "medium"…).
+    static func planBody(system: String, user: String, image: Data?, maxTokens: Int, thinking: String) -> [String: Any] {
+        var parts: [[String: Any]] = [["text": user]]
+        if let image { parts.append(["inlineData": ["mimeType": "image/jpeg", "data": image.base64EncodedString()]]) }
+        var config: [String: Any] = ["maxOutputTokens": maxTokens, "responseMimeType": "application/json"]
+        if thinking != "none" { config["thinkingConfig"] = ["thinkingLevel": thinking] }
+        return [
+            "systemInstruction": ["parts": [["text": system]]],
+            "contents": [["role": "user", "parts": parts]],
+            "generationConfig": config
+        ]
+    }
+
+    /// The answer's text, without the model's thoughts.
+    static func text(in reply: Data) -> String? {
+        guard let object = (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any],
+              let candidate = (object["candidates"] as? [[String: Any]])?.first else { return nil }
+        let parts = (candidate["content"] as? [String: Any])?["parts"] as? [[String: Any]] ?? []
+        let text = parts.filter { ($0["thought"] as? Bool) != true }.compactMap { $0["text"] as? String }.joined()
+        return text.isEmpty ? nil : text
+    }
+
+    /// Tokens in, and out (the answer and the thinking, both billed as output).
+    static func usage(in reply: Data) -> (input: Int?, output: Int?) {
+        guard let object = (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any],
+              let usage = object["usageMetadata"] as? [String: Any] else { return (nil, nil) }
+        func number(_ key: String) -> Int? { (usage[key] as? NSNumber)?.intValue }
+        let output = (number("candidatesTokenCount") ?? 0) + (number("thoughtsTokenCount") ?? 0)
+        return (number("promptTokenCount"), output > 0 ? output : nil)
+    }
+
+    /// The Test button: one tiny answer from the light-task model.
+    static func testRequest(key: String) -> URLRequest? {
+        let body: [String: Any] = ["contents": [["role": "user", "parts": [["text": "hi"]]]],
+                                   "generationConfig": ["maxOutputTokens": 16]]
+        return try? request(model: testModel, body: body, key: key, timeout: 15)
+    }
+
+    static let testModel = "gemini-3.5-flash-lite"
+}
+
 /// Spoken answers with the Gemini key, straight from Google: the same Gemini voices (Kore, Puck…) as
 /// through OpenRouter, raw 24 kHz 16-bit mono PCM. Google's model name is looked up from the key's model
 /// list rather than pinned: the one OpenRouter uses when Google lists it, else Google's newest speech model.
@@ -762,14 +832,17 @@ enum GeminiSpeech {
         return Double(name[range.upperBound...].prefix { $0.isNumber || $0 == "." }) ?? 0
     }
 
-    static func request(text: String, voice: String, model: String, key: String) throws -> URLRequest {
-        var request = URLRequest(url: URL(string: base + "models/" + model + ":generateContent")!)
+    static func request(text: String, voice: String, model: String, key: String, vertex: Bool = false) throws -> URLRequest {
+        let url = vertex ? GoogleVertex.base + model + ":generateContent" : base + "models/" + model + ":generateContent"
+        var request = URLRequest(url: URL(string: url)!)
         request.httpMethod = "POST"
         request.timeoutInterval = LocalBackend.timeout
         request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        // Vertex wants the speaker's role on each turn.
+        let turn: [String: Any] = vertex ? ["role": "user", "parts": [["text": text]]] : ["parts": [["text": text]]]
         let body: [String: Any] = [
-            "contents": [["parts": [["text": text]]]],
+            "contents": [turn],
             "generationConfig": [
                 "responseModalities": ["AUDIO"],
                 "speechConfig": ["voiceConfig": ["prebuiltVoiceConfig": ["voiceName": voice]]]
