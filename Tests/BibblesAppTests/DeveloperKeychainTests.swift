@@ -143,6 +143,15 @@ final class DeveloperKeychainTests: XCTestCase {
         XCTAssertEqual(request.value(forHTTPHeaderField: "x-goog-api-key"), "AQ.test")
         XCTAssertEqual(DeveloperKeyTester.classifyVertex(status: 200, body: Data()), .ok("Vertex"))
         XCTAssertTrue(DeveloperKeyTester.classifyVertex(status: 404, body: Data()).text.contains("key works on Vertex"))
+        // A Vertex refusal says what Vertex wants, never the Gemini API row's advice.
+        let blocked = Data(#"{"error":{"code":403,"message":"Requests to this API aiplatform.googleapis.com method google.cloud.aiplatform.v1.PredictionService.GenerateContent are blocked.","status":"PERMISSION_DENIED","details":[{"reason":"API_KEY_SERVICE_BLOCKED"}]}}"#.utf8)
+        let blockedText = DeveloperKeyTester.classifyVertex(status: 403, body: blocked).text
+        XCTAssertTrue(blockedText.contains("Vertex AI API"))
+        XCTAssertFalse(blockedText.contains("AI Studio"))
+        let disabled = Data(#"{"error":{"code":403,"message":"Vertex AI API has not been used in project 1 before or it is disabled.","details":[{"reason":"SERVICE_DISABLED"}]}}"#.utf8)
+        XCTAssertTrue(DeveloperKeyTester.classifyVertex(status: 403, body: disabled).text.contains("is off"))
+        let other = Data(#"{"error":{"code":403,"message":"Permission denied on resource.","status":"PERMISSION_DENIED"}}"#.utf8)
+        XCTAssertEqual(DeveloperKeyTester.classifyVertex(status: 403, body: other).text, "Vertex (http 403): Permission denied on resource.")
         XCTAssertTrue(GoogleVertex.isVertexKey(" AQ.abc"))
         XCTAssertFalse(GoogleVertex.isVertexKey("AIzaabc"))
     }

@@ -30,7 +30,7 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
         case .deepgram: return "Backup speech to text."
         case .openai: return "GPT-Live 1.2 with GPT Sol 6.2 in Live mode, when Live uses GPT-Live (Settings → Developer → Live). Also for calling OpenAI models directly."
         case .google: return "Gemini 3.8 Live in Live mode, straight from Google. Also Bibbles' voice and Gemini task planning when no Vertex key is saved."
-        case .vertex: return "Gemini task planning (light and medium tasks) and Bibbles' voice on Vertex AI, billed to your Google Cloud project and its credits. Used before the Gemini API key when saved; Gemini Live still uses the AIza key."
+        case .vertex: return "Gemini task planning (light and medium tasks), Bibbles' voice and Gemini Live on Vertex AI, billed to your Google Cloud project and its credits. Gemini Live uses it too. Used before the Gemini API key when saved."
         case .empirio: return "Qwen 3.8 Omni Flash Realtime, when Live uses Qwen (Settings → Developer → Live)."
         case .composio: return "Lets agents use apps you connect below (Notion, Gmail, Calendar…) through their own API, off-screen."
         }
@@ -280,10 +280,31 @@ enum DeveloperKeyTester {
         switch status {
         case 200..<300: return .ok("Vertex")
         case 404: return .other("key works on Vertex, but it has no model “\(GoogleVertex.testModel)”")
+        case 401, 403:
+            return .other(vertexRefusal(status: status, body: body))
         default:
-            let result = classify(slot: .google, status: status, body: body)
-            return result == .invalidKey ? .other("Vertex refused the key (http \(status))") : result
+            let result = classify(slot: .vertex, status: status, body: body)
+            return result == .other("http \(status)") ? .other(vertexRefusal(status: status, body: body)) : result
         }
+    }
+
+    /// Why Vertex said no, in Google's own terms (never the Gemini API row's advice).
+    static func vertexRefusal(status: Int, body: Data) -> String {
+        let raw = String(decoding: body, as: UTF8.self)
+        if raw.contains("API_KEY_SERVICE_BLOCKED") || raw.lowercased().contains("are blocked") {
+            return "Vertex: this key is not allowed to call Vertex AI. In Google Cloud → Credentials → this key → API restrictions, add “Vertex AI API”"
+        }
+        if raw.contains("SERVICE_DISABLED") || raw.contains("has not been used") || raw.contains("is disabled") {
+            return "Vertex: the Vertex AI API is off in this key's project. Turn on “Vertex AI API” in Google Cloud"
+        }
+        if raw.contains("API_KEY_INVALID") || raw.lowercased().contains("api key not valid") {
+            return "Vertex: Google says this key is not valid. Copy the AQ. key again"
+        }
+        let object = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+        let message = ((object?["error"] as? [String: Any])?["message"] as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return message.isEmpty ? "Vertex refused the key (http \(status))"
+            : "Vertex (http \(status)): " + String(message.prefix(220))
     }
 
     /// Turns the reply into the exact problem, for every provider.

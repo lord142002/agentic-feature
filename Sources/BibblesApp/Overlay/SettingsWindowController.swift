@@ -2428,11 +2428,19 @@ private struct DeveloperPage: View {
                 if isSet {
                     PillButton(title: "Remove") { controls.removeKey(slot) }
                 }
-                if let result {
+                if let result, result.isOK {
                     Text(result.text)
                         .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(result.isOK ? Color(red: 0.52, green: 0.88, blue: 0.72) : Color(red: 1, green: 0.65, blue: 0.59))
+                        .foregroundStyle(Color(red: 0.52, green: 0.88, blue: 0.72))
                 }
+            }
+            // A problem gets its own lines, so the whole reason shows (and can be copied).
+            if let result, !result.isOK {
+                Text(result.text)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(Color(red: 1, green: 0.65, blue: 0.59))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
             }
         }
         .padding(.horizontal, 22)

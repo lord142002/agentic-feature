@@ -707,7 +707,7 @@ enum SpeechRoute {
 
 /// Google's Vertex AI with an API key (express mode): keys that start with "AQ." work there, not on the
 /// Gemini API (AI Studio). It has its own row in Developer settings; task planning and the voice go to Vertex
-/// when one is saved (asked for, 20 Dec: the $300 Google Cloud credit). Gemini Live still uses the AIza key.
+/// when one is saved (asked for, 20 Dec: the $300 Google Cloud credit). Gemini Live uses it too.
 enum GoogleVertex {
     static let base = "https://aiplatform.googleapis.com/v1/publishers/google/models/"
 
