@@ -581,6 +581,42 @@ final class LiveFlowTests: XCTestCase {
         }
         XCTAssertEqual(LiveVoiceModel.geminiName("gemini-live-1"), "Gemini Live 1")
         XCTAssertEqual(LiveVoiceModel.geminiName("gemini-3.8-live"), "Gemini 3.8 Live")
+        XCTAssertEqual(LiveVoiceModel.geminiName(LiveVoiceModel.duplexModel), "Gemini Live Duplex 1")
+    }
+
+    func testDuplexOneStartsALiveInteractionWithJSONSchemaTools() throws {
+        XCTAssertEqual(GeminiLiveAdapter.duplexURL.absoluteString, "wss://generativelanguage.googleapis.com/v1beta/interactions/live")
+        for actsItself in [false, true] {
+            let create = GeminiLiveAdapter.duplexCreate(share: true, actsItself: actsItself)
+            XCTAssertEqual(create["event_type"] as? String, "interaction.create")
+            XCTAssertEqual(create["model"] as? String, "gemini-live-duplex-1")
+            XCTAssertEqual(create["store"] as? Bool, false)
+            XCTAssertTrue((create["system_instruction"] as? String)?.contains("Never say a task is done") == true)
+            let tools = try XCTUnwrap(create["tools"] as? [[String: Any]])
+            XCTAssertFalse(tools.isEmpty)
+            for tool in tools {
+                XCTAssertEqual(tool["type"] as? String, "function")
+                XCTAssertNil(tool["behavior"])
+                XCTAssertNotNil(tool["name"] as? String)
+                let parameters = try XCTUnwrap(tool["parameters"] as? [String: Any])
+                XCTAssertEqual(parameters["type"] as? String, "object")
+            }
+        }
+        // Nested schemas too, and a property that is itself called "type".
+        let schema = GeminiLiveAdapter.jsonSchemaTypes(["type": "OBJECT", "properties": [
+            "type": ["type": "STRING"], "steps": ["type": "ARRAY", "items": ["type": "OBJECT"]]]]) as? [String: Any]
+        let properties = schema?["properties"] as? [String: Any]
+        XCTAssertEqual(schema?["type"] as? String, "object")
+        XCTAssertEqual((properties?["type"] as? [String: Any])?["type"] as? String, "string")
+        XCTAssertEqual(((properties?["steps"] as? [String: Any])?["items"] as? [String: Any])?["type"] as? String, "object")
+    }
+
+    func testDuplexOneCostIsSessionTimeAndThinking() throws {
+        // 2 minutes of audio, 1 of them with video, 100k thinking tokens in and 10k out.
+        let line = try XCTUnwrap(LiveCost.duplex(["total_audio_seconds": 120, "total_audio_video_seconds": 60,
+                                                  "total_input_tokens": 100_000, "total_output_tokens": 10_000]))
+        XCTAssertEqual(line.cost, 2 * 0.09 + 1 * 0.015 + 0.15 + 0.075, accuracy: 0.0001)
+        XCTAssertNil(LiveCost.duplex([:]))
     }
     #endif
 }

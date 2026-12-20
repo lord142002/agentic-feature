@@ -283,13 +283,14 @@ final class RealtimeSession: ObservableObject {
             // Live endpoint closes with 1007 "Invalid resource field value" for the bare
             // publishers/google/models/... name, and Gemini Live 1 isn't on Vertex yet. Vertex is the fallback
             // for Gemini 3.8 Live only when no Gemini API key is saved.
-            let live1 = !qwen && LiveVoiceModel.usesGeminiLive1
+            let live1 = !qwen && (LiveVoiceModel.usesGeminiLive1 || LiveVoiceModel.usesGeminiDuplex1)
             let hasGeminiAPIKey = !(DeveloperKeychain.read(.google, refresh: true) ?? "").isEmpty
             let vertexKey = qwen || live1 || hasGeminiAPIKey ? nil
                 : DeveloperKeychain.read(.vertex, refresh: true).flatMap { $0.isEmpty ? nil : $0 }
             guard let key = vertexKey ?? DeveloperKeychain.read(qwen ? .empirio : .google, refresh: true), !key.isEmpty else {
                 fail(qwen ? "Add an EmpirioLabs key in Settings → Developer → API keys to use Qwen Live."
-                     : live1 ? "Add a Google Gemini API (AI Studio) key in Settings → Developer → API keys to use Gemini Live 1."
+                     : live1 ? "Add a Google Gemini API (AI Studio) key in Settings → Developer → API keys to use "
+                        + LiveVoiceModel.geminiName(LiveVoiceModel.geminiModel) + "."
                      : "Add a Google Vertex AI key (or a Gemini API key) in Settings → Developer → API keys to use Gemini Live.")
                 return
             }

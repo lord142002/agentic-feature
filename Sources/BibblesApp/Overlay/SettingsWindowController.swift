@@ -2277,6 +2277,7 @@ private struct DeveloperPage: View {
                     Picker("", selection: $liveVoiceModel) {
                         Text("Gemini 3.8 Live · AI Studio key").tag(LiveVoiceModel.gemini)
                         Text("Gemini Live 1 · AI Studio key").tag(LiveVoiceModel.geminiLive1)
+                        Text("Gemini Live Duplex 1 · AI Studio key").tag(LiveVoiceModel.geminiDuplex1)
                         Text("Qwen 3.8 Omni Flash Realtime · EmpirioLabs").tag(LiveVoiceModel.qwen)
                         Text("GPT-Live 1.2 + GPT Sol 6.2 · OpenAI key").tag(LiveVoiceModel.gptLive)
                     }

@@ -29,7 +29,7 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
         case .anthropic: return "Deep tasks, light backup, AI router, agent backup."
         case .deepgram: return "Backup speech to text."
         case .openai: return "GPT-Live 1.2 with GPT Sol 6.2 in Live mode, when Live uses GPT-Live (Settings → Developer → Live). Also for calling OpenAI models directly."
-        case .google: return "A key from AI Studio (AIza… or AQ.…). Always used for Gemini Live (3.8 Live and Live 1). Also Bibbles' voice and Gemini task planning when no Vertex key is saved."
+        case .google: return "A key from AI Studio (AIza… or AQ.…). Always used for Gemini Live (3.8 Live, Live 1 and Live Duplex 1). Also Bibbles' voice and Gemini task planning when no Vertex key is saved."
         case .vertex: return "A Vertex AI key from Google Cloud. Gemini task planning (light and medium tasks) and Bibbles' voice on Vertex AI, billed to your Google Cloud project and its credits. Used before the Gemini API key when saved. Live uses the AI Studio key (Vertex only for 3.8 Live when no AI Studio key is saved)."
         case .empirio: return "Qwen 3.8 Omni Flash Realtime, when Live uses Qwen (Settings → Developer → Live)."
         case .composio: return "Lets agents use apps you connect below (Notion, Gmail, Calendar…) through their own API, off-screen."
@@ -57,6 +57,9 @@ enum LiveVoiceModel {
     static let gemini = "gemini"
     /// Gemini Live 1 (Dec 2026, Google's recommended Live model): the Gemini API key only (not on Vertex yet).
     static let geminiLive1 = "geminiLive1"
+    /// Gemini Live Duplex 1 (Dec 2026): listens while it speaks. Google's Live Interactions API with the
+    /// Gemini API key only (no Vertex, no BidiGenerateContent).
+    static let geminiDuplex1 = "geminiDuplex1"
     /// Qwen 3.8 Omni Flash Realtime through EmpirioLabs (the EmpirioLabs key).
     static let qwen = "qwen"
 
@@ -66,10 +69,17 @@ enum LiveVoiceModel {
     static var usesQwen: Bool { UserDefaults.standard.string(forKey: key) == qwen }
     static var usesGPTLive: Bool { UserDefaults.standard.string(forKey: key) == gptLive }
     static var usesGeminiLive1: Bool { UserDefaults.standard.string(forKey: key) == geminiLive1 }
+    static var usesGeminiDuplex1: Bool { UserDefaults.standard.string(forKey: key) == geminiDuplex1 }
+
+    static let duplexModel = "gemini-live-duplex-1"
 
     /// Google's model code for the picked Gemini Live model.
-    static var geminiModel: String { usesGeminiLive1 ? "gemini-live-1" : "gemini-3.8-live" }
-    static func geminiName(_ model: String) -> String { model == "gemini-live-1" ? "Gemini Live 1" : "Gemini 3.8 Live" }
+    static var geminiModel: String {
+        usesGeminiDuplex1 ? duplexModel : usesGeminiLive1 ? "gemini-live-1" : "gemini-3.8-live"
+    }
+    static func geminiName(_ model: String) -> String {
+        model == duplexModel ? "Gemini Live Duplex 1" : model == "gemini-live-1" ? "Gemini Live 1" : "Gemini 3.8 Live"
+    }
 }
 
 /// Provider keys, stored ONLY in this Mac's Keychain (one item per provider,

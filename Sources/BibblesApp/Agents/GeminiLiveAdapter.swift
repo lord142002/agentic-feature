@@ -1,6 +1,7 @@
 #if BIBBLES_WEBRTC && BIBBLES_DEVELOPER && !BIBBLES_DISTRIBUTION
 import AppKit
 import AVFoundation
+import CoreAudio
 import CoreImage
 import CryptoKit
 import ImageIO
@@ -48,6 +49,20 @@ final class GeminiLiveAdapter {
     private var vertex = false
     /// Google's model code: gemini-3.8-live or gemini-live-1 (the Live voice model picker).
     private var model = LiveVoiceModel.geminiModel
+    /// Gemini Live Duplex 1: Google's Live Interactions API (its own events), listening while it speaks.
+    private var duplex = false
+    /// Duplex transcripts by id: "user" or "model".
+    private var duplexTranscripts: [String: String] = [:]
+    /// Google's last cumulative usage (session seconds, thinking tokens), for the cost log.
+    private var duplexUsage: [String: Any]?
+    private var duplexStarted = Date()
+    /// Google said this connection is draining (it closes soon; Live starts again).
+    private var duplexDraining = false
+    /// The Mac's own speakers play the model's voice (no headphones): the mic would hear it.
+    private var echoGate = false
+    /// When the model's audio already queued finishes, and when its last speech (not silence) does.
+    private var playbackEnds = ContinuousClock.now
+    private var modelSpeechEnds: ContinuousClock.Instant?
     private var qwenAudioStarted = false
     private var qwenConfigured = false
     /// Qwen: function names by call/item id (some events carry only the id), calls already run,
@@ -138,8 +153,10 @@ final class GeminiLiveAdapter {
         qwen = qwenKey != nil
         framePacer = qwen ? .qwen : .gemini
         direct = directKey != nil || qwen
-        self.vertex = !qwen && directKey != nil && vertex
         model = LiveVoiceModel.geminiModel
+        duplex = !qwen && directKey != nil && model == LiveVoiceModel.duplexModel
+        // Duplex 1 is on the Gemini API only.
+        self.vertex = !qwen && !duplex && directKey != nil && vertex
         followsActiveWindow = share && direct
         self.window = share ? window : nil
         self.windowBounds = self.window?.bounds()
@@ -167,7 +184,7 @@ final class GeminiLiveAdapter {
                     request = URLRequest(url: url)
                     request.setValue("Bearer " + qwenKey, forHTTPHeaderField: "Authorization")
                 } else if let directKey {
-                    request = URLRequest(url: Self.directURL(vertex: vertex))
+                    request = URLRequest(url: duplex ? Self.duplexURL : Self.directURL(vertex: vertex))
                     request.setValue(directKey.trimmingCharacters(in: .whitespacesAndNewlines), forHTTPHeaderField: "x-goog-api-key")
                 } else {
                     // The Bibbles relay comes with the public launch. Until then
@@ -182,7 +199,11 @@ final class GeminiLiveAdapter {
                 socket.maximumMessageSize = qwen ? 4_000_000 : 300_000
                 self.socket = socket
                 socket.resume()
-                if direct && !qwen { try await socket.send(Self.wire(Self.directSetup(share: share, actsItself: actsItself, vertex: vertex, model: model))) }
+                if duplex {
+                    try await socket.send(Self.wire(Self.duplexCreate(share: share, actsItself: actsItself)))
+                } else if direct && !qwen {
+                    try await socket.send(Self.wire(Self.directSetup(share: share, actsItself: actsItself, vertex: vertex, model: model)))
+                }
                 while !Task.isCancelled {
                     let data: Data
                     switch try await socket.receive() {
@@ -193,6 +214,11 @@ final class GeminiLiveAdapter {
                     guard let event = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
                     if qwen {
                         try await handleQwen(event, socket: socket, inputDevice: inputDevice)
+                    } else if duplex {
+                        // A frame holds one event, or several under "events".
+                        for item in event["events"] as? [[String: Any]] ?? [event] {
+                            try handleDuplex(item, inputDevice: inputDevice)
+                        }
                     } else if direct {
                         try handleDirect(event, inputDevice: inputDevice)
                     } else {
@@ -203,6 +229,7 @@ final class GeminiLiveAdapter {
                 if !Task.isCancelled {
                     logClose(error)
                     fail(qwen ? "Qwen Live disconnected. Check the EmpirioLabs key and your internet, then try again."
+                         : duplexDraining ? "Gemini Live Duplex 1 reached Google's connection limit. Start Live again."
                          : vertex ? "Gemini Live on Vertex disconnected. Check the Vertex AI key and your internet, then try again."
                          : "Gemini Live disconnected. Check the Google key and your internet, then try again.")
                 }
@@ -245,6 +272,47 @@ final class GeminiLiveAdapter {
         fields["model"] = "publishers/google/models/" + model
         fields = withoutBehavior(fields) as? [String: Any] ?? fields
         return ["setup": fields]
+    }
+
+    /// Gemini Live Duplex 1: Google's Live Interactions API (not BidiGenerateContent), the Gemini API key in x-goog-api-key.
+    static let duplexURL = URL(string: "wss://generativelanguage.googleapis.com/v1beta/interactions/live")!
+
+    /// The first event: a new live interaction with Bibbles' instructions and tools. Field names as in Google's
+    /// SDK (CreateInteractionEvent): top-level, snake_case; store must be false; a plain-text system instruction;
+    /// function tools as {type: "function", name, description, parameters (JSON Schema)}.
+    static func duplexCreate(share: Bool, actsItself: Bool) -> [String: Any] {
+        let setup = geminiAPISetup(share: share, actsItself: actsItself, model: LiveVoiceModel.duplexModel)["setup"] as? [String: Any] ?? [:]
+        let instructions = ((setup["systemInstruction"] as? [String: Any])?["parts"] as? [[String: Any]])?.first?["text"] as? String ?? ""
+        let declarations = (setup["tools"] as? [[String: Any]])?.first?["functionDeclarations"] as? [[String: Any]] ?? []
+        return ["event_type": "interaction.create", "model": LiveVoiceModel.duplexModel, "store": false,
+                "system_instruction": instructions + "\n\n" + duplexNote,
+                "tools": declarations.map(duplexTool)]
+    }
+
+    /// Duplex runs tools in the background while it keeps talking.
+    static let duplexNote = """
+        You can keep talking while a tool runs; its result arrives later. Never say a task is done until its result \
+        says so. Keep spoken replies short.
+        """
+
+    static func duplexTool(_ declaration: [String: Any]) -> [String: Any] {
+        var tool = withoutBehavior(declaration) as? [String: Any] ?? declaration
+        tool["type"] = "function"
+        if let parameters = tool["parameters"] { tool["parameters"] = jsonSchemaTypes(parameters) }
+        return tool
+    }
+
+    /// Gemini's OBJECT / STRING / ARRAY types as JSON Schema's object / string / array.
+    static func jsonSchemaTypes(_ value: Any) -> Any {
+        if var object = value as? [String: Any] {
+            for (key, item) in object {
+                if key == "type", let type = item as? String { object[key] = type.lowercased() }
+                else { object[key] = jsonSchemaTypes(item) }
+            }
+            return object
+        }
+        if let list = value as? [Any] { return list.map(jsonSchemaTypes) }
+        return value
     }
 
     private static func withoutBehavior(_ value: Any) -> Any {
@@ -427,6 +495,72 @@ final class GeminiLiveAdapter {
             let itemID = event["item_id"] as? String ?? ""
             let name = event["name"] as? String ?? qwenCallNames[callID] ?? qwenCallNames[itemID]
             try qwenCall(id: callID.isEmpty ? itemID : callID, name: name, arguments: event["arguments"], forward: forward)
+        default:
+            break
+        }
+    }
+
+    /// Gemini Live Duplex 1's events (Google's Live Interactions API), turned into the same steps as Gemini Live's.
+    private func handleDuplex(_ event: [String: Any], inputDevice: AudioDeviceID?) throws {
+        func forward(_ payload: [String: Any]) throws { try handle(payload, inputDevice: inputDevice) }
+        switch event["event_type"] as? String {
+        case "interaction.created", "interaction.connected":
+            duplexStarted = Date()
+            echoGate = LiveSpeakerRoute.mayEcho()
+            Diagnostics.log("live", ["duplexReady": true, "echoGate": echoGate])
+            try forward(["type": "ready"])
+        case "error":
+            let error = event["error"] as? [String: Any]
+            let reason = error?["message"] as? String ?? "error"
+            Diagnostics.log("live", ["googleEnded": String(reason.prefix(300)), "code": error?["code"] as? String ?? "", "model": model])
+            fail("Google ended the Gemini Live Duplex 1 session.")
+        case "interaction.status_update":
+            if let usage = event["usage"] as? [String: Any] { duplexUsage = usage }
+            if event["status"] as? String == "failed" {
+                Diagnostics.log("live", ["googleEnded": "status failed", "model": model])
+                fail("Google ended the Gemini Live Duplex 1 session.")
+            }
+        case "interaction.completed", "interaction.cancelled", "interaction.canceled":
+            if let usage = event["usage"] as? [String: Any] { duplexUsage = usage }
+            fail("Gemini Live Duplex 1 ended the session.")
+        case "interaction.requires_reconnection":
+            duplexDraining = true
+            Diagnostics.log("live", ["duplexDraining": true])
+        case "output.audio.append":
+            guard let text = event["data"] as? String, let data = Data(base64Encoded: text), !data.isEmpty else { break }
+            let now = ContinuousClock.now
+            playbackEnds = max(playbackEnds, now) + .milliseconds(data.count / 2 * 1000 / 24_000)
+            // Speech, not the silence the continuous stream also carries.
+            if VoiceLevel.normalizedRMS(data) >= 0.02 { modelSpeechEnds = playbackEnds }
+            play(data)
+        case "output.interrupted":
+            clearAudio()
+        case "output.transcript.start":
+            if let id = event["transcript_id"] as? String, duplexTranscripts.count < 64 {
+                duplexTranscripts[id] = event["source"] as? String ?? "model"
+            }
+        case "output.transcript.delta":
+            // Interim text can still be taken back: only committed text is shown and acted on.
+            guard event["transcription_type"] as? String != "interim",
+                  let text = event["text"] as? String, !text.isEmpty else { break }
+            let source = (event["transcript_id"] as? String).flatMap { duplexTranscripts[$0] } ?? "model"
+            let step: [String: Any] = ["type": source == "user" ? "input_caption" : "caption", "text": text]
+            try forward(step)
+        case "output.transcript.stop":
+            let source = (event["transcript_id"] as? String).flatMap { duplexTranscripts.removeValue(forKey: $0) } ?? "model"
+            if source == "user" {
+                // The user finished a request: a new task (the step limits start over).
+                finishTask()
+                try forward(["type": "input_caption", "text": "", "finished": true])
+            } else {
+                newCaption = true
+            }
+        case "function_call":
+            guard let id = event["call_id"] as? String, let name = event["name"] as? String,
+                  id.count <= 128, calls.count < 8, !seen.contains(id), !canceled.contains(id) else { break }
+            taskMetrics.modelTurn()
+            calls[id] = name
+            try forward(["type": "call", "id": id, "name": name, "args": event["arguments"] as? [String: Any] ?? [:]])
         default:
             break
         }
@@ -640,7 +774,13 @@ final class GeminiLiveAdapter {
             localSpeech.append(buffer)
         }
         notify(.microphone(frame))
-        enqueue(["type": "audio", "data": frame.linearPCM16.base64EncodedString()])
+        var pcm = frame.linearPCM16
+        // Duplex on the Mac's own speakers: no echo cancelling here, so while the model speaks the mic sends
+        // silence (it must never stop sending: Duplex stalls without audio). Headphones: it hears you throughout.
+        if duplex, echoGate, let end = modelSpeechEnds, ContinuousClock.now < end + .milliseconds(300) {
+            pcm = Data(count: pcm.count)
+        }
+        enqueue(["type": "audio", "data": pcm.base64EncodedString()])
     }
 
     private func validWindow() -> Bool {
@@ -1051,6 +1191,9 @@ final class GeminiLiveAdapter {
             for ready in qwenResults.result(id, output: output) { sendQwenResult(ready) }
             qwenResponsePending = true
             qwenRequestResponse()
+        } else if duplex, let name = calls.removeValue(forKey: id) {
+            enqueue(["event_type": "function_result", "call_id": id, "name": name, "result": response,
+                     "is_error": response["error"] != nil])
         } else if direct, let name = calls.removeValue(forKey: id) {
             enqueue(["toolResponse": ["functionResponses": [["id": id, "name": name, "response": response]]]])
         } else if !direct {
@@ -1094,6 +1237,10 @@ final class GeminiLiveAdapter {
                 guard qwenAudioStarted else { return }
                 payload = ["type": "input_image_buffer.append", "image": data]
             }
+        } else if duplex, let data = message["data"] as? String {
+            payload = message["type"] as? String == "audio"
+                ? ["event_type": "input.audio.append", "data": data]
+                : ["event_type": "input.video.append", "mime_type": "image/jpeg", "data": data]
         } else if direct, let data = message["data"] as? String {
             let audio = message["type"] as? String == "audio"
             let mime = audio ? "audio/pcm;rate=16000" : "image/jpeg"
@@ -1164,6 +1311,9 @@ final class GeminiLiveAdapter {
         ready = false
         if !qwen {
             logGeminiTurn()
+            if duplex, let usage = duplexUsage, let line = LiveCost.duplex(usage) {
+                LiveCost.record(line, metrics: LiveTaskMetrics(), fallbackStart: duplexStarted)
+            }
         } else {
             if let line = qwenTaskUsage.line { LiveCost.record(line, metrics: taskMetrics, fallbackStart: turnStarted) }
             finishTask()
@@ -1190,8 +1340,44 @@ final class GeminiLiveAdapter {
         queue.removeAll()
         queuedVideo = nil
         targets.removeAll()
-        socket?.cancel(with: .normalClosure, reason: nil)
-        session?.invalidateAndCancel()
+        if duplex, let socket {
+            // End the interaction, then close (an ended session bills nothing more).
+            socket.send(.string(#"{"event_type":"interaction.complete"}"#)) { _ in
+                socket.cancel(with: .normalClosure, reason: nil)
+            }
+            session?.finishTasksAndInvalidate()
+        } else {
+            socket?.cancel(with: .normalClosure, reason: nil)
+            session?.invalidateAndCancel()
+        }
+    }
+}
+
+/// Whether the model's voice reaches the Mac's microphone: anything but headphones (the built-in
+/// headphone jack, or Bluetooth such as AirPods). Unknown routes count as speakers.
+enum LiveSpeakerRoute {
+    static let headphonesSource: UInt32 = 0x6864_706E // 'hdpn'
+
+    static func mayEcho() -> Bool {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                                                 mScope: kAudioObjectPropertyScopeGlobal, mElement: 0)
+        var device = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device) == noErr,
+              device != 0 else { return true }
+        var transport = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyTransportType,
+                                                   mScope: kAudioObjectPropertyScopeGlobal, mElement: 0)
+        var type: UInt32 = 0
+        size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(device, &transport, 0, nil, &size, &type) == noErr else { return true }
+        if type == kAudioDeviceTransportTypeBluetooth || type == kAudioDeviceTransportTypeBluetoothLE { return false }
+        guard type == kAudioDeviceTransportTypeBuiltIn else { return true }
+        var source = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDataSource,
+                                                mScope: kAudioDevicePropertyScopeOutput, mElement: 0)
+        var value: UInt32 = 0
+        size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(device, &source, 0, nil, &size, &value) == noErr else { return true }
+        return value != headphonesSource
     }
 }
 #endif

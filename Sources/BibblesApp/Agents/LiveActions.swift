@@ -1038,6 +1038,27 @@ enum LiveCost {
         return Line(model: model, input: prompt, output: response + thoughts, cost: cost)
     }
 
+    /// Gemini Live Duplex 1 bills session time, silence included: $0.09 a minute of audio, $0.015 a minute
+    /// more with 1 FPS video, and its background thinking at $1.50 in / $7.50 out per million tokens.
+    /// `usage` is the last cumulative usage Google sent (interaction.status_update or interaction.completed).
+    enum Duplex {
+        static let audioPerMinute = 0.09, videoPerMinute = 0.015
+        static let thinkingIn = 1.50, thinkingOut = 7.50
+    }
+
+    static func duplex(_ usage: [String: Any]) -> Line? {
+        let audio = count(usage["total_audio_seconds"]), video = count(usage["total_audio_video_seconds"])
+        let input = count(usage["total_input_tokens"]), output = count(usage["total_output_tokens"])
+        guard audio + video + input + output > 0 else { return nil }
+        // Audio+video seconds are taken as part of the audio seconds when they fit inside them, else as their own.
+        let audioMinutes = Double(video <= audio ? audio : audio + video) / 60
+        let videoMinutes = Double(video) / 60
+        let cost = audioMinutes * Duplex.audioPerMinute + videoMinutes * Duplex.videoPerMinute
+            + (Double(input) * Duplex.thinkingIn + Double(output) * Duplex.thinkingOut) / 1_000_000
+        let model = "Gemini Live Duplex 1 (audio \(audio) s, with video \(video) s · thinking in \(input), out \(output))"
+        return Line(model: model, input: input, output: output, cost: cost)
+    }
+
     /// Qwen's usage, summed over a task's responses.
     struct QwenUsage: Equatable {
         var input = 0, output = 0, audio = 0, image = 0, text = 0
