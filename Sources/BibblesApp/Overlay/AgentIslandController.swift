@@ -512,10 +512,10 @@ private struct AgentIslandView: View {
         } else {
             switch session.phase {
             case .looking:
-                working(session.apiOnly ? "Working in your connected apps…"
-                        : session.round > 1 ? "Looking again…" : "Looking at the app…")
+                working(session.retryNote ?? (session.apiOnly ? "Working in your connected apps…"
+                        : session.round > 1 ? "Looking again…" : "Looking at the app…"))
             case .planning:
-                working(session.strings.planning)
+                working(session.retryNote ?? session.strings.planning)
             case .preview:
                 approval
             case .running(let done, let total):

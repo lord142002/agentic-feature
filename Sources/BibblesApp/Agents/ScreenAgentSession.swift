@@ -63,6 +63,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private(set) var sizing: AgentSizing?
     /// "Haiku 5.5 · small task": the model that planned it, shown when it's done (testing).
     @Published private(set) var modelNote: String?
+    /// "Trying another way…" while Bibbles plans again after a script failed (shown in the notch).
+    @Published private(set) var retryNote: String?
     /// The planner's short name for the task (first answer).
     private var taskTitle: String?
     /// What the user must do now (phase .needsYou).
@@ -943,6 +945,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     }
 
     private func merge(_ part: ScreenRunResult) {
+        retryNote = part.scriptFailed ? "Trying another way…" : nil
         result.done += part.done
         result.waits += part.waits
         result.total += part.total

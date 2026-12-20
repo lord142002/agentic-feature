@@ -1952,7 +1952,7 @@ enum ScreenAX {
         if isDocumentApp { snapshot.menuLimit = 600 }
         if let bundle = app.bundleURL, !ScreenApps.isNeverSwitch(app.localizedName ?? ""),
            !ScreenScriptGuard.neverScripted.contains(ScreenScriptGuard.normalized(app.localizedName ?? "")) {
-            snapshot.scriptable = ScreenScriptableApps.isScriptable(bundlePath: bundle.path)
+            snapshot.scriptable = await ScreenScriptDepth.isUseful(bundlePath: bundle.path)
         }
         return snapshot
     }
@@ -3001,6 +3001,9 @@ enum ScreenPlanValidator {
                 guard ScreenScriptableApps.isScriptable(bundlePath: bundle.path) else {
                     drop(index, "\(target.name) has no scripting: do it with screen steps"); continue
                 }
+                guard !ScreenScriptDepth.knownBasic(bundlePath: bundle.path) else {
+                    drop(index, "\(target.name)'s AppleScript only opens, saves and quits: do it with screen steps"); continue
+                }
                 switch planned {
                 case .terms(_, let query):
                     add(.script(ScreenScriptTask(appName: target.name, bundlePath: bundle.path, kind: .terms(query: query))),
@@ -3719,6 +3722,8 @@ enum ScreenVerifyResult {
 
 struct ScreenRunResult {
     var done = 0
+    /// A script failed this round: the notch says "Trying another way…" while Bibbles plans again.
+    var scriptFailed = false
     /// Pauses among `done`: they are not steps.
     var waits = 0
     /// What look_up and file steps found (a search, a folder's files, a file's text, a sum), for the next look.
@@ -3764,6 +3769,9 @@ final class ScreenExecutor {
     private var lastTextElement: AXUIElement?
     /// Consecutive failures on the same kind of action (stall guard).
     private var consecutiveFailures = 0
+    /// Scripts that failed per app in this task: after two, that app gets screen steps only.
+    private var scriptFailures: [String: Int] = [:]
+    static let maxScriptFailures = 2
     private var lastFailedActionKind: String?
     /// Steps this run may still take (what's left of the task's step limit).
     var stepBudget = Int.max
@@ -4386,17 +4394,25 @@ final class ScreenExecutor {
                         return "you stopped before the script in \(task.appName)"
                     }
                 }
-                let output = await ScreenScriptRunner.run(code)
+                if scriptFailures[task.appName, default: 0] >= Self.maxScriptFailures {
+                    result.foundOnWeb.append("Script in \(task.appName) NOT RUN: scripts already failed twice in \(task.appName) "
+                        + "on this task. Do the rest with screen steps (menu, press, click, type, key).")
+                    return nil
+                }
+                let output = await ScreenScriptRunner.run(code, timeout: ScreenScriptTiming.timeout(for: code))
                 Diagnostics.log("screen_agent", ["event": "script", "app": task.appName, "status": Int(output.status),
                                                  "changes": task.changes])
                 if output.status == 0 {
                     result.foundOnWeb.append("Script in \(task.appName)" + (about.isEmpty ? "" : " (\(about))") + " worked. It returned: "
                         + ScreenScriptOutcome.result(output.out))
                 } else {
+                    scriptFailures[task.appName, default: 0] += 1
+                    result.scriptFailed = true
                     // The planner sees the error and fixes the script (or uses the screen).
                     result.foundOnWeb.append("Script in \(task.appName)" + (about.isEmpty ? "" : " (\(about))") + " FAILED: "
                         + ScreenScriptOutcome.problem(output.err, app: task.appName)
-                        + "\nFix it (script_terms gives the app's exact words) and try once more, or do it with screen steps.")
+                        + ScreenScriptOutcome.next(output.err, failures: scriptFailures[task.appName, default: 0],
+                                                   max: Self.maxScriptFailures))
                 }
             }
         case .appAction(let tool, let arguments, let asksFirst):

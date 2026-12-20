@@ -170,6 +170,95 @@ enum ScreenScriptGuard {
     }
 }
 
+/// Whether an app's AppleScript can do real work, or only the basics every app has (open, close,
+/// quit, print). Read once per app version from its dictionary (sdef, about a second, done while
+/// Bibbles looks at the app the first time) and remembered, so the planner is never offered scripts
+/// for an app that can't do the task and Bibbles never waits on a script that was bound to fail.
+enum ScreenScriptDepth {
+    enum Depth: String { case rich, basic }
+
+    static let storeKey = "ScreenAgent.scriptDepth"
+    /// Tests use their own defaults.
+    static var defaults: UserDefaults = .standard
+    /// Words every scriptable app has (the Standard and Text suites): they don't do an app's real work.
+    static let standardWords: Set<String> = [
+        "open", "close", "save", "print", "quit", "count", "delete", "duplicate", "exists", "make", "move", "get", "set",
+        "run", "reopen", "activate", "launch", "application", "document", "window", "item", "color", "attachment",
+        "paragraph", "word", "character", "attribute run", "text", "file", "print settings", "rich text", "select"
+    ]
+    /// App-specific commands and classes needed to call the scripting "rich".
+    static let richFrom = 3
+
+    static func key(bundleID: String, version: String) -> String { bundleID + "|" + version }
+    private static let lock = NSLock()
+    private static var unreadableStore: Set<String> = []
+    private static var unreadable: Set<String> {
+        get { lock.lock(); defer { lock.unlock() }; return unreadableStore }
+        set { lock.lock(); unreadableStore = newValue; lock.unlock() }
+    }
+
+    static func depth(of entries: [ScreenScriptTerms.Entry]) -> Depth {
+        let own = entries.filter { $0.kind != .enumeration && !standardWords.contains($0.name.lowercased()) }
+        return own.count >= richFrom ? .rich : .basic
+    }
+
+    static func cached(bundleID: String, version: String) -> Depth? {
+        (defaults.dictionary(forKey: storeKey)?[key(bundleID: bundleID, version: version)] as? String).flatMap(Depth.init(rawValue:))
+    }
+
+    static func remember(_ depth: Depth, bundleID: String, version: String) {
+        var all = defaults.dictionary(forKey: storeKey) ?? [:]
+        if all.count > 300 { all = [:] }
+        all[key(bundleID: bundleID, version: version)] = depth.rawValue
+        defaults.set(all, forKey: storeKey)
+    }
+
+    static func identity(bundlePath: String) -> (bundleID: String, version: String)? {
+        guard let info = Bundle(url: URL(fileURLWithPath: bundlePath))?.infoDictionary,
+              let bundleID = info["CFBundleIdentifier"] as? String else { return nil }
+        return (bundleID, info["CFBundleShortVersionString"] as? String ?? "")
+    }
+
+    /// From memory only (no waiting): false when the app's scripting is known to be basic.
+    static func knownBasic(bundlePath: String) -> Bool {
+        guard let id = identity(bundlePath: bundlePath) else { return false }
+        return cached(bundleID: id.bundleID, version: id.version) == .basic
+    }
+
+    /// Whether to offer scripts for this app: its Info.plist says scriptable and its dictionary has
+    /// real words. Read the first time (at most `within` seconds; unknown counts as scriptable).
+    static func isUseful(bundlePath: String, within: Double = 2) async -> Bool {
+        guard ScreenScriptableApps.isScriptable(bundlePath: bundlePath) else { return false }
+        guard let id = identity(bundlePath: bundlePath) else { return true }
+        if let known = cached(bundleID: id.bundleID, version: id.version) { return known == .rich }
+        let key = key(bundleID: id.bundleID, version: id.version)
+        // Couldn't be read: not tried again until Bibbles restarts (never a wait on every look).
+        guard !unreadable.contains(key) else { return true }
+        guard let data = await ScreenScriptRunner.dictionary(bundlePath: bundlePath, timeout: within) else {
+            unreadable.insert(key)
+            return true
+        }
+        let depth = depth(of: ScreenScriptTerms.entries(fromSdef: data))
+        remember(depth, bundleID: id.bundleID, version: id.version)
+        Diagnostics.log("screen_agent", ["event": "scriptDepth", "app": id.bundleID, "depth": depth.rawValue])
+        return depth == .rich
+    }
+}
+
+/// How long a script may run before Bibbles stops it and uses the screen: most finish in under a
+/// second, so a quick one gets 10 s (not 30: a script waiting on a hidden dialog looked frozen);
+/// one that opens, saves, exports or loops over many cells gets 30 s.
+enum ScreenScriptTiming {
+    static let quick: Double = 10
+    static let slow: Double = 30
+    static let slowWords = ["export", "save", "open ", "convert", "repeat", "print", "import", "render", "every ", "duplicate"]
+
+    static func timeout(for code: String) -> Double {
+        let folded = code.lowercased()
+        return slowWords.contains(where: folded.contains) ? slow : quick
+    }
+}
+
 /// Whether an app can be scripted: its Info.plist says so.
 enum ScreenScriptableApps {
     static func isScriptable(info: [String: Any]) -> Bool {
@@ -297,6 +386,18 @@ enum ScreenScriptOutcome {
         return String(text.prefix(600))
     }
 
+    /// What to do after a failed script: a wrong word or a typo is worth one fixed try; a timeout,
+    /// Automation off, or a second failure goes straight to the screen (no waiting on more scripts).
+    static func next(_ stderr: String, failures: Int, max: Int) -> String {
+        let text = stderr.lowercased()
+        let hopeless = text.contains("-1743") || text.contains("not authorized") || text.contains("not allowed to send")
+            || text.contains("-1712") || text.contains("timed out")
+        if hopeless || failures >= max {
+            return "\nDon't script this app again on this task: do it with screen steps now."
+        }
+        return "\nFix it once (script_terms gives the app's exact words), or do it with screen steps."
+    }
+
     /// A result for the planner, cut to `limit` characters.
     static func result(_ stdout: String, limit: Int = 6_000) -> String {
         let text = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -342,8 +443,8 @@ enum ScreenScriptRunner {
         await launch("/usr/bin/osascript", ["-s", "s", "-"], input: Data(code.utf8), timeout: timeout)
     }
 
-    static func dictionary(bundlePath: String) async -> Data? {
-        let output = await launch("/usr/bin/sdef", [bundlePath], input: nil, timeout: 15)
+    static func dictionary(bundlePath: String, timeout: Double = 15) async -> Data? {
+        let output = await launch("/usr/bin/sdef", [bundlePath], input: nil, timeout: timeout)
         guard output.status == 0, !output.out.isEmpty else { return nil }
         return Data(output.out.utf8)
     }
