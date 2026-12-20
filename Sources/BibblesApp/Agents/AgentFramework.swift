@@ -718,11 +718,11 @@ enum AgentPlanner {
                         maxTokens: Int = maxOutputTokens, image: Data? = nil, careful: Bool = true,
                         effort: String? = nil, stream: Bool = false) throws -> URLRequest {
         // Thinking counts toward the limit: a set level gets room for it.
-        let effort = effort.map { Self.effort($0, for: model) }
+        let effort = effort.map { Self.effort($0, for: model, careful: careful) }
         let maxTokens = effort == nil || effort == "none" ? maxTokens : maxTokens + 3_000
         if viaVertex(model) {
             let body = GoogleVertex.planBody(system: system, user: user, image: image, maxTokens: maxTokens,
-                                             thinking: Self.effort(effort ?? reasoningEffort(for: model, careful: careful), for: model))
+                                             thinking: Self.effort(effort ?? reasoningEffort(for: model, careful: careful), for: model, careful: careful))
             return try GoogleVertex.request(model: geminiModelID(model), body: body, key: LocalBackend.key(.vertex),
                                             timeout: stream ? LocalBackend.streamTimeout : LocalBackend.timeout)
         }
@@ -932,10 +932,13 @@ enum AgentPlanner {
     /// The level sent for a model: "none" becomes "low" on a model that must think, and "medium" on
     /// GPT-6.1 Terra, GPT-6 Luna or Gemini 3.8 Flash when it is the medium-task model (Settings → Developer →
     /// Medium tasks). Gemini models think at least at "low".
-    static func effort(_ effort: String, for model: ModelChoice) -> String {
+    /// `careful`: a first look, or one after something went wrong; Gemini 3.8 Flash thinks less on the others.
+    static func effort(_ effort: String, for model: ModelChoice, careful: Bool = true) -> String {
         guard effort == "none" else { return effort }
         if mustThink.contains(model.id) { return "low" }
-        if model.id == ModelCatalog.gemini38Flash.id, AgentSize.mediumUsesGemini { return AgentSize.geminiThinking }
+        if model.id == ModelCatalog.gemini38Flash.id, AgentSize.mediumUsesGemini {
+            return careful ? AgentSize.geminiThinking : AgentSize.geminiQuickThinking
+        }
         if geminiThinks.contains(model.id) { return "low" }
         if model.id == ModelCatalog.gpt6Luna.id, AgentSize.mediumUsesLuna { return AgentSize.lunaThinking }
         if model.id == ModelCatalog.gpt61Terra.id, AgentSize.mediumUsesTerra { return AgentSize.terraThinking }

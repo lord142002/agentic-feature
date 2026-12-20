@@ -56,6 +56,9 @@ enum AgentSize: String, CaseIterable, Codable {
     static let geminiOnly = true
     static let hardIsOn = false
     static let geminiThinking = "medium"
+    /// A routine look (same screen, the last step went fine) thinks less: medium thinking made a look take
+    /// 7–36 s (20 Dec run, 26 looks in 5 min), and about half the looks are routine.
+    static let geminiQuickThinking = "low"
 
     /// Medium tasks: GPT-6.2 Sol (low thinking) unless another model was picked; then the backup
     /// (GPT-6.1 Sol if 6.2 can't answer).

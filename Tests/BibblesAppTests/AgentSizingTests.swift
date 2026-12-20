@@ -93,6 +93,11 @@ final class AgentSizingTests: XCTestCase {
         }
         XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gemini38Flash), "medium")
         XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gemini35FlashLite), "low")
+        // A routine look thinks less.
+        XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gemini38Flash, careful: false), "low")
+        let quick = StubURLProtocol.json(of: try AgentPlanner.geminiRequest(model: ModelCatalog.gemini38Flash, system: "S", user: "U",
+                                                                             maxTokens: 4_000, image: nil, effort: "low", stream: false))
+        XCTAssertEqual(quick["reasoning_effort"] as? String, "low")
         XCTAssertEqual(AgentPlanner.thinkingLabel("none", for: ModelCatalog.gemini38Flash), "medium thinking")
         // Google's own door with the Gemini key: Google's model name, the thinking level, the screenshot.
         let body = StubURLProtocol.json(of: try AgentPlanner.geminiRequest(model: ModelCatalog.gemini38Flash, system: "S", user: "U",
