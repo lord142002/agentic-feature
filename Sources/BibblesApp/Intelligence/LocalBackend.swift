@@ -348,29 +348,76 @@ struct LocalBackend: Backend {
         return request
     }
 
-    /// Raw 24 kHz, 16-bit mono PCM, the same as the Worker returns. OpenRouter first (the Gemini voice
-    /// chosen in Settings). Refused there (out of credit is http 402) or down, the OpenAI key says it
-    /// instead, and OpenRouter rests for speech a while, so each line doesn't wait for a refusal first.
-    /// A failure is written in the cost log and the diagnostics log (provider and status, never the words).
+    /// Raw 24 kHz, 16-bit mono PCM, the same as the Worker returns. The Gemini key first, straight from
+    /// Google (the Gemini voice chosen in Settings); then OpenRouter (the same voice); then the OpenAI key.
+    /// A provider that refuses (out of credit is http 402) or fails rests for speech a while when another
+    /// can say it, so each line doesn't wait for a refusal first. A failure is written in the cost log and
+    /// the diagnostics log (provider and status, never the words).
     func speechPCM(text: String, voice: String, session: URLSession) async throws -> Data {
+        let googleKey = DeveloperKeychain.read(.google).flatMap { $0.isEmpty ? nil : $0 }
         let openAIKey = DeveloperKeychain.read(.openai).flatMap { $0.isEmpty ? nil : $0 }
-        if openAIKey == nil || (DeveloperKeychain.has(.openrouter) && !SpeechRoute.openRouterResting) {
+        let hasOpenRouter = DeveloperKeychain.has(.openrouter)
+        var failure: Error?
+        if let googleKey, !(SpeechRoute.isResting(.gemini) && (hasOpenRouter || openAIKey != nil)) {
+            do {
+                return try await Self.geminiSpeech(text: text, voice: voice, key: googleKey, session: session)
+            } catch {
+                guard !Self.isCancellation(error) else { throw error }
+                Self.logSpeechFailure(error, provider: "Gemini")
+                guard hasOpenRouter || openAIKey != nil else { throw error }
+                SpeechRoute.rest(.gemini)
+                failure = error
+            }
+        }
+        if hasOpenRouter, !(SpeechRoute.isResting(.openRouter) && openAIKey != nil) {
             do {
                 return try await Self.openRouterSpeech(text: text, voice: voice, session: session)
             } catch {
                 guard !Self.isCancellation(error) else { throw error }
                 Self.logSpeechFailure(error, provider: "OpenRouter")
                 guard openAIKey != nil else { throw error }
-                SpeechRoute.restOpenRouter()
+                SpeechRoute.rest(.openRouter)
+                failure = error
             }
         }
-        guard let openAIKey else { throw LocalBackendError.missingKey(.openrouter) }
+        guard let openAIKey else { throw failure ?? LocalBackendError.missingKey(.openrouter) }
         do {
             return try await Self.openAISpeech(text: text, key: openAIKey, session: session)
         } catch {
             if !Self.isCancellation(error) { Self.logSpeechFailure(error, provider: "OpenAI") }
             throw error
         }
+    }
+
+    static func geminiSpeech(text: String, voice: String, key: String, session: URLSession) async throws -> Data {
+        let started = Date()
+        let model = try await geminiSpeechModel(key: key, session: session)
+        let spoken = String(text.prefix(maxSpeechCharacters))
+        let reply: Data
+        do {
+            reply = try await send(GeminiSpeech.request(text: spoken, voice: voice.isEmpty ? OpenRouterSpeech.defaultEnglishVoice : voice,
+                                                        model: model, key: key),
+                                   provider: "Gemini", slot: .google, session: session)
+        } catch {
+            // The model is gone (renamed): look it up again next time.
+            if case let .provider(_, status, _)? = error as? LocalBackendError, status == 404 { GeminiSpeech.remember(nil) }
+            throw error
+        }
+        guard let pcm = GeminiSpeech.audio(in: reply), pcm.count > 64 else { throw LocalBackendError.invalidResponse("Gemini") }
+        LocalCostLog.shared.record(feature: "spoken answer", model: model + " (Gemini key)",
+                                   cost: GeminiSpeech.estimatedCost(characters: spoken.count), started: started)
+        return pcm
+    }
+
+    /// Google's name for its speech model, from the models the key can use (once per launch).
+    static func geminiSpeechModel(key: String, session: URLSession) async throws -> String {
+        if let model = GeminiSpeech.model { return model }
+        let reply = try await send(GeminiSpeech.modelsRequest(key: key), provider: "Gemini", slot: .google, session: session)
+        guard let model = GeminiSpeech.pick(from: GeminiSpeech.names(in: reply)) else {
+            throw LocalBackendError.invalidResponse("Gemini (no speech model for this key)")
+        }
+        GeminiSpeech.remember(model)
+        return model
     }
 
     static func openRouterSpeech(text: String, voice: String, session: URLSession) async throws -> Data {
@@ -627,28 +674,133 @@ enum OpenAISpeech {
     static let charactersPerMinute = 900.0
 }
 
-/// After OpenRouter refuses a spoken answer, speech goes straight to the OpenAI key for 10 minutes.
+/// After a provider refuses a spoken answer, speech skips it for 10 minutes (another one says it).
 enum SpeechRoute {
-    static let rest: TimeInterval = 600
-    private static let lock = NSLock()
-    private static var restingUntil = Date.distantPast
+    enum Provider { case gemini, openRouter }
 
-    static var openRouterResting: Bool {
+    static let restTime: TimeInterval = 600
+    private static let lock = NSLock()
+    private static var restingUntil: [Provider: Date] = [:]
+
+    static func isResting(_ provider: Provider) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return restingUntil > Date()
+        return (restingUntil[provider] ?? .distantPast) > Date()
     }
 
-    static func restOpenRouter() {
+    static func rest(_ provider: Provider) {
         lock.lock()
-        restingUntil = Date().addingTimeInterval(rest)
+        restingUntil[provider] = Date().addingTimeInterval(restTime)
         lock.unlock()
     }
 
     static func reset() {
         lock.lock()
-        restingUntil = .distantPast
+        restingUntil = [:]
         lock.unlock()
+    }
+}
+
+/// Spoken answers with the Gemini key, straight from Google: the same Gemini voices (Kore, Puck…) as
+/// through OpenRouter, raw 24 kHz 16-bit mono PCM. Google's model name is looked up from the key's model
+/// list rather than pinned: the one OpenRouter uses when Google lists it, else Google's newest speech model.
+enum GeminiSpeech {
+    static let base = "https://generativelanguage.googleapis.com/v1beta/"
+    /// OpenRouter's speech model by Google's name ("gemini-3.8-flash-lite-tts").
+    static let preferred = OpenRouterSpeech.model.replacingOccurrences(of: "google/", with: "")
+
+    private static let lock = NSLock()
+    private static var found: String?
+
+    static var model: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return found
+    }
+
+    static func remember(_ model: String?) {
+        lock.lock()
+        found = model
+        lock.unlock()
+    }
+
+    static func modelsRequest(key: String) -> URLRequest {
+        var request = URLRequest(url: URL(string: base + "models?pageSize=1000")!)
+        request.timeoutInterval = 20
+        request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+        return request
+    }
+
+    /// The models that answer generateContent, without "models/".
+    static func names(in reply: Data) -> [String] {
+        let object = (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any]
+        let models = object?["models"] as? [[String: Any]] ?? []
+        return models.compactMap { model in
+            guard let name = model["name"] as? String else { return nil }
+            if let methods = model["supportedGenerationMethods"] as? [String], !methods.contains("generateContent") { return nil }
+            return name.hasPrefix("models/") ? String(name.dropFirst("models/".count)) : name
+        }
+    }
+
+    /// OpenRouter's model when listed (or a "-preview" of it), else the newest speech model, Flash Lite first.
+    static func pick(from names: [String]) -> String? {
+        let speech = names.map { $0.hasPrefix("models/") ? String($0.dropFirst("models/".count)) : $0 }
+            .filter { $0.contains("tts") }
+        if speech.contains(preferred) { return preferred }
+        if let near = speech.filter({ $0.hasPrefix(preferred) }).sorted().last { return near }
+        return speech.max { rank($0) < rank($1) }
+    }
+
+    /// Version first ("gemini-3.1-…" over "gemini-2.5-…"), then the quickest kind.
+    static func rank(_ name: String) -> Double {
+        let kind: Double = name.contains("flash-lite") ? 0.2 : name.contains("flash") ? 0.1 : 0
+        return version(name) * 10 + kind
+    }
+
+    static func version(_ name: String) -> Double {
+        guard let range = name.range(of: "gemini-") else { return 0 }
+        return Double(name[range.upperBound...].prefix { $0.isNumber || $0 == "." }) ?? 0
+    }
+
+    static func request(text: String, voice: String, model: String, key: String) throws -> URLRequest {
+        var request = URLRequest(url: URL(string: base + "models/" + model + ":generateContent")!)
+        request.httpMethod = "POST"
+        request.timeoutInterval = LocalBackend.timeout
+        request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: Any] = [
+            "contents": [["parts": [["text": text]]]],
+            "generationConfig": [
+                "responseModalities": ["AUDIO"],
+                "speechConfig": ["voiceConfig": ["prebuiltVoiceConfig": ["voiceName": voice]]]
+            ]
+        ]
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return request
+    }
+
+    /// The PCM in the reply's audio parts (base64 `inlineData`).
+    static func audio(in reply: Data) -> Data? {
+        guard let object = (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any],
+              let candidates = object["candidates"] as? [[String: Any]] else { return nil }
+        for candidate in candidates {
+            let parts = (candidate["content"] as? [String: Any])?["parts"] as? [[String: Any]] ?? []
+            var pcm = Data()
+            for part in parts {
+                let inline = (part["inlineData"] ?? part["inline_data"]) as? [String: Any]
+                if let base64 = inline?["data"] as? String, let data = Data(base64Encoded: base64) { pcm.append(data) }
+            }
+            if !pcm.isEmpty { return pcm }
+        }
+        return nil
+    }
+
+    /// The text (about 4 characters a token) and the audio (about 15 characters a second, 25 audio
+    /// tokens a second), at the speech model's prices in docs/MODELS.md.
+    static func estimatedCost(characters: Int) -> Double {
+        let input = Double(characters) / 4 * ModelCatalog.textToSpeechInputPerMillion
+        let output = Double(characters) / 15 * 25 * ModelCatalog.textToSpeechOutputPerMillion
+        return (input + output) / 1_000_000
     }
 }
 

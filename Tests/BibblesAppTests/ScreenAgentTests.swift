@@ -1666,6 +1666,19 @@ final class ScreenAgentTests: XCTestCase {
         let typeThenOK = ScreenPlan(summary: "I'll enter 50 and click OK.",
                                     steps: [.type("50"), .click(x: 0.6, y: 0.5, label: "OK", final: false)])
         XCTAssertEqual(ScreenOneStep.first(of: typeThenOK).steps, typeThenOK.steps)
+        // Click a box, type, then Return or OK: one look (the Name Box, a value box that needs a click first).
+        let nameBox: [ScreenStep] = [.click(x: 0.02, y: 0.12, label: "Name Box", final: false), .type("D2:D7"),
+                                     .key("return", final: false)]
+        XCTAssertEqual(ScreenOneStep.first(of: ScreenPlan(summary: "", steps: nameBox)).steps, nameBox)
+        let valueThenOK: [ScreenStep] = [.click(x: 0.5, y: 0.4, label: "value", final: false), .type("50000"),
+                                         .click(x: 0.6, y: 0.5, label: "OK…", final: false), .click(x: 0.1, y: 0.1, label: "Home", final: false)]
+        XCTAssertEqual(ScreenOneStep.first(of: ScreenPlan(summary: "", steps: valueThenOK)).steps, Array(valueThenOK.prefix(3)))
+        // Only Return or OK joins: a click on something else after typing waits for the next look.
+        let typeThenFormat: [ScreenStep] = [.click(x: 0.5, y: 0.4, label: "value", final: false), .type("50000"),
+                                            .click(x: 0.4, y: 0.5, label: "Format with", final: false)]
+        XCTAssertEqual(ScreenOneStep.first(of: ScreenPlan(summary: "", steps: typeThenFormat)).steps.count, 2)
+        XCTAssertTrue(ScreenStep.key("Enter", final: false).finishesTyping)
+        XCTAssertFalse(ScreenStep.key("escape", final: false).finishesTyping)
         let finished = ScreenPlan(summary: "Done", steps: [])
         XCTAssertTrue(ScreenOneStep.first(of: finished).done)
         // The same click again (it would close the menu the first one opened): wait and look once.

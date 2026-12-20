@@ -15,7 +15,7 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
         case .anthropic: return "Anthropic"
         case .deepgram: return "Deepgram"
         case .openai: return "OpenAI (GPT-Live, optional)"
-        case .google: return "Google (Gemini Live)"
+        case .google: return "Google (Gemini Live, voice)"
         case .empirio: return "EmpirioLabs (Live, optional)"
         case .composio: return "Composio (connected apps)"
         }
@@ -28,7 +28,7 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
         case .anthropic: return "Deep tasks, light backup, AI router, agent backup."
         case .deepgram: return "Backup speech to text."
         case .openai: return "GPT-Live 1.2 with GPT Sol 6.2 in Live mode, when Live uses GPT-Live (Settings → Developer → Live). Also for calling OpenAI models directly."
-        case .google: return "Gemini 3.8 Live in Live mode, straight from Google. Also for calling Google models directly."
+        case .google: return "Gemini 3.8 Live in Live mode and Bibbles' voice (spoken answers and steps), straight from Google. Also for calling Google models directly."
         case .empirio: return "Qwen 3.8 Omni Flash Realtime, when Live uses Qwen (Settings → Developer → Live)."
         case .composio: return "Lets agents use apps you connect below (Notion, Gmail, Calendar…) through their own API, off-screen."
         }

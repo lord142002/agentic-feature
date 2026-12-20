@@ -368,7 +368,67 @@ final class LocalBackendTests: XCTestCase {
         } catch {
             XCTAssertEqual(StubURLProtocol.requests.map { $0.url?.host }, ["openrouter.ai"])
         }
-        XCTAssertFalse(SpeechRoute.openRouterResting)
+        XCTAssertFalse(SpeechRoute.isResting(.openRouter))
+    }
+
+    func testSpeechUsesTheGeminiKeyFirst() async throws {
+        LocalMode.testOverride = true
+        useKeys([.google, .openrouter, .openai])
+        SpeechRoute.reset()
+        GeminiSpeech.remember(nil)
+        defer { SpeechRoute.reset(); GeminiSpeech.remember(nil) }
+        let pcm = Data(repeating: 2, count: 4_800)
+        let models = #"{"models":[{"name":"models/gemini-2.5-flash-preview-tts","supportedGenerationMethods":["generateContent"]},"#
+            + #"{"name":"models/gemini-3.8-flash-lite-tts","supportedGenerationMethods":["generateContent"]},"#
+            + #"{"name":"models/gemini-3.8-flash","supportedGenerationMethods":["generateContent"]}]}"#
+        let audio = #"{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"audio/L16;codec=pcm;rate=24000","data":""#
+            + pcm.base64EncodedString() + #""}}]}}]}"#
+        StubURLProtocol.reply = { request in
+            guard request.url?.host == "generativelanguage.googleapis.com" else { return .init(status: 500) }
+            return .init(body: Data((request.httpMethod == "POST" ? audio : models).utf8))
+        }
+        let session = StubURLProtocol.session()
+        let spoken = try await WorkerAPI.speechPCM(text: "I'll open Highlight Cells Rules.", voice: "Puck", session: session)
+        XCTAssertEqual(spoken, pcm)
+        let speech = try XCTUnwrap(StubURLProtocol.requests.last)
+        XCTAssertEqual(speech.url?.absoluteString,
+                       "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-lite-tts:generateContent")
+        XCTAssertEqual(speech.value(forHTTPHeaderField: "x-goog-api-key"), "test-google-key")
+        let body = StubURLProtocol.json(of: speech)
+        let config = body["generationConfig"] as? [String: Any]
+        XCTAssertEqual(config?["responseModalities"] as? [String], ["AUDIO"])
+        let voice = ((config?["speechConfig"] as? [String: Any])?["voiceConfig"] as? [String: Any])?["prebuiltVoiceConfig"] as? [String: Any]
+        XCTAssertEqual(voice?["voiceName"] as? String, "Puck")
+        // The model list is read once; nothing goes to OpenRouter or OpenAI.
+        _ = try await WorkerAPI.speechPCM(text: "I'll click OK.", voice: "Puck", session: session)
+        XCTAssertEqual(StubURLProtocol.requests.filter { $0.httpMethod != "POST" }.count, 1)
+        XCTAssertTrue(StubURLProtocol.requests.allSatisfy { $0.url?.host == "generativelanguage.googleapis.com" })
+    }
+
+    func testGeminiSpeechFallsBackWhenGoogleRefuses() async throws {
+        LocalMode.testOverride = true
+        useKeys([.google, .openai])
+        SpeechRoute.reset()
+        GeminiSpeech.remember("gemini-3.8-flash-lite-tts")
+        defer { SpeechRoute.reset(); GeminiSpeech.remember(nil) }
+        let pcm = Data(repeating: 3, count: 4_800)
+        StubURLProtocol.reply = { request in
+            request.url?.host == "generativelanguage.googleapis.com" ? .init(status: 429, body: Data("{}".utf8)) : .init(body: pcm)
+        }
+        let spoken = try await WorkerAPI.speechPCM(text: "Hi", voice: "Kore", session: StubURLProtocol.session())
+        XCTAssertEqual(spoken, pcm)
+        XCTAssertEqual(StubURLProtocol.requests.map { $0.url?.host }, ["generativelanguage.googleapis.com", "api.openai.com"])
+        XCTAssertTrue(SpeechRoute.isResting(.gemini))
+    }
+
+    func testGeminiSpeechModelIsPickedFromTheKeysList() {
+        XCTAssertEqual(GeminiSpeech.pick(from: ["models/gemini-3.8-flash", "models/gemini-3.8-flash-lite-tts"]), "gemini-3.8-flash-lite-tts")
+        XCTAssertEqual(GeminiSpeech.pick(from: ["gemini-3.8-flash-lite-tts-preview"]), "gemini-3.8-flash-lite-tts-preview")
+        XCTAssertEqual(GeminiSpeech.pick(from: ["gemini-2.5-flash-preview-tts", "gemini-3.1-flash-tts-preview", "gemini-2.5-pro-preview-tts"]),
+                       "gemini-3.1-flash-tts-preview")
+        XCTAssertNil(GeminiSpeech.pick(from: ["gemini-3.8-flash", "gemini-3.8-flash-live"]))
+        let list = Data(#"{"models":[{"name":"models/a-tts","supportedGenerationMethods":["generateContent"]},{"name":"models/b-tts","supportedGenerationMethods":["embedContent"]}]}"#.utf8)
+        XCTAssertEqual(GeminiSpeech.names(in: list), ["a-tts"])
     }
 
     func testTranscriptionMatchesTheWorkerContract() throws {

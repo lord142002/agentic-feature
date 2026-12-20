@@ -123,6 +123,18 @@ extension ScreenStep {
         ToolGateText.fold(label.replacingOccurrences(of: "…", with: "").replacingOccurrences(of: "...", with: ""))
     }
 
+    /// Return or Enter, or a click on OK, Apply or Done: what finishes typing in a box or a dialog.
+    var finishesTyping: Bool {
+        switch self {
+        case let .key(name, _):
+            return ["return", "enter"].contains(name.lowercased().trimmingCharacters(in: .whitespaces))
+        case .click(_, _, let label, _), .clickItem(_, let label, _):
+            return ["ok", "apply", "done"].contains(Self.target(label).trimmingCharacters(in: .whitespacesAndNewlines))
+        default:
+            return false
+        }
+    }
+
     /// Steps that need no look at the screen: connected-app actions, facts, web search,
     /// the off-screen file tools, and notes and tables Bibbles makes itself.
     var worksWithoutScreen: Bool {
@@ -3261,6 +3273,8 @@ enum ScreenOneStep {
         + "list the first click opened. Look at this screenshot: if it's open, choose from it now."
 
     /// Only the first steps run (at most `maxStepsPerLook`); the rest is planned again from the next screenshot.
+    /// Typing and the Return or OK that finishes it stay one look, even when the box needed a click first
+    /// (click the Name Box, type D2:D7, Return): a look of its own for OK cost about 5 s (20 Dec run).
     /// No scripts here either: in Excel they failed or changed nothing for a minute at the start of every
     /// run (each one a paid look), so these apps are worked on the screen, as a person would.
     static func first(of plan: ScreenPlan) -> ScreenPlan {
@@ -3271,8 +3285,12 @@ enum ScreenOneStep {
             one.done = false
             return one
         }
-        guard steps.count > maxStepsPerLook || steps.count != plan.steps.count else { return plan }
-        one.steps = Array(steps.prefix(maxStepsPerLook))
+        var kept = Array(steps.prefix(maxStepsPerLook))
+        if kept.count < steps.count, case .type? = kept.last, steps[kept.count].finishesTyping {
+            kept.append(steps[kept.count])
+        }
+        guard kept.count < steps.count || steps.count != plan.steps.count else { return plan }
+        one.steps = kept
         one.done = false
         return one
     }
@@ -3294,10 +3312,12 @@ enum ScreenOneStep {
         screen. No script or script_terms steps here: only screen steps. A menu item with ▸ (Highlight Cells Rules ▸) \
         opens a sub-menu beside it: once that sub-menu shows, click the option IN the sub-menu (Greater Than…), never \
         the ▸ item again. Give ONE step per answer, with "done": false: a click at its place on the \
-        screenshot (x and y, the centre of the thing), a key, or typing. You may add a SECOND step only when its target \
-        is already on this screenshot and the first step can't move or cover it: type a value, then press return or \
-        click OK; pick an option in a list that is already open, then click OK. Never a second step after a click that \
-        opens a menu, sub-menu, list or dialog. Bibbles runs them and shows you the new screenshot. On \
+        screenshot (x and y, the centre of the thing), a key, or typing. In the SAME answer, add the step that \
+        finishes it when its target is already on this screenshot and nothing else in that box or dialog still needs \
+        changing: you type a value → also click OK (or press return); you pick an option in a list that is already \
+        open → also click OK; the Name Box → click it, type the range, press return. Leave OK for the next look only \
+        when something else in the dialog must change first (another option, the format). Never a second step after a \
+        click that opens a menu, sub-menu, list or dialog. Bibbles runs them and shows you the new screenshot. On \
         that screenshot, first check your last step worked (the menu opened, the right item is highlighted, the box \
         shows the right value, the window closed); if it didn't, try another way, never the same step again. A \
         menu, list or dialog your last step opened is where the next step happens: click the option in it, never \
@@ -3305,7 +3325,9 @@ enum ScreenOneStep {
         type into a box that already has text (the Name Box, a value box), click it first: Bibbles replaces what \
         is in it. Say what you do now in "summary", short and in the first person: Bibbles says it out loud \
         ("I'll open Highlight Cells Rules.", "I'll enter 50 and click OK."). When the screenshot shows \
-        the whole task finished, answer "done": true with no steps, and the result in "answer".
+        the whole task finished (the cells coloured, the value in place), answer "done": true with no steps, and the \
+        result in "answer". Never click an empty cell, scroll or press escape just to show or check the result: the \
+        selection doesn't hide it, and each extra step is another look.
         """
 }
 

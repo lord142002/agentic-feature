@@ -2320,12 +2320,12 @@ private struct DeveloperPage: View {
                 }
                 RowDivider()
                 SettingRow(title: "Medium tasks",
-                           detail: "The model for tasks Jev calls medium. GPT models use your OpenAI key when it is saved in Developer settings, else OpenRouter. Terra, Luna and Sonnet 5.5 answer with no thinking; Sol must think, at low. Luna is the quickest and cheapest.") {
+                           detail: "The model for tasks Jev calls medium. GPT models use your OpenAI key when it is saved in Developer settings, else OpenRouter. Terra and Sonnet 5.5 answer with no thinking; Sol must think, at low; Luna thinks at medium. Luna is the cheapest.") {
                     Picker("", selection: $agentMediumModel) {
                         Text("GPT-6.2 Sol · low thinking").tag(AgentSize.mediumSol62)
                         Text("GPT-6.1 Sol · low thinking").tag(AgentSize.mediumSol)
                         Text("GPT-6.1 Terra · no thinking").tag(AgentSize.mediumTerra)
-                        Text("GPT-6 Luna · no thinking").tag(AgentSize.mediumLuna)
+                        Text("GPT-6 Luna · medium thinking").tag(AgentSize.mediumLuna)
                         Text("Sonnet 5.5 · no thinking").tag(AgentSize.mediumSonnetLow)
                     }
                     .labelsHidden()
@@ -2336,7 +2336,7 @@ private struct DeveloperPage: View {
                 RowDivider()
                 SettingRow(title: "Say each step out loud",
                            detail: "While Bibbles works on the screen it says what it does next (\"I'll open Highlight Cells Rules.\"), as the notch shows it, and the result at the end. "
-                               + "Uses Bibbles' voice (OpenRouter text to speech, a fraction of a cent a line). Off: the notch still shows each step.") {
+                               + "Uses Bibbles' voice: your Gemini key first, then OpenRouter, then your OpenAI key (a fraction of a cent a line). Off: the notch still shows each step.") {
                     Toggle("", isOn: $agentNarration).toggleStyle(.switch).labelsHidden()
                         .accessibilityLabel("Say each step out loud")
                 }

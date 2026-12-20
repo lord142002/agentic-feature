@@ -852,9 +852,13 @@ enum AgentPlanner {
     /// Models that can't turn thinking off (OpenRouter lists their reasoning as mandatory, "low" the least).
     static let mustThink: Set<String> = [ModelCatalog.gpt61Sol.id, ModelCatalog.gpt62Sol.id]
 
-    /// The level sent for a model: "none" becomes "low" on a model that must think.
+    /// The level sent for a model: "none" becomes "low" on a model that must think, and "medium" on
+    /// GPT-6 Luna when it is the medium-task model (Settings → Developer → Medium tasks).
     static func effort(_ effort: String, for model: ModelChoice) -> String {
-        effort == "none" && mustThink.contains(model.id) ? "low" : effort
+        guard effort == "none" else { return effort }
+        if mustThink.contains(model.id) { return "low" }
+        if model.id == ModelCatalog.gpt6Luna.id, AgentSize.mediumUsesLuna { return AgentSize.lunaThinking }
+        return effort
     }
 
     /// "no thinking" / "low thinking": what the card and the notch show.
