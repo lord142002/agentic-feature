@@ -52,12 +52,23 @@ final class LiveDrawingOverlay {
     func draw(_ strokes: [(points: [CGPoint], stroke: LiveDrawing.Stroke)]) -> Int {
         let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
         let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        let stagger = Self.stagger(count: strokes.count)
+        let stagger = Self.stagger(count: strokes.filter { !$0.stroke.instant }.count)
+        let started = CACurrentMediaTime()
+        var animationIndex = 0
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
         var group: [CALayer] = []
         var drawn = 0
-        for (index, item) in strokes.enumerated() {
+        for item in strokes {
             guard let first = item.points.first else { continue }
-            let extent = item.points.reduce(CGRect(origin: first, size: .zero)) { $0.union(CGRect(origin: $1, size: .zero)) }
+            let start = started + Double(animationIndex) * stagger
+            if !item.stroke.instant { animationIndex += 1 }
+            let extent = item.points.reduce(CGRect(origin: first, size: .zero)) {
+                CGRect(x: min($0.minX, $1.x), y: min($0.minY, $1.y),
+                       width: max($0.maxX, $1.x) - min($0.minX, $1.x),
+                       height: max($0.maxY, $1.y) - min($0.minY, $1.y))
+            }
             // Clip the same global path on every intersected display, including negative origins.
             let region = CGRect(x: extent.minX, y: primaryHeight - extent.maxY,
                                 width: extent.width, height: extent.height).insetBy(dx: -1, dy: -1)
@@ -72,9 +83,18 @@ final class LiveDrawingOverlay {
                 guard let canvas = canvas(on: screen) else { continue }
                 let local = item.points.map { CGPoint(x: $0.x - canvas.frame.minX, y: primaryHeight - $0.y - canvas.frame.minY) }
                 let color = Self.color(item.stroke.color)
-                let start = CACurrentMediaTime() + Double(index) * stagger
+                let animate = animate && !item.stroke.instant
                 if let words = item.stroke.text, let spot = local.first {
                     guard screen == owner else { continue }
+                    if item.stroke.boxedText, local.count == 2 {
+                        let box = CGRect(x: min(spot.x, local[1].x), y: min(spot.y, local[1].y),
+                                         width: abs(spot.x-local[1].x), height: abs(spot.y-local[1].y))
+                        guard let text = Self.boxedText(words, in: box, stroke: item.stroke, scale: screen.backingScaleFactor) else { continue }
+                        if animate { Self.fadeIn(text, at: start) }
+                        canvas.root.addSublayer(text)
+                        group.append(text)
+                        continue
+                    }
                     // A text item: words at the spot (centred on it), readable on light and dark pages.
                     let font = NSFont.systemFont(ofSize: CGFloat(item.stroke.textSize), weight: .semibold)
                     let lines = words.components(separatedBy: "\n")
@@ -82,6 +102,7 @@ final class LiveDrawingOverlay {
                     let height = CGFloat(lines.count) * font.boundingRectForFont.height + 8
                     let text = CATextLayer()
                     text.string = words
+                    text.opacity = Float(item.stroke.opacity)
                     text.font = font
                     text.fontSize = font.pointSize
                     text.foregroundColor = Self.readable(color).cgColor
@@ -104,15 +125,22 @@ final class LiveDrawingOverlay {
                     group.append(text)
                     continue
                 }
-                let path = item.stroke.smooth ? Self.smoothPath(local, closed: item.stroke.closed) : {
-                    let path = CGMutablePath()
-                    path.addLines(between: local)
-                    if item.stroke.closed { path.closeSubpath() }
-                    return path
-                }()
-                if let fill = item.stroke.fill, !item.stroke.highlight {
-                    // Under the outline: a glow (when asked) and a shaded, round-looking fill.
+                let path: CGPath
+                if let verbs = item.stroke.pathVerbs {
+                    guard let exact = LiveVectorPath.build(verbs, points: local) else { continue }
+                    path = exact
+                } else if item.stroke.smooth {
+                    path = Self.smoothPath(local, closed: item.stroke.closed)
+                } else {
+                    let outline = CGMutablePath()
+                    outline.addLines(between: local)
+                    if item.stroke.closed { outline.closeSubpath() }
+                    path = outline
+                }
+                let flatFill = item.stroke.flatFill || item.stroke.evenOdd || item.stroke.fillOpacity < 1
+                if let fill = item.stroke.fill, !item.stroke.highlight, !flatFill {
                     for layer in Self.filled(path, color: Self.color(fill), glow: item.stroke.glow, scale: screen.backingScaleFactor) {
+                        layer.opacity = Float(item.stroke.opacity)
                         if animate { Self.fadeIn(layer, at: start) }
                         canvas.root.addSublayer(layer)
                         group.append(layer)
@@ -120,8 +148,14 @@ final class LiveDrawingOverlay {
                 }
                 let shape = CAShapeLayer()
                 shape.path = path
-                shape.strokeColor = color.cgColor
-                shape.fillColor = item.stroke.highlight ? color.withAlphaComponent(0.23).cgColor : NSColor.clear.cgColor
+                shape.strokeColor = item.stroke.noStroke ? nil : color.cgColor
+                shape.opacity = Float(item.stroke.opacity)
+                shape.fillRule = item.stroke.evenOdd ? .evenOdd : .nonZero
+                if item.stroke.highlight {
+                    shape.fillColor = color.withAlphaComponent(0.23 * item.stroke.fillOpacity).cgColor
+                } else if flatFill, let fill = item.stroke.fill {
+                    shape.fillColor = Self.color(fill).withAlphaComponent(item.stroke.fillOpacity).cgColor
+                } else { shape.fillColor = NSColor.clear.cgColor }
                 if item.stroke.dashed { shape.lineDashPattern = [7, 6] }
                 shape.lineWidth = CGFloat(item.stroke.width)
                 shape.lineCap = .round
@@ -132,7 +166,7 @@ final class LiveDrawingOverlay {
                     shape.shadowColor = color.cgColor
                     shape.shadowOpacity = 0.9
                     shape.shadowRadius = 8
-                } else {
+                } else if !item.stroke.instant {
                     // A soft shadow keeps light lines visible on light and dark pages.
                     shape.shadowColor = NSColor.black.cgColor
                     shape.shadowOpacity = 0.35
@@ -153,6 +187,7 @@ final class LiveDrawingOverlay {
                 if let label = item.stroke.label, screen == owner {
                     let text = CATextLayer()
                     text.string = label
+                    text.opacity = Float(item.stroke.opacity)
                     text.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
                     text.fontSize = 13
                     text.foregroundColor = Self.readable(color).cgColor
@@ -181,6 +216,7 @@ final class LiveDrawingOverlay {
                     leader.path = connector
                     leader.strokeColor = color.cgColor
                     leader.lineWidth = 1.5
+                    leader.opacity = Float(item.stroke.opacity)
                     if animate { Self.fadeIn(leader, at: start + 0.3) }
                     canvas.root.addSublayer(leader)
                     group.append(leader)
@@ -243,6 +279,31 @@ final class LiveDrawingOverlay {
         let canvas = Canvas(panel: panel, root: root, frame: screen.frame)
         canvases[key] = canvas
         return canvas
+    }
+
+    /// Fits explicit lines of model-written text inside a requested rectangle.
+    /// Grid labels use the same renderer, so even dense tables have consistent alignment.
+    static func boxedText(_ words: String, in box: CGRect, stroke: LiveDrawing.Stroke, scale: CGFloat) -> CATextLayer? {
+        guard box.width > 0, box.height > 0, !words.isEmpty else { return nil }
+        let weight: NSFont.Weight = stroke.bold ? .semibold : .regular
+        let nominal = NSFont.systemFont(ofSize: 100, weight: weight)
+        let lines = words.components(separatedBy: "\n")
+        let widest = lines.map { ($0 as NSString).size(withAttributes: [.font: nominal]).width }.max() ?? 0
+        let totalHeight = (nominal.ascender - nominal.descender + nominal.leading) * CGFloat(lines.count)
+        let size = min(CGFloat(stroke.textSize), box.width * 100 / max(1, widest), box.height * 100 / max(1, totalHeight))
+        guard size.isFinite, size > 0 else { return nil }
+        let font = NSFont.systemFont(ofSize: size, weight: weight)
+        let height = min(box.height, (font.ascender - font.descender + font.leading) * CGFloat(lines.count))
+        let text = CATextLayer()
+        text.string = words
+        text.font = font
+        text.fontSize = size
+        text.foregroundColor = color(stroke.color).cgColor
+        text.opacity = Float(stroke.opacity)
+        text.alignmentMode = stroke.textAlignment == "left" ? .left : stroke.textAlignment == "right" ? .right : .center
+        text.contentsScale = scale
+        text.frame = CGRect(x: box.minX, y: box.midY - height / 2, width: box.width, height: height)
+        return text
     }
 
     /// A smooth curve through the points (midpoint quadratic curves), for hand-drawn outlines.

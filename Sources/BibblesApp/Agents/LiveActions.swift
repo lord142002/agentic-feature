@@ -70,15 +70,33 @@ final class LiveActions {
         underline for text, arrow for a precise pointer and callout with short numbered labels for steps.
         Example [{"shape":"callout","id":"c3","label":"1. Choose Export"},{"shape":"highlight","id":"c7"}].
         Refresh and redraw after navigation. If a click has no visible effect, inspect before continuing. Never repeat blindly.
-        - To draw on the screen (a shape, a diagram to explain something such as the solar system or a triangle's \
-        angles, an arrow or circle around something, lines on a chart such as support and resistance), call draw \
-        once with every piece: ready-made shapes are exact and quick ({"shape":"circle","x":500,"y":500,"r":60,\
-        "fill":"gold","label":"Sun"}, pentagon/triangle/hexagon/star/polygon with r and sides, ellipse with rx/ry, \
-        rect with x,y,w,h, arrow or line with from/to, arc, text with "text" and "size"); use points [x,y] only for \
-        free outlines. x and y go from 0 to 1000 on the picture you see; r, rx, ry and w are in x units (circles \
-        stay round). Use over "screen" when the user says on my screen or no window is in front. The pieces \
-        appear one after another: explain out loud while they appear, in the same order. clear_drawing takes \
-        away the last drawing, or all of them.
+        - For every requested illustration, compose a fresh vector scene using your own knowledge and reasoning.
+        Use draw once with over "screen" and a JSON array containing {"shape":"scene","viewBox":[1000,600],"items":[…]}.
+        Author all geometry in that logical canvas, in drawing order (background first, then objects, details, text).
+        The engine fits it proportionally and displays all pieces immediately. Example for a smooth custom outline:
+        {"shape":"path","commands":[["M",100,200],["C",100,80,400,80,400,200],["Q",250,380,100,200],["Z"]],"fill":"#BADBFF","color":"navy","width":2}.
+        M moves, L is a line, Q is a quadratic curve, C is a cubic Bézier curve, Z closes a contour; more M commands
+        make separate contours. For cutouts, use closed subpaths with even_odd true. Layer paths to depict precise
+        curved anatomy, plants, instruments and complex objects. Use exact geometry (circle x,y,r, ellipse x,y,rx,ry,
+        rect x,y,w,h, line/arrow from/to, arc start/end, triangle/polygon/star). All coordinates and radii in the
+        scene use its viewBox units. width is stroke thickness in screen points. Fill and color accept hex or names,
+        stroke false omits outlines, opacity and fill_opacity set independent transparency, dashed true adds guides.
+        Put text in {"shape":"text_box","x":30,"y":25,"w":940,"h":40,"text":"Title","color":"navy"}; use fitted
+        text boxes for titles, formulas, captions and intentional labels. The label property adds an automatic callout.
+        For tables and structured diagrams supply actual data, e.g. {"shape":"grid","x":40,"y":100,"w":920,"h":440,
+        "rows":[[{"text":"A","note":"1","fill":"#DDEEFF"},null,"B"],["C","D","E"]]}; null leaves a gap and columns
+        align automatically. For repeated marks use {"shape":"repeat","count":6,"step":[0,12],"item":{"shape":"line",
+        "from":[200,240],"to":[850,240]}} or replace step with radius and optional start degrees to arrange copies
+        around the item's original center. Use these to build electron shells, strings, scales and other repetition.
+        For science, choose accurate components and relationships, label precisely, and use your knowledge or verified
+        data for the actual subject. For a periodic table give all 118 elements in their correct rows/columns, with
+        detached groups as needed; for an atom calculate the requested element's electron configuration; for an eye
+        or guitar compose true curves, components and labels. Never request an image by a stored subject name.
+        Plan the composition before emitting it, use curves for organic outlines, add titles and readable labels,
+        and draw the requested variant. Use the plain array drawing format (0–1000 on the picture) for
+        annotations on existing screen content; over "window" to align to the front window. Explain the drawing
+        while it appears. To revise, clear the previous drawing and draw the updated scene. clear_drawing removes
+        the last drawing or all of them.
         - To go back to the desktop or home screen, minimize everything, or leave full screen, call show_desktop \
         (mode desktop, or exit_full_screen to only leave full screen and stay in the app).
         - To make a note (for example flights and prices you read), call create_note once with the title and the \
@@ -144,15 +162,14 @@ final class LiveActions {
         Tool(name: "do_steps", description: "Run the Bibbles agent's own steps (play, save_screenshot, drag, click at "
              + "a spot, menu, compose_email, make_table, look_up, calculate, file steps…), with its safety checks.",
              fields: [("steps", "A JSON array of steps, for example [{\"action\":\"save_screenshot\",\"folder\":\"Downloads\"}].")]),
-        Tool(name: "draw", description: "Draw shapes, diagrams, text and lines on the screen, in one step; the pieces "
-             + "appear one after another.",
-             fields: [("strokes", "A JSON array. For UI use id from get_screen with shape highlight, underline, callout, ellipse or arrow and optional label. For regions use x,y,w,h. Shapes: {\"shape\":\"circle\",\"x\":500,\"y\":500,\"r\":60,"
-                       + "\"color\":\"orange\",\"fill\":\"gold\",\"label\":\"Sun\"}; shape is circle, dot, ellipse (rx, ry), "
-                       + "triangle, square, pentagon, hexagon, octagon, polygon (sides), star, rect (x,y top-left, w, h), "
-                       + "line or arrow (from [x,y], to [x,y]), arc (start, end degrees), text (text, size). "
-                       + "Free strokes: {\"points\":[[x,y],…],\"color\":\"green\",\"width\":3,\"closed\":false,"
-                       + "\"label\":\"Support 98.20\"}. x,y from 0 to 1000 on the picture."),
-                      ("over", "Optional: window (default, the window you see) or screen (the whole screen).")]),
+        Tool(name: "draw", description: "Compose an original vector illustration, diagram, chart, or annotation on the screen.",
+             fields: [("strokes", "JSON array of vector pieces. For a complete illustration, send a scene: {\"shape\":\"scene\",\"viewBox\":[1000,600],\"items\":[...]}. "
+                       + "Items use logical viewBox units; the scene fits and renders immediately. Native path commands M,L,Q,C,Z; multiple subpaths, even_odd for holes. "
+                       + "Primitives circle (x,y,r), ellipse (rx,ry), polygon/star (r,sides), rect (x,y,w,h), arrow/line (from,to), arc (r,start,end), text_box (x,y,w,h,text,align), text (x,y,text,size). "
+                       + "Grid (x,y,w,h,rows) uses model-supplied string/number cells, null gaps or {text,note,fill,color}. Repeat (count,step [dx,dy] or radius and start degrees,item) duplicates a primitive. "
+                       + "Styles color,fill,stroke false,width,opacity,fill_opacity,dashed,flat,label. For screen annotations use top-level shapes with id from get_screen, "
+                       + "or x,y,w,h in 0–1000 picture coordinates. Use highlight, underline, callout, ellipse or arrow. Free points [[x,y],…] also work."),
+                      ("over", "screen for original illustrations, window for annotations tied to the visible app.")]),
         Tool(name: "clear_drawing", description: "Take away Live's drawing on the screen.",
              fields: [("which", "last or all.")]),
         Tool(name: "show_desktop", description: "Leave full screen and show the desktop (apps are hidden, never closed), "
@@ -196,6 +213,7 @@ final class LiveActions {
             }
             var required = tool.fields.map { $0.0 }
             if tool.name == "move_files" { required = ["to"] }
+            if tool.name == "draw" { required = ["strokes"] }
             if tool.name == "make_table" { required = ["title", "rows"] }
             if tool.name == "act" {
                 properties["steps"] = stepsSchema(gemini: gemini)
@@ -396,6 +414,7 @@ final class LiveActions {
         if LiveMacTools.names.contains(name) { return await macTool(name, args) }
         if name == "move_files" { return await moveFiles(args) }
         if name == "undo_files" { return await undoFiles() }
+        if name == "draw" { return draw(args["strokes"] ?? args["shapes"], over: args["over"] as? String, in: Self.frontApp()) }
         guard let app = Self.frontApp() else { return ["error": "No app window is in front. Use open_app first."] }
         if name == "do_steps" { return await doSteps(args["steps"], in: app) }
         if name == "app_script" || name == "script_terms" {
@@ -403,7 +422,6 @@ final class LiveActions {
             for key in ["app", "code", "about", "query"] { if let value = args[key] as? String { step[key] = value } }
             return await doSteps([step], in: app)
         }
-        if name == "draw" { return draw(args["strokes"] ?? args["shapes"], over: args["over"] as? String, in: app) }
         switch name {
         case "get_screen":
             return screen(of: app)
@@ -889,10 +907,14 @@ final class LiveActions {
 
     /// Strokes from 0-1000 on the window picture (what the model sees), drawn over that window; over the
     /// whole screen when asked or when no window is in front (the empty desktop).
-    private func draw(_ raw: Any?, over: String?, in app: NSRunningApplication) -> [String: Any] {
-        let appElement = AXUIElementCreateApplication(app.processIdentifier)
-        let focused = ScreenAX.element(appElement, kAXFocusedWindowAttribute).flatMap { ScreenAX.frame(of: $0) }
-        let wantsScreen = (over ?? "").lowercased().contains("screen")
+    private func draw(_ raw: Any?, over: String?, in app: NSRunningApplication?) -> [String: Any] {
+        let focused = app.flatMap {
+            ScreenAX.element(AXUIElementCreateApplication($0.processIdentifier), kAXFocusedWindowAttribute)
+                .flatMap { ScreenAX.frame(of: $0) }
+        }
+        let items = (raw as? [String: Any]).map { [$0] } ?? LiveAgentSteps.list(raw)
+        let hasScene = items?.contains { ($0["shape"] as? String)?.lowercased() == "scene" } ?? false
+        let wantsScreen = over.map { $0.lowercased().contains("screen") } ?? hasScene
         let window: CGRect
         if !wantsScreen, let focused, focused.width > 0, focused.height > 0 {
             window = focused
@@ -907,7 +929,8 @@ final class LiveActions {
         }
         let strokes: [LiveDrawing.Stroke]
         var resolved = raw
-        if var list = LiveAgentSteps.list(raw), list.contains(where: { $0["id"] != nil }) {
+        if var list = items, list.contains(where: { $0["id"] != nil }) {
+            guard let app else { return ["error": "Open the app containing the controls before annotating them."] }
             guard list.count <= LiveDrawing.maxStrokes else { return ["error": "Too many annotations."] }
             cache.attach(app)
             cache.refresh()
@@ -931,8 +954,11 @@ final class LiveActions {
         onStep("Drawing…")
         let drawn = drawing.draw(strokes.map { (points: LiveDrawing.onScreen($0, window: window), stroke: $0) })
         Diagnostics.log("live", ["draw": drawn])
-        return drawn > 0 ? ["ok": "Drew \(drawn) stroke\(drawn == 1 ? "" : "s") on the screen. clear_drawing takes it away."]
-            : ["error": "Nothing could be drawn."]
+        guard drawn > 0 else { return ["error": "Nothing could be drawn."] }
+        var report: [String: Any] = ["ok": "Drew \(drawn) vector pieces on the screen. clear_drawing takes away the drawing.",
+                                       "pieces": drawn, "requested": strokes.count]
+        if drawn < strokes.count { report["warning"] = "Some pieces were outside the available display. Adjust the scene frame if needed." }
+        return report
     }
 
     /// What the user said, for the agent's rule on which Mac tools need an OK first.

@@ -671,10 +671,21 @@ enum LiveDrawing {
         /// Free points drawn as a smooth curve instead of straight pieces.
         var smooth = false
         var highlight = false
+        var instant = false
+        var boxedText = false
+        var flatFill = false
+        var pathVerbs: [LiveVectorPath.Verb]? = nil
+        var evenOdd = false
+        var opacity: Double = 1
+        var fillOpacity: Double = 1
+        var noStroke = false
+        var textAlignment = "center"
+        var bold = true
     }
 
-    static let maxStrokes = 60
-    static let maxPoints = 200
+    static let maxStrokes = 160
+    static let maxRenderedStrokes = 600
+    static let maxPoints = 400
     /// Points in a round shape (circle, ellipse, arc): smooth at any size.
     static let roundPoints = 72
     static let defaultColor: UInt32 = 0x7C5CFF
@@ -694,23 +705,63 @@ enum LiveDrawing {
     }
 
     static let shapeNames = ["circle", "ellipse", "oval", "polygon", "triangle", "square", "pentagon", "hexagon", "octagon",
-                             "star", "rect", "rectangle", "line", "arrow", "arc", "text", "label", "dot", "highlight", "callout", "underline"]
+                             "star", "rect", "rectangle", "line", "arrow", "arc", "text", "label", "dot", "highlight", "callout", "underline", "path", "text_box", "scene", "grid", "repeat"]
 
     /// draw's argument: a JSON array of strokes {points:[[x,y],…], color, width, closed, label} or shapes
     /// {shape:"circle", x, y, r, fill, label…}. `aspect` is the picture's width / height: sizes (r, rx, ry)
     /// are in x units, so a circle stays round on a wide screen.
     static func parse(_ raw: Any?, aspect: Double = 1) -> Result<[Stroke], LiveStepProblem> {
-        guard let list = LiveAgentSteps.list(raw), !list.isEmpty else {
-            return .failure(LiveStepProblem("Give strokes as a JSON array, for example [{\"points\":[[100,500],[900,500]],\"color\":\"green\"}] "
-                + "or [{\"shape\":\"circle\",\"x\":500,\"y\":500,\"r\":60,\"fill\":\"yellow\",\"label\":\"Sun\"}]."))
+        if let text = raw as? String, text.utf8.count > 80_000 {
+            return .failure(LiveStepProblem("Drawing is too large; simplify it with reusable grid, repeat and path primitives."))
         }
-        guard list.count <= maxStrokes else { return .failure(LiveStepProblem("At most \(maxStrokes) strokes at a time.")) }
+        let list = (raw as? [String: Any]).map { [$0] } ?? LiveAgentSteps.list(raw)
+        guard let list, !list.isEmpty else {
+            return .failure(LiveStepProblem("Give a JSON array of shapes, or a scene with viewBox and items."))
+        }
+        return parseItems(list, aspect: aspect, allowScene: true)
+    }
+
+    static func parseItems(_ list: [[String: Any]], aspect: Double, allowScene: Bool) -> Result<[Stroke], LiveStepProblem> {
+        guard !list.isEmpty, list.count <= maxStrokes else {
+            return .failure(LiveStepProblem("Give 1–\(maxStrokes) drawing items at a time."))
+        }
+        let aspect = aspect.isFinite && aspect > 0 ? aspect : 1
         var strokes: [Stroke] = []
         for (index, object) in list.enumerated() {
+            let kind = (object["shape"] as? String)?.lowercased().trimmingCharacters(in: .whitespaces) ?? ""
+            let expanded: Result<[Stroke], LiveStepProblem>?
+            switch kind {
+            case "scene":
+                guard allowScene else { return .failure(LiveStepProblem("Scenes cannot be nested.")) }
+                expanded = LiveDrawingScene.make(object, aspect: aspect)
+            case "grid": expanded = LiveDrawingGrid.make(object)
+            case "repeat": expanded = LiveDrawingRepeat.make(object, aspect: aspect)
+            default: expanded = nil
+            }
+            if let expanded {
+                switch expanded {
+                case .failure(let problem): return .failure(problem)
+                case .success(let pieces):
+                    guard strokes.count + pieces.count <= maxRenderedStrokes else {
+                        return .failure(LiveStepProblem("At most \(maxRenderedStrokes) rendered pieces per drawing."))
+                    }
+                    strokes += pieces
+                }
+                continue
+            }
             let points: [CGPoint]
             var closed = object["closed"] as? Bool ?? false
             var text: String?
-            if let shape = (object["shape"] as? String)?.lowercased().trimmingCharacters(in: .whitespaces), !shape.isEmpty {
+            var pathVerbs: [LiveVectorPath.Verb]?
+            if kind == "path" {
+                switch LiveVectorPath.parse(object["commands"]) {
+                case .failure(let problem): return .failure(problem)
+                case .success(let path):
+                    points = path.points
+                    closed = path.closed
+                    pathVerbs = path.verbs
+                }
+            } else if let shape = (object["shape"] as? String)?.lowercased().trimmingCharacters(in: .whitespaces), !shape.isEmpty {
                 switch shapePoints(shape, object, aspect: aspect) {
                 case .failure(let problem): return .failure(LiveStepProblem("Shape \(index + 1): " + problem.message))
                 case .success(let made):
@@ -721,7 +772,10 @@ enum LiveDrawing {
             } else {
                 let rawPoints = object["points"] as? [Any] ?? []
                 var read: [CGPoint] = []
-                for raw in rawPoints.prefix(maxPoints) {
+                guard rawPoints.count <= maxPoints else {
+                    return .failure(LiveStepProblem("Too many free points. Use path commands for curves."))
+                }
+                for raw in rawPoints {
                     var x: Double?, y: Double?
                     if let pair = raw as? [Any], pair.count == 2 { (x, y) = (number(pair[0]), number(pair[1])) }
                     if let point = raw as? [String: Any] { (x, y) = (number(point["x"]), number(point["y"])) }
@@ -739,28 +793,43 @@ enum LiveDrawing {
             if let flag = object["fill"] as? Bool { fill = flag ? color : nil }
             else if object["fill"] is String { fill = Self.color(object["fill"]) }
             strokes.append(Stroke(points: points, color: color,
-                                  width: min(max(number(object["width"]) ?? 3, 1), 12),
+                                  width: min(max(number(object["width"]) ?? 3, 0.5), 12),
                                   closed: closed,
                                   label: text == nil ? label.flatMap { $0.isEmpty ? nil : String($0.prefix(40)) } : nil,
                                   fill: text == nil && closed ? fill : nil,
                                   text: text,
-                                  textSize: min(max(number(object["size"]) ?? 16, 10), 48),
+                                  textSize: kind == "text_box" ? min(max(number(object["size"]) ?? 100, 1), 100)
+                                    : min(max(number(object["size"]) ?? 16, 10), 48),
                                   glow: object["glow"] as? Bool ?? false,
                                   dashed: (object["dashed"] as? Bool ?? false) || (object["dash"] as? Bool ?? false),
                                   // Hand-drawn outlines look drawn, not jagged; a 2-4 point line stays straight.
                                   smooth: object["shape"] == nil && (object["smooth"] as? Bool ?? (points.count >= 5)),
-                                  highlight: (object["shape"] as? String)?.lowercased() == "highlight"))
+                                  highlight: kind == "highlight",
+                                  instant: object["instant"] as? Bool ?? (kind == "path" || kind == "text_box"),
+                                  boxedText: kind == "text_box",
+                                  flatFill: object["flat"] as? Bool ?? (kind == "path" || object["instant"] as? Bool == true),
+                                  pathVerbs: pathVerbs,
+                                  evenOdd: object["even_odd"] as? Bool ?? false,
+                                  opacity: min(max(number(object["opacity"]) ?? 1, 0), 1),
+                                  fillOpacity: min(max(number(object["fill_opacity"]) ?? 1, 0), 1),
+                                  noStroke: (object["stroke"] as? Bool) == false,
+                                  textAlignment: (object["align"] as? String ?? "center").lowercased(),
+                                  bold: object["bold"] as? Bool ?? true))
         }
+        guard strokes.count <= maxRenderedStrokes else { return .failure(LiveStepProblem("Too many rendered pieces per drawing.")) }
         return .success(strokes)
     }
 
-    private static func number(_ value: Any?) -> Double? {
-        if let value = value as? NSNumber { return value.doubleValue }
-        if let value = value as? String { return Double(value.trimmingCharacters(in: .whitespaces)) }
-        return nil
+    static func number(_ value: Any?) -> Double? {
+        let result: Double?
+        if let value = value as? NSNumber { result = value.doubleValue }
+        else if let value = value as? String { result = Double(value.trimmingCharacters(in: .whitespaces)) }
+        else { result = nil }
+        guard let result, result.isFinite else { return nil }
+        return result
     }
 
-    private static func pair(_ value: Any?) -> CGPoint? {
+    static func pair(_ value: Any?) -> CGPoint? {
         if let list = value as? [Any], list.count == 2, let x = number(list[0]), let y = number(list[1]) { return CGPoint(x: x, y: y) }
         if let point = value as? [String: Any], let x = number(point["x"]), let y = number(point["y"]) { return CGPoint(x: x, y: y) }
         return nil
@@ -811,8 +880,11 @@ enum LiveDrawing {
         case "polygon", "triangle", "square", "pentagon", "hexagon", "octagon", "star":
             guard let x, let y else { return .failure(LiveStepProblem("give x and y (the centre), 0 to 1000.")) }
             let named = ["triangle": 3, "square": 4, "pentagon": 5, "hexagon": 6, "octagon": 8, "star": 5]
-            let sides = Int(number(object["sides"]) ?? number(object["points_count"]) ?? Double(named[shape] ?? 5))
-            guard (3...24).contains(sides) else { return .failure(LiveStepProblem("sides is from 3 to 24.")) }
+            let requestedSides = number(object["sides"]) ?? number(object["points_count"]) ?? Double(named[shape] ?? 5)
+            guard (3...24).contains(requestedSides), requestedSides.rounded() == requestedSides else {
+                return .failure(LiveStepProblem("sides is an integer from 3 to 24."))
+            }
+            let sides = Int(requestedSides)
             let r = size ?? 60
             guard r > 0, r <= 600 else { return .failure(LiveStepProblem("r is from 1 to 600.")) }
             return .success((regular(sides, x, y, r, inner: shape == "star" ? (number(object["inner"]) ?? 0.45) : nil), true, nil))
@@ -832,6 +904,13 @@ enum LiveDrawing {
             let left = CGPoint(x: to.x - head * cos(angle - 0.45), y: to.y - head * aspect * sin(angle - 0.45))
             let right = CGPoint(x: to.x - head * cos(angle + 0.45), y: to.y - head * aspect * sin(angle + 0.45))
             return .success(([from, to, left, to, right].map(clamp), false, nil))
+        case "text_box":
+            guard let x, let y, let w = number(object["w"]), let h = number(object["h"]),
+                  x >= 0, y >= 0, w > 0, h > 0, x + w <= 1000.00001, y + h <= 1000.00001,
+                  let text = object["text"] as? String, !text.isEmpty, text.count <= 500 else {
+                return .failure(LiveStepProblem("Text box needs text and x,y,w,h within the canvas (up to 500 characters)."))
+            }
+            return .success(([CGPoint(x: x, y: y), CGPoint(x: x + w, y: y + h)], false, text))
         case "text", "label":
             guard let x, let y else { return .failure(LiveStepProblem("give x and y for the text.")) }
             let words = ((object["text"] as? String) ?? (object["label"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
