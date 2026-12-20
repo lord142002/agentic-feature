@@ -2312,8 +2312,8 @@ private struct DeveloperPage: View {
             SectionLabel(text: "Models (local testing)")
             Card {
                 SettingRow(title: "Jev picks the agent model",
-                           detail: "Every agent task now runs as medium, on the model below (Jev isn't asked). Before: small → Haiku 5.5, medium → the model below, hard → Sonnet 5.5, "
-                               + "with thinking off (Sol can't turn it off: it thinks at low). A plan the model can't make goes one size up. Off: the agent planner "
+                           detail: "Jev sizes each task: light → Gemini 3.5 Flash Lite, medium → Gemini 3.8 Flash (medium thinking), both on your Gemini key "
+                               + "only, with no backup model. Hard tasks (Sonnet 5.5) are off for now: they run as medium. Off: the agent planner "
                                + "and screen agent models below.") {
                     Toggle("", isOn: $agentSizing).toggleStyle(.switch).labelsHidden()
                         .accessibilityLabel("Jev picks the agent model")
@@ -2331,7 +2331,7 @@ private struct DeveloperPage: View {
                     }
                     .labelsHidden()
                     .frame(width: 240)
-                    .disabled(!agentSizing)
+                    .disabled(!agentSizing || AgentSize.geminiOnly)
                     .accessibilityLabel("Model for medium tasks")
                 }
                 RowDivider()

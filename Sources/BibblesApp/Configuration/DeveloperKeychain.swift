@@ -277,6 +277,11 @@ enum DeveloperKeyTester {
                 return .ok("no credit limit set")
             }
             return .ok(nil)
+        case 403 where slot == .google && (message.contains("blocked") || message.contains("not been used")
+                                              || message.contains("disabled") || message.contains("permission")):
+            // A real key that isn't allowed to call the Gemini API (generativelanguage.googleapis.com): a
+            // Google Cloud key restricted to other APIs, or the API not turned on in its project.
+            return .other("key not allowed for the Gemini API: tick “Gemini API (AI Studio)” in its restrictions")
         case 401, 403:
             return .invalidKey
         case 402:

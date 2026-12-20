@@ -9,11 +9,15 @@ final class AgentSizingTests: XCTestCase {
     }
 
     func testEachSizeHasItsModelAndStepsUp() {
-        XCTAssertEqual(AgentSize.small.models.map(\.id), [ModelCatalog.gemini35FlashLite.id, ModelCatalog.haiku55.id])
         XCTAssertEqual(AgentSize.small.model.id, ModelCatalog.gemini35FlashLite.id)
-        XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt62Sol.id, ModelCatalog.gpt61Sol.id])
-        XCTAssertEqual(AgentSize.medium.model.id, ModelCatalog.gpt62Sol.id)
-        XCTAssertEqual(AgentSize.hard.models.first?.id, ModelCatalog.sonnet55.id)
+        // For now: Gemini only on the Gemini key, no backup, and hard runs as medium.
+        XCTAssertTrue(AgentSize.geminiOnly)
+        XCTAssertFalse(AgentSize.hardIsOn)
+        XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gemini38Flash.id])
+        XCTAssertEqual(AgentSize.small.models.map(\.id), [ModelCatalog.gemini35FlashLite.id])
+        XCTAssertEqual(AgentSize.hard.models.map(\.id), [ModelCatalog.gemini38Flash.id])
+        XCTAssertEqual(AgentSize.medium.larger, .medium)
+        XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gemini38Flash), "medium")
         XCTAssertEqual(AgentSize.allCases.map(\.thinking), ["none", "none", "none"])
         XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt61Sol), "low", "Sol can't turn thinking off")
         XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt62Sol), "low", "nor can 6.2 Sol")
@@ -24,7 +28,9 @@ final class AgentSizingTests: XCTestCase {
         let defaults = UserDefaults.standard
         defaults.set(AgentSize.mediumSonnetLow, forKey: AgentSize.mediumModelKey)
         defer { defaults.removeObject(forKey: AgentSize.mediumModelKey) }
-        XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.sonnet55.id, ModelCatalog.gpt62Sol.id])
+        if !AgentSize.geminiOnly {
+            XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.sonnet55.id, ModelCatalog.gpt62Sol.id])
+        }
         XCTAssertEqual(AgentSize.medium.thinking, "none")
     }
 
@@ -32,7 +38,9 @@ final class AgentSizingTests: XCTestCase {
         let defaults = UserDefaults.standard
         defaults.set(AgentSize.mediumTerra, forKey: AgentSize.mediumModelKey)
         defer { defaults.removeObject(forKey: AgentSize.mediumModelKey) }
-        XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt61Terra.id, ModelCatalog.gpt62Sol.id])
+        if !AgentSize.geminiOnly {
+            XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt61Terra.id, ModelCatalog.gpt62Sol.id])
+        }
         XCTAssertEqual(AgentSize.medium.thinking, "none")
         // Terra thinks at medium for medium tasks; Luna and the Sol backup keep their own levels.
         XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt61Terra), "medium")
@@ -49,7 +57,9 @@ final class AgentSizingTests: XCTestCase {
         let defaults = UserDefaults.standard
         defaults.set(AgentSize.mediumLuna, forKey: AgentSize.mediumModelKey)
         defer { defaults.removeObject(forKey: AgentSize.mediumModelKey) }
-        XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt6Luna.id, ModelCatalog.gpt62Sol.id])
+        if !AgentSize.geminiOnly {
+            XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt6Luna.id, ModelCatalog.gpt62Sol.id])
+        }
         // Luna thinks at medium for medium tasks; the Sol backup still thinks at low.
         XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt6Luna), "medium")
         XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt62Sol), "low")
@@ -78,7 +88,9 @@ final class AgentSizingTests: XCTestCase {
             defaults.removeObject(forKey: AgentSize.mediumModelKey)
             DeveloperKeychain.testOverride = savedKeys
         }
-        XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gemini38Flash.id, ModelCatalog.gpt62Sol.id])
+        if !AgentSize.geminiOnly {
+            XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gemini38Flash.id, ModelCatalog.gpt62Sol.id])
+        }
         XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gemini38Flash), "medium")
         XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gemini35FlashLite), "low")
         XCTAssertEqual(AgentPlanner.thinkingLabel("none", for: ModelCatalog.gemini38Flash), "medium thinking")
@@ -102,7 +114,9 @@ final class AgentSizingTests: XCTestCase {
         let defaults = UserDefaults.standard
         defaults.set(AgentSize.mediumSol, forKey: AgentSize.mediumModelKey)
         defer { defaults.removeObject(forKey: AgentSize.mediumModelKey) }
-        XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt61Sol.id, ModelCatalog.gpt62Sol.id])
+        if !AgentSize.geminiOnly {
+            XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt61Sol.id, ModelCatalog.gpt62Sol.id])
+        }
     }
 
     func testSolGoesToOpenAIByItsOwnName() {
@@ -113,10 +127,11 @@ final class AgentSizingTests: XCTestCase {
         XCTAssertTrue(AgentPlanner.loggedModel(ModelCatalog.gpt62Sol).hasPrefix("openai/gpt-6.2-sol"))
     }
 
-    func testEveryTaskIsMedium() async {
-        XCTAssertTrue(AgentSizer.mediumOnly)
+    func testJevPicksLightOrMediumWhileHardIsOff() async {
+        XCTAssertFalse(AgentSizer.mediumOnly)
+        // Whatever Jev says (or no answer), a task is never hard while hard tasks are off.
         let sizing = await AgentSizer.size(for: "compare prices on five sites and make a table")
-        if AgentSize.isOn { XCTAssertEqual(sizing.size, .medium) }
+        XCTAssertNotEqual(sizing.size, .hard)
     }
 
     func testJevsSizeIsUsedAsGivenEvenWhenUnsure() {

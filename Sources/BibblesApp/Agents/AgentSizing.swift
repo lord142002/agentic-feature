@@ -48,13 +48,19 @@ enum AgentSize: String, CaseIterable, Codable {
     /// Medium tasks on Gemini 3.8 Flash (the Gemini key): it thinks at `geminiThinking` (asked for, 20 Dec).
     static let mediumGemini = "gemini38"
     static var mediumUsesGemini: Bool {
-        UserDefaults.standard.string(forKey: mediumModelKey) == mediumGemini
+        geminiOnly || UserDefaults.standard.string(forKey: mediumModelKey) == mediumGemini
     }
+
+    /// For now (asked for, 20 Dec): light and medium tasks plan on Gemini only, with the Gemini key, and no
+    /// backup model; the Medium tasks picker is set aside. Hard tasks are off: Jev's "hard" runs as medium.
+    static let geminiOnly = true
+    static let hardIsOn = false
     static let geminiThinking = "medium"
 
     /// Medium tasks: GPT-6.2 Sol (low thinking) unless another model was picked; then the backup
     /// (GPT-6.1 Sol if 6.2 can't answer).
     private static var mediumModels: [ModelChoice] {
+        if geminiOnly { return [ModelCatalog.gemini38Flash] }
         switch UserDefaults.standard.string(forKey: mediumModelKey) {
         case mediumSol: return [ModelCatalog.gpt61Sol, ModelCatalog.gpt62Sol]
         case mediumSonnetLow: return [ModelCatalog.sonnet55, ModelCatalog.gpt62Sol]
@@ -70,9 +76,9 @@ enum AgentSize: String, CaseIterable, Codable {
     var models: [ModelChoice] {
         switch self {
         // Light tasks: Gemini 3.5 Flash Lite (the Gemini key), stepping up to Haiku 5.5 (asked for, 20 Dec).
-        case .small: return [ModelCatalog.gemini35FlashLite, ModelCatalog.haiku55]
+        case .small: return geminiOnly ? [ModelCatalog.gemini35FlashLite] : [ModelCatalog.gemini35FlashLite, ModelCatalog.haiku55]
         case .medium: return AgentSize.mediumModels
-        case .hard: return [ModelCatalog.sonnet55, ModelCatalog.gpt61Sol]
+        case .hard: return hardIsOn ? [ModelCatalog.sonnet55, ModelCatalog.gpt61Sol] : AgentSize.medium.models
         }
     }
 
@@ -80,7 +86,7 @@ enum AgentSize: String, CaseIterable, Codable {
     var larger: AgentSize {
         switch self {
         case .small: return .medium
-        case .medium, .hard: return .hard
+        case .medium, .hard: return AgentSize.hardIsOn ? .hard : .medium
         }
     }
 
@@ -158,7 +164,7 @@ enum AgentSizer {
 
     /// Every agent task is medium (the model picked in Settings → Developer → Medium tasks): Jev isn't
     /// asked, so no task goes to the hard model, and the wait for Jev is gone too.
-    static let mediumOnly = true
+    static let mediumOnly = false
 
     static func size(for text: String, session: URLSession = .shared) async -> AgentSizing {
         guard AgentSize.isOn else { return AgentSizing(size: fallback, source: "off") }
@@ -179,9 +185,11 @@ enum AgentSizer {
         do {
             let (data, response) = try await session.data(for: request)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            let sizing = (200..<300).contains(status)
+            var sizing = (200..<300).contains(status)
                 ? parse(data) ?? AgentSizing(size: fallback, source: "default (unreadable answer)")
                 : AgentSizing(size: fallback, source: "default (http \(status))")
+            // Hard tasks are off for now: they run as medium.
+            if sizing.size == .hard, !AgentSize.hardIsOn { sizing.size = .medium }
             // Its own line in the cost log: "agent size: small (Jev 64%)".
             LocalCostLog.shared.recordRouter(model: ModelCatalog.jev.id, reply: data,
                                              milliseconds: Int(Date().timeIntervalSince(started) * 1000),

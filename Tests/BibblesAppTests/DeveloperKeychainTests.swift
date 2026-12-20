@@ -133,5 +133,13 @@ final class DeveloperKeychainTests: XCTestCase {
         XCTAssertEqual(DeveloperKeyTester.classify(slot: .openrouter, status: 200, body: spent), .noCredit)
         XCTAssertEqual(DeveloperKeyTestResult.network.text, "network")
     }
+
+    func testAGoogleKeyNotAllowedForTheGeminiAPIIsNotCalledInvalid() {
+        let blocked = Data(#"{"error":{"code":403,"message":"Requests to this API generativelanguage.googleapis.com method google.ai.generativelanguage.v1beta.ModelService.ListModels are blocked.","status":"PERMISSION_DENIED"}}"#.utf8)
+        let result = DeveloperKeyTester.classify(slot: .google, status: 403, body: blocked)
+        XCTAssertNotEqual(result, .invalidKey)
+        XCTAssertTrue(result.text.contains("Gemini API (AI Studio)"))
+        XCTAssertEqual(DeveloperKeyTester.classify(slot: .google, status: 401, body: Data()), .invalidKey)
+    }
 }
 #endif

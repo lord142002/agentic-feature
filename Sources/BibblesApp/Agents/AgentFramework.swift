@@ -800,9 +800,11 @@ enum AgentPlanner {
     }
 
     /// Google models (Gemini 3.8 Flash, 3.5 Flash Lite) go straight to Google with the Gemini key saved in
-    /// Settings → Developer, when there is one, instead of through OpenRouter.
+    /// Settings → Developer, when there is one, instead of through OpenRouter. While tasks are Gemini only
+    /// (`AgentSize.geminiOnly`), always: with no Gemini key the call fails saying so, never OpenRouter.
     static func viaGemini(_ model: ModelChoice) -> Bool {
-        model.provider == .openrouter && model.id.hasPrefix("google/") && !(DeveloperKeychain.read(.google) ?? "").isEmpty
+        model.provider == .openrouter && model.id.hasPrefix("google/")
+            && (AgentSize.geminiOnly || !(DeveloperKeychain.read(.google) ?? "").isEmpty)
     }
 
     static func providerName(_ model: ModelChoice) -> String {
