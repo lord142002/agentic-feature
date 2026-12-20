@@ -617,6 +617,8 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(ScreenApps.mentioned(in: request, among: ["Preview", "Mail", "Messages", "Terminal"]), "Mail")
         XCTAssertNil(ScreenApps.mentioned(in: "send this by email", among: ["Mail", "Notes"]), "\"email\" is not the Mail app")
         XCTAssertNil(ScreenApps.mentioned(in: "open terminal", among: ["Terminal"]))
+        XCTAssertEqual(ScreenApps.mentioned(in: "write a short poem in text edit", among: ["TextEdit", "Notes"]), "TextEdit")
+        XCTAssertEqual(ScreenApps.mentioned(in: "Write a short poem in TextEdit.", among: ["TextEdit", "Notes"]), "TextEdit")
     }
 
     @MainActor

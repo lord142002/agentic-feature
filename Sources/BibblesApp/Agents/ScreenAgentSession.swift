@@ -1225,6 +1225,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                                  lessons: AppSkills.lessons(for: named.bundleID)))
         }
         lookSkills = apps
+        // Which skills this look read (app ids and counts only), to see the skills working.
+        Diagnostics.log("skills", ["read": apps.map(\.bundleID).joined(separator: ","),
+                                   "lessons": apps.reduce(0) { $0 + $1.lessons.count },
+                                   "named": namedApp?.bundleID ?? "none", "front": app.bundleIdentifier ?? "?"])
         var notes: [String] = []
         var number = 1
         for skill in apps {

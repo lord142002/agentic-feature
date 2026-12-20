@@ -1496,10 +1496,15 @@ enum ScreenApps {
 
     /// The longest app name said as whole words; never one Bibbles doesn't work in.
     nonisolated static func mentioned(in request: String, among names: [String]) -> String? {
-        let padded = " " + ToolGateText.fold(request) + " "
+        let folded = ToolGateText.fold(request)
+        let padded = " " + folded + " "
+        // An app said as two words ("text edit" for TextEdit, "power point", "face time").
+        let words = folded.split(separator: " ").map(String.init)
+        let joinedPairs = Set(zip(words, words.dropFirst()).map { $0 + $1 })
         return names.filter { name in
             let key = cleaned(name)
-            return key.count >= 3 && !isNeverSwitch(name) && padded.contains(" " + key + " ")
+            guard key.count >= 3, !isNeverSwitch(name) else { return false }
+            return padded.contains(" " + key + " ") || (!key.contains(" ") && joinedPairs.contains(key))
         }.max { cleaned($0).count < cleaned($1).count }
     }
 
