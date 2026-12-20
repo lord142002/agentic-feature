@@ -2320,28 +2320,32 @@ private struct DeveloperPage: View {
                 SettingRow(title: "Jev picks the agent model",
                            detail: "Jev sizes each agent task and the size picks the model below: light, medium, and hard while Hard tasks is on. "
                                + "No backup model. Off: the agent planner and screen agent models further down.") {
-                    Toggle("", isOn: $agentSizing).toggleStyle(.switch).labelsHidden()
+                    Toggle("", isOn: AgentSize.locked ? .constant(true) : $agentSizing).toggleStyle(.switch).labelsHidden()
+                        .disabled(AgentSize.locked)
                         .accessibilityLabel("Jev picks the agent model")
                 }
                 RowDivider()
                 agentModelRow(title: "Light tasks", detail: "One or two simple steps: open an app, a sum in Calculator, move files.",
-                              selection: $agentLightModel, enabled: agentSizing)
+                              selection: AgentSize.locked ? .constant(AgentSize.small.model.id) : $agentLightModel,
+                              enabled: agentSizing && !AgentSize.locked)
                 RowDivider()
                 agentModelRow(title: "Medium tasks", detail: "A few steps in one app, or reading something short and acting on it.",
-                              selection: $agentMediumModel, enabled: agentSizing)
+                              selection: AgentSize.locked ? .constant(AgentSize.medium.model.id) : $agentMediumModel,
+                              enabled: agentSizing && !AgentSize.locked)
                 RowDivider()
                 SettingRow(title: "Hard tasks",
                            detail: agentHardTasks
                                ? "On: Jev chooses among light, medium and hard. Hard tasks (many steps, several apps, tables in Excel…) use the model below."
                                : "Off: Jev chooses only light or medium; a task it calls hard runs on the medium model.") {
                     Toggle("", isOn: $agentHardTasks).toggleStyle(.switch).labelsHidden()
-                        .disabled(!agentSizing)
                         .accessibilityLabel("Hard tasks")
                 }
                 RowDivider()
                 agentModelRow(title: "Hard task model", detail: "Many steps, several apps or sites, research, tables and formulas.",
-                              selection: $agentHardModel, enabled: agentSizing && agentHardTasks)
-                Text("Gemini models use your Gemini key (Google straight, never OpenRouter while every pick is Gemini). GPT models use your OpenAI key when saved, else OpenRouter. "
+                              selection: AgentSize.locked ? .constant(AgentSize.hard.model.id) : $agentHardModel,
+                              enabled: agentSizing && agentHardTasks && !AgentSize.locked)
+                Text((AgentSize.locked ? "The three models are fixed for now (the Hard tasks switch still works). " : "")
+                     + "Gemini models use your Gemini key (Google straight, never OpenRouter while every pick is Gemini). GPT models use your OpenAI key when saved, else OpenRouter. "
                      + "Haiku and Sonnet use your Anthropic key. Sol always thinks a little; Gemini 3.8 Flash, Terra and Luna think at medium on medium and hard tasks.")
                     .font(.system(size: 12)).foregroundStyle(.white.opacity(0.45))
                     .fixedSize(horizontal: false, vertical: true)

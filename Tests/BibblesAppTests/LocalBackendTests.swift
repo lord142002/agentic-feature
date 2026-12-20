@@ -328,8 +328,34 @@ final class LocalBackendTests: XCTestCase {
         XCTAssertEqual((body["input"] as? String)?.count, 2_000)
     }
 
+    func testSpeechGoesToOpenRouterOnly() async throws {
+        LocalMode.testOverride = true
+        useKeys([.google, .openrouter, .openai])
+        SpeechRoute.reset()
+        defer { SpeechRoute.reset() }
+        XCTAssertTrue(SpeechRoute.openRouterOnly)
+        let pcm = Data(repeating: 4, count: 4_800)
+        StubURLProtocol.reply = { request in
+            request.url?.host == "openrouter.ai" ? .init(body: pcm) : .init(status: 500)
+        }
+        let spoken = try await WorkerAPI.speechPCM(text: "Hi", voice: "Achird", session: StubURLProtocol.session())
+        XCTAssertEqual(spoken, pcm)
+        XCTAssertEqual(StubURLProtocol.requests.map { $0.url?.host }, ["openrouter.ai"])
+        XCTAssertEqual(StubURLProtocol.json(of: StubURLProtocol.requests[0])["voice"] as? String, "Achird")
+        // Refused: no Gemini key, no OpenAI key: the line isn't said.
+        StubURLProtocol.reply = { _ in .init(status: 402, body: Data("{}".utf8)) }
+        do {
+            _ = try await WorkerAPI.speechPCM(text: "Hi", voice: "Achird", session: StubURLProtocol.session())
+            XCTFail("OpenRouter refused")
+        } catch {
+            XCTAssertTrue(StubURLProtocol.requests.allSatisfy { $0.url?.host == "openrouter.ai" })
+        }
+    }
+
     func testSpeechFallsBackToTheOpenAIKeyWhenOpenRouterRefuses() async throws {
         LocalMode.testOverride = true
+        SpeechRoute.openRouterOnly = false
+        defer { SpeechRoute.openRouterOnly = true }
         useKeys([.openrouter, .openai])
         SpeechRoute.reset()
         defer { SpeechRoute.reset() }
@@ -359,6 +385,8 @@ final class LocalBackendTests: XCTestCase {
 
     func testSpeechWithoutAnOpenAIKeyStaysOnOpenRouter() async throws {
         LocalMode.testOverride = true
+        SpeechRoute.openRouterOnly = false
+        defer { SpeechRoute.openRouterOnly = true }
         useKeys([.openrouter])
         SpeechRoute.reset()
         StubURLProtocol.reply = { _ in .init(status: 402, body: Data("{}".utf8)) }
@@ -373,6 +401,8 @@ final class LocalBackendTests: XCTestCase {
 
     func testSpeechUsesTheGeminiKeyFirst() async throws {
         LocalMode.testOverride = true
+        SpeechRoute.openRouterOnly = false
+        defer { SpeechRoute.openRouterOnly = true }
         useKeys([.google, .openrouter, .openai])
         SpeechRoute.reset()
         GeminiSpeech.remember(nil)
@@ -407,6 +437,8 @@ final class LocalBackendTests: XCTestCase {
 
     func testGeminiSpeechFallsBackWhenGoogleRefuses() async throws {
         LocalMode.testOverride = true
+        SpeechRoute.openRouterOnly = false
+        defer { SpeechRoute.openRouterOnly = true }
         useKeys([.google, .openai])
         SpeechRoute.reset()
         GeminiSpeech.remember("gemini-3.8-flash-lite-tts")

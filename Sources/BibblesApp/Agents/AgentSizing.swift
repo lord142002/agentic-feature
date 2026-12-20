@@ -22,10 +22,15 @@ enum AgentSize: String, CaseIterable, Codable {
     /// Where this size's model is saved.
     var modelKey: String { "bibbles.dev.agentModel." + rawValue }
 
-    /// Until one is picked: light Gemini 3.5 Flash Lite, medium Gemini 3.8 Flash (both on the Gemini key), hard Sonnet 5.5.
+    /// Fixed (asked for, 20 Dec): light GPT-6 Luna, medium Gemini 3.8 Flash, hard Sonnet 5.5. Settings → Developer
+    /// shows them but can't change them; the Hard tasks switch still works, on and off. False: the pickers work again.
+    static let locked = true
+
+    /// The models while locked (and until one is picked when not): light GPT-6 Luna, medium Gemini 3.8 Flash
+    /// (the Gemini key), hard Sonnet 5.5 (used only while hard tasks are on).
     var defaultModel: ModelChoice {
         switch self {
-        case .small: return ModelCatalog.gemini35FlashLite
+        case .small: return ModelCatalog.gpt6Luna
         case .medium: return ModelCatalog.gemini38Flash
         case .hard: return ModelCatalog.sonnet55
         }
@@ -33,6 +38,7 @@ enum AgentSize: String, CaseIterable, Codable {
 
     /// The planner for this size: the one picked in Settings → Developer, else the default.
     var model: ModelChoice {
+        if AgentSize.locked { return defaultModel }
         let id = UserDefaults.standard.string(forKey: modelKey)
         return AgentSize.pickable.first { $0.id == id } ?? defaultModel
     }
@@ -111,7 +117,7 @@ enum AgentSize: String, CaseIterable, Codable {
 
     /// Off: the models picked in Settings → Developer → Models, as before.
     static let enabledKey = "bibbles.dev.agentSizing"
-    static var isOn: Bool { (UserDefaults.standard.object(forKey: enabledKey) as? Bool) ?? true }
+    static var isOn: Bool { locked || ((UserDefaults.standard.object(forKey: enabledKey) as? Bool) ?? true) }
 }
 
 /// The size Jev gave a request, and how it was decided (shown when the task is done).

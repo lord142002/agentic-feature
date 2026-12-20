@@ -354,6 +354,16 @@ struct LocalBackend: Backend {
     /// can say it, so each line doesn't wait for a refusal first. A failure is written in the cost log and
     /// the diagnostics log (provider and status, never the words).
     func speechPCM(text: String, voice: String, session: URLSession) async throws -> Data {
+        // Bibbles' voice on OpenRouter only (asked for, 20 Dec): the chosen Gemini voice through OpenRouter's speech
+        // model, never the Gemini key or OpenAI. Gemini 3.8 Flash planning still uses the Gemini key.
+        if SpeechRoute.openRouterOnly {
+            do {
+                return try await Self.openRouterSpeech(text: text, voice: voice, session: session)
+            } catch {
+                if !Self.isCancellation(error) { Self.logSpeechFailure(error, provider: "OpenRouter") }
+                throw error
+            }
+        }
         // The Vertex key first when saved (Google Cloud credits), else the Gemini API key.
         let vertexKey = DeveloperKeychain.read(.vertex).flatMap { $0.isEmpty ? nil : $0 }
         let googleKey = vertexKey ?? DeveloperKeychain.read(.google).flatMap { $0.isEmpty ? nil : $0 }
@@ -688,6 +698,9 @@ enum OpenAISpeech {
 
 /// After a provider refuses a spoken answer, speech skips it for 10 minutes (another one says it).
 enum SpeechRoute {
+    /// Spoken lines go to OpenRouter only (no Gemini key, no OpenAI fallback).
+    /// (Tests of the older Gemini key → OpenRouter → OpenAI order turn it off for themselves.)
+    static var openRouterOnly = true
     enum Provider { case gemini, openRouter }
 
     static let restTime: TimeInterval = 600
