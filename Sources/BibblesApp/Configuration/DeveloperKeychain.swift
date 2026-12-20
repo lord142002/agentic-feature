@@ -29,8 +29,8 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
         case .anthropic: return "Deep tasks, light backup, AI router, agent backup."
         case .deepgram: return "Backup speech to text."
         case .openai: return "GPT-Live 1.2 with GPT Sol 6.2 in Live mode, when Live uses GPT-Live (Settings → Developer → Live). Also for calling OpenAI models directly."
-        case .google: return "A key from AI Studio (AIza… or AQ.…). Always used for Gemini Live 1. Also Gemini 3.8 Live, Bibbles' voice and Gemini task planning when no Vertex key is saved."
-        case .vertex: return "A Vertex AI key from Google Cloud. Gemini task planning (light and medium tasks), Bibbles' voice and Gemini 3.8 Live on Vertex AI, billed to your Google Cloud project and its credits. Used before the Gemini API key when saved; Gemini Live 1 is not on Vertex yet."
+        case .google: return "A key from AI Studio (AIza… or AQ.…). Always used for Gemini Live (3.8 Live and Live 1). Also Bibbles' voice and Gemini task planning when no Vertex key is saved."
+        case .vertex: return "A Vertex AI key from Google Cloud. Gemini task planning (light and medium tasks) and Bibbles' voice on Vertex AI, billed to your Google Cloud project and its credits. Used before the Gemini API key when saved. Live uses the AI Studio key (Vertex only for 3.8 Live when no AI Studio key is saved)."
         case .empirio: return "Qwen 3.8 Omni Flash Realtime, when Live uses Qwen (Settings → Developer → Live)."
         case .composio: return "Lets agents use apps you connect below (Notion, Gmail, Calendar…) through their own API, off-screen."
         }
@@ -53,7 +53,7 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
 /// Which model listens and watches in Live mode.
 enum LiveVoiceModel {
     static let key = "bibbles.dev.liveVoiceModel"
-    /// Gemini 3.8 Live straight from Google (the Vertex row's key, else the Gemini API row's).
+    /// Gemini 3.8 Live straight from Google (the Gemini API row's key, else the Vertex row's).
     static let gemini = "gemini"
     /// Gemini Live 1 (Dec 2026, Google's recommended Live model): the Gemini API key only (not on Vertex yet).
     static let geminiLive1 = "geminiLive1"

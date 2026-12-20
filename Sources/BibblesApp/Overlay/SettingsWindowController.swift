@@ -2270,12 +2270,12 @@ private struct DeveloperPage: View {
             SectionLabel(text: "Live")
             Card {
                 SettingRow(title: "Live voice model",
-                           detail: "Listens and watches your screen while Live is on. Gemini 3.8 Live uses your Vertex AI key (else the Gemini API key); "
-                               + "Gemini Live 1 uses your Gemini API (AI Studio) key; "
+                           detail: "Listens and watches your screen while Live is on. Gemini uses your Gemini API (AI Studio) key "
+                               + "(3.8 Live falls back to the Vertex key only when no AI Studio key is saved); "
                                + "Qwen uses your EmpirioLabs key; GPT-Live uses your OpenAI key, with GPT Sol 6.2 "
                                + "(medium thinking) doing the task.") {
                     Picker("", selection: $liveVoiceModel) {
-                        Text("Gemini 3.8 Live · Vertex key").tag(LiveVoiceModel.gemini)
+                        Text("Gemini 3.8 Live · AI Studio key").tag(LiveVoiceModel.gemini)
                         Text("Gemini Live 1 · AI Studio key").tag(LiveVoiceModel.geminiLive1)
                         Text("Qwen 3.8 Omni Flash Realtime · EmpirioLabs").tag(LiveVoiceModel.qwen)
                         Text("GPT-Live 1.2 + GPT Sol 6.2 · OpenAI key").tag(LiveVoiceModel.gptLive)
