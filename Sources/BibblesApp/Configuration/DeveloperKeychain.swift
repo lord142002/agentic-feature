@@ -68,8 +68,10 @@ enum LiveVoiceModel {
 
     static var usesQwen: Bool { UserDefaults.standard.string(forKey: key) == qwen }
     static var usesGPTLive: Bool { UserDefaults.standard.string(forKey: key) == gptLive }
-    static var usesGeminiLive1: Bool { UserDefaults.standard.string(forKey: key) == geminiLive1 }
-    static var usesGeminiDuplex1: Bool { UserDefaults.standard.string(forKey: key) == geminiDuplex1 }
+    /// Duplex 1 was taken out of the picker (20 Dec: it talked about clicks it never made, and called no
+    /// tools): a Mac that still has it saved uses Gemini Live 1. Its code stays for a later test.
+    static var usesGeminiLive1: Bool { [geminiLive1, geminiDuplex1].contains(UserDefaults.standard.string(forKey: key)) }
+    static var usesGeminiDuplex1: Bool { false }
 
     static let duplexModel = "gemini-live-duplex-1"
 

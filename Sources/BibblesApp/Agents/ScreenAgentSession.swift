@@ -25,6 +25,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     static let handoffWatchLimit: TimeInterval = 30 * 60
 
     static let maxRounds = 15
+    /// The most one task may spend on planning (US dollars, as estimated): past it, a task that isn't
+    /// finishing stops instead of going round and round on paid looks.
+    static let costLimit = 0.20
     /// One step per look (Office and apps whose buttons can't be read): more, smaller rounds.
     static let oneStepRounds = 40
     static let oneStepTotalSteps = 60
@@ -483,6 +486,14 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     guard let parsedPlan = parsed.plan else { throw AgentError.planFailed("invalid plan") }
                     self.noteSkill(from: parsedPlan)
                     self.log.estimatedCost = (self.log.estimatedCost ?? 0) + (reply.estimatedCost ?? 0)
+                    // Not while streamed steps are already running (the next look checks again).
+                    if self.streamed?.run == nil, let spent = self.log.estimatedCost, ScreenCostLimit.stops(spent: spent, limit: Self.costLimit, finishing: parsedPlan.done) {
+                        self.result.stopped = true
+                        self.stopReason = ScreenCostLimit.reason(spent: spent)
+                        Diagnostics.log("screen_agent", ["event": "costLimit", "round": self.round])
+                        self.finish()
+                        return
+                    }
                     if apiOnly, parsedPlan.steps.contains(where: { !$0.worksWithoutScreen }) {
                         // This part needs the screen after all: look at it, then plan this part again.
                         self.apiOnly = false
@@ -1424,6 +1435,16 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         handoffWatch?.cancel()
         work?.cancel()
         executor?.stop()
+    }
+}
+
+/// A task that keeps looking without finishing stops at its spending limit (the last answer that
+/// finishes the task still runs).
+enum ScreenCostLimit {
+    static func stops(spent: Double, limit: Double, finishing: Bool) -> Bool { spent > limit && !finishing }
+
+    static func reason(spent: Double) -> String {
+        String(format: "this task was taking too many tries (about $%.2f spent), so Bibbles stopped to save your credit", spent)
     }
 }
 

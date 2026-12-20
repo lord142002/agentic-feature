@@ -551,7 +551,23 @@ final class LiveActions {
         if escape { escapeCapture(true) }
         activity.endActing(at: Date())
         if result.stopped && result.firstError == nil { return ["error": "Stopped. Tell the user."] }
-        return result.firstError.map { ["error": $0] } ?? ["ok": done]
+        if let error = result.firstError { return ["error": error] }
+        var outcome: [String: Any] = ["ok": done]
+        if let skill = skillOnce(for: app) { outcome["skill"] = skill }
+        return outcome
+    }
+
+    /// The app's skill (built-in parts and what the agent learned there), given once per app per Live
+    /// session with the first action in it. Live reads skills; only finished agent tasks write them.
+    private var skillsGiven = Set<String>()
+    private func skillOnce(for app: NSRunningApplication) -> String? {
+        guard let bundleID = app.bundleIdentifier, !AppSkills.neverLearns(bundleID), !skillsGiven.contains(bundleID) else { return nil }
+        skillsGiven.insert(bundleID)
+        let version = app.bundleURL.flatMap { Bundle(url: $0)?.infoDictionary?["CFBundleShortVersionString"] as? String }
+        let note = AppSkills.plannerNote(bundleID: bundleID, appName: app.localizedName, appVersion: version,
+                                         lessons: AppSkills.lessons(for: bundleID))
+            .replacingOccurrences(of: " (by number; say \"wrong_lesson\" if one proves wrong)", with: "")
+        return note.isEmpty ? nil : note
     }
 
     /// Adds what changed on screen once it settles: focus, new popups, controls that came and went.

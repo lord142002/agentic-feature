@@ -44,5 +44,12 @@ final class ScreenScriptDepthTests: XCTestCase {
         XCTAssertTrue(ScreenScriptOutcome.next("Not authorized to send Apple events (-1743)", failures: 1, max: 2).contains("screen steps now"))
         XCTAssertTrue(ScreenScriptOutcome.next("Can’t get range (-1728)", failures: 2, max: 2).contains("screen steps now"))
     }
+
+    func testATaskStopsAtItsSpendingLimitUnlessItIsFinishing() {
+        XCTAssertFalse(ScreenCostLimit.stops(spent: 0.10, limit: 0.20, finishing: false))
+        XCTAssertTrue(ScreenCostLimit.stops(spent: 0.21, limit: 0.20, finishing: false))
+        XCTAssertFalse(ScreenCostLimit.stops(spent: 0.21, limit: 0.20, finishing: true), "the answer that finishes still runs")
+        XCTAssertTrue(ScreenCostLimit.reason(spent: 0.213).contains("$0.21"))
+    }
 }
 #endif
