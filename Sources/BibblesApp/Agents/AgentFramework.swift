@@ -853,11 +853,12 @@ enum AgentPlanner {
     static let mustThink: Set<String> = [ModelCatalog.gpt61Sol.id, ModelCatalog.gpt62Sol.id]
 
     /// The level sent for a model: "none" becomes "low" on a model that must think, and "medium" on
-    /// GPT-6 Luna when it is the medium-task model (Settings → Developer → Medium tasks).
+    /// GPT-6.1 Terra or GPT-6 Luna when it is the medium-task model (Settings → Developer → Medium tasks).
     static func effort(_ effort: String, for model: ModelChoice) -> String {
         guard effort == "none" else { return effort }
         if mustThink.contains(model.id) { return "low" }
         if model.id == ModelCatalog.gpt6Luna.id, AgentSize.mediumUsesLuna { return AgentSize.lunaThinking }
+        if model.id == ModelCatalog.gpt61Terra.id, AgentSize.mediumUsesTerra { return AgentSize.terraThinking }
         return effort
     }
 

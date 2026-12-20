@@ -17,8 +17,8 @@ enum AgentSize: String, CaseIterable, Codable {
 
     /// Thinking level: "none" for every agent task (screen, apps, connected apps): each look waits on
     /// the answer, and thinking made each one seconds slower. A model that can't stop thinking
-    /// (GPT-6.2 and 6.1 Sol) thinks as little as it can ("low"), and GPT-6 Luna picked for medium
-    /// tasks thinks at "medium": see `AgentPlanner.effort(_:for:)`.
+    /// (GPT-6.2 and 6.1 Sol) thinks as little as it can ("low"), and GPT-6.1 Terra or GPT-6 Luna picked
+    /// for medium tasks thinks at "medium": see `AgentPlanner.effort(_:for:)`.
     var thinking: String { "none" }
 
     /// Settings → Developer: the model for medium tasks. A new key when GPT-6.2 Sol became the default
@@ -39,6 +39,12 @@ enum AgentSize: String, CaseIterable, Codable {
         UserDefaults.standard.string(forKey: mediumModelKey) == mediumLuna
     }
     static let lunaThinking = "medium"
+    /// Medium tasks on GPT-6.1 Terra: it thinks first too, at `terraThinking` (asked for, 20 Dec). Terra as
+    /// the small tasks' backup still answers with no thinking.
+    static var mediumUsesTerra: Bool {
+        UserDefaults.standard.string(forKey: mediumModelKey) == mediumTerra
+    }
+    static let terraThinking = "medium"
 
     /// Medium tasks: GPT-6.2 Sol (low thinking) unless another model was picked; then the backup
     /// (GPT-6.1 Sol if 6.2 can't answer).

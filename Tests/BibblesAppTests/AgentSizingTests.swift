@@ -27,12 +27,21 @@ final class AgentSizingTests: XCTestCase {
         XCTAssertEqual(AgentSize.medium.thinking, "none")
     }
 
-    func testMediumCanStillUseTerra() {
+    func testMediumCanStillUseTerra() throws {
         let defaults = UserDefaults.standard
         defaults.set(AgentSize.mediumTerra, forKey: AgentSize.mediumModelKey)
         defer { defaults.removeObject(forKey: AgentSize.mediumModelKey) }
         XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt61Terra.id, ModelCatalog.gpt62Sol.id])
         XCTAssertEqual(AgentSize.medium.thinking, "none")
+        // Terra thinks at medium for medium tasks; Luna and the Sol backup keep their own levels.
+        XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt61Terra), "medium")
+        XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt6Luna), "none")
+        XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt62Sol), "low")
+        XCTAssertEqual(AgentPlanner.thinkingLabel("none", for: ModelCatalog.gpt61Terra), "medium thinking")
+        let body = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.gpt61Terra, system: "S", user: "U",
+                                                                      maxTokens: 4_000, careful: false, effort: "none"))
+        XCTAssertEqual(Self.gptEffort(body), "medium")
+        XCTAssertEqual((body["max_tokens"] ?? body["max_completion_tokens"]) as? Int, 7_000)
     }
 
     func testMediumCanUseLuna() throws {
