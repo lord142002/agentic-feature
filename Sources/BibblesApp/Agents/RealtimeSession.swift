@@ -1283,6 +1283,9 @@ final class RealtimeSession: ObservableObject {
                 self.phase = .listening
                 self.status = self.desktopVoice ? "\(brand) · Mic only" : "\(brand) · Listening · Say a task"
                 self.privacyStatus = self.desktopVoice ? nil : "Sharing the window in front with \(brand) · password boxes hidden"
+                // GPT-Live hears the mic itself (WebRTC): no mic frames come here to turn the
+                // "Thinking" shown while connecting into the listening look, so it stayed on screen.
+                LiveCompanion.shared.idle()
                 self.onActivityChanged?()
             case .caption(let text):
                 self.words = String((self.words + text).suffix(2400))
