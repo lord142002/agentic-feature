@@ -8,119 +8,122 @@ final class AgentSizingTests: XCTestCase {
                                                                           "probabilities": [choice: probability]]]])
     }
 
+    /// Runs `body` with these picks saved, then puts the Mac's own back.
+    private func withPicks(light: ModelChoice? = nil, medium: ModelChoice? = nil, hard: ModelChoice? = nil,
+                           hardOn: Bool = false, _ body: () throws -> Void) rethrows {
+        let defaults = UserDefaults.standard
+        let keys = AgentSize.allCases.map(\.modelKey) + [AgentSize.hardKey]
+        let saved = keys.map { defaults.object(forKey: $0) }
+        defer { for (key, value) in zip(keys, saved) { defaults.set(value, forKey: key) } }
+        for (size, model) in [(AgentSize.small, light), (.medium, medium), (.hard, hard)] {
+            if let model { defaults.set(model.id, forKey: size.modelKey) } else { defaults.removeObject(forKey: size.modelKey) }
+        }
+        defaults.set(hardOn, forKey: AgentSize.hardKey)
+        try body()
+    }
+
     func testEachSizeHasItsModelAndStepsUp() {
-        XCTAssertEqual(AgentSize.small.model.id, ModelCatalog.gemini35FlashLite.id)
-        // For now: Gemini only on the Gemini key, no backup, and hard runs as medium.
-        XCTAssertTrue(AgentSize.geminiOnly)
-        XCTAssertFalse(AgentSize.hardIsOn)
-        XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gemini38Flash.id])
-        XCTAssertEqual(AgentSize.small.models.map(\.id), [ModelCatalog.gemini35FlashLite.id])
-        XCTAssertEqual(AgentSize.hard.models.map(\.id), [ModelCatalog.gemini38Flash.id])
-        XCTAssertEqual(AgentSize.medium.larger, .medium)
-        XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gemini38Flash), "medium")
-        XCTAssertEqual(AgentSize.allCases.map(\.thinking), ["none", "none", "none"])
-        XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt61Sol), "low", "Sol can't turn thinking off")
-        XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt62Sol), "low", "nor can 6.2 Sol")
-        XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt61Terra), "none")
-    }
-
-    func testMediumCanUseSonnet() {
-        let defaults = UserDefaults.standard
-        defaults.set(AgentSize.mediumSonnetLow, forKey: AgentSize.mediumModelKey)
-        defer { defaults.removeObject(forKey: AgentSize.mediumModelKey) }
-        if !AgentSize.geminiOnly {
-            XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.sonnet55.id, ModelCatalog.gpt62Sol.id])
+        withPicks {
+            // The defaults: Gemini only on the Gemini key, no backup, and hard runs as medium.
+            XCTAssertEqual(AgentSize.small.model.id, ModelCatalog.gemini35FlashLite.id)
+            XCTAssertTrue(AgentSize.geminiOnly)
+            XCTAssertFalse(AgentSize.hardIsOn)
+            XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gemini38Flash.id])
+            XCTAssertEqual(AgentSize.small.models.map(\.id), [ModelCatalog.gemini35FlashLite.id])
+            XCTAssertEqual(AgentSize.hard.models.map(\.id), [ModelCatalog.gemini38Flash.id])
+            XCTAssertEqual(AgentSize.medium.larger, .medium)
+            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gemini38Flash), "medium")
+            XCTAssertEqual(AgentSize.allCases.map(\.thinking), ["none", "none", "none"])
+            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt61Sol), "low", "Sol can't turn thinking off")
+            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt62Sol), "low", "nor can 6.2 Sol")
+            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt61Terra), "none")
         }
-        XCTAssertEqual(AgentSize.medium.thinking, "none")
     }
 
-    func testMediumCanStillUseTerra() throws {
-        let defaults = UserDefaults.standard
-        defaults.set(AgentSize.mediumTerra, forKey: AgentSize.mediumModelKey)
-        defer { defaults.removeObject(forKey: AgentSize.mediumModelKey) }
-        if !AgentSize.geminiOnly {
-            XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt61Terra.id, ModelCatalog.gpt62Sol.id])
+    func testEachSizeTakesTheModelPickedForIt() {
+        withPicks(light: ModelCatalog.haiku55, medium: ModelCatalog.gpt6Luna, hard: ModelCatalog.sonnet55) {
+            XCTAssertEqual(AgentSize.small.models.map(\.id), [ModelCatalog.haiku55.id])
+            XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt6Luna.id])
+            XCTAssertFalse(AgentSize.geminiOnly)
+            // Hard tasks off: hard runs on the medium model, whatever is picked for hard.
+            XCTAssertEqual(AgentSize.hard.models.map(\.id), [ModelCatalog.gpt6Luna.id])
+            XCTAssertEqual(AgentSize.medium.larger, .medium)
+            // Luna on medium tasks thinks at medium.
+            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt6Luna), "medium")
         }
-        XCTAssertEqual(AgentSize.medium.thinking, "none")
-        // Terra thinks at medium for medium tasks; Luna and the Sol backup keep their own levels.
-        XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt61Terra), "medium")
-        XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt6Luna), "none")
-        XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt62Sol), "low")
-        XCTAssertEqual(AgentPlanner.thinkingLabel("none", for: ModelCatalog.gpt61Terra), "medium thinking")
-        let body = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.gpt61Terra, system: "S", user: "U",
-                                                                      maxTokens: 4_000, careful: false, effort: "none"))
-        XCTAssertEqual(Self.gptEffort(body), "medium")
-        XCTAssertEqual((body["max_tokens"] ?? body["max_completion_tokens"]) as? Int, 7_000)
-    }
-
-    func testMediumCanUseLuna() throws {
-        let defaults = UserDefaults.standard
-        defaults.set(AgentSize.mediumLuna, forKey: AgentSize.mediumModelKey)
-        defer { defaults.removeObject(forKey: AgentSize.mediumModelKey) }
-        if !AgentSize.geminiOnly {
-            XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt6Luna.id, ModelCatalog.gpt62Sol.id])
+        withPicks(light: ModelCatalog.gemini35FlashLite, medium: ModelCatalog.gemini38Flash, hard: ModelCatalog.sonnet55, hardOn: true) {
+            XCTAssertTrue(AgentSize.hardIsOn)
+            XCTAssertEqual(AgentSize.hard.models.map(\.id), [ModelCatalog.sonnet55.id])
+            XCTAssertEqual(AgentSize.medium.larger, .hard)
+            XCTAssertFalse(AgentSize.geminiOnly, "Sonnet for hard tasks: not every planner is Gemini")
         }
-        // Luna thinks at medium for medium tasks; the Sol backup still thinks at low.
-        XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt6Luna), "medium")
-        XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt62Sol), "low")
-        XCTAssertEqual(AgentPlanner.thinkingLabel("none", for: ModelCatalog.gpt6Luna), "medium thinking")
-        let body = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.gpt6Luna, system: "S", user: "U",
-                                                                      maxTokens: 4_000, careful: false, effort: "none"))
-        XCTAssertEqual(Self.gptEffort(body), "medium")
-        // Room to think before the plan.
-        XCTAssertEqual((body["max_tokens"] ?? body["max_completion_tokens"]) as? Int, 7_000)
+        withPicks(medium: ModelCatalog.gpt62Sol) {
+            // Luna and Terra think only when they plan medium or hard tasks.
+            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt6Luna), "none")
+            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt61Terra), "none")
+        }
     }
 
-    func testLunaDoesntThinkUnlessItIsTheMediumModel() {
-        let defaults = UserDefaults.standard
-        defaults.set(AgentSize.mediumSol62, forKey: AgentSize.mediumModelKey)
-        defer { defaults.removeObject(forKey: AgentSize.mediumModelKey) }
-        XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt6Luna), "none")
-        XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt61Terra), "none")
+    func testAnUnknownSavedModelFallsBackToTheDefault() {
+        UserDefaults.standard.set("gone/model", forKey: AgentSize.medium.modelKey)
+        defer { UserDefaults.standard.removeObject(forKey: AgentSize.medium.modelKey) }
+        XCTAssertEqual(AgentSize.medium.model.id, ModelCatalog.gemini38Flash.id)
     }
 
-    func testMediumCanUseGeminiOnTheGeminiKey() throws {
-        let defaults = UserDefaults.standard
-        defaults.set(AgentSize.mediumGemini, forKey: AgentSize.mediumModelKey)
+    func testTerraOnMediumTasksThinksAtMedium() throws {
+        try withPicks(medium: ModelCatalog.gpt61Terra) {
+            XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt61Terra.id])
+            XCTAssertEqual(AgentSize.medium.thinking, "none")
+            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt61Terra), "medium")
+            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt6Luna), "none")
+            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt62Sol), "low")
+            XCTAssertEqual(AgentPlanner.thinkingLabel("none", for: ModelCatalog.gpt61Terra), "medium thinking")
+            let body = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.gpt61Terra, system: "S", user: "U",
+                                                                          maxTokens: 4_000, careful: false, effort: "none"))
+            XCTAssertEqual(Self.gptEffort(body), "medium")
+            XCTAssertEqual((body["max_tokens"] ?? body["max_completion_tokens"]) as? Int, 7_000)
+        }
+    }
+
+    func testLunaOnMediumTasksThinksAtMedium() throws {
+        try withPicks(medium: ModelCatalog.gpt6Luna) {
+            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt6Luna), "medium")
+            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt62Sol), "low")
+            XCTAssertEqual(AgentPlanner.thinkingLabel("none", for: ModelCatalog.gpt6Luna), "medium thinking")
+            let body = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.gpt6Luna, system: "S", user: "U",
+                                                                          maxTokens: 4_000, careful: false, effort: "none"))
+            XCTAssertEqual(Self.gptEffort(body), "medium")
+            XCTAssertEqual((body["max_tokens"] ?? body["max_completion_tokens"]) as? Int, 7_000)
+        }
+    }
+
+    func testMediumGeminiGoesToGoogleOnTheGeminiKey() throws {
         let savedKeys = DeveloperKeychain.testOverride
         DeveloperKeychain.testOverride = [.google: "test-gemini-key"]
-        defer {
-            defaults.removeObject(forKey: AgentSize.mediumModelKey)
-            DeveloperKeychain.testOverride = savedKeys
-        }
-        if !AgentSize.geminiOnly {
-            XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gemini38Flash.id, ModelCatalog.gpt62Sol.id])
-        }
-        XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gemini38Flash), "medium")
-        XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gemini35FlashLite), "low")
-        // A routine look thinks less.
-        XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gemini38Flash, careful: false), "low")
-        let quick = StubURLProtocol.json(of: try AgentPlanner.geminiRequest(model: ModelCatalog.gemini38Flash, system: "S", user: "U",
-                                                                             maxTokens: 4_000, image: nil, effort: "low", stream: false))
-        XCTAssertEqual(quick["reasoning_effort"] as? String, "low")
-        XCTAssertEqual(AgentPlanner.thinkingLabel("none", for: ModelCatalog.gemini38Flash), "medium thinking")
-        // Google's own door with the Gemini key: Google's model name, the thinking level, the screenshot.
-        let body = StubURLProtocol.json(of: try AgentPlanner.geminiRequest(model: ModelCatalog.gemini38Flash, system: "S", user: "U",
-                                                                            maxTokens: 4_000, image: Data([1, 2]), effort: "none",
-                                                                            stream: false))
-        XCTAssertEqual(body["model"] as? String, "gemini-3.8-flash")
-        XCTAssertEqual(body["reasoning_effort"] as? String, "medium")
-        XCTAssertNil(body["response_format"])
-        let user = (body["messages"] as? [[String: Any]])?.last?["content"] as? [[String: Any]]
-        XCTAssertEqual(user?.last?["type"] as? String, "image_url")
-        // Planning calls for Gemini models take that door while a Gemini key is saved.
-        let routed = try AgentPlanner.request(model: ModelCatalog.gemini38Flash, system: "S", user: "U", effort: "none")
-        XCTAssertEqual(routed.url?.host, "generativelanguage.googleapis.com")
-        XCTAssertEqual(routed.value(forHTTPHeaderField: "Authorization"), "Bearer test-gemini-key")
-        XCTAssertEqual(AgentPlanner.loggedModel(ModelCatalog.gemini35FlashLite), "google/gemini-3.5-flash-lite (Gemini key)")
-    }
-
-    func testMediumCanStillUseSol61() {
-        let defaults = UserDefaults.standard
-        defaults.set(AgentSize.mediumSol, forKey: AgentSize.mediumModelKey)
-        defer { defaults.removeObject(forKey: AgentSize.mediumModelKey) }
-        if !AgentSize.geminiOnly {
-            XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt61Sol.id, ModelCatalog.gpt62Sol.id])
+        defer { DeveloperKeychain.testOverride = savedKeys }
+        try withPicks {
+            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gemini38Flash), "medium")
+            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gemini35FlashLite), "low")
+            // A routine look thinks less.
+            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gemini38Flash, careful: false), "low")
+            let quick = StubURLProtocol.json(of: try AgentPlanner.geminiRequest(model: ModelCatalog.gemini38Flash, system: "S", user: "U",
+                                                                                 maxTokens: 4_000, image: nil, effort: "low", stream: false))
+            XCTAssertEqual(quick["reasoning_effort"] as? String, "low")
+            XCTAssertEqual(AgentPlanner.thinkingLabel("none", for: ModelCatalog.gemini38Flash), "medium thinking")
+            // Google's own door with the Gemini key: Google's model name, the thinking level, the screenshot.
+            let body = StubURLProtocol.json(of: try AgentPlanner.geminiRequest(model: ModelCatalog.gemini38Flash, system: "S", user: "U",
+                                                                                maxTokens: 4_000, image: Data([1, 2]), effort: "none",
+                                                                                stream: false))
+            XCTAssertEqual(body["model"] as? String, "gemini-3.8-flash")
+            XCTAssertEqual(body["reasoning_effort"] as? String, "medium")
+            XCTAssertNil(body["response_format"])
+            let user = (body["messages"] as? [[String: Any]])?.last?["content"] as? [[String: Any]]
+            XCTAssertEqual(user?.last?["type"] as? String, "image_url")
+            // Planning calls for Gemini models take that door while a Gemini key is saved.
+            let routed = try AgentPlanner.request(model: ModelCatalog.gemini38Flash, system: "S", user: "U", effort: "none")
+            XCTAssertEqual(routed.url?.host, "generativelanguage.googleapis.com")
+            XCTAssertEqual(routed.value(forHTTPHeaderField: "Authorization"), "Bearer test-gemini-key")
+            XCTAssertEqual(AgentPlanner.loggedModel(ModelCatalog.gemini35FlashLite), "google/gemini-3.5-flash-lite (Gemini key)")
         }
     }
 
@@ -133,6 +136,8 @@ final class AgentSizingTests: XCTestCase {
     }
 
     func testJevPicksLightOrMediumWhileHardIsOff() async {
+        UserDefaults.standard.set(false, forKey: AgentSize.hardKey)
+        defer { UserDefaults.standard.removeObject(forKey: AgentSize.hardKey) }
         XCTAssertFalse(AgentSizer.mediumOnly)
         // Whatever Jev says (or no answer), a task is never hard while hard tasks are off.
         let sizing = await AgentSizer.size(for: "compare prices on five sites and make a table")
@@ -162,11 +167,15 @@ final class AgentSizingTests: XCTestCase {
         XCTAssertTrue(AgentSize.criteria["hard"]?.contains("Excel") == true)
     }
 
-    func testJevIsAskedOneQuestionWithTheThreeSizes() {
-        let body = AgentSizer.body(text: "send a mail to myself")
-        let size = (body["questions"] as? [String: Any])?["size"] as? [String: Any]
-        XCTAssertEqual((size?["criteria"] as? [String: String])?.keys.sorted(), ["hard", "medium", "small"])
-        XCTAssertEqual(body["model"] as? String, ModelCatalog.jev.id)
+    func testJevIsAskedAboutHardOnlyWhileHardTasksAreOn() {
+        func sizes() -> [String]? {
+            let body = AgentSizer.body(text: "send a mail to myself")
+            XCTAssertEqual(body["model"] as? String, ModelCatalog.jev.id)
+            let size = (body["questions"] as? [String: Any])?["size"] as? [String: Any]
+            return (size?["criteria"] as? [String: String])?.keys.sorted()
+        }
+        withPicks(hardOn: true) { XCTAssertEqual(sizes(), ["hard", "medium", "small"]) }
+        withPicks(hardOn: false) { XCTAssertEqual(sizes(), ["medium", "small"]) }
     }
 
     func testTheModelNoteNamesModelAndSize() {

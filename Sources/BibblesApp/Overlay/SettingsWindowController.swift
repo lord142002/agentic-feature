@@ -2150,7 +2150,10 @@ private struct DeveloperPage: View {
     @State private var detailsDraft = MyDetailsStore.load()
     /// Jev sizes each agent task and the size picks the planner.
     @AppStorage(AgentSize.enabledKey) private var agentSizing = true
-    @AppStorage(AgentSize.mediumModelKey) private var agentMediumModel = AgentSize.mediumSol62
+    @AppStorage(AgentSize.small.modelKey) private var agentLightModel = AgentSize.small.defaultModel.id
+    @AppStorage(AgentSize.medium.modelKey) private var agentMediumModel = AgentSize.medium.defaultModel.id
+    @AppStorage(AgentSize.hard.modelKey) private var agentHardModel = AgentSize.hard.defaultModel.id
+    @AppStorage(AgentSize.hardKey) private var agentHardTasks = false
     @AppStorage(AgentNarration.key) private var agentNarration = true
     @AppStorage(LiveVoiceModel.key) private var liveVoiceModel = LiveVoiceModel.gemini
 
@@ -2315,28 +2318,35 @@ private struct DeveloperPage: View {
             SectionLabel(text: "Models (local testing)")
             Card {
                 SettingRow(title: "Jev picks the agent model",
-                           detail: "Jev sizes each task: light → Gemini 3.5 Flash Lite, medium → Gemini 3.8 Flash (medium thinking), both on your Gemini key "
-                               + "only, with no backup model. Hard tasks (Sonnet 5.5) are off for now: they run as medium. Off: the agent planner "
-                               + "and screen agent models below.") {
+                           detail: "Jev sizes each agent task and the size picks the model below: light, medium, and hard while Hard tasks is on. "
+                               + "No backup model. Off: the agent planner and screen agent models further down.") {
                     Toggle("", isOn: $agentSizing).toggleStyle(.switch).labelsHidden()
                         .accessibilityLabel("Jev picks the agent model")
                 }
                 RowDivider()
-                SettingRow(title: "Medium tasks",
-                           detail: "The model for tasks Jev calls medium. GPT models use your OpenAI key when it is saved in Developer settings, else OpenRouter. Gemini 3.8 Flash uses your Gemini key when it is saved, else OpenRouter. Sonnet 5.5 answers with no thinking; Sol must think, at low; Terra, Luna and Gemini think at medium. Luna is the cheapest.") {
-                    Picker("", selection: $agentMediumModel) {
-                        Text("GPT-6.2 Sol · low thinking").tag(AgentSize.mediumSol62)
-                        Text("GPT-6.1 Sol · low thinking").tag(AgentSize.mediumSol)
-                        Text("GPT-6.1 Terra · medium thinking").tag(AgentSize.mediumTerra)
-                        Text("GPT-6 Luna · medium thinking").tag(AgentSize.mediumLuna)
-                        Text("Gemini 3.8 Flash · medium thinking").tag(AgentSize.mediumGemini)
-                        Text("Sonnet 5.5 · no thinking").tag(AgentSize.mediumSonnetLow)
-                    }
-                    .labelsHidden()
-                    .frame(width: 240)
-                    .disabled(!agentSizing || AgentSize.geminiOnly)
-                    .accessibilityLabel("Model for medium tasks")
+                agentModelRow(title: "Light tasks", detail: "One or two simple steps: open an app, a sum in Calculator, move files.",
+                              selection: $agentLightModel, enabled: agentSizing)
+                RowDivider()
+                agentModelRow(title: "Medium tasks", detail: "A few steps in one app, or reading something short and acting on it.",
+                              selection: $agentMediumModel, enabled: agentSizing)
+                RowDivider()
+                SettingRow(title: "Hard tasks",
+                           detail: agentHardTasks
+                               ? "On: Jev chooses among light, medium and hard. Hard tasks (many steps, several apps, tables in Excel…) use the model below."
+                               : "Off: Jev chooses only light or medium; a task it calls hard runs on the medium model.") {
+                    Toggle("", isOn: $agentHardTasks).toggleStyle(.switch).labelsHidden()
+                        .disabled(!agentSizing)
+                        .accessibilityLabel("Hard tasks")
                 }
+                RowDivider()
+                agentModelRow(title: "Hard task model", detail: "Many steps, several apps or sites, research, tables and formulas.",
+                              selection: $agentHardModel, enabled: agentSizing && agentHardTasks)
+                Text("Gemini models use your Gemini key (Google straight, never OpenRouter while every pick is Gemini). GPT models use your OpenAI key when saved, else OpenRouter. "
+                     + "Haiku and Sonnet use your Anthropic key. Sol always thinks a little; Gemini 3.8 Flash, Terra and Luna think at medium on medium and hard tasks.")
+                    .font(.system(size: 12)).foregroundStyle(.white.opacity(0.45))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 22)
+                    .padding(.bottom, 12)
                 RowDivider()
                 SettingRow(title: "Say each step out loud",
                            detail: "While Bibbles works on the screen it says what it does next (\"I'll open Highlight Cells Rules.\"), as the notch shows it, and the result at the end. "
@@ -2385,6 +2395,21 @@ private struct DeveloperPage: View {
     }
 
     /// One feature's model picker, with its price per million tokens.
+    /// One size's model for agent tasks (Settings → Developer → Models).
+    private func agentModelRow(title: String, detail: String, selection: Binding<String>, enabled: Bool) -> some View {
+        SettingRow(title: title, detail: detail) {
+            Picker("", selection: selection) {
+                ForEach(AgentSize.pickable, id: \.id) { model in
+                    Text(model.name).tag(model.id)
+                }
+            }
+            .labelsHidden()
+            .frame(width: 240)
+            .disabled(!enabled)
+            .accessibilityLabel(title)
+        }
+    }
+
     private func modelRow(_ feature: ModelFeature) -> some View {
         let choices = ModelCatalog.choices(for: feature)
         let selected = controls.models[feature] ?? ModelCatalog.defaultChoice(for: feature).id

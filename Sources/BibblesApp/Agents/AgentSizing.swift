@@ -6,82 +6,71 @@ import Foundation
 enum AgentSize: String, CaseIterable, Codable {
     case small, medium, hard
 
-    /// The planner for this size.
-    var model: ModelChoice {
+    /// Thinking level: "none" for every agent task (screen, apps, connected apps): each look waits on
+    /// the answer, and thinking made each one seconds slower. A model that can't stop thinking
+    /// (GPT-6.2 and 6.1 Sol) thinks as little as it can ("low"), and GPT-6.1 Terra, GPT-6 Luna or Gemini 3.8
+    /// Flash picked for medium or hard tasks thinks at "medium": see `AgentPlanner.effort(_:for:)`.
+    var thinking: String { "none" }
+
+    // MARK: Models (Settings → Developer → Agent models)
+
+    /// The models a size can be given in Settings → Developer: all see screenshots and answer in JSON.
+    static let pickable: [ModelChoice] = [ModelCatalog.gemini35FlashLite, ModelCatalog.gemini38Flash, ModelCatalog.haiku55,
+                                          ModelCatalog.gpt6Luna, ModelCatalog.gpt61Terra, ModelCatalog.kimiK3,
+                                          ModelCatalog.gpt62Sol, ModelCatalog.gpt61Sol, ModelCatalog.sonnet55]
+
+    /// Where this size's model is saved.
+    var modelKey: String { "bibbles.dev.agentModel." + rawValue }
+
+    /// Until one is picked: light Gemini 3.5 Flash Lite, medium Gemini 3.8 Flash (both on the Gemini key), hard Sonnet 5.5.
+    var defaultModel: ModelChoice {
         switch self {
-        case .small: return AgentSize.small.models[0]
-        case .medium: return AgentSize.mediumModels[0]
+        case .small: return ModelCatalog.gemini35FlashLite
+        case .medium: return ModelCatalog.gemini38Flash
         case .hard: return ModelCatalog.sonnet55
         }
     }
 
-    /// Thinking level: "none" for every agent task (screen, apps, connected apps): each look waits on
-    /// the answer, and thinking made each one seconds slower. A model that can't stop thinking
-    /// (GPT-6.2 and 6.1 Sol) thinks as little as it can ("low"), and GPT-6.1 Terra or GPT-6 Luna picked
-    /// for medium tasks thinks at "medium": see `AgentPlanner.effort(_:for:)`.
-    var thinking: String { "none" }
+    /// The planner for this size: the one picked in Settings → Developer, else the default.
+    var model: ModelChoice {
+        let id = UserDefaults.standard.string(forKey: modelKey)
+        return AgentSize.pickable.first { $0.id == id } ?? defaultModel
+    }
 
-    /// Settings → Developer: the model for medium tasks. A new key when GPT-6.2 Sol became the default
-    /// (20 Dec), so a choice saved before (Terra) doesn't keep it from being used; the picker still changes it.
-    static let mediumModelKey = "bibbles.dev.agentMediumModel.v2"
-    static let mediumSol62 = "sol62"
-    static let mediumSol = "sol"
-    static let mediumTerra = "terra"
-    static let mediumLuna = "luna"
-    static let mediumSonnetLow = "sonnetLow"
-    /// Medium tasks on Sonnet 5.5 instead of GPT-6.2 Sol.
-    static var mediumUsesSonnet: Bool {
-        UserDefaults.standard.string(forKey: mediumModelKey) == mediumSonnetLow
+    /// Settings → Developer → Hard tasks. Off (the default): Jev chooses light or medium, and a task it
+    /// calls hard runs as medium. On: Jev chooses among all three, and hard tasks get their own model.
+    static let hardKey = "bibbles.dev.agentHardTasks"
+    static var hardIsOn: Bool { UserDefaults.standard.bool(forKey: hardKey) }
+
+    /// The planners in use: light and medium, and hard while hard tasks are on.
+    static var planners: [ModelChoice] { [small.model, medium.model] + (hardIsOn ? [hard.model] : []) }
+
+    /// Every planner in use is a Google model: they go to Google on the Gemini key only, never OpenRouter
+    /// (with no Gemini key the call fails saying so). True with the default picks.
+    static var geminiOnly: Bool { planners.allSatisfy { $0.id.hasPrefix("google/") } }
+
+    /// Picked for medium (or hard, while on) tasks: the models below think more there.
+    private static func plansBigTasks(_ model: ModelChoice) -> Bool {
+        medium.model.id == model.id || (hardIsOn && hard.model.id == model.id)
     }
-    /// Medium tasks on GPT-6 Luna: it thinks first, at `lunaThinking` (the quickest, cheapest model, so
-    /// thinking costs little: about 0.4 cents a look at most).
-    static var mediumUsesLuna: Bool {
-        UserDefaults.standard.string(forKey: mediumModelKey) == mediumLuna
-    }
+    /// Gemini 3.8 Flash on bigger tasks thinks at `geminiThinking` (asked for, 20 Dec).
+    static var mediumUsesGemini: Bool { plansBigTasks(ModelCatalog.gemini38Flash) }
+    /// GPT-6 Luna on bigger tasks thinks first, at `lunaThinking` (the cheapest model, so thinking costs little).
+    static var mediumUsesLuna: Bool { plansBigTasks(ModelCatalog.gpt6Luna) }
+    /// GPT-6.1 Terra on bigger tasks thinks first too, at `terraThinking`.
+    static var mediumUsesTerra: Bool { plansBigTasks(ModelCatalog.gpt61Terra) }
     static let lunaThinking = "medium"
-    /// Medium tasks on GPT-6.1 Terra: it thinks first too, at `terraThinking` (asked for, 20 Dec). Terra as
-    /// the small tasks' backup still answers with no thinking.
-    static var mediumUsesTerra: Bool {
-        UserDefaults.standard.string(forKey: mediumModelKey) == mediumTerra
-    }
     static let terraThinking = "medium"
-    /// Medium tasks on Gemini 3.8 Flash (the Gemini key): it thinks at `geminiThinking` (asked for, 20 Dec).
-    static let mediumGemini = "gemini38"
-    static var mediumUsesGemini: Bool {
-        geminiOnly || UserDefaults.standard.string(forKey: mediumModelKey) == mediumGemini
-    }
-
-    /// For now (asked for, 20 Dec): light and medium tasks plan on Gemini only, with the Gemini key, and no
-    /// backup model; the Medium tasks picker is set aside. Hard tasks are off: Jev's "hard" runs as medium.
-    static let geminiOnly = true
-    static let hardIsOn = false
     static let geminiThinking = "medium"
     /// A routine look (same screen, the last step went fine) thinks less: medium thinking made a look take
     /// 7–36 s (20 Dec run, 26 looks in 5 min), and about half the looks are routine.
     static let geminiQuickThinking = "low"
 
-    /// Medium tasks: GPT-6.2 Sol (low thinking) unless another model was picked; then the backup
-    /// (GPT-6.1 Sol if 6.2 can't answer).
-    private static var mediumModels: [ModelChoice] {
-        if geminiOnly { return [ModelCatalog.gemini38Flash] }
-        switch UserDefaults.standard.string(forKey: mediumModelKey) {
-        case mediumSol: return [ModelCatalog.gpt61Sol, ModelCatalog.gpt62Sol]
-        case mediumSonnetLow: return [ModelCatalog.sonnet55, ModelCatalog.gpt62Sol]
-        case mediumTerra: return [ModelCatalog.gpt61Terra, ModelCatalog.gpt62Sol]
-        case mediumLuna: return [ModelCatalog.gpt6Luna, ModelCatalog.gpt62Sol]
-        case mediumGemini: return [ModelCatalog.gemini38Flash, ModelCatalog.gpt62Sol]
-        default: return [ModelCatalog.gpt62Sol, ModelCatalog.gpt61Sol]
-        }
-    }
-
-    /// Planner first, then the backup: the next size up (a plan the small model
-    /// couldn't make goes to a stronger one), or GPT-6.1 Sol for hard tasks.
+    /// The size's model alone, with no backup (asked for, 20 Dec). While hard tasks are off, hard runs as medium.
     var models: [ModelChoice] {
         switch self {
-        // Light tasks: Gemini 3.5 Flash Lite (the Gemini key), stepping up to Haiku 5.5 (asked for, 20 Dec).
-        case .small: return AgentSize.geminiOnly ? [ModelCatalog.gemini35FlashLite] : [ModelCatalog.gemini35FlashLite, ModelCatalog.haiku55]
-        case .medium: return AgentSize.mediumModels
-        case .hard: return AgentSize.hardIsOn ? [ModelCatalog.sonnet55, ModelCatalog.gpt61Sol] : AgentSize.medium.models
+        case .small, .medium: return [model]
+        case .hard: return AgentSize.hardIsOn ? [model] : AgentSize.medium.models
         }
     }
 
@@ -191,7 +180,7 @@ enum AgentSizer {
             var sizing = (200..<300).contains(status)
                 ? parse(data) ?? AgentSizing(size: fallback, source: "default (unreadable answer)")
                 : AgentSizing(size: fallback, source: "default (http \(status))")
-            // Hard tasks are off for now: they run as medium.
+            // Hard tasks off (Settings → Developer): they run as medium.
             if sizing.size == .hard, !AgentSize.hardIsOn { sizing.size = .medium }
             // Its own line in the cost log: "agent size: small (Jev 64%)".
             LocalCostLog.shared.recordRouter(model: ModelCatalog.jev.id, reply: data,
@@ -214,7 +203,8 @@ enum AgentSizer {
                     "instructions": "Bibbles is an assistant that does tasks on a Mac by itself (clicking, typing, using "
                         + "connected apps such as Gmail, Notion and Instagram). How big is this task? The request may be "
                         + "transcribed speech, in any language. When torn between two sizes, choose the bigger one.",
-                    "criteria": AgentSize.criteria
+                    // Hard tasks off: Jev chooses only between light and medium.
+                    "criteria": AgentSize.hardIsOn ? AgentSize.criteria : AgentSize.criteria.filter { $0.key != "hard" }
                 ] as [String: Any]
             ]
         ]
