@@ -44,6 +44,8 @@ final class GeminiLiveAdapter {
     private var actsItself: Bool { actions != nil }
     /// Qwen 3.8 Omni Flash Realtime (EmpirioLabs, OpenAI Realtime-style events) instead of Gemini.
     private var qwen = false
+    /// Gemini Live runs on Vertex AI (AQ. key) instead of the Gemini API (AIza key).
+    private var vertex = false
     private var qwenAudioStarted = false
     private var qwenConfigured = false
     /// Qwen: function names by call/item id (some events carry only the id), calls already run,
@@ -132,6 +134,7 @@ final class GeminiLiveAdapter {
         qwen = qwenKey != nil
         framePacer = qwen ? .qwen : .gemini
         direct = directKey != nil || qwen
+        vertex = !qwen && GoogleVertex.isVertexKey(directKey)
         followsActiveWindow = share && direct
         self.window = share ? window : nil
         self.windowBounds = self.window?.bounds()
@@ -159,9 +162,8 @@ final class GeminiLiveAdapter {
                     request = URLRequest(url: url)
                     request.setValue("Bearer " + qwenKey, forHTTPHeaderField: "Authorization")
                 } else if let directKey {
-                    let url = URL(string: "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")!
-                    request = URLRequest(url: url)
-                    request.setValue(directKey, forHTTPHeaderField: "x-goog-api-key")
+                    request = URLRequest(url: Self.directURL(vertex: vertex))
+                    request.setValue(directKey.trimmingCharacters(in: .whitespacesAndNewlines), forHTTPHeaderField: "x-goog-api-key")
                 } else {
                     // The Bibbles relay comes with the public launch. Until then
                     // Gemini Live needs the developer Google key.
@@ -175,7 +177,7 @@ final class GeminiLiveAdapter {
                 socket.maximumMessageSize = qwen ? 4_000_000 : 300_000
                 self.socket = socket
                 socket.resume()
-                if direct && !qwen { try await socket.send(Self.wire(Self.directSetup(share: share, actsItself: actsItself))) }
+                if direct && !qwen { try await socket.send(Self.wire(Self.directSetup(share: share, actsItself: actsItself, vertex: vertex))) }
                 while !Task.isCancelled {
                     let data: Data
                     switch try await socket.receive() {
@@ -195,6 +197,7 @@ final class GeminiLiveAdapter {
             } catch {
                 if !Task.isCancelled {
                     fail(qwen ? "Qwen Live disconnected. Check the EmpirioLabs key and your internet, then try again."
+                         : vertex ? "Gemini Live on Vertex disconnected. Check the Vertex AI key and your internet, then try again."
                          : "Gemini Live disconnected. Check the Google key and your internet, then try again.")
                 }
             }
@@ -205,11 +208,39 @@ final class GeminiLiveAdapter {
         .string(String(decoding: try JSONSerialization.data(withJSONObject: event), as: UTF8.self))
     }
 
-    static func directSetup(share: Bool, actsItself: Bool = false) -> [String: Any] {
+    static let liveModel = "gemini-3.8-live"
+
+    /// Vertex AI (AQ. key, express mode) or the Gemini API (AIza key). Both read the key from x-goog-api-key.
+    static func directURL(vertex: Bool) -> URL {
+        URL(string: vertex
+            ? "wss://aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent"
+            : "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")!
+    }
+
+    static func directSetup(share: Bool, actsItself: Bool = false, vertex: Bool = false) -> [String: Any] {
+        let setup = geminiAPISetup(share: share, actsItself: actsItself)
+        guard vertex, var fields = setup["setup"] as? [String: Any] else { return setup }
+        // Vertex names the model by publisher and has no "behavior" on functions
+        // (BLOCKING is what every call does anyway).
+        fields["model"] = "publishers/google/models/" + liveModel
+        fields = withoutBehavior(fields) as? [String: Any] ?? fields
+        return ["setup": fields]
+    }
+
+    private static func withoutBehavior(_ value: Any) -> Any {
+        if var object = value as? [String: Any] {
+            object["behavior"] = nil
+            return object.mapValues(withoutBehavior)
+        }
+        if let list = value as? [Any] { return list.map(withoutBehavior) }
+        return value
+    }
+
+    private static func geminiAPISetup(share: Bool, actsItself: Bool) -> [String: Any] {
         if actsItself {
             let declarations = LiveActions.declarations(gemini: true)
             return ["setup": [
-                "model": "models/gemini-3.8-live",
+                "model": "models/" + liveModel,
                 "generationConfig": ["responseModalities": ["AUDIO"]],
                 "inputAudioTranscription": [:], "outputAudioTranscription": [:],
                 "systemInstruction": ["parts": [["text": LiveActions.instructions]]],
@@ -231,7 +262,7 @@ final class GeminiLiveAdapter {
             ]
         }
         return ["setup": [
-            "model": "models/gemini-3.8-live",
+            "model": "models/" + liveModel,
             "generationConfig": ["responseModalities": ["AUDIO"]],
             "inputAudioTranscription": [:], "outputAudioTranscription": [:],
             "systemInstruction": ["parts": [["text": """

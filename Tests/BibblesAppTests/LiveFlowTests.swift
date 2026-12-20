@@ -561,5 +561,21 @@ final class LiveFlowTests: XCTestCase {
         XCTAssertEqual(results.drop("3"), [])
         XCTAssertEqual(results.result("3", output: "late"), [], "a cancelled call's result is never sent")
     }
+
+    #if BIBBLES_WEBRTC && !BIBBLES_DISTRIBUTION
+    func testGeminiLiveOnVertexNamesThePublisherModelAndDropsBehavior() throws {
+        XCTAssertEqual(GeminiLiveAdapter.directURL(vertex: true).host, "aiplatform.googleapis.com")
+        XCTAssertEqual(GeminiLiveAdapter.directURL(vertex: false).host, "generativelanguage.googleapis.com")
+        for actsItself in [false, true] {
+            let api = try XCTUnwrap(GeminiLiveAdapter.directSetup(share: true, actsItself: actsItself)["setup"] as? [String: Any])
+            XCTAssertEqual(api["model"] as? String, "models/gemini-3.8-live")
+            let vertex = try XCTUnwrap(GeminiLiveAdapter.directSetup(share: true, actsItself: actsItself, vertex: true)["setup"] as? [String: Any])
+            XCTAssertEqual(vertex["model"] as? String, "publishers/google/models/gemini-3.8-live")
+            let tools = try XCTUnwrap((vertex["tools"] as? [[String: Any]])?.first?["functionDeclarations"] as? [[String: Any]])
+            XCTAssertFalse(tools.isEmpty)
+            XCTAssertTrue(tools.allSatisfy { $0["behavior"] == nil && $0["name"] != nil })
+        }
+    }
+    #endif
 }
 #endif

@@ -279,9 +279,11 @@ final class RealtimeSession: ObservableObject {
         }
         if !dryRun && self.automaticCommands && !deviceVoiceOnly {
             let qwen = LiveVoiceModel.usesQwen && !nativeAudioPreferred
-            guard let key = DeveloperKeychain.read(qwen ? .empirio : .google, refresh: true), !key.isEmpty else {
+            // Gemini Live uses the Vertex AI key when one is saved, like agent tasks and voice.
+            let vertexKey = qwen ? nil : DeveloperKeychain.read(.vertex, refresh: true).flatMap { $0.isEmpty ? nil : $0 }
+            guard let key = vertexKey ?? DeveloperKeychain.read(qwen ? .empirio : .google, refresh: true), !key.isEmpty else {
                 fail(qwen ? "Add an EmpirioLabs key in Settings → Developer → API keys to use Qwen Live."
-                     : "Add a Google (Gemini) API key in Settings → Developer → API keys to use Gemini Live.")
+                     : "Add a Google Vertex AI key (or a Gemini API key) in Settings → Developer → API keys to use Gemini Live.")
                 return
             }
             guard prepareForCapture() else { fail("Finish dictation before starting Live."); return }
