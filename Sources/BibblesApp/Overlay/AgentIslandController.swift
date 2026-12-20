@@ -32,7 +32,7 @@ final class AgentIslandController {
     private var hideWork: Task<Void, Never>?
     private var hovering = false
     private var contentHeight: CGFloat = 120
-    /// While the island is tucked away: the slim "Bibbles is working" bar and the edge glow.
+    /// While the island is tucked away: the violet "Bibbles is working" pill and the frame round the screen.
     private let driving = AgentDrivingOverlay()
 
     init() {
@@ -78,8 +78,14 @@ final class AgentIslandController {
             .frame(width: Self.islandWidth + 2 * Self.margin, alignment: .top)
         panel.contentView = NotchHostingView(rootView: view)
         // A question waiting on the user brings the island back while it's tucked away.
-        watch = session.$phase.combineLatest(session.$pendingConfirmation).sink { [weak self] phase, _ in
-            Task { @MainActor in self?.phaseChanged(phase) }
+        // Acts on where the task is by the time this runs, not on each phase it passed through:
+        // a task that runs straight on goes preview → running in the same moment, and reacting to
+        // that preview faded the "Bibbles is working" bar out for the clicks that followed.
+        watch = session.$phase.combineLatest(session.$pendingConfirmation).sink { [weak self, weak session] _, _ in
+            Task { @MainActor in
+                guard let self, let session, self.session === session else { return }
+                self.phaseChanged(session.phase)
+            }
         }
         // Waited 5 minutes for a code: tuck away (the chat shows Resume).
         pausedWatch = session.$handoffPaused.dropFirst().sink { [weak self] paused in

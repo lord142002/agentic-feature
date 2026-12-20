@@ -153,6 +153,8 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     private weak var activeAppsSession: AppsAgentSession?
     /// Says each step of a screen task out loud as the notch shows it ("I'll open Highlight Cells Rules.").
     private var narrationWatch: AnyCancellable?
+    /// Bibbles' voice playing or not, for the sound wave in the "Bibbles is working" bar.
+    private var speakingWatch: AnyCancellable?
     /// The robot's mic is listening: the next thing said is an agent task (no router).
     private var robotVoiceStarted: Date?
     /// The mic is open only for a code the page asks for (nothing else is acted on).
@@ -2714,6 +2716,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                 self.chatStore.recordExchange(userText: transcript, assistantText: text, card: card)
             }
             self.interaction.modelLabel = label
+            // The island in the notch shows the result: the pill stops saying "Thinking" (it said so
+            // from the moment the request was being routed, until Esc, after the task had ended).
+            if case .working = self.interaction.state { self.interaction.transition(to: .idle) }
             // An answer to a question ("how many followers do I have?") is said out loud even when it was
             // typed: the chat hides while the agent works, so the notch and the voice are where it shows.
             let answered = card?.status == .done && session?.answer?.isEmpty == false
@@ -2748,12 +2753,21 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                 self.voiceReply.speak(session.round == 1 ? "Ready. Say continue to start, or stop." : "Ready for the next part. Say continue.")
             }
         }
+        // The bar's sound wave moves while Bibbles speaks.
+        if speakingWatch == nil {
+            speakingWatch = voiceReply.$isPlaying.removeDuplicates().sink { playing in
+                Task { @MainActor in AgentVoiceActivity.shared.speaking = playing }
+            }
+        }
         activeScreenSession = session
         activeFilesSession = nil
         activeAppsSession = nil
         // Robot tasks live in the notch: the island shows the step, asks, and shows the result.
         agentPanel.hideCard()
         agentIsland.follow(session)
+        // The notch bar and the island show the work from here: no "Thinking" in the pill too
+        // (like Files and Apps tasks).
+        interaction.transition(to: .idle)
         session.start()
     }
 

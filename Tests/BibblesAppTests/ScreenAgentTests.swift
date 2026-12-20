@@ -1712,6 +1712,76 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertFalse(AgentNarration.speaks(during: .done))
     }
 
+    func testAClickThatMissedTheMenuItemGoesToTheItem() {
+        // Luna's click landed on "Format as Table" while it meant "Greater Than…" in the open menu.
+        XCTAssertTrue(ScreenClickSnap.missed(label: "Greater Than…", underneath: "Format as Table"))
+        let items: [(title: String, frame: CGRect)] = [
+            ("Greater Than...", CGRect(x: 1_120, y: 140, width: 160, height: 22)),
+            ("Less Than...", CGRect(x: 1_120, y: 162, width: 160, height: 22))
+        ]
+        let missed = CGPoint(x: 820, y: 160)
+        XCTAssertEqual(ScreenClickSnap.target(label: "Greater Than…", point: missed, items: items), CGPoint(x: 1_200, y: 151))
+    }
+
+    func testAClickIsLeftAloneWhenBibblesIsNotSure() {
+        // On target, or nothing readable underneath: no change.
+        XCTAssertFalse(ScreenClickSnap.missed(label: "Greater Than…", underneath: "Greater Than..."))
+        XCTAssertFalse(ScreenClickSnap.missed(label: "Greater Than…", underneath: ""))
+        XCTAssertFalse(ScreenClickSnap.missed(label: "", underneath: "Format as Table"))
+        XCTAssertFalse(ScreenClickSnap.missed(label: "Highlight Cells Rules", underneath: "Highlight Cells Rules ▸"))
+        let point = CGPoint(x: 820, y: 160)
+        let item = CGRect(x: 1_120, y: 140, width: 160, height: 22)
+        // Two items with that name, or none.
+        XCTAssertNil(ScreenClickSnap.target(label: "OK", point: point,
+                                            items: [("OK", item), ("OK", item.offsetBy(dx: 0, dy: 200))]))
+        XCTAssertNil(ScreenClickSnap.target(label: "Greater Than…", point: point, items: [("Between...", item)]))
+        // The same item listed twice still counts as one.
+        XCTAssertNotNil(ScreenClickSnap.target(label: "Greater Than…", point: point,
+                                               items: [("Greater Than…", item), ("Greater Than…", item)]))
+        // Far across the screen, or already inside the item.
+        XCTAssertNil(ScreenClickSnap.target(label: "Greater Than…", point: CGPoint(x: 100, y: 800), items: [("Greater Than…", item)]))
+        XCTAssertNil(ScreenClickSnap.target(label: "Greater Than…", point: CGPoint(x: 1_130, y: 150), items: [("Greater Than…", item)]))
+        // Only part of the name: never.
+        XCTAssertNil(ScreenClickSnap.target(label: "Greater", point: point, items: [("Greater Than…", item)]))
+    }
+
+    func testTheEdgeFrameIsOneShapeWithRoundCorners() {
+        let screen = CGRect(x: 0, y: 0, width: 1_440, height: 900)
+        let strips = AgentEdgeFrame.strips(in: screen)
+        XCTAssertEqual(strips.count, 4)
+        // The sides hold the corners, which are no bigger than a side strip is wide (plus the curve's last bit at the top and bottom).
+        XCTAssertEqual(strips[0].height, screen.height)
+        XCTAssertGreaterThanOrEqual(AgentEdgeFrame.depth + AgentEdgeFrame.topDepth, AgentEdgeFrame.cornerRadius)
+        // The strips meet edge to edge and never overlap.
+        XCTAssertEqual(strips[2].minX, strips[0].maxX)
+        XCTAssertEqual(strips[2].maxX, strips[1].minX)
+        XCTAssertEqual(strips[3].maxY, screen.maxY)
+        for (index, strip) in strips.enumerated() {
+            for other in strips[(index + 1)...] { XCTAssertTrue(strip.intersection(other).isEmpty || strip.intersection(other).width == 0) }
+        }
+        // Thin at the top, by the menu bar.
+        XCTAssertLessThanOrEqual(strips[3].height, 10)
+        // Brightest at the edge, faint where the top strip stops (no visible step where the strips meet), gone at the depth.
+        XCTAssertGreaterThan(AgentEdgeFrame.glow(at: 0), 0.5)
+        XCTAssertLessThan(AgentEdgeFrame.glow(at: AgentEdgeFrame.topDepth), 0.06)
+        XCTAssertEqual(AgentEdgeFrame.glow(at: AgentEdgeFrame.depth), 0)
+        XCTAssertGreaterThan(AgentEdgeFrame.glow(at: 2), AgentEdgeFrame.glow(at: 6))
+    }
+
+    func testTheSoundWaveMovesOnlyWhileBibblesSpeaks() {
+        for index in AgentWaveShape.heights.indices {
+            for time in stride(from: 0.0, to: 3.0, by: 0.37) {
+                let speaking = AgentWaveShape.level(index, time: time, speaking: true)
+                let quiet = AgentWaveShape.level(index, time: time, speaking: false)
+                XCTAssertTrue((0...1).contains(speaking))
+                XCTAssertLessThanOrEqual(quiet, AgentWaveShape.heights[index] * 0.49)
+            }
+        }
+        // Tallest in the middle.
+        XCTAssertEqual(AgentWaveShape.heights.max(), 1)
+        XCTAssertLessThan(AgentWaveShape.heights.first ?? 1, 0.3)
+    }
+
     func testOnlyClicksOnTheSameSpotRepeat() {
         // Points are 0…1: two clicks far apart are never "the same click" (they all used to look alike).
         let topLeft = ScreenStep.click(x: 0.10, y: 0.10, label: "", final: false)

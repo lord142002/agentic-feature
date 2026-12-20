@@ -18,44 +18,57 @@ enum AgentNarration {
     }
 }
 
-/// While the Screen agent works (looks, decides, clicks), the notch shows a slim bar in place of
-/// the big island: "Bibbles is working", the step it is on in its own words (said out loud too) and
-/// "esc to stop". A soft glow runs round the screen's edges, so it's clear Bibbles has the screen.
-/// Neither takes clicks (they reach the app underneath) and neither is in Bibbles' screenshots.
+/// Whether Bibbles' voice is playing right now: the bar's sound wave moves while it speaks.
+@MainActor
+final class AgentVoiceActivity: ObservableObject {
+    static let shared = AgentVoiceActivity()
+    @Published var speaking = false
+}
+
+/// While the Screen agent works (looks, decides, clicks), a glowing violet pill hangs under the
+/// notch in place of the big island: Bibbles' logo, a sound wave that moves while it speaks,
+/// "Bibbles is working…", the step in its own words (said out loud too) and "esc to stop".
+/// A violet frame with round corners runs round the screen's edges, so it's clear Bibbles has the
+/// screen. Neither takes clicks (they reach the app underneath) and neither is in Bibbles' screenshots.
 @MainActor
 final class AgentDrivingOverlay {
-    static let width: CGFloat = 430
-    /// The bar's own height, under the camera notch (or at the very top without one).
-    static let barHeight: CGFloat = 42
-    /// Room around the bar for its glow.
-    static let margin: CGFloat = 14
-    /// How far the edge glow reaches in, and less at the top, where the menu bar is: thin, so
-    /// Accessibility's "what is at this point" near an edge still finds the app's own items.
-    static let glowDepth: CGFloat = 14
-    static let topGlowDepth: CGFloat = 7
+    static let pillWidth: CGFloat = 520
+    static let pillHeight: CGFloat = 56
+    /// Room round the pill for its glow.
+    static let margin: CGFloat = 22
+    /// Space between the camera notch (or the top of the screen) and the pill.
+    static let gap: CGFloat = 6
 
     private var bar: NSPanel?
     private var glows: [NSPanel] = []
     private weak var session: ScreenAgentSession?
+    /// Shown, or on its way in: a hide that is still fading out is turned round by `show`.
+    private var showing = false
 
-    var isShown: Bool { bar?.isVisible == true }
+    var isShown: Bool { showing }
 
-    /// Shows the bar and the glow for this task (again after a question was answered).
+    /// Shows the pill and the frame for this task (again after a question was answered).
     func show(for session: ScreenAgentSession) {
         if self.session !== session || bar == nil {
             self.session = session
             bar?.orderOut(nil)
             bar = makeBar(for: session)
+            showing = false
         }
-        guard let bar else { return }
-        if !bar.isVisible {
-            placeBar(bar)
-            fadeIn(bar)
+        guard let bar, !showing else { return }
+        showing = true
+        if !bar.isVisible { placeBar(bar) }
+        fadeIn(bar)
+        // Fading out from a moment ago: bring the same frame back; otherwise draw it afresh
+        // (on the screen the user is on now).
+        if !glows.isEmpty, glows.allSatisfy(\.isVisible) {
+            glows.forEach { fadeIn($0) }
+        } else {
             showGlow()
         }
     }
 
-    /// The task looks, decides or acts: the pointer shows its thinking dots while Bibbles decides.
+    /// The task looks, decides or acts: the pointer shows its rings while Bibbles decides.
     func phaseChanged(_ phase: ScreenAgentSession.Phase) {
         switch phase {
         case .looking, .planning: AgentPointerController.shared.think()
@@ -65,6 +78,7 @@ final class AgentDrivingOverlay {
 
     /// `finished`: the task is over, so Bibbles' pointer goes too.
     func hide(finished: Bool) {
+        showing = false
         if let bar, bar.isVisible { fadeOut(bar) }
         glows.forEach { fadeOut($0) }
         if finished {
@@ -73,51 +87,58 @@ final class AgentDrivingOverlay {
         }
     }
 
-    // MARK: Bar
+    // MARK: Pill
+
+    /// Space above the pill inside its window: the notch and the gap, at most the glow's margin
+    /// (the window never reaches above the screen).
+    private static func topPad(notchHeight: CGFloat) -> CGFloat {
+        min(margin, notchHeight + gap)
+    }
 
     private func makeBar(for session: ScreenAgentSession) -> NSPanel {
         let screen = NotchGeometry.preferredScreen()
-        let notch = screen.flatMap(NotchGeometry.notchRect(on:))
-        let topInset = notch?.height ?? 0
+        let notchHeight = screen.flatMap(NotchGeometry.notchRect(on:))?.height ?? 0
+        let topPad = Self.topPad(notchHeight: notchHeight)
         let panel = Self.panel(level: NSWindow.Level(rawValue: NotchGeometry.overlayLevel.rawValue + 1))
-        let size = NSSize(width: Self.width + 2 * Self.margin, height: topInset + Self.barHeight + Self.margin)
+        let size = NSSize(width: Self.pillWidth + 2 * Self.margin, height: topPad + Self.pillHeight + Self.margin)
         panel.setContentSize(size)
-        let view = AgentDrivingBarView(session: session, topInset: topInset, rounded: notch == nil)
+        let view = AgentDrivingBarView(session: session, voice: AgentVoiceActivity.shared, topPad: topPad)
             .frame(width: size.width, height: size.height, alignment: .top)
         panel.contentView = NSHostingView(rootView: view)
         return panel
     }
 
-    /// Hangs from the top of the notch screen, centred on the notch.
+    /// Under the camera notch (or at the top of the screen without one), centred on it.
     private func placeBar(_ panel: NSPanel) {
         guard let screen = NotchGeometry.preferredScreen() else { return }
+        let notch = NotchGeometry.notchRect(on: screen)
+        let notchHeight = notch?.height ?? 0
         let size = panel.frame.size
-        let centre = NotchGeometry.notchRect(on: screen)?.midX ?? screen.frame.midX
-        panel.setFrame(NSRect(x: (centre - size.width / 2).rounded(), y: screen.frame.maxY - size.height,
+        let centre = notch?.midX ?? screen.frame.midX
+        // The pill's top sits `gap` below the notch; the window starts `topPad` above it.
+        let pillTop = screen.frame.maxY - notchHeight - Self.gap
+        let windowTop = pillTop + Self.topPad(notchHeight: notchHeight)
+        panel.setFrame(NSRect(x: (centre - size.width / 2).rounded(), y: (windowTop - size.height).rounded(),
                               width: size.width, height: size.height), display: true)
     }
 
-    // MARK: Glow
+    // MARK: Frame round the screen
 
-    /// Four thin strips along the edges of the screen Bibbles works on.
+    /// Four thin windows along the edges of the screen Bibbles works on. Each draws its own part of
+    /// one rounded frame the size of the screen, so the corners join up round, with no seams.
     private func showGlow() {
         glows.forEach { $0.orderOut(nil) }
         glows = []
         let mouse = NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main else { return }
         let frame = screen.frame
-        let depth = Self.glowDepth
-        let top = Self.topGlowDepth
-        let strips: [(NSRect, AgentGlowEdge)] = [
-            (NSRect(x: frame.minX, y: frame.minY, width: depth, height: frame.height), .left),
-            (NSRect(x: frame.maxX - depth, y: frame.minY, width: depth, height: frame.height), .right),
-            (NSRect(x: frame.minX + depth, y: frame.minY, width: frame.width - 2 * depth, height: depth), .bottom),
-            (NSRect(x: frame.minX + depth, y: frame.maxY - top, width: frame.width - 2 * depth, height: top), .top)
-        ]
-        for (rect, edge) in strips {
+        for rect in AgentEdgeFrame.strips(in: frame) {
             let panel = Self.panel(level: NotchGeometry.overlayLevel)
             panel.setFrame(rect, display: false)
-            panel.contentView = NSHostingView(rootView: AgentGlowStrip(edge: edge))
+            // Where the strip sits on the screen, from the screen's top-left corner.
+            let origin = CGPoint(x: rect.minX - frame.minX, y: frame.maxY - rect.maxY)
+            panel.contentView = NSHostingView(rootView: AgentGlowStrip(screenSize: frame.size, origin: origin))
+            panel.alphaValue = 0
             fadeIn(panel)
             glows.append(panel)
         }
@@ -141,11 +162,14 @@ final class AgentDrivingOverlay {
         return panel
     }
 
+    /// From hidden, or from wherever a fade-out had got to.
     private func fadeIn(_ panel: NSPanel) {
         let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        panel.alphaValue = animate ? 0 : 1
-        panel.orderFrontRegardless()
-        guard animate else { return }
+        if !panel.isVisible {
+            panel.alphaValue = animate ? 0 : 1
+            panel.orderFrontRegardless()
+        }
+        guard animate else { panel.alphaValue = 1; return }
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.2
             context.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -159,6 +183,7 @@ final class AgentDrivingOverlay {
             panel.animator().alphaValue = 0
         }, completionHandler: {
             Task { @MainActor in
+                // Shown again meanwhile: it stays.
                 guard panel.alphaValue < 0.05 else { return }
                 panel.orderOut(nil)
             }
@@ -166,153 +191,242 @@ final class AgentDrivingOverlay {
     }
 }
 
-/// Bibbles' rainbow (blue → violet → pink → amber → mint), as in the chat window.
+/// Bibbles' working colours: violet #a18cff, a lighter lilac and a deeper violet.
 enum AgentDrivingColors {
-    static let rainbow: [Color] = [
-        Color(red: 0.42, green: 0.62, blue: 1.0),
-        Color(red: 0.66, green: 0.55, blue: 1.0),
-        Color(red: 0.98, green: 0.58, blue: 0.86),
-        Color(red: 1.0, green: 0.82, blue: 0.50),
-        Color(red: 0.58, green: 0.95, blue: 0.74)
-    ]
+    static let violet = Color(red: 0.631, green: 0.549, blue: 1.0)
+    static let lilac = Color(red: 0.86, green: 0.82, blue: 1.0)
+    static let deep = Color(red: 0.42, green: 0.30, blue: 1.0)
+    /// The step's words under the title.
+    static let subtext = Color(red: 0.72, green: 0.69, blue: 0.86)
 }
 
-/// The bar: Bibbles' mark, "Bibbles is working", the step in its own words, and "esc to stop".
+/// The pill: Bibbles' logo in a violet orb, the sound wave, "Bibbles is working…" with the step
+/// under it, and "esc to stop".
 private struct AgentDrivingBarView: View {
     @ObservedObject var session: ScreenAgentSession
-    /// The notch's height (0 without one): the words sit under it.
-    let topInset: CGFloat
-    /// Without a notch the bar is a pill at the top of the screen.
-    let rounded: Bool
-    @State private var breathe = false
+    @ObservedObject var voice: AgentVoiceActivity
+    /// Space above the pill (the notch and a small gap).
+    let topPad: CGFloat
+    @State private var glow = false
+
+    private var title: String {
+        if case .stopping = session.phase { return "Stopping…" }
+        return "Bibbles is working…"
+    }
 
     private var line: String {
-        if case .stopping = session.phase { return "Stopping…" }
+        if case .stopping = session.phase { return "Finishing the step it's on" }
         let text = session.planSummary.trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? "Looking at the screen…" : text
     }
 
-    private var rainbow: LinearGradient {
-        LinearGradient(colors: AgentDrivingColors.rainbow, startPoint: .leading, endPoint: .trailing)
+    private var divider: some View {
+        Rectangle().fill(Color.white.opacity(0.12)).frame(width: 1, height: 28)
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            Color.clear.frame(height: topInset)
-            HStack(spacing: 11) {
-                Image(nsImage: BibblesBrandIcon.menuBarImage())
-                    .renderingMode(.template)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: 22, height: 22)
-                    .foregroundStyle(rainbow)
-                    .shadow(color: AgentDrivingColors.rainbow[1].opacity(breathe ? 0.9 : 0.35), radius: breathe ? 7 : 3)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Bibbles is working")
-                        .font(.system(size: 13, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.white)
-                    Text(line)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.white.opacity(0.7))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .id(line)
-                        .transition(.opacity)
-                }
-                Spacer(minLength: 8)
-                HStack(spacing: 5) {
-                    Text("esc")
-                        .font(.system(size: 11, weight: .bold, design: .rounded))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.16)))
-                    Text("to stop")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.white.opacity(0.55))
-                }
+        HStack(spacing: 0) {
+            AgentOrb(size: 40, glowing: glow)
+                .padding(.leading, 8)
+            divider.padding(.horizontal, 12)
+            AgentVoiceWave(speaking: voice.speaking)
+                .frame(width: 70, height: 30)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                Text(line)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(AgentDrivingColors.subtext)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .id(line)
+                    .transition(.opacity)
             }
-            .padding(.horizontal, 16)
-            .frame(height: AgentDrivingOverlay.barHeight)
+            .padding(.leading, 14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            divider.padding(.horizontal, 14)
+            (Text("esc").fontWeight(.bold).foregroundColor(.white)
+                + Text(" to stop").foregroundColor(AgentDrivingColors.subtext))
+                .font(.system(size: 13))
+                .fixedSize()
+                .padding(.trailing, 22)
         }
-        .frame(width: AgentDrivingOverlay.width)
-        .background(
-            AgentDrivingBarShape(radius: 18, roundedTop: rounded)
-                .fill(Color.black)
-                .overlay(AgentDrivingBarShape(radius: 18, roundedTop: rounded).stroke(rainbow, lineWidth: 1).opacity(0.75))
-                .shadow(color: AgentDrivingColors.rainbow[1].opacity(0.35), radius: 10, y: 3)
-        )
+        .frame(width: AgentDrivingOverlay.pillWidth, height: AgentDrivingOverlay.pillHeight)
+        .background(AgentPillBackground(glow: glow))
+        .padding(.top, topPad)
         .padding(.horizontal, AgentDrivingOverlay.margin)
         .padding(.bottom, AgentDrivingOverlay.margin)
         .environment(\.colorScheme, .dark)
         .animation(.easeInOut(duration: 0.25), value: line)
         .onAppear {
             guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-            withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) { breathe = true }
+            withAnimation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true)) { glow = true }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Bibbles is working: \(line). Press Escape to stop.")
+        .accessibilityLabel("\(title) \(line). Press Escape to stop.")
     }
 }
 
-/// Flat at the top (it hangs from the notch), rounded at the bottom; rounded all round without a notch.
-private struct AgentDrivingBarShape: Shape {
-    let radius: CGFloat
-    let roundedTop: Bool
+/// Dark glass with a glowing violet rim, brightest at the lower left and the upper right.
+private struct AgentPillBackground: View {
+    let glow: Bool
 
-    func path(in rect: CGRect) -> Path {
-        if roundedTop { return Path(roundedRect: rect, cornerRadius: radius) }
-        var path = Path()
-        path.move(to: CGPoint(x: rect.minX, y: rect.minY))
-        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
-        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - radius))
-        path.addQuadCurve(to: CGPoint(x: rect.maxX - radius, y: rect.maxY), control: CGPoint(x: rect.maxX, y: rect.maxY))
-        path.addLine(to: CGPoint(x: rect.minX + radius, y: rect.maxY))
-        path.addQuadCurve(to: CGPoint(x: rect.minX, y: rect.maxY - radius), control: CGPoint(x: rect.minX, y: rect.maxY))
-        path.closeSubpath()
-        return path
-    }
-}
-
-enum AgentGlowEdge { case left, right, top, bottom }
-
-/// One edge of the glow: Bibbles' rainbow along the edge, fading towards the middle of the screen,
-/// breathing slowly while the task runs.
-private struct AgentGlowStrip: View {
-    let edge: AgentGlowEdge
-    @State private var breathe = false
-
-    private var colors: LinearGradient {
-        let rainbow = AgentDrivingColors.rainbow
-        switch edge {
-        case .left: return LinearGradient(colors: [rainbow[0], rainbow[1], rainbow[2]], startPoint: .top, endPoint: .bottom)
-        case .right: return LinearGradient(colors: [rainbow[2], rainbow[3], rainbow[4]], startPoint: .top, endPoint: .bottom)
-        case .top: return LinearGradient(colors: rainbow, startPoint: .leading, endPoint: .trailing)
-        case .bottom: return LinearGradient(colors: [rainbow[2], rainbow[1], rainbow[3], rainbow[4]], startPoint: .leading, endPoint: .trailing)
-        }
-    }
-
-    /// Strong at the screen's edge, gone towards the middle.
-    private var fade: LinearGradient {
-        let stops = [Color.white, Color.white.opacity(0)]
-        switch edge {
-        case .left: return LinearGradient(colors: stops, startPoint: .leading, endPoint: .trailing)
-        case .right: return LinearGradient(colors: stops, startPoint: .trailing, endPoint: .leading)
-        case .top: return LinearGradient(colors: stops, startPoint: .top, endPoint: .bottom)
-        case .bottom: return LinearGradient(colors: stops, startPoint: .bottom, endPoint: .top)
-        }
-    }
+    private static let rim = AngularGradient(gradient: Gradient(stops: [
+        .init(color: AgentDrivingColors.violet.opacity(0.75), location: 0),
+        .init(color: AgentDrivingColors.violet.opacity(0.35), location: 0.16),
+        .init(color: AgentDrivingColors.lilac, location: 0.40),
+        .init(color: AgentDrivingColors.violet.opacity(0.85), location: 0.55),
+        .init(color: AgentDrivingColors.violet.opacity(0.30), location: 0.70),
+        .init(color: AgentDrivingColors.lilac, location: 0.88),
+        .init(color: AgentDrivingColors.violet.opacity(0.75), location: 1)
+    ]), center: .center)
 
     var body: some View {
-        Rectangle()
-            .fill(colors)
-            .mask(Rectangle().fill(fade))
-            .opacity(breathe ? 0.95 : 0.55)
-            .onAppear {
-                guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { breathe = true; return }
-                withAnimation(.easeInOut(duration: 2.2).repeatForever(autoreverses: true)) { breathe = true }
+        let shape = Capsule(style: .continuous)
+        ZStack {
+            shape.fill(LinearGradient(colors: [Color(red: 0.075, green: 0.055, blue: 0.17), Color(red: 0.02, green: 0.016, blue: 0.05)],
+                                      startPoint: .top, endPoint: .bottom))
+            // A soft violet light behind the orb.
+            shape.fill(RadialGradient(colors: [AgentDrivingColors.violet.opacity(0.30), .clear],
+                                      center: UnitPoint(x: 0.05, y: 0.5), startRadius: 0, endRadius: 130))
+            // Glass sheen along the top.
+            shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.22), .white.opacity(0)], startPoint: .top, endPoint: .center),
+                               lineWidth: 1)
+            shape.strokeBorder(Self.rim, lineWidth: 1.6)
+        }
+        .shadow(color: AgentDrivingColors.violet.opacity(glow ? 0.75 : 0.45), radius: glow ? 16 : 10)
+        .shadow(color: AgentDrivingColors.deep.opacity(0.45), radius: 3)
+    }
+}
+
+/// Bibbles' own logo in a glowing violet orb.
+private struct AgentOrb: View {
+    let size: CGFloat
+    let glowing: Bool
+
+    var body: some View {
+        ZStack {
+            Circle().fill(RadialGradient(colors: [Color(red: 0.58, green: 0.47, blue: 1.0),
+                                                  Color(red: 0.36, green: 0.22, blue: 0.86),
+                                                  Color(red: 0.16, green: 0.08, blue: 0.42)],
+                                         center: UnitPoint(x: 0.35, y: 0.3), startRadius: 1, endRadius: size * 0.72))
+            Circle().strokeBorder(LinearGradient(colors: [.white.opacity(0.45), .white.opacity(0.05)],
+                                                 startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1)
+            if let logo = BibblesBrandIcon.logo {
+                Image(nsImage: logo)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(height: size * 0.5)
+                    .shadow(color: .black.opacity(0.25), radius: 1, y: 0.5)
             }
-            .accessibilityHidden(true)
+        }
+        .frame(width: size, height: size)
+        .shadow(color: AgentDrivingColors.violet.opacity(glowing ? 0.9 : 0.5), radius: glowing ? 10 : 6)
+        .accessibilityHidden(true)
+    }
+}
+
+/// A violet sound wave: it moves while Bibbles speaks and breathes softly while it's quiet.
+private struct AgentVoiceWave: View {
+    let speaking: Bool
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)) { context in
+            let time = context.date.timeIntervalSinceReferenceDate
+            HStack(alignment: .center, spacing: 2.6) {
+                ForEach(AgentWaveShape.heights.indices, id: \.self) { index in
+                    Capsule()
+                        .fill(LinearGradient(colors: [AgentDrivingColors.lilac, AgentDrivingColors.violet, AgentDrivingColors.deep],
+                                             startPoint: .top, endPoint: .bottom))
+                        .frame(width: 2.8, height: max(2.8, 28 * AgentWaveShape.level(index, time: time, speaking: speaking)))
+                }
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+/// How tall each bar of the sound wave is (0…1 of its full height), at a moment.
+enum AgentWaveShape {
+    /// Tallest in the middle, like a voice.
+    static let heights: [CGFloat] = [0.18, 0.28, 0.42, 0.6, 0.82, 1.0, 0.86, 1.0, 0.82, 0.6, 0.42, 0.28, 0.18]
+
+    static func level(_ index: Int, time: TimeInterval, speaking: Bool) -> CGFloat {
+        let base = heights[index]
+        let phase = Double(index)
+        if speaking {
+            let wobble = 0.5 + 0.5 * abs(sin(time * 7.3 + phase * 0.9) * cos(time * 3.1 + phase * 0.4))
+            return base * CGFloat(wobble)
+        }
+        // Quiet: small, breathing slowly.
+        return base * CGFloat(0.4 + 0.08 * sin(time * 2.2 + phase * 0.5))
+    }
+}
+
+/// The violet frame round the screen: a bright line along the very edge with a soft glow inside it,
+/// round at all four corners (outside the curve is black, so the screen's corners look round too).
+enum AgentEdgeFrame {
+    static let cornerRadius: CGFloat = 18
+    /// How far the glow reaches in on the sides and at the bottom.
+    static let depth: CGFloat = 16
+    /// Less at the top, where the menu bar is: Accessibility's "what is at this point" near the top
+    /// still finds the menu bar's own items. The glow is faint by then, so the strips meet without a step.
+    static let topDepth: CGFloat = 10
+
+    /// The four strips' windows (bottom-left origin, like the screen's frame): left and right the
+    /// full height (they hold the corners), bottom and top between them.
+    static func strips(in frame: CGRect) -> [CGRect] {
+        [
+            CGRect(x: frame.minX, y: frame.minY, width: depth, height: frame.height),
+            CGRect(x: frame.maxX - depth, y: frame.minY, width: depth, height: frame.height),
+            CGRect(x: frame.minX + depth, y: frame.minY, width: frame.width - 2 * depth, height: depth),
+            CGRect(x: frame.minX + depth, y: frame.maxY - topDepth, width: frame.width - 2 * depth, height: topDepth)
+        ]
+    }
+
+    /// How strong the glow is `inset` points in from the edge: brightest at the edge, gone at `depth`.
+    static func glow(at inset: CGFloat) -> Double {
+        guard inset >= 0, inset < depth else { return 0 }
+        return 0.62 * pow(Double(1 - inset / depth), 2.6)
+    }
+}
+
+/// One strip of the frame. It draws the whole screen-sized frame shifted by where the strip sits,
+/// so the four strips line up into one shape.
+private struct AgentGlowStrip: View {
+    let screenSize: CGSize
+    /// The strip's top-left corner on the screen (top-left origin).
+    let origin: CGPoint
+    @State private var breathe = false
+
+    var body: some View {
+        Canvas { context, _ in
+            context.translateBy(x: -origin.x, y: -origin.y)
+            let screen = CGRect(origin: .zero, size: screenSize)
+            let radius = AgentEdgeFrame.cornerRadius
+            // Outside the round corners: black.
+            var corners = Path(screen)
+            corners.addPath(Path(roundedRect: screen, cornerRadius: radius, style: .circular))
+            context.fill(corners, with: .color(.black), style: FillStyle(eoFill: true))
+            // The soft light inside, in 1-point rings that follow the corners.
+            for band in 0..<Int(AgentEdgeFrame.depth) {
+                let inset = CGFloat(band) + 0.5
+                let ring = Path(roundedRect: screen.insetBy(dx: inset, dy: inset), cornerRadius: max(radius - inset, 0), style: .circular)
+                context.stroke(ring, with: .color(AgentDrivingColors.violet.opacity(AgentEdgeFrame.glow(at: CGFloat(band)))), lineWidth: 1)
+            }
+            // The bright line along the edge, with a lighter core.
+            let edge = Path(roundedRect: screen.insetBy(dx: 1.5, dy: 1.5), cornerRadius: radius - 1.5, style: .circular)
+            context.stroke(edge, with: .color(AgentDrivingColors.violet), lineWidth: 3)
+            context.stroke(edge, with: .color(AgentDrivingColors.lilac.opacity(0.9)), lineWidth: 1)
+        }
+        .opacity(breathe ? 1 : 0.72)
+        .onAppear {
+            guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { breathe = true; return }
+            withAnimation(.easeInOut(duration: 2.2).repeatForever(autoreverses: true)) { breathe = true }
+        }
+        .accessibilityHidden(true)
     }
 }
 #endif

@@ -2208,6 +2208,7 @@ enum ScreenAX {
             .post(tap: .cghidEventTap)
         mouse(at: point, down: true)
         mouse(at: point, down: false)
+        AgentPointerController.shared.tap()
         restoreUserPointer(saved)
     }
 
@@ -2245,6 +2246,28 @@ enum ScreenAX {
         AXValueGetValue(unsafeBitCast(rawPosition, to: AXValue.self), .cgPoint, &position)
         AXValueGetValue(unsafeBitCast(rawSize, to: AXValue.self), .cgSize, &size)
         return CGRect(origin: position, size: size)
+    }
+
+    /// The items of menus open right now (Office's ribbon menus too) and where they are; never the
+    /// menu bar's own menus, which Accessibility lists even while they are closed.
+    static func openMenuItems(in app: NSRunningApplication, deadline: Date) -> [(title: String, frame: CGRect)] {
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        var found: [(title: String, frame: CGRect)] = []
+        var budget = 4_000
+        func visit(_ node: AXUIElement, depth: Int, inMenu: Bool) {
+            guard budget > 0, depth < 40, Date() < deadline else { return }
+            budget -= 1
+            let role = string(node, kAXRoleAttribute) ?? ""
+            if ["AXMenuBar", "AXTable", "AXOutline", "AXBrowser"].contains(role) { return }
+            let menu = inMenu || role == "AXMenu"
+            if role == "AXMenuItem" || (menu && ["AXButton", "AXCheckBox", "AXRadioButton"].contains(role)) {
+                let name = title(node)
+                if !name.isEmpty, let box = frame(of: node), box.width > 1, box.height > 1 { found.append((name, box)) }
+            }
+            for child in children(node) { visit(child, depth: depth + 1, inMenu: menu) }
+        }
+        visit(appElement, depth: 0, inMenu: false)
+        return found
     }
 
     struct Suggestion {
@@ -3235,6 +3258,35 @@ enum ScreenCopiedText {
 /// Apps whose buttons Accessibility can't name (Office's ribbon and dialogs, apps that list almost
 /// nothing): planning many steps from one look goes wrong there, so Bibbles works like a person
 /// watching the screen: one step, a new screenshot, check it, the next step.
+/// A click by place in a menu that missed its item: Bibbles clicks the item the plan named instead,
+/// only when it is sure (that exact name, one item, not far off). No AI.
+enum ScreenClickSnap {
+    /// What is under the point is readable and is something else than the plan's item.
+    static func missed(label: String, underneath: String) -> Bool {
+        let wanted = ScreenAX.normalized(label)
+        let there = ScreenAX.normalized(underneath)
+        guard !wanted.isEmpty, !there.isEmpty else { return false }
+        return !(there == wanted || there.contains(wanted) || wanted.contains(there))
+    }
+
+    /// The middle of the one open menu item called exactly `label`, when `point` is outside it and
+    /// within `reach` of it; nil when there is none, or more than one.
+    static func target(label: String, point: CGPoint, items: [(title: String, frame: CGRect)],
+                       reach: CGFloat = 600) -> CGPoint? {
+        let wanted = ScreenAX.normalized(label)
+        guard !wanted.isEmpty else { return nil }
+        var frames: [CGRect] = []
+        for item in items where ScreenAX.normalized(item.title) == wanted && item.frame.width > 1 && item.frame.height > 1 {
+            // The same item can be listed twice (an item inside its own group).
+            if !frames.contains(item.frame) { frames.append(item.frame) }
+        }
+        guard frames.count == 1, let frame = frames.first, !frame.contains(point) else { return nil }
+        let middle = CGPoint(x: frame.midX, y: frame.midY)
+        guard hypot(middle.x - point.x, middle.y - point.y) <= reach else { return nil }
+        return middle
+    }
+}
+
 enum ScreenOneStep {
     static let officeApps: Set<String> = ["com.microsoft.Excel", "com.microsoft.Word", "com.microsoft.Powerpoint",
                                           "com.microsoft.Outlook", "com.microsoft.onenote.mac"]
@@ -3982,7 +4034,17 @@ final class ScreenExecutor {
                 return nil
             }
             // Otherwise the point on the screenshot. Whatever is really under it decides, not only the plan's label.
-            let underneath = ScreenAX.titleAt(point) ?? ""
+            var target = point
+            var underneath = ScreenAX.titleAt(point) ?? ""
+            // An open menu's item missed by a row or a column (Luna once clicked "Format as Table" for
+            // "Greater Than…", and the menu closed): the item itself, when exactly one has that name.
+            if clicksByPlace, ScreenClickSnap.missed(label: label, underneath: underneath),
+               let snapped = ScreenClickSnap.target(label: label, point: point,
+                                                    items: ScreenAX.openMenuItems(in: app, deadline: Date().addingTimeInterval(0.35))) {
+                Diagnostics.log("screen_agent", ["event": "click_snapped", "dx": Int(snapped.x - point.x), "dy": Int(snapped.y - point.y)])
+                target = snapped
+                underneath = label
+            }
             if ScreenSafety.neverWord(in: underneath) != nil || ScreenSafety.neverWord(in: label) != nil {
                 return "“\(underneath.isEmpty ? label : underneath)” is never pressed by Bibbles"
             }
@@ -3990,8 +4052,8 @@ final class ScreenExecutor {
                 let name = [underneath, label].first { !$0.isEmpty } ?? "this"
                 guard await confirm("Click “\(name)”", app) else { return "you stopped before “\(name)”" }
             }
-            await AgentPointerController.shared.fly(to: point)
-            ScreenAX.click(at: point)
+            await AgentPointerController.shared.fly(to: target)
+            ScreenAX.click(at: target)
             try? await Task.sleep(nanoseconds: 450_000_000)
         case .type(let text):
             // Only into a text box: never type into nothing (a box that didn't open).
