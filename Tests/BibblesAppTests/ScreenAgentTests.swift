@@ -182,6 +182,16 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(parsed.dropped[2].reason, "“fly” isn't something Bibbles can do")
     }
 
+    func testTheAgentCanDrawAndTakeTheDrawingAway() {
+        let plan = ScreenPlanParser.parse(#"{"summary":"Draw the solar system","done":true,"answer":"The Sun is in the middle…","steps":[{"action":"draw","shapes":[{"shape":"circle","x":500,"y":500,"r":40,"fill":"gold"}]},{"action":"clear_drawing"}]}"#).plan
+        guard case .draw(let json)? = plan?.steps.first else { return XCTFail("a draw step") }
+        XCTAssertTrue(json.contains("\"shape\":\"circle\""))
+        XCTAssertEqual(plan?.steps.last, .draw(""))
+        let strict = ScreenPlanParser.parse(#"{"summary":"s","done":true,"steps":[{"action":"draw","shapes_json":"[{\"shape\":\"pentagon\",\"x\":500,\"y\":500,\"r\":80}]"}]}"#).plan
+        XCTAssertEqual(strict?.steps, [.draw(#"[{"shape":"pentagon","x":500,"y":500,"r":80}]"#)])
+        XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("MAKE IT IMPRESSIVE"))
+    }
+
     func testStrictModeNullsAreIgnored() {
         let text = #"{"summary":"","done":true,"steps":[{"action":"click","x":500,"y":500,"label":null,"final":null,"path":null,"target":null,"field":null,"value":null,"on":null,"option":null,"tool":null,"input":null,"folder":null,"name":null,"to_x":null,"to_y":null,"text":null,"keys":null,"ms":null,"notes":null}]}"#
         XCTAssertEqual(ScreenPlanParser.parse(text).plan?.steps, [.click(x: 0.5, y: 0.5, label: "", final: false)])

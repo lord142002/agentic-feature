@@ -648,8 +648,10 @@ struct LiveStepProblem: Error, Equatable {
     init(_ message: String) { self.message = message }
 }
 
-/// Live's drawing on the screen (a sketch, arrows and circles, lines on a chart): strokes the Live model
-/// gives from what it sees, as points from 0 to 1000 on the window picture.
+/// Drawing on the screen (a sketch, arrows and circles, lines on a chart, a diagram to explain something),
+/// for Live and the agent: strokes as points from 0 to 1000 on the picture the model sees, or ready-made
+/// shapes (circle, polygon, star, arrow, text…) that Bibbles turns into exact points itself, so the model
+/// never has to list 70 points for one round circle.
 enum LiveDrawing {
     struct Stroke: Equatable {
         var points: [CGPoint]
@@ -657,57 +659,185 @@ enum LiveDrawing {
         var width: Double
         var closed: Bool
         var label: String?
+        /// Filled shapes (a planet, a dot): the inside colour.
+        var fill: UInt32? = nil
+        /// A text item: written at the first point, no line.
+        var text: String? = nil
+        var textSize: Double = 16
+        /// A soft glow around it in its colour (a sun, a highlight).
+        var glow = false
+        /// A dashed line (an orbit, a guide).
+        var dashed = false
+        /// Free points drawn as a smooth curve instead of straight pieces.
+        var smooth = false
     }
 
-    static let maxStrokes = 40
+    static let maxStrokes = 60
     static let maxPoints = 200
+    /// Points in a round shape (circle, ellipse, arc): smooth at any size.
+    static let roundPoints = 72
     static let defaultColor: UInt32 = 0x7C5CFF
     static let colorNames: [String: UInt32] = [
         "red": 0xFF3B30, "green": 0x34C759, "blue": 0x0A84FF, "yellow": 0xFFD60A, "orange": 0xFF9F0A,
         "purple": 0xAF52DE, "violet": 0x7C5CFF, "pink": 0xFF2D55, "black": 0x111111, "white": 0xFFFFFF,
         "teal": 0x30B0C7, "cyan": 0x32ADE6, "brown": 0xA2845E, "gray": 0x8E8E93, "grey": 0x8E8E93,
+        "gold": 0xFFC83D, "navy": 0x1F3A93, "beige": 0xE8D5A9, "lightblue": 0x9AD0FF, "darkorange": 0xD9661F,
     ]
 
     static func color(_ raw: Any?) -> UInt32 {
         guard let text = (raw as? String)?.trimmingCharacters(in: .whitespaces).lowercased(), !text.isEmpty else { return defaultColor }
-        if let named = colorNames[text] { return named }
+        if let named = colorNames[text.replacingOccurrences(of: " ", with: "")] { return named }
         let hex = text.hasPrefix("#") ? String(text.dropFirst()) : text
         guard hex.count == 6, let value = UInt32(hex, radix: 16) else { return defaultColor }
         return value
     }
 
-    /// draw's argument: a JSON array of strokes {points:[[x,y],…], color, width, closed, label}.
-    static func parse(_ raw: Any?) -> Result<[Stroke], LiveStepProblem> {
+    static let shapeNames = ["circle", "ellipse", "oval", "polygon", "triangle", "square", "pentagon", "hexagon", "octagon",
+                             "star", "rect", "rectangle", "line", "arrow", "arc", "text", "label", "dot"]
+
+    /// draw's argument: a JSON array of strokes {points:[[x,y],…], color, width, closed, label} or shapes
+    /// {shape:"circle", x, y, r, fill, label…}. `aspect` is the picture's width / height: sizes (r, rx, ry)
+    /// are in x units, so a circle stays round on a wide screen.
+    static func parse(_ raw: Any?, aspect: Double = 1) -> Result<[Stroke], LiveStepProblem> {
         guard let list = LiveAgentSteps.list(raw), !list.isEmpty else {
-            return .failure(LiveStepProblem("Give strokes as a JSON array, for example [{\"points\":[[100,500],[900,500]],\"color\":\"green\"}]."))
+            return .failure(LiveStepProblem("Give strokes as a JSON array, for example [{\"points\":[[100,500],[900,500]],\"color\":\"green\"}] "
+                + "or [{\"shape\":\"circle\",\"x\":500,\"y\":500,\"r\":60,\"fill\":\"yellow\",\"label\":\"Sun\"}]."))
         }
         guard list.count <= maxStrokes else { return .failure(LiveStepProblem("At most \(maxStrokes) strokes at a time.")) }
-        func number(_ value: Any?) -> Double? {
-            if let value = value as? NSNumber { return value.doubleValue }
-            if let value = value as? String { return Double(value) }
-            return nil
-        }
         var strokes: [Stroke] = []
         for (index, object) in list.enumerated() {
-            let rawPoints = object["points"] as? [Any] ?? []
-            var points: [CGPoint] = []
-            for raw in rawPoints.prefix(maxPoints) {
-                var x: Double?, y: Double?
-                if let pair = raw as? [Any], pair.count == 2 { (x, y) = (number(pair[0]), number(pair[1])) }
-                if let point = raw as? [String: Any] { (x, y) = (number(point["x"]), number(point["y"])) }
-                guard let x, let y, x.isFinite, y.isFinite, (-50...1050).contains(x), (-50...1050).contains(y) else {
-                    return .failure(LiveStepProblem("Stroke \(index + 1): points are [x,y] from 0 to 1000."))
+            let points: [CGPoint]
+            var closed = object["closed"] as? Bool ?? false
+            var text: String?
+            if let shape = (object["shape"] as? String)?.lowercased().trimmingCharacters(in: .whitespaces), !shape.isEmpty {
+                switch shapePoints(shape, object, aspect: aspect) {
+                case .failure(let problem): return .failure(LiveStepProblem("Shape \(index + 1): " + problem.message))
+                case .success(let made):
+                    points = made.points
+                    closed = made.closed
+                    text = made.text
                 }
-                points.append(CGPoint(x: min(max(x, 0), 1000), y: min(max(y, 0), 1000)))
+            } else {
+                let rawPoints = object["points"] as? [Any] ?? []
+                var read: [CGPoint] = []
+                for raw in rawPoints.prefix(maxPoints) {
+                    var x: Double?, y: Double?
+                    if let pair = raw as? [Any], pair.count == 2 { (x, y) = (number(pair[0]), number(pair[1])) }
+                    if let point = raw as? [String: Any] { (x, y) = (number(point["x"]), number(point["y"])) }
+                    guard let x, let y, x.isFinite, y.isFinite, (-50...1050).contains(x), (-50...1050).contains(y) else {
+                        return .failure(LiveStepProblem("Stroke \(index + 1): points are [x,y] from 0 to 1000."))
+                    }
+                    read.append(CGPoint(x: min(max(x, 0), 1000), y: min(max(y, 0), 1000)))
+                }
+                guard read.count >= 2 else { return .failure(LiveStepProblem("Stroke \(index + 1) needs at least 2 points.")) }
+                points = read
             }
-            guard points.count >= 2 else { return .failure(LiveStepProblem("Stroke \(index + 1) needs at least 2 points.")) }
             let label = (object["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            strokes.append(Stroke(points: points, color: color(object["color"]),
+            let color = color((object["color"] as? String) ?? (object["fill"] as? String))
+            var fill: UInt32?
+            if let flag = object["fill"] as? Bool { fill = flag ? color : nil }
+            else if object["fill"] is String { fill = Self.color(object["fill"]) }
+            strokes.append(Stroke(points: points, color: color,
                                   width: min(max(number(object["width"]) ?? 3, 1), 12),
-                                  closed: object["closed"] as? Bool ?? false,
-                                  label: label.flatMap { $0.isEmpty ? nil : String($0.prefix(40)) }))
+                                  closed: closed,
+                                  label: text == nil ? label.flatMap { $0.isEmpty ? nil : String($0.prefix(40)) } : nil,
+                                  fill: text == nil && closed ? fill : nil,
+                                  text: text,
+                                  textSize: min(max(number(object["size"]) ?? 16, 10), 48),
+                                  glow: object["glow"] as? Bool ?? false,
+                                  dashed: (object["dashed"] as? Bool ?? false) || (object["dash"] as? Bool ?? false),
+                                  // Hand-drawn outlines look drawn, not jagged; a 2-4 point line stays straight.
+                                  smooth: object["shape"] == nil && (object["smooth"] as? Bool ?? (points.count >= 5))))
         }
         return .success(strokes)
+    }
+
+    private static func number(_ value: Any?) -> Double? {
+        if let value = value as? NSNumber { return value.doubleValue }
+        if let value = value as? String { return Double(value.trimmingCharacters(in: .whitespaces)) }
+        return nil
+    }
+
+    private static func pair(_ value: Any?) -> CGPoint? {
+        if let list = value as? [Any], list.count == 2, let x = number(list[0]), let y = number(list[1]) { return CGPoint(x: x, y: y) }
+        if let point = value as? [String: Any], let x = number(point["x"]), let y = number(point["y"]) { return CGPoint(x: x, y: y) }
+        return nil
+    }
+
+    /// A ready-made shape as points from 0 to 1000. x,y is the centre (the top-left corner for rect when w,h are
+    /// given); r, rx, ry, w are in x units and grow by `aspect` on y so round things stay round.
+    static func shapePoints(_ shape: String, _ object: [String: Any], aspect: Double)
+        -> Result<(points: [CGPoint], closed: Bool, text: String?), LiveStepProblem> {
+        let aspect = aspect.isFinite && aspect > 0 ? aspect : 1
+        let x = number(object["x"]) ?? number(object["cx"])
+        let y = number(object["y"]) ?? number(object["cy"])
+        let rotation = (number(object["rotation"]) ?? 0) * .pi / 180
+        func clamp(_ point: CGPoint) -> CGPoint { CGPoint(x: min(max(point.x, 0), 1000), y: min(max(point.y, 0), 1000)) }
+        func round(_ cx: Double, _ cy: Double, _ rx: Double, _ ry: Double, from start: Double = 0, to end: Double = 2 * .pi,
+                   count: Int = roundPoints) -> [CGPoint] {
+            (0...count).map { step in
+                let angle = start + (end - start) * Double(step) / Double(count)
+                return clamp(CGPoint(x: cx + rx * cos(angle), y: cy + ry * aspect * sin(angle)))
+            }
+        }
+        func regular(_ sides: Int, _ cx: Double, _ cy: Double, _ r: Double, inner: Double? = nil) -> [CGPoint] {
+            let corners = inner == nil ? sides : sides * 2
+            return (0..<corners).map { index in
+                let angle = -Double.pi / 2 + rotation + 2 * .pi * Double(index) / Double(corners)
+                let radius = inner != nil && index % 2 == 1 ? r * inner! : r
+                return clamp(CGPoint(x: cx + radius * cos(angle), y: cy + radius * aspect * sin(angle)))
+            }
+        }
+        let size = number(object["r"]) ?? number(object["radius"]) ?? number(object["size"]).map { $0 / 2 }
+        switch shape {
+        case "circle", "dot":
+            guard let x, let y else { return .failure(LiveStepProblem("give x and y (the centre), 0 to 1000.")) }
+            let r = shape == "dot" ? (size ?? 6) : (size ?? 40)
+            guard r > 0, r <= 600 else { return .failure(LiveStepProblem("r is the radius, from 1 to 600.")) }
+            return .success((Array(round(x, y, r, r).dropLast()), true, nil))
+        case "ellipse", "oval":
+            guard let x, let y else { return .failure(LiveStepProblem("give x and y (the centre), 0 to 1000.")) }
+            let rx = number(object["rx"]) ?? number(object["w"]).map { $0 / 2 } ?? size ?? 80
+            let ry = number(object["ry"]) ?? number(object["h"]).map { $0 / 2 } ?? (size ?? 40)
+            guard rx > 0, ry > 0, rx <= 800, ry <= 800 else { return .failure(LiveStepProblem("rx and ry are from 1 to 800.")) }
+            return .success((Array(round(x, y, rx, ry).dropLast()), true, nil))
+        case "arc":
+            guard let x, let y, let r = size else { return .failure(LiveStepProblem("give x, y (the centre) and r.")) }
+            let start = (number(object["start"]) ?? 0) * .pi / 180
+            let end = (number(object["end"]) ?? 180) * .pi / 180
+            return .success((round(x, y, r, r, from: start, to: end), false, nil))
+        case "polygon", "triangle", "square", "pentagon", "hexagon", "octagon", "star":
+            guard let x, let y else { return .failure(LiveStepProblem("give x and y (the centre), 0 to 1000.")) }
+            let named = ["triangle": 3, "square": 4, "pentagon": 5, "hexagon": 6, "octagon": 8, "star": 5]
+            let sides = Int(number(object["sides"]) ?? number(object["points_count"]) ?? Double(named[shape] ?? 5))
+            guard (3...24).contains(sides) else { return .failure(LiveStepProblem("sides is from 3 to 24.")) }
+            let r = size ?? 60
+            guard r > 0, r <= 600 else { return .failure(LiveStepProblem("r is from 1 to 600.")) }
+            return .success((regular(sides, x, y, r, inner: shape == "star" ? (number(object["inner"]) ?? 0.45) : nil), true, nil))
+        case "rect", "rectangle":
+            let w = number(object["w"]) ?? number(object["width_units"]) ?? 200
+            let h = number(object["h"]) ?? number(object["height"]) ?? 120
+            guard let x, let y, w > 0, h > 0 else { return .failure(LiveStepProblem("give x, y (top-left corner), w and h.")) }
+            let corners = [CGPoint(x: x, y: y), CGPoint(x: x + w, y: y), CGPoint(x: x + w, y: y + h), CGPoint(x: x, y: y + h)]
+            return .success((corners.map(clamp), true, nil))
+        case "line", "arrow":
+            guard let from = pair(object["from"]), let to = pair(object["to"]) else {
+                return .failure(LiveStepProblem("give from [x,y] and to [x,y].")) }
+            guard shape == "arrow" else { return .success(([clamp(from), clamp(to)], false, nil)) }
+            let angle = atan2(to.y - from.y, to.x - from.x)
+            let head = min(28, max(10, hypot(to.x - from.x, to.y - from.y) * 0.18))
+            let left = CGPoint(x: to.x - head * cos(angle - 0.45), y: to.y - head * sin(angle - 0.45))
+            let right = CGPoint(x: to.x - head * cos(angle + 0.45), y: to.y - head * sin(angle + 0.45))
+            return .success(([from, to, left, to, right].map(clamp), false, nil))
+        case "text", "label":
+            guard let x, let y else { return .failure(LiveStepProblem("give x and y for the text.")) }
+            let words = ((object["text"] as? String) ?? (object["label"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !words.isEmpty else { return .failure(LiveStepProblem("give the text to write.")) }
+            let point = clamp(CGPoint(x: x, y: y))
+            return .success(([point, point], false, String(words.prefix(120))))
+        default:
+            return .failure(LiveStepProblem("shapes are " + shapeNames.joined(separator: ", ") + ", or give points."))
+        }
     }
 
     /// A stroke's points on screen (global, top-left origin), from 0-1000 on the window picture.

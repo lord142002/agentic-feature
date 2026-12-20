@@ -66,11 +66,15 @@ final class LiveActions {
         copy_files / rename_file / convert_images · copy_to_note {"title":"…","select_all":true} · \
         open_file {"name":"…"} · attach {"name":"…"} · wait {"ms":1000}. The result gives what was found (files, \
         text, search results, sums) and what changed.
-        - To draw on the screen (a sketch, an arrow or circle around something, lines on a chart such as support \
-        and resistance), call draw once with every stroke: points as [x,y] from 0 to 1000 on the window picture \
-        you see, placed exactly on what you mean (a price level's line spans the chart at that level), with a \
-        color and a short label where it helps. For a picture (a sailboat, a house), draw recognizable outlines \
-        with smooth curves made of many points. clear_drawing takes away the last drawing, or all of them.
+        - To draw on the screen (a shape, a diagram to explain something such as the solar system or a triangle's \
+        angles, an arrow or circle around something, lines on a chart such as support and resistance), call draw \
+        once with every piece: ready-made shapes are exact and quick ({"shape":"circle","x":500,"y":500,"r":60,\
+        "fill":"gold","label":"Sun"}, pentagon/triangle/hexagon/star/polygon with r and sides, ellipse with rx/ry, \
+        rect with x,y,w,h, arrow or line with from/to, arc, text with "text" and "size"); use points [x,y] only for \
+        free outlines. x and y go from 0 to 1000 on the picture you see; r, rx, ry and w are in x units (circles \
+        stay round). Use over "screen" when the user says on my screen or no window is in front. The pieces \
+        appear one after another: explain out loud while they appear, in the same order. clear_drawing takes \
+        away the last drawing, or all of them.
         - To go back to the desktop or home screen, minimize everything, or leave full screen, call show_desktop \
         (mode desktop, or exit_full_screen to only leave full screen and stay in the app).
         - To make a note (for example flights and prices you read), call create_note once with the title and the \
@@ -136,9 +140,15 @@ final class LiveActions {
         Tool(name: "do_steps", description: "Run the Bibbles agent's own steps (play, save_screenshot, drag, click at "
              + "a spot, menu, compose_email, make_table, look_up, calculate, file steps…), with its safety checks.",
              fields: [("steps", "A JSON array of steps, for example [{\"action\":\"save_screenshot\",\"folder\":\"Downloads\"}].")]),
-        Tool(name: "draw", description: "Draw lines and shapes on the screen over the window, in one step.",
-             fields: [("strokes", "A JSON array of strokes: {\"points\":[[x,y],…] (0-1000 on the window picture), "
-                       + "\"color\":\"green\" or \"#RRGGBB\", \"width\":3, \"closed\":false, \"label\":\"Support 98.20\"}.")]),
+        Tool(name: "draw", description: "Draw shapes, diagrams, text and lines on the screen, in one step; the pieces "
+             + "appear one after another.",
+             fields: [("strokes", "A JSON array. Shapes: {\"shape\":\"circle\",\"x\":500,\"y\":500,\"r\":60,"
+                       + "\"color\":\"orange\",\"fill\":\"gold\",\"label\":\"Sun\"}; shape is circle, dot, ellipse (rx, ry), "
+                       + "triangle, square, pentagon, hexagon, octagon, polygon (sides), star, rect (x,y top-left, w, h), "
+                       + "line or arrow (from [x,y], to [x,y]), arc (start, end degrees), text (text, size). "
+                       + "Free strokes: {\"points\":[[x,y],…],\"color\":\"green\",\"width\":3,\"closed\":false,"
+                       + "\"label\":\"Support 98.20\"}. x,y from 0 to 1000 on the picture."),
+                      ("over", "Optional: window (default, the window you see) or screen (the whole screen).")]),
         Tool(name: "clear_drawing", description: "Take away Live's drawing on the screen.",
              fields: [("which", "last or all.")]),
         Tool(name: "show_desktop", description: "Leave full screen and show the desktop (apps are hidden, never closed), "
@@ -389,7 +399,7 @@ final class LiveActions {
             for key in ["app", "code", "about", "query"] { if let value = args[key] as? String { step[key] = value } }
             return await doSteps([step], in: app)
         }
-        if name == "draw" { return draw(args["strokes"], in: app) }
+        if name == "draw" { return draw(args["strokes"] ?? args["shapes"], over: args["over"] as? String, in: app) }
         switch name {
         case "get_screen":
             return screen(of: app)
@@ -860,20 +870,31 @@ final class LiveActions {
         return ["ok": done]
     }
 
-    /// Live's drawings on the screen.
-    private let drawing = LiveDrawingOverlay()
+    /// Live's drawings on the screen (the same layer as the agent's).
+    private var drawing: LiveDrawingOverlay { LiveDrawingOverlay.shared }
 
-    /// Strokes from 0-1000 on the window picture (what the model sees), drawn over that window.
-    private func draw(_ raw: Any?, in app: NSRunningApplication) -> [String: Any] {
+    /// Strokes from 0-1000 on the window picture (what the model sees), drawn over that window; over the
+    /// whole screen when asked or when no window is in front (the empty desktop).
+    private func draw(_ raw: Any?, over: String?, in app: NSRunningApplication) -> [String: Any] {
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        let focused = ScreenAX.element(appElement, kAXFocusedWindowAttribute).flatMap { ScreenAX.frame(of: $0) }
+        let wantsScreen = (over ?? "").lowercased().contains("screen")
+        let window: CGRect
+        if !wantsScreen, let focused, focused.width > 0, focused.height > 0 {
+            window = focused
+        } else {
+            // The display under the pointer, in global top-left points.
+            let pointer = NSEvent.mouseLocation
+            guard let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main else {
+                return ["error": "No screen to draw on."]
+            }
+            let primaryHeight = NSScreen.screens.first?.frame.height ?? screen.frame.height
+            window = CGRect(x: screen.frame.minX, y: primaryHeight - screen.frame.maxY, width: screen.frame.width, height: screen.frame.height)
+        }
         let strokes: [LiveDrawing.Stroke]
-        switch LiveDrawing.parse(raw) {
+        switch LiveDrawing.parse(raw, aspect: window.width / max(window.height, 1)) {
         case .failure(let problem): return ["error": problem.message]
         case .success(let parsed): strokes = parsed
-        }
-        let appElement = AXUIElementCreateApplication(app.processIdentifier)
-        guard let window = ScreenAX.element(appElement, kAXFocusedWindowAttribute).flatMap({ ScreenAX.frame(of: $0) }),
-              window.width > 0, window.height > 0 else {
-            return ["error": "No window in front to draw on."]
         }
         onStep("Drawing…")
         let drawn = drawing.draw(strokes.map { (points: LiveDrawing.onScreen($0, window: window), stroke: $0) })

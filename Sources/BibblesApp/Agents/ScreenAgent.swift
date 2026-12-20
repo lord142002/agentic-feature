@@ -67,6 +67,8 @@ enum ScreenStep: Equatable {
     /// Facts that aren't on screen and change (scores, news, prices): searched on the web,
     /// given to the next look in "Already done".
     case lookUp(String)
+    /// Shapes, a diagram, text or lines drawn on the screen (the JSON list as given); "" takes the drawing away.
+    case draw(String)
     /// A new spreadsheet (Excel, else Numbers) made directly with these rows, the first one the header.
     case makeTable(ScreenTableSpec)
     /// Work on the Mac's files without the screen (list, read, write, move, rename, convert, sums).
@@ -348,7 +350,8 @@ enum ScreenPlanParser {
                 "new_name": ["type": "string"], "kind": ["type": "string"], "expression": ["type": "string"],
                 "max_size": ["type": "integer"], "query": ["type": "string"],
                 "app_tool": ["type": "string"], "arguments": ["type": "object"], "arguments_json": ["type": "string"],
-                "code": ["type": "string"], "about": ["type": "string"]
+                "code": ["type": "string"], "about": ["type": "string"],
+                "shapes": ["type": "array", "items": ["type": "object"]], "shapes_json": ["type": "string"]
             ]
         ]
         return [
@@ -403,7 +406,8 @@ enum ScreenPlanParser {
             "new_name": nullable("string"), "kind": nullable("string"), "expression": nullable("string"),
             "max_size": nullable("integer"),
             "app_tool": nullable("string"), "arguments_json": nullable("string"),
-            "code": nullable("string"), "about": nullable("string"), "query": nullable("string")
+            "code": nullable("string"), "about": nullable("string"), "query": nullable("string"),
+            "shapes_json": nullable("string")
         ]
         let step: [String: Any] = ["type": "object", "additionalProperties": false, "required": Array(stepProperties.keys).sorted(),
                                    "properties": stepProperties]
@@ -500,7 +504,8 @@ enum ScreenPlanParser {
     static let actions = ["menu", "press", "fill", "toggle", "choose", "mac", "save", "click", "type", "key", "play", "wait", "drag",
                           "scroll", "switch_app", "remember", "attach", "open_file", "compose_email", "new_note", "copy_to_note", "look_up", "make_table",
                           "list_files", "read_file", "write_file", "make_folder", "move_files", "copy_files", "rename_file",
-                          "convert_images", "calculate", "find_app_action", "app_action", "save_screenshot", "script", "script_terms"]
+                          "convert_images", "calculate", "find_app_action", "app_action", "save_screenshot", "script", "script_terms",
+                          "draw", "clear_drawing"]
     /// Small, unambiguous slips a model makes, mapped to Bibbles' own names.
     static let actionAliases = ["tap": "click", "left_click": "click", "mouse_click": "click", "double_click": "click",
                                 "type_text": "type", "input": "type", "write": "type", "keypress": "key", "press_key": "key",
@@ -530,7 +535,9 @@ enum ScreenPlanParser {
                                 "convert_image": "convert_images", "convert": "convert_images", "resize_images": "convert_images",
                                 "calc": "calculate", "compute": "calculate", "math": "calculate",
                                 "screenshot": "save_screenshot", "take_screenshot": "save_screenshot", "capture_screen": "save_screenshot",
-                                "capture_screenshot": "save_screenshot", "screen_capture": "save_screenshot", "save_image": "save_screenshot"]
+                                "capture_screenshot": "save_screenshot", "screen_capture": "save_screenshot", "save_image": "save_screenshot",
+                                "sketch": "draw", "draw_shapes": "draw", "draw_on_screen": "draw", "annotate": "draw",
+                                "clear_drawings": "clear_drawing", "erase_drawing": "clear_drawing", "remove_drawing": "clear_drawing"]
 
     /// Accepts safe variations: "type"/"kind"/"step" for "action", known aliases,
     /// "coordinate": [x, y] or "point": {x, y}, "key" for "keys", "url" for open_url;
@@ -833,6 +840,19 @@ enum ScreenPlanParser {
             guard !names.isEmpty, let format = text("to") ?? text("format") else { return nil }
             let size = (object["max_size"] as? NSNumber)?.intValue
             return .file(.convertImages(names: names, folder: text("folder"), format: format, maxSize: size))
+        case "draw":
+            let raw = [object["shapes"], object["strokes"], object["shapes_json"], object["strokes_json"]]
+                .compactMap { $0 }.first { !($0 is NSNull) }
+            var json = raw as? String ?? ""
+            if json.isEmpty, let raw, JSONSerialization.isValidJSONObject(raw),
+               let data = try? JSONSerialization.data(withJSONObject: raw) {
+                json = String(data: data, encoding: .utf8) ?? ""
+            }
+            let trimmed = json.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed.count <= 40_000 else { return nil }
+            return .draw(trimmed)
+        case "clear_drawing":
+            return .draw("")
         case "calculate":
             guard let expression = text("expression") ?? text("text") ?? text("value") else { return nil }
             return .file(.calculate(expression))
@@ -2541,6 +2561,8 @@ enum ScreenAction {
     case appAction(tool: String, arguments: String, asksFirst: Bool)
     /// A checked script for one app, or a look at its scripting dictionary.
     case script(ScreenScriptTask)
+    /// Pieces drawn on the screen (global top-left points), or the drawing taken away.
+    case draw(ScreenDrawing)
 
     /// Done without the screen: the user's app needn't come to the front.
     var isOffScreen: Bool {
@@ -2600,8 +2622,15 @@ enum ScreenAction {
         case .saveScreenshot: return "saveScreenshot"
         case .appAction: return "appAction"
         case .script: return "script"
+        case .draw: return "draw"
         }
     }
+}
+
+/// The agent's drawing, already placed on the screen.
+struct ScreenDrawing {
+    var strokes: [(points: [CGPoint], stroke: LiveDrawing.Stroke)] = []
+    var clear = false
 }
 
 struct ScreenPreview {
@@ -2982,6 +3011,20 @@ enum ScreenPlanValidator {
                 }
                 add(.findAppAction(app, query: query), "Find \(app.name) actions: “\(query)”")
                 waitsForData = true
+            case .draw(let json):
+                if json.isEmpty { add(.draw(ScreenDrawing(clear: true)), "Take away the drawing"); continue }
+                guard let frame = snapshot.screenFrame, frame.width > 0, frame.height > 0 else {
+                    drop(index, "Bibbles needs Screen Recording to draw on screen"); continue
+                }
+                switch LiveDrawing.parse(json, aspect: frame.width / frame.height) {
+                case .failure(let problem):
+                    drop(index, "the drawing couldn't be read: " + problem.message)
+                case .success(let strokes):
+                    let placed = strokes.map { stroke in
+                        (points: stroke.points.compactMap { point(Double($0.x) / 1000, Double($0.y) / 1000) }, stroke: stroke)
+                    }
+                    add(.draw(ScreenDrawing(strokes: placed)), "Draw \(strokes.count) piece\(strokes.count == 1 ? "" : "s") on the screen")
+                }
             case .script(let planned):
                 let name = planned.app.isEmpty ? snapshot.appName : planned.app
                 guard let target = ScreenApps.find(name), let bundle = target.bundleURL else {
@@ -3570,6 +3613,7 @@ enum ScreenAgentPrompt {
         - move_files {"files":["a.pdf","b.pdf"],"folder":"Downloads","to":"Desktop/Invoices"}; copy_files the same, to copy. A folder that isn't there yet: make_folder first, in the same answer.
         - rename_file {"name":"IMG_2041.jpg","folder":"Downloads","new_name":"Goa beach.jpg"}
         - convert_images {"files":["IMG_2041.heic"],"folder":"Downloads","to":"jpg","max_size":1600}: new copies in jpg, png, heic or tiff beside the originals (max_size: the longest side in pixels, optional).
+        - draw {"shapes":[{"shape":"circle","x":500,"y":500,"r":60,"fill":"gold","glow":true,"label":"Sun"},{"shape":"circle","x":500,"y":500,"r":150,"color":"gray","width":1,"dashed":true},{"shape":"text","x":500,"y":60,"text":"The Solar System","size":28}]}: draws on the user's screen, over everything, in one step; the pieces appear one after another. Use it whenever the user asks to draw, sketch, show or explain something with a picture (a shape, a diagram, the solar system, how a heart pumps, a graph). x and y go from 0 to 1000 on the SCREENSHOT; r, rx, ry and w are in x units, so circles stay round. Shapes: circle, dot, ellipse (rx, ry), triangle, square, pentagon, hexagon, octagon, polygon (sides), star, rect (x,y top-left, w, h), line or arrow (from [x,y], to [x,y]), arc (start, end degrees), text (text, size 10-48); free outlines as {"points":[[x,y],…],"smooth":true}. Each piece may have color, fill (a colour: shaded so it looks round), glow true, dashed true, width 1-12, label. MAKE IT IMPRESSIVE, like a good illustration, never a few bare outlines: a title at the top, real colours (a gold glowing sun; planets in their own colours and sizes from small to large), thin dashed guides (orbits), every part labelled, balanced across the screen, 15 to 50 pieces. Explain it in "answer" (shown and read aloud) in the same order the pieces are drawn, with "done": true. clear_drawing {} takes the drawing away.
         - calculate {"expression":"(4250 * 3) * 1.18"}: exact arithmetic (+ - * / ^, brackets, 18% = 0.18), on the next look. Use it for every total, sum, average, difference or percentage instead of working it out yourself.
         Files are named exactly as list_files showed them, or with words the user said; folders are Desktop, Documents, Downloads or a path inside them ("Documents/Taxes"). They never delete or replace anything (a taken name gets " 2"), and the user can undo them. list_files, read_file, calculate and look_up give you their results on the next look, so after them put only more of these, with "done": false.
         - open_file {"name":"holi7","folder":"Downloads"}: opens a file on the Mac in its usual app. name = words of the file name the user said; folder only when the user said it. Make it the LAST step and set "done": false.
@@ -4358,6 +4402,14 @@ final class ScreenExecutor {
                 result.connectedApp = connectedApp
                 result.foundOnWeb.append("Connected app \(connectedApp.name), actions for “\(query)” (use these names exactly):\n" + lines)
             case .failure(let problem): return problem.message
+            }
+        case .draw(let drawing):
+            if drawing.clear {
+                LiveDrawingOverlay.shared.clear()
+            } else {
+                let drawn = LiveDrawingOverlay.shared.draw(drawing.strokes)
+                Diagnostics.log("screen_agent", ["event": "draw", "pieces": drawn])
+                guard drawn > 0 else { return "nothing could be drawn" }
             }
         case .script(let task):
             switch task.kind {

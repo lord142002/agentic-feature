@@ -483,6 +483,33 @@ final class LiveFlowTests: XCTestCase {
         guard case .failure = LiveDrawing.parse("nope") else { return XCTFail("not json") }
     }
 
+    func testReadyMadeShapesAreExactAndRoundOnAWideScreen() {
+        let raw = #"[{"shape":"circle","x":500,"y":500,"r":100,"fill":"gold","glow":true,"label":"Sun"},"#
+            + #"{"shape":"pentagon","x":500,"y":500,"r":100},{"shape":"star","x":500,"y":500,"r":80},"#
+            + #"{"shape":"arrow","from":[100,100],"to":[400,100],"color":"red"},"#
+            + #"{"shape":"circle","x":500,"y":500,"r":150,"color":"gray","width":1,"dashed":true},"#
+            + #"{"shape":"text","x":500,"y":60,"text":"The Solar System","size":28}]"#
+        guard case .success(let shapes) = LiveDrawing.parse(raw, aspect: 1.6) else { return XCTFail("should parse") }
+        let circle = shapes[0].points
+        let wide = (circle.map(\.x).max()! - circle.map(\.x).min()!) * 1.6
+        let tall = circle.map(\.y).max()! - circle.map(\.y).min()!
+        XCTAssertEqual(wide, tall, accuracy: 2, "round on a 16:10 screen")
+        XCTAssertEqual(shapes[0].fill, LiveDrawing.colorNames["gold"])
+        XCTAssertTrue(shapes[0].glow && shapes[0].closed)
+        XCTAssertEqual(shapes[1].points.count, 5)
+        XCTAssertEqual(shapes[1].points[0].y, 500 - 100 * 1.6, accuracy: 0.01, "a pentagon's first corner points up")
+        XCTAssertEqual(shapes[2].points.count, 10)
+        XCTAssertEqual(shapes[3].points.count, 5, "an arrow has its head")
+        XCTAssertTrue(shapes[4].dashed)
+        XCTAssertNil(shapes[4].fill)
+        XCTAssertEqual(shapes[5].text, "The Solar System")
+        XCTAssertEqual(shapes[5].textSize, 28)
+        guard case .failure = LiveDrawing.parse(#"[{"shape":"circle"}]"#) else { return XCTFail("a circle needs its centre") }
+        guard case .failure = LiveDrawing.parse(#"[{"shape":"blob","x":1,"y":1}]"#) else { return XCTFail("unknown shape") }
+        XCTAssertEqual(LiveDrawingOverlay.stagger(count: 1), 0)
+        XCTAssertEqual(LiveDrawingOverlay.stagger(count: 30), 0.2, accuracy: 0.001, "about 6 s for a whole diagram")
+    }
+
     func testDesktopMode() {
         XCTAssertEqual(LiveDesktop.mode("exit_full_screen"), .exitFullScreen)
         XCTAssertEqual(LiveDesktop.mode("desktop"), .desktop)
