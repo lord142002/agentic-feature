@@ -2320,12 +2320,13 @@ private struct DeveloperPage: View {
                 }
                 RowDivider()
                 SettingRow(title: "Medium tasks",
-                           detail: "The model for tasks Jev calls medium. GPT models use your OpenAI key when it is saved in Developer settings, else OpenRouter. Sonnet 5.5 answers with no thinking; Sol must think, at low; Terra and Luna think at medium. Luna is the cheapest.") {
+                           detail: "The model for tasks Jev calls medium. GPT models use your OpenAI key when it is saved in Developer settings, else OpenRouter. Gemini 3.8 Flash uses your Gemini key when it is saved, else OpenRouter. Sonnet 5.5 answers with no thinking; Sol must think, at low; Terra, Luna and Gemini think at medium. Luna is the cheapest.") {
                     Picker("", selection: $agentMediumModel) {
                         Text("GPT-6.2 Sol · low thinking").tag(AgentSize.mediumSol62)
                         Text("GPT-6.1 Sol · low thinking").tag(AgentSize.mediumSol)
                         Text("GPT-6.1 Terra · medium thinking").tag(AgentSize.mediumTerra)
                         Text("GPT-6 Luna · medium thinking").tag(AgentSize.mediumLuna)
+                        Text("Gemini 3.8 Flash · medium thinking").tag(AgentSize.mediumGemini)
                         Text("Sonnet 5.5 · no thinking").tag(AgentSize.mediumSonnetLow)
                     }
                     .labelsHidden()

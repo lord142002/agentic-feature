@@ -9,7 +9,7 @@ enum AgentSize: String, CaseIterable, Codable {
     /// The planner for this size.
     var model: ModelChoice {
         switch self {
-        case .small: return ModelCatalog.haiku55
+        case .small: return AgentSize.small.models[0]
         case .medium: return AgentSize.mediumModels[0]
         case .hard: return ModelCatalog.sonnet55
         }
@@ -45,6 +45,12 @@ enum AgentSize: String, CaseIterable, Codable {
         UserDefaults.standard.string(forKey: mediumModelKey) == mediumTerra
     }
     static let terraThinking = "medium"
+    /// Medium tasks on Gemini 3.8 Flash (the Gemini key): it thinks at `geminiThinking` (asked for, 20 Dec).
+    static let mediumGemini = "gemini38"
+    static var mediumUsesGemini: Bool {
+        UserDefaults.standard.string(forKey: mediumModelKey) == mediumGemini
+    }
+    static let geminiThinking = "medium"
 
     /// Medium tasks: GPT-6.2 Sol (low thinking) unless another model was picked; then the backup
     /// (GPT-6.1 Sol if 6.2 can't answer).
@@ -54,6 +60,7 @@ enum AgentSize: String, CaseIterable, Codable {
         case mediumSonnetLow: return [ModelCatalog.sonnet55, ModelCatalog.gpt62Sol]
         case mediumTerra: return [ModelCatalog.gpt61Terra, ModelCatalog.gpt62Sol]
         case mediumLuna: return [ModelCatalog.gpt6Luna, ModelCatalog.gpt62Sol]
+        case mediumGemini: return [ModelCatalog.gemini38Flash, ModelCatalog.gpt62Sol]
         default: return [ModelCatalog.gpt62Sol, ModelCatalog.gpt61Sol]
         }
     }
@@ -62,7 +69,8 @@ enum AgentSize: String, CaseIterable, Codable {
     /// couldn't make goes to a stronger one), or GPT-6.1 Sol for hard tasks.
     var models: [ModelChoice] {
         switch self {
-        case .small: return [ModelCatalog.haiku55, ModelCatalog.gpt61Terra]
+        // Light tasks: Gemini 3.5 Flash Lite (the Gemini key), stepping up to Haiku 5.5 (asked for, 20 Dec).
+        case .small: return [ModelCatalog.gemini35FlashLite, ModelCatalog.haiku55]
         case .medium: return AgentSize.mediumModels
         case .hard: return [ModelCatalog.sonnet55, ModelCatalog.gpt61Sol]
         }

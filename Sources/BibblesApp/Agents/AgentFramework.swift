@@ -633,7 +633,8 @@ enum AgentPlanner {
         let usage = LocalCostLog.usage(in: data)
         let reply = AgentPlannerReply(text: text, model: model, milliseconds: Int(Date().timeIntervalSince(started) * 1000),
                                       inputTokens: usage.input, outputTokens: usage.output, usedBackup: backup,
-                                      reportedCost: model.provider == .openrouter && !viaOpenAI(model) ? AgentPlannerReply.reportedCost(in: data) : nil)
+                                      reportedCost: model.provider == .openrouter && !viaOpenAI(model) && !viaGemini(model)
+                                          ? AgentPlannerReply.reportedCost(in: data) : nil)
         LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: schemaName.replacingOccurrences(of: "_", with: " ") + (careful ? "" : " (quick)")
                                                           + (backup ? " (backup)" : ""),
                                                       model: loggedModel(model), inputTokens: usage.input, outputTokens: usage.output,
@@ -706,6 +707,10 @@ enum AgentPlanner {
         // Thinking counts toward the limit: a set level gets room for it.
         let effort = effort.map { Self.effort($0, for: model) }
         let maxTokens = effort == nil || effort == "none" ? maxTokens : maxTokens + 3_000
+        if viaGemini(model) {
+            return try geminiRequest(model: model, system: system, user: user, maxTokens: maxTokens, image: image,
+                                     effort: effort ?? reasoningEffort(for: model, careful: careful), stream: stream)
+        }
         if viaOpenAI(model) {
             return try openAIRequest(model: model, system: system, user: user, schema: schema, schemaName: schemaName,
                                      strictSchema: strictSchema, maxTokens: maxTokens, image: image,
@@ -794,12 +799,54 @@ enum AgentPlanner {
         model.provider == .openrouter && model.id.hasPrefix("openai/") && !(DeveloperKeychain.read(.openai) ?? "").isEmpty
     }
 
+    /// Google models (Gemini 3.8 Flash, 3.5 Flash Lite) go straight to Google with the Gemini key saved in
+    /// Settings → Developer, when there is one, instead of through OpenRouter.
+    static func viaGemini(_ model: ModelChoice) -> Bool {
+        model.provider == .openrouter && model.id.hasPrefix("google/") && !(DeveloperKeychain.read(.google) ?? "").isEmpty
+    }
+
     static func providerName(_ model: ModelChoice) -> String {
-        model.provider == .anthropic ? "Anthropic" : viaOpenAI(model) ? "OpenAI" : "OpenRouter"
+        model.provider == .anthropic ? "Anthropic" : viaOpenAI(model) ? "OpenAI" : viaGemini(model) ? "Gemini" : "OpenRouter"
     }
 
     static func keySlot(_ model: ModelChoice) -> DeveloperKeySlot {
-        viaOpenAI(model) ? .openai : model.provider.keySlot
+        viaOpenAI(model) ? .openai : viaGemini(model) ? .google : model.provider.keySlot
+    }
+
+    /// Google's OpenAI-style door: the same chat format, with the Gemini key.
+    static let geminiChatURL = URL(string: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")!
+
+    /// The model's name at Google: "google/gemini-3.8-flash" is "gemini-3.8-flash".
+    static func geminiModelID(_ model: ModelChoice) -> String {
+        model.id.hasPrefix("google/") ? String(model.id.dropFirst("google/".count)) : model.id
+    }
+
+    /// A Gemini planning call on the Gemini key. No response format (Gemini refuses loosely defined
+    /// ones, as on OpenRouter): the instructions ask for JSON and the reply is read forgivingly.
+    static func geminiRequest(model: ModelChoice, system: String, user: String, maxTokens: Int, image: Data?,
+                              effort: String, stream: Bool) throws -> URLRequest {
+        let userContent: Any
+        if let image {
+            userContent = [["type": "text", "text": user],
+                           ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + image.base64EncodedString()]]]
+                as [[String: Any]]
+        } else {
+            userContent = user
+        }
+        var body: [String: Any] = [
+            "model": geminiModelID(model),
+            "messages": [["role": "system", "content": system], ["role": "user", "content": userContent]],
+            "max_tokens": maxTokens,
+            "reasoning_effort": Self.effort(effort, for: model)
+        ]
+        if stream { body["stream"] = true }
+        var request = URLRequest(url: geminiChatURL)
+        request.httpMethod = "POST"
+        request.timeoutInterval = stream ? LocalBackend.streamTimeout : LocalBackend.timeout
+        request.setValue("Bearer " + (try LocalBackend.key(.google)), forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return request
     }
 
     static let openAIChatURL = URL(string: "https://api.openai.com/v1/chat/completions")!
@@ -811,7 +858,7 @@ enum AgentPlanner {
 
     /// The cost log's model column: which key paid, so a call on the OpenAI key is told from OpenRouter.
     static func loggedModel(_ model: ModelChoice) -> String {
-        viaOpenAI(model) ? model.id + " (OpenAI key)" : model.id
+        viaOpenAI(model) ? model.id + " (OpenAI key)" : viaGemini(model) ? model.id + " (Gemini key)" : model.id
     }
 
     /// The same request in OpenAI's own Chat Completions form: the model without "openai/",
@@ -851,12 +898,17 @@ enum AgentPlanner {
 
     /// Models that can't turn thinking off (OpenRouter lists their reasoning as mandatory, "low" the least).
     static let mustThink: Set<String> = [ModelCatalog.gpt61Sol.id, ModelCatalog.gpt62Sol.id]
+    /// Gemini 3 models can't be sure to turn thinking off: "low" is the least sent to them.
+    static let geminiThinks: Set<String> = [ModelCatalog.gemini38Flash.id, ModelCatalog.gemini35FlashLite.id]
 
     /// The level sent for a model: "none" becomes "low" on a model that must think, and "medium" on
-    /// GPT-6.1 Terra or GPT-6 Luna when it is the medium-task model (Settings → Developer → Medium tasks).
+    /// GPT-6.1 Terra, GPT-6 Luna or Gemini 3.8 Flash when it is the medium-task model (Settings → Developer →
+    /// Medium tasks). Gemini models think at least at "low".
     static func effort(_ effort: String, for model: ModelChoice) -> String {
         guard effort == "none" else { return effort }
         if mustThink.contains(model.id) { return "low" }
+        if model.id == ModelCatalog.gemini38Flash.id, AgentSize.mediumUsesGemini { return AgentSize.geminiThinking }
+        if geminiThinks.contains(model.id) { return "low" }
         if model.id == ModelCatalog.gpt6Luna.id, AgentSize.mediumUsesLuna { return AgentSize.lunaThinking }
         if model.id == ModelCatalog.gpt61Terra.id, AgentSize.mediumUsesTerra { return AgentSize.terraThinking }
         return effort

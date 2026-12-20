@@ -9,7 +9,8 @@ final class AgentSizingTests: XCTestCase {
     }
 
     func testEachSizeHasItsModelAndStepsUp() {
-        XCTAssertEqual(AgentSize.small.models.map(\.id), [ModelCatalog.haiku55.id, ModelCatalog.gpt61Terra.id])
+        XCTAssertEqual(AgentSize.small.models.map(\.id), [ModelCatalog.gemini35FlashLite.id, ModelCatalog.haiku55.id])
+        XCTAssertEqual(AgentSize.small.model.id, ModelCatalog.gemini35FlashLite.id)
         XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt62Sol.id, ModelCatalog.gpt61Sol.id])
         XCTAssertEqual(AgentSize.medium.model.id, ModelCatalog.gpt62Sol.id)
         XCTAssertEqual(AgentSize.hard.models.first?.id, ModelCatalog.sonnet55.id)
@@ -68,6 +69,35 @@ final class AgentSizingTests: XCTestCase {
         XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt61Terra), "none")
     }
 
+    func testMediumCanUseGeminiOnTheGeminiKey() throws {
+        let defaults = UserDefaults.standard
+        defaults.set(AgentSize.mediumGemini, forKey: AgentSize.mediumModelKey)
+        let savedKeys = DeveloperKeychain.testOverride
+        DeveloperKeychain.testOverride = [.google: "test-gemini-key"]
+        defer {
+            defaults.removeObject(forKey: AgentSize.mediumModelKey)
+            DeveloperKeychain.testOverride = savedKeys
+        }
+        XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gemini38Flash.id, ModelCatalog.gpt62Sol.id])
+        XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gemini38Flash), "medium")
+        XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gemini35FlashLite), "low")
+        XCTAssertEqual(AgentPlanner.thinkingLabel("none", for: ModelCatalog.gemini38Flash), "medium thinking")
+        // Google's own door with the Gemini key: Google's model name, the thinking level, the screenshot.
+        let body = StubURLProtocol.json(of: try AgentPlanner.geminiRequest(model: ModelCatalog.gemini38Flash, system: "S", user: "U",
+                                                                            maxTokens: 4_000, image: Data([1, 2]), effort: "none",
+                                                                            stream: false))
+        XCTAssertEqual(body["model"] as? String, "gemini-3.8-flash")
+        XCTAssertEqual(body["reasoning_effort"] as? String, "medium")
+        XCTAssertNil(body["response_format"])
+        let user = (body["messages"] as? [[String: Any]])?.last?["content"] as? [[String: Any]]
+        XCTAssertEqual(user?.last?["type"] as? String, "image_url")
+        // Planning calls for Gemini models take that door while a Gemini key is saved.
+        let routed = try AgentPlanner.request(model: ModelCatalog.gemini38Flash, system: "S", user: "U", effort: "none")
+        XCTAssertEqual(routed.url?.host, "generativelanguage.googleapis.com")
+        XCTAssertEqual(routed.value(forHTTPHeaderField: "Authorization"), "Bearer test-gemini-key")
+        XCTAssertEqual(AgentPlanner.loggedModel(ModelCatalog.gemini35FlashLite), "google/gemini-3.5-flash-lite (Gemini key)")
+    }
+
     func testMediumCanStillUseSol61() {
         let defaults = UserDefaults.standard
         defaults.set(AgentSize.mediumSol, forKey: AgentSize.mediumModelKey)
@@ -121,6 +151,8 @@ final class AgentSizingTests: XCTestCase {
 
     func testTheModelNoteNamesModelAndSize() {
         XCTAssertEqual(AgentSizing.note(model: ModelCatalog.haiku55, size: .small, backup: false), "Haiku 5.5 · small task · no thinking")
+        XCTAssertEqual(AgentSizing.note(model: ModelCatalog.gemini35FlashLite, size: .small, backup: false),
+                       "Gemini 3.5 Flash Lite · small task · low thinking")
         XCTAssertEqual(AgentSizing.note(model: ModelCatalog.gpt61Terra, size: .small, backup: true),
                        "GPT-6.1 Terra · small task · no thinking (stepped up)")
         XCTAssertEqual(AgentSizing.note(model: ModelCatalog.gpt61Sol, size: .medium, backup: false),

@@ -109,7 +109,11 @@ enum ModelCatalog {
     static let textToSpeechOutputPerMillion = 6.00
     static let deepgramModel = "nova-3"
 
-    static let all: [ModelChoice] = [deepSeekFlash, haiku45, haiku55, sonnet55, gpt5Mini, gemini38Flash, jev, gpt61Sol, gpt62Sol, gpt61Terra, gpt6Luna, kimiK3]
+    /// Small agent tasks: Google's cheapest quick model, on the Gemini key when one is saved (else OpenRouter).
+    /// The price is an estimate: check it against Google's price list.
+    static let gemini35FlashLite = ModelChoice(id: "google/gemini-3.5-flash-lite", provider: .openrouter,
+                                               name: "Gemini 3.5 Flash Lite", inputPerMillion: 0.10, outputPerMillion: 0.40)
+    static let all: [ModelChoice] = [deepSeekFlash, haiku45, haiku55, sonnet55, gpt5Mini, gemini38Flash, gemini35FlashLite, jev, gpt61Sol, gpt62Sol, gpt61Terra, gpt6Luna, kimiK3]
 
     // MARK: Choices
 
