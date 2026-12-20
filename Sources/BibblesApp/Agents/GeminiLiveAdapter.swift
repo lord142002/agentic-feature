@@ -538,10 +538,6 @@ final class GeminiLiveAdapter {
             Diagnostics.log("live", ["duplexDraining": true])
         case "output.audio.append":
             guard let text = event["data"] as? String, let data = Data(base64Encoded: text), !data.isEmpty else { break }
-            let now = ContinuousClock.now
-            playbackEnds = max(playbackEnds, now) + .milliseconds(data.count / 2 * 1000 / 24_000)
-            // Speech, not the silence the continuous stream also carries.
-            if VoiceLevel.normalizedRMS(data) >= 0.02 { modelSpeechEnds = playbackEnds }
             play(data)
         case "output.interrupted":
             clearAudio()
@@ -631,6 +627,10 @@ final class GeminiLiveAdapter {
         case "ready" where !ready:
             ready = true
             deadline?.cancel()
+            if direct, !qwen, !duplex {
+                echoGate = LiveSpeakerRoute.mayEcho()
+                Diagnostics.log("live", ["geminiVoice": true, "echoGate": echoGate, "model": model])
+            }
             if !actsItself { startLocalSpeech() }
             engine.attach(player)
             engine.connect(player, to: engine.mainMixerNode, format: format)
@@ -682,7 +682,8 @@ final class GeminiLiveAdapter {
             }
             notify(.ready)
         case "audio" where ready:
-            break // Gemini output transcription supplies the visible reply.
+            // Gemini 3.8 Live and Live 1 speak out loud; the transcript still shows in the notch.
+            if direct, !qwen, let text = event["data"] as? String, let data = Data(base64Encoded: text) { play(data) }
         case "caption" where ready:
             if let text = event["text"] as? String {
                 // The model started answering: its first call finds the controls already read.
@@ -767,7 +768,11 @@ final class GeminiLiveAdapter {
            !CGPreflightScreenCaptureAccess() || NSWorkspace.shared.frontmostApplication?.processIdentifier != window.pid {
             endScreenSharing("Screen sharing ended because window access changed.")
         }
-        if VoiceLevel.normalizedRMS(frame.linearPCM16) >= 0.24 {
+        // Gemini's voice on the Mac's own speakers: no echo cancelling here, so while it speaks the mic sends
+        // silence (Duplex must never stop receiving audio). With headphones it hears you throughout.
+        let echo = direct && !qwen && echoGate && modelSpeechEnds.map { ContinuousClock.now < $0 + .milliseconds(300) } == true
+        let pcm = echo ? Data(count: frame.linearPCM16.count) : frame.linearPCM16
+        if VoiceLevel.normalizedRMS(pcm) >= 0.24 {
             if actsItself { taskMetrics.heard(at: Date()) }
             if direct, let previous = lastInputVoice, previous.duration(to: frame.capturedAt) > .seconds(1),
                pendingAction == nil, earlyNavigation == nil {
@@ -779,18 +784,12 @@ final class GeminiLiveAdapter {
         }
         if let localSpeech, let format = localAudioFormat,
            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 320),
-           let samples = buffer.int16ChannelData?[0], frame.linearPCM16.count == PCMFrame.byteCount {
+           let samples = buffer.int16ChannelData?[0], pcm.count == PCMFrame.byteCount {
             buffer.frameLength = 320
-            frame.linearPCM16.copyBytes(to: UnsafeMutableRawBufferPointer(start: samples, count: PCMFrame.byteCount))
+            pcm.copyBytes(to: UnsafeMutableRawBufferPointer(start: samples, count: PCMFrame.byteCount))
             localSpeech.append(buffer)
         }
         notify(.microphone(frame))
-        var pcm = frame.linearPCM16
-        // Duplex on the Mac's own speakers: no echo cancelling here, so while the model speaks the mic sends
-        // silence (it must never stop sending: Duplex stalls without audio). Headphones: it hears you throughout.
-        if duplex, echoGate, let end = modelSpeechEnds, ContinuousClock.now < end + .milliseconds(300) {
-            pcm = Data(count: pcm.count)
-        }
         enqueue(["type": "audio", "data": pcm.base64EncodedString()])
     }
 
@@ -1283,7 +1282,8 @@ final class GeminiLiveAdapter {
     private func play(_ data: Data) {
         guard data.count.isMultiple(of: 2), !data.isEmpty else { return }
         let count = data.count / 2
-        guard count <= 48_000, queuedSamples + count <= 48_000,
+        // Up to 30 s queued: Gemini sends a reply faster than it plays.
+        guard count <= 48_000, queuedSamples + count <= 720_000,
               let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)),
               let samples = buffer.floatChannelData?[0] else { return }
         buffer.frameLength = AVAudioFrameCount(count)
@@ -1293,6 +1293,9 @@ final class GeminiLiveAdapter {
                 samples[index] = Float(Int16(littleEndian: sample)) / 32768
             }
         }
+        // When the queued voice finishes, and when its last speech (not silence) does: the mic's echo gate.
+        playbackEnds = max(playbackEnds, ContinuousClock.now) + .milliseconds(count * 1000 / 24_000)
+        if VoiceLevel.normalizedRMS(data) >= 0.02 { modelSpeechEnds = playbackEnds }
         queuedSamples += count
         let epoch = playbackEpoch
         player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
@@ -1308,6 +1311,9 @@ final class GeminiLiveAdapter {
         playbackEpoch = UUID()
         queuedSamples = 0
         player.stop()
+        // Nothing is playing now: the mic opens at once.
+        playbackEnds = .now
+        modelSpeechEnds = nil
     }
 
     private func fail(_ message: String) {
