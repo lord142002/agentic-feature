@@ -2200,7 +2200,29 @@ enum ScreenAX {
     }
 
     static func click(at point: CGPoint) {
+        click(at: point, restoring: userPointer)
+    }
+
+    /// A click the way a hand makes it, for menus that Accessibility can't press (Office's): the
+    /// pointer comes onto the item from a few points to its left, so the app sees it arrive even when
+    /// the user's own pointer was resting right there, and stays a moment so the item lights up before
+    /// the press. Once (20 Dec), a press straight onto Excel's "Text that Contains…" closed the menu
+    /// with nothing chosen. Why isn't known for sure; the user's pointer was resting on that item.
+    static func hoverAndClick(at point: CGPoint) async {
         let saved = userPointer
+        letThrough(at: point)
+        AgentPointerController.shared.move(to: point)
+        let source = CGEventSource(stateID: .combinedSessionState)
+        for spot in [CGPoint(x: point.x - 6, y: point.y), point] {
+            CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: spot, mouseButton: .left)?
+                .post(tap: .cghidEventTap)
+            try? await Task.sleep(nanoseconds: 40_000_000)
+        }
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        click(at: point, restoring: saved)
+    }
+
+    private static func click(at point: CGPoint, restoring saved: CGPoint?) {
         letThrough(at: point)
         AgentPointerController.shared.move(to: point)
         let source = CGEventSource(stateID: .combinedSessionState)
@@ -3269,6 +3291,14 @@ enum ScreenClickSnap {
         return !(there == wanted || there.contains(wanted) || wanted.contains(there))
     }
 
+    /// What is under the point is readable and is the plan's item.
+    static func lands(label: String, underneath: String) -> Bool {
+        let wanted = ScreenAX.normalized(label)
+        let there = ScreenAX.normalized(underneath)
+        guard !wanted.isEmpty, !there.isEmpty else { return false }
+        return !missed(label: label, underneath: underneath)
+    }
+
     /// The middle of the one open menu item called exactly `label`, when `point` is outside it and
     /// within `reach` of it; nil when there is none, or more than one.
     static func target(label: String, point: CGPoint, items: [(title: String, frame: CGRect)],
@@ -3329,11 +3359,19 @@ enum ScreenOneStep {
     /// (click the Name Box, type D2:D7, Return): a look of its own for OK cost about 5 s (20 Dec run).
     /// No scripts here either: in Excel they failed or changed nothing for a minute at the start of every
     /// run (each one a paid look), so these apps are worked on the screen, as a person would.
-    static func first(of plan: ScreenPlan) -> ScreenPlan {
+    /// `earlierClicks`: clicks that already worked in this task. A way through menus that worked runs again
+    /// in one look (see `replayLength`).
+    static func first(of plan: ScreenPlan, earlierClicks: [ScreenStep] = []) -> ScreenPlan {
         let steps = plan.steps.filter { if case .script = $0 { return false } else { return true } }
         var one = plan
         if steps.isEmpty, !plan.steps.isEmpty {
             one.steps = [.wait(300)]   // only scripts: look again and do it on the screen
+            one.done = false
+            return one
+        }
+        let replayed = replayLength(steps, earlierClicks: earlierClicks)
+        if replayed >= 2 {
+            one.steps = Array(steps.prefix(replayed))
             one.done = false
             return one
         }
@@ -3345,6 +3383,56 @@ enum ScreenOneStep {
         one.steps = kept
         one.done = false
         return one
+    }
+
+    /// At most this many clicks replayed in one look (Conditional Formatting ▸ Highlight Cells Rules ▸ Text that
+    /// Contains… is three). 20 Dec: each colour rule took about 7 looks, most of them opening the same menus again.
+    static let maxReplayedClicks = 4
+
+    /// How many of the first steps are clicks that already worked in this task: each at the same spot (about 1%
+    /// of the screen) with the same name. Two or more run in one look; from the second on, the executor checks
+    /// the item is under the point before clicking (`ScreenExecutor.checksReplayedClicks`).
+    static func replayLength(_ steps: [ScreenStep], earlierClicks: [ScreenStep]) -> Int {
+        var count = 0
+        for step in steps.prefix(maxReplayedClicks) {
+            guard case .click(_, _, let label, _) = step, !label.trimmingCharacters(in: .whitespaces).isEmpty,
+                  earlierClicks.contains(where: { replays(step, $0) }) else { break }
+            count += 1
+        }
+        return count
+    }
+
+    /// The same click as `earlier`: the same spot and the same (non-empty) name.
+    static func replays(_ step: ScreenStep, _ earlier: ScreenStep) -> Bool {
+        guard case let .click(_, _, label, _) = step, case let .click(_, _, earlierLabel, _) = earlier else { return false }
+        let one = ScreenAX.normalized(label), two = ScreenAX.normalized(earlierLabel)
+        return !one.isEmpty && one == two && step.repeats(earlier)
+    }
+
+    /// A click that worked, added to the task's list once (the same item at the same spot again isn't added).
+    static func remember(_ click: ScreenStep, in clicks: inout [ScreenStep]) {
+        guard case let .click(_, _, label, _) = click, !ScreenAX.normalized(label).isEmpty,
+              !clicks.contains(where: { replays(click, $0) }) else { return }
+        clicks.append(click)
+        if clicks.count > maxKnownClicks { clicks.removeFirst(clicks.count - maxKnownClicks) }
+    }
+
+    static let maxKnownClicks = 16
+
+    /// For the planner: where the clicks that worked were, so it can go the same way again in one answer.
+    static func knownClicks(_ clicks: [ScreenStep]) -> String {
+        let spots = clicks.compactMap { step -> String? in
+            guard case let .click(x, y, label, _) = step else { return nil }
+            return "“\(label)” \(Int((x * 1000).rounded())),\(Int((y * 1000).rounded()))"
+        }
+        guard !spots.isEmpty else { return "" }
+        return "\n\nClicks that worked in this task (x,y from 0 to 1000, in the order first clicked): "
+            + spots.joined(separator: "; ") + "."
+    }
+
+    /// A replayed click whose item didn't show (the menu before it didn't open): Bibbles looks again.
+    static func notThereLine(_ label: String) -> String {
+        "“\(label)” wasn't where it was before (its menu may not have opened)"
     }
 
     static func hasScript(_ plan: ScreenPlan) -> Bool {
@@ -3369,11 +3457,17 @@ enum ScreenOneStep {
         changing: you type a value → also click OK (or press return); you pick an option in a list that is already \
         open → also click OK; the Name Box → click it, type the range, press return. Leave OK for the next look only \
         when something else in the dialog must change first (another option, the format). Never a second step after a \
-        click that opens a menu, sub-menu, list or dialog. Bibbles runs them and shows you the new screenshot. On \
+        click that opens a menu, sub-menu, list or dialog, except to go a way that already worked (below). Bibbles runs them and shows you the new screenshot. On \
         that screenshot, first check your last step worked (the menu opened, the right item is highlighted, the box \
         shows the right value, the window closed); if it didn't, try another way, never the same step again. A \
-        menu, list or dialog your last step opened is where the next step happens: click the option in it, never \
-        press escape on it and never click the button that opened it again (that closes it). To \
+        menu, list or dialog your last step opened is where the next step happens: click the option in it at its \
+        place on the screenshot (not a "choose" step), and never click the button that opened it again (that \
+        closes it). Only when the open list is the wrong one (not the one you meant to open), press escape once to \
+        close it, then click the right control. When the option you need isn't in a list, pick the item that lets \
+        you set it yourself (Custom Format…). To go a way that already worked in this task again (the same menus \
+        for the next rule), give ALL its clicks in ONE answer, each at exactly the x and y listed under "Clicks \
+        that worked", ending with the item that opens the window: Bibbles checks each item is there before it \
+        clicks it. To \
         type into a box that already has text (the Name Box, a value box), click it first: Bibbles replaces what \
         is in it. Say what you do now in "summary", short and in the first person: Bibbles says it out loud \
         ("I'll open Highlight Cells Rules.", "I'll enter 50 and click OK."). When the screenshot shows \
@@ -3405,6 +3499,16 @@ enum ScreenAgentPrompt {
         """ + about
     }
 
+    /// Excel's "Format with" list: what is in it, and how to get any other colour. 20 Dec: asked for blue,
+    /// Luna looked for it in the "Style" list and the task stopped.
+    static let excelColours = """
+        Excel's "Format with" list has only Light Red Fill with Dark Red Text, Yellow Fill with Dark Yellow Text, \
+        Green Fill with Dark Green Text, Light Red Fill, Red Text, Red Border and, last, Custom Format… (Customised \
+        Format… in UK English). Any other colour (blue, orange, purple…): choose that last item, then in the Format \
+        Cells window click the Fill tab, click the colour, OK, then OK in the rule window. Leave "Style: Classic" as \
+        it is. For words (Great Britain, Paid) use Highlight Cells Rules ▸ Text that Contains….
+        """
+
     static func system(replyLanguage: String) -> String {
         """
         You operate the user's Mac for Bibbles, like a careful person at the keyboard. You get the user's request, a TEXT description of the front app (menus, buttons, checkboxes, pop-ups, fields, saved-detail placeholders), what was already done, and usually a SCREENSHOT of the screen. Return ONE JSON object only:
@@ -3419,7 +3523,7 @@ enum ScreenAgentPrompt {
         HOW TO DO A TASK, like an expert: pick the most direct way, in this order. (1) Connected app actions and the off-screen file tools below, when they fit (never edit a document's file while it is open in its app: the app would overwrite it). (2) When the description says the app is "scriptable with AppleScript" (Excel, Numbers, Pages, Keynote, Word, PowerPoint, Notes, Reminders, Calendar, Mail, Music, Photos, Safari…), do its work with script steps: no clicks, exact, and the user can keep working. First READ what is there (the sheet's used range and header row, which column holds what, whether the values are numbers or text), then CHANGE it in one script, then READ IT BACK to check (the rules, values or formats are really there, and a count of what changed). (3) Screen steps (menu, press, click, type…) only for what scripting can't do, when the app isn't scriptable, or when a script failed twice or says Automation is off. Notice edge cases and say them in "answer": values exactly at a limit ("above 50" leaves 50 out), text that looks like numbers, empty cells, a column that isn't there. Don't save, close or print a document unless the user asked. Finish with an "answer" that leads with the result and its counts ("The GST column (D6:D24) is green above 50 and red below: 12 green, 7 red; the one at exactly 50 is left as it is. Not saved.").
         - script {"app":"Microsoft Excel","about":"Read the header row and used range","code":"tell application \\\"Microsoft Excel\\\"\\n  set r to used range of active sheet\\n  return {get address of r, value of row 1 of r}\\nend tell"}: runs AppleScript for ONE app (its own words, the app named in quotes), with no clicks; "about" says what it does in a few words. What it returns (or its error) is in "Already done" on the next look, so make it the LAST step of your answer with "done": false. Return what you need to check (addresses, values, counts). Bibbles never runs shell commands, keystrokes, other apps, raw «event» codes, quit, or reads files or the clipboard in a script; scripts that save, send, close, print or delete ask the user first.
         - script_terms {"app":"Microsoft Excel","query":"format condition"}: the app's own scripting words (classes, properties, commands, values) that match, on the next look. Use it before a script when you're not sure of the exact words, or after a script failed with an unknown word.
-        - menu {"path":["File","Export as PDF…"]}: a menu bar path exactly as listed. In Microsoft Office (Excel, Word, PowerPoint), when you use the screen, take the shortest way a skilled person would, through the ribbon you see on the screenshot (click its buttons and drop-down items by sight, one opening per answer) or the menu bar: e.g. Excel sorting ["Data","Sort…"], a chart ["Insert","Chart",…], cell format ["Format","Cells…"]. For Excel conditional formatting use the ready-made rules, never New Rule: Home ribbon ▸ Conditional Formatting ▸ Highlight Cells Rules ▸ Greater Than… / Less Than… / Between… / Equal To… (or Top/Bottom Rules); its window already says "Cell Value greater than": only select all in the value box and type the number, then choose the "Format with" colour (e.g. "Green Fill with Dark Green Text", "Light Red Fill with Dark Red Text") and press OK. One rule per window; for two rules open it twice. Select the cells first. A menu item that opens a window ends your answer: set "done": false and fill the window on your next look.
+        - menu {"path":["File","Export as PDF…"]}: a menu bar path exactly as listed. In Microsoft Office (Excel, Word, PowerPoint), when you use the screen, take the shortest way a skilled person would, through the ribbon you see on the screenshot (click its buttons and drop-down items by sight, one opening per answer) or the menu bar: e.g. Excel sorting ["Data","Sort…"], a chart ["Insert","Chart",…], cell format ["Format","Cells…"]. For Excel conditional formatting use the ready-made rules, never New Rule: Home ribbon ▸ Conditional Formatting ▸ Highlight Cells Rules ▸ Greater Than… / Less Than… / Between… / Equal To… (or Top/Bottom Rules); its window already says "Cell Value greater than": only select all in the value box and type the number, then choose the "Format with" colour and press OK. \(excelColours) One rule per window; for two rules open it twice. Select the cells first. A menu item that opens a window ends your answer: set "done": false and fill the window on your next look.
         EXCEL AND SHEETS ON SCREEN: select a range by clicking the Name Box (top left, left of the formula bar, it shows the current cell such as D6), typing the range ("D6:D24", data cells only, never the header) and pressing return; check the status bar's Count before going on. When you finish formatting a range, click an empty cell outside it so the user sees the result.
         CHECK AS YOU GO, like a careful person: after typing into a box in a window (a value, a name, a number), look at the box on the next screenshot before pressing OK; if it shows something else (an old "0", the text twice), select all in it (cmd+a) and type again. A "the box shows …" line in "Already done" means the typing didn't take: fix it first.
         CLEAR THE WAY FIRST: if something that isn't part of the task covers the work or takes the keys (macOS's screenshot toolbar, a tooltip, a notification, an open menu left from before the task), close it first (key escape, or its close button), then go on. A menu, list or dialog that YOUR last step opened is not in the way: choose from it.
@@ -3555,6 +3659,28 @@ enum ScreenAgentPrompt {
 
 // MARK: - Execute
 
+/// One step per look: a step that failed (a list option not found, a replayed item not there) doesn't end the
+/// task. Bibbles looks again and the planner tries another way, at most `maxInARow` times in a row. 20 Dec:
+/// "Couldn't choose Classic" ended a task two rules into three.
+enum ScreenStepRecovery {
+    static let maxInARow = 2
+    static let prefix = "Didn't work: "
+
+    /// Problems that always end the task: the user said no or pressed Stop, a never-pressed button, a limit.
+    static let endsTask = ["never pressed", "you stopped", "step limit", "failed in a row"]
+
+    static func recovers(_ problem: String?, stoppedByUser: Bool, inARow: Int) -> Bool {
+        guard let problem, !stoppedByUser, inARow < maxInARow else { return false }
+        return !endsTask.contains { problem.contains($0) }
+    }
+
+    /// For the next look: what failed and why.
+    static func line(step: String?, problem: String) -> String {
+        let what = step.map { "\($0) (\(problem))" } ?? problem
+        return prefix + what + ". Look at this screenshot and do it another way, not that step again."
+    }
+}
+
 /// The result of verifying an action via AX read-back.
 enum ScreenVerifyResult {
     /// AX confirmed the action changed something.
@@ -3619,6 +3745,11 @@ final class ScreenExecutor {
     /// "pressed" through Accessibility. Pressing Office's ribbon and menu items by name opened and closed
     /// their menus (Conditional Formatting ▸ Highlight Cells Rules), so Bibbles kept clicking the same button.
     var clicksByPlace = false
+    /// This round replays clicks that worked before (Conditional Formatting ▸ Highlight Cells Rules ▸ Text that
+    /// Contains…): from the second click on, the item must be under the point before Bibbles clicks it.
+    var checksReplayedClicks = false
+    /// Clicks begun in this run (the first is on the screenshot the plan was made on; later ones aren't).
+    private var clicksThisRun = 0
     /// Menus and their items: always a real click (pressing a menu item that opens a submenu closes the menu).
     static let menuRoles: Set<String> = ["AXMenuItem", "AXMenuButton", "AXMenuBarItem", "AXMenu", "AXPopUpButton"]
 
@@ -3743,6 +3874,7 @@ final class ScreenExecutor {
                      mayRun: (ScreenAction) -> Bool = { _ in true },
                      progress: (Int, Int) -> Void) async -> ScreenRunResult {
         var result = ScreenRunResult(total: total())
+        clicksThisRun = 0
         consecutiveFailures = 0
         lastFailedActionKind = nil
         documentFolder = ScreenAX.documentURL(of: app)?.deletingLastPathComponent()
@@ -3918,7 +4050,11 @@ final class ScreenExecutor {
             let items = ScreenAX.children(found.element).flatMap(ScreenAX.children)
             guard let item = items.first(where: { ScreenAX.normalized(ScreenAX.title($0)) == ScreenAX.normalized(option) }),
                   ScreenAX.press(item) else {
-                ScreenAX.postKey(53)   // Escape: close the list it opened
+                // Escape closes the list it opened. In Office, where a pop-up may not open when pressed, Escape
+                // with no list open would close the whole window (the rule being made), so only with one open.
+                if !clicksByPlace || !ScreenAX.openMenuItems(in: app, deadline: Date().addingTimeInterval(0.3)).isEmpty {
+                    ScreenAX.postKey(53)
+                }
                 return "couldn't choose “\(option)”"
             }
         case .mailto(let url):
@@ -3977,13 +4113,15 @@ final class ScreenExecutor {
             if ScreenAX.textRoles.contains(role) {
                 AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
                 ScreenAX.click(at: middle)
-            } else if role == "AXRow" || role == "AXCell" || clicksByPlace || Self.menuRoles.contains(role)
-                        || !ScreenAX.press(element) {
+            } else if clicksByPlace {
+                await ScreenAX.hoverAndClick(at: middle)
+            } else if role == "AXRow" || role == "AXCell" || Self.menuRoles.contains(role) || !ScreenAX.press(element) {
                 // Rows are selected by a real click; pressing them does nothing in most apps.
                 ScreenAX.click(at: middle)
             }
             try? await Task.sleep(nanoseconds: 150_000_000)
         case .click(let point, let label, let isFinalStep):
+            clicksThisRun += 1
             // By name first: a real "Reply" button or "Message body" box is exact.
             if !label.isEmpty, !clicksByPlace,
                let found = await ScreenAX.findControl(label, roles: ScreenAX.controlRoles.union(ScreenAX.textRoles), in: app,
@@ -4036,6 +4174,24 @@ final class ScreenExecutor {
             // Otherwise the point on the screenshot. Whatever is really under it decides, not only the plan's label.
             var target = point
             var underneath = ScreenAX.titleAt(point) ?? ""
+            // A replayed click after the first: its item only shows once the click before it opened its menu.
+            if checksReplayedClicks, clicksThisRun > 1, !ScreenClickSnap.lands(label: label, underneath: underneath) {
+                for _ in 0..<5 {
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    underneath = ScreenAX.titleAt(point) ?? ""
+                    if ScreenClickSnap.lands(label: label, underneath: underneath) { break }
+                }
+                if !ScreenClickSnap.lands(label: label, underneath: underneath) {
+                    guard let snapped = ScreenClickSnap.target(label: label, point: point,
+                                                               items: ScreenAX.openMenuItems(in: app, deadline: Date().addingTimeInterval(0.35)))
+                    else {
+                        Diagnostics.log("screen_agent", ["event": "replay_not_there", "click": clicksThisRun])
+                        return ScreenOneStep.notThereLine(label)
+                    }
+                    target = snapped
+                    underneath = label
+                }
+            }
             // An open menu's item missed by a row or a column (Luna once clicked "Format as Table" for
             // "Greater Than…", and the menu closed): the item itself, when exactly one has that name.
             if clicksByPlace, ScreenClickSnap.missed(label: label, underneath: underneath),
@@ -4053,7 +4209,7 @@ final class ScreenExecutor {
                 guard await confirm("Click “\(name)”", app) else { return "you stopped before “\(name)”" }
             }
             await AgentPointerController.shared.fly(to: target)
-            ScreenAX.click(at: target)
+            if clicksByPlace { await ScreenAX.hoverAndClick(at: target) } else { ScreenAX.click(at: target) }
             try? await Task.sleep(nanoseconds: 450_000_000)
         case .type(let text):
             // Only into a text box: never type into nothing (a box that didn't open).

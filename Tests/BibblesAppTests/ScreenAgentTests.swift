@@ -1802,6 +1802,60 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(ScreenOneStep.first(of: ScreenPlan(summary: "", steps: [script])).steps, [.wait(300)])
     }
 
+    func testAMenuWayThatWorkedRunsAgainInOneLook() {
+        let conditional = ScreenStep.click(x: 0.598, y: 0.072, label: "Conditional Formatting", final: false)
+        let highlight = ScreenStep.click(x: 0.61, y: 0.14, label: "Highlight Cells Rules", final: false)
+        let contains = ScreenStep.click(x: 0.83, y: 0.29, label: "Text that Contains…", final: false)
+        var known: [ScreenStep] = []
+        for step in [conditional, highlight, contains, .type("France"), conditional] { ScreenOneStep.remember(step, in: &known) }
+        XCTAssertEqual(known, [conditional, highlight, contains])
+        // The same three clicks again (copied from the list, a hair off): one look, then the window is filled next look.
+        let again: [ScreenStep] = [.click(x: 0.599, y: 0.071, label: "Conditional Formatting", final: false), highlight,
+                                   .click(x: 0.831, y: 0.29, label: "Text that Contains...", final: false), .type("Great Britain")]
+        XCTAssertEqual(ScreenOneStep.replayLength(again, earlierClicks: known), 3)
+        let one = ScreenOneStep.first(of: ScreenPlan(summary: "", steps: again), earlierClicks: known)
+        XCTAssertEqual(one.steps, Array(again.prefix(3)))
+        XCTAssertFalse(one.done)
+        // Nothing known yet: two steps at most, as before.
+        XCTAssertEqual(ScreenOneStep.first(of: ScreenPlan(summary: "", steps: again)).steps.count, 2)
+        // A click somewhere new, or with another name, ends the replay there.
+        let elsewhere: [ScreenStep] = [conditional, .click(x: 0.7, y: 0.4, label: "Highlight Cells Rules", final: false), contains]
+        XCTAssertEqual(ScreenOneStep.replayLength(elsewhere, earlierClicks: known), 1)
+        let renamed: [ScreenStep] = [conditional, .click(x: 0.61, y: 0.14, label: "Top/Bottom Rules", final: false)]
+        XCTAssertEqual(ScreenOneStep.replayLength(renamed, earlierClicks: known), 1)
+        XCTAssertEqual(ScreenOneStep.replayLength([.click(x: 0.598, y: 0.072, label: "", final: false), highlight], earlierClicks: known), 0)
+        // Never more than four in one look.
+        XCTAssertEqual(ScreenOneStep.replayLength(Array(repeating: conditional, count: 6), earlierClicks: known),
+                       ScreenOneStep.maxReplayedClicks)
+        // The planner reads where they were, from 0 to 1000.
+        let told = ScreenOneStep.knownClicks(known)
+        XCTAssertTrue(told.contains("“Conditional Formatting” 598,72"))
+        XCTAssertTrue(told.contains("“Text that Contains…” 830,290"))
+        XCTAssertEqual(ScreenOneStep.knownClicks([]), "")
+    }
+
+    func testAFailedStepIsTriedAnotherWay() {
+        XCTAssertTrue(ScreenStepRecovery.recovers("couldn't choose “Classic”", stoppedByUser: false, inARow: 0))
+        XCTAssertTrue(ScreenStepRecovery.recovers(ScreenOneStep.notThereLine("Highlight Cells Rules"), stoppedByUser: false, inARow: 1))
+        // At most two in a row, never after Stop, a "no", a never-pressed button or a limit.
+        XCTAssertFalse(ScreenStepRecovery.recovers("couldn't choose “Classic”", stoppedByUser: false, inARow: ScreenStepRecovery.maxInARow))
+        XCTAssertFalse(ScreenStepRecovery.recovers("couldn't choose “Classic”", stoppedByUser: true, inARow: 0))
+        XCTAssertFalse(ScreenStepRecovery.recovers("you stopped before “Send”", stoppedByUser: false, inARow: 0))
+        XCTAssertFalse(ScreenStepRecovery.recovers("“Delete” is never pressed by Bibbles", stoppedByUser: false, inARow: 0))
+        XCTAssertFalse(ScreenStepRecovery.recovers("reached the 60-step limit", stoppedByUser: false, inARow: 0))
+        XCTAssertFalse(ScreenStepRecovery.recovers(nil, stoppedByUser: false, inARow: 0))
+        let line = ScreenStepRecovery.line(step: "Choose “Classic” in “Style”", problem: "couldn't choose “Classic”")
+        XCTAssertTrue(line.hasPrefix(ScreenStepRecovery.prefix))
+        XCTAssertTrue(line.contains("Choose “Classic” in “Style” (couldn't choose “Classic”)"))
+        // A replayed item counts as there only when its name is read under the point.
+        XCTAssertTrue(ScreenClickSnap.lands(label: "Text that Contains…", underneath: "Text that Contains..."))
+        XCTAssertFalse(ScreenClickSnap.lands(label: "Text that Contains…", underneath: ""))
+        XCTAssertFalse(ScreenClickSnap.lands(label: "Text that Contains…", underneath: "Format as Table"))
+        // The prompt knows Excel has no blue preset and how to get one.
+        XCTAssertTrue(ScreenAgentPrompt.excelColours.contains("Custom Format…"))
+        XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("Fill tab"))
+    }
+
     func testScriptStepsAreRead() {
         let raw = #"{"summary":"Read the sheet","done":false,"steps":[{"action":"applescript","app":"Microsoft Excel","about":"Read the header row","code":"tell application \"Microsoft Excel\" to get value of row 1 of used range of active sheet"},{"action":"script_terms","app":"Microsoft Excel","query":"format condition"}]}"#
         XCTAssertEqual(ScreenPlanParser.parse(raw).plan?.steps, [

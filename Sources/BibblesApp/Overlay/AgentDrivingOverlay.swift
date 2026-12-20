@@ -32,10 +32,11 @@ final class AgentVoiceActivity: ObservableObject {
 /// screen. Neither takes clicks (they reach the app underneath) and neither is in Bibbles' screenshots.
 @MainActor
 final class AgentDrivingOverlay {
-    static let pillWidth: CGFloat = 520
-    static let pillHeight: CGFloat = 56
+    /// Small and quiet, like the system's own notch activity: 20 Dec feedback, the first pill was too big.
+    static let pillWidth: CGFloat = 400
+    static let pillHeight: CGFloat = 40
     /// Room round the pill for its glow.
-    static let margin: CGFloat = 22
+    static let margin: CGFloat = 14
     /// Space between the camera notch (or the top of the screen) and the pill.
     static let gap: CGFloat = 6
 
@@ -220,37 +221,33 @@ private struct AgentDrivingBarView: View {
         return text.isEmpty ? "Looking at the screen…" : text
     }
 
-    private var divider: some View {
-        Rectangle().fill(Color.white.opacity(0.12)).frame(width: 1, height: 28)
-    }
-
     var body: some View {
         HStack(spacing: 0) {
-            AgentOrb(size: 40, glowing: glow)
-                .padding(.leading, 8)
-            divider.padding(.horizontal, 12)
+            AgentOrb(size: 26, glowing: glow)
+                .padding(.leading, 7)
             AgentVoiceWave(speaking: voice.speaking)
-                .frame(width: 70, height: 30)
-            VStack(alignment: .leading, spacing: 2) {
+                .frame(width: 36, height: 16)
+                .padding(.leading, 9)
+            VStack(alignment: .leading, spacing: 0) {
                 Text(title)
-                    .font(.system(size: 14.5, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.white)
                 Text(line)
-                    .font(.system(size: 12.5))
+                    .font(.system(size: 11))
                     .foregroundStyle(AgentDrivingColors.subtext)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .id(line)
                     .transition(.opacity)
             }
-            .padding(.leading, 14)
+            .padding(.leading, 9)
             .frame(maxWidth: .infinity, alignment: .leading)
-            divider.padding(.horizontal, 14)
             (Text("esc").fontWeight(.bold).foregroundColor(.white)
                 + Text(" to stop").foregroundColor(AgentDrivingColors.subtext))
-                .font(.system(size: 13))
+                .font(.system(size: 11))
                 .fixedSize()
-                .padding(.trailing, 22)
+                .padding(.leading, 10)
+                .padding(.trailing, 15)
         }
         .frame(width: AgentDrivingOverlay.pillWidth, height: AgentDrivingOverlay.pillHeight)
         .background(AgentPillBackground(glow: glow))
@@ -273,30 +270,29 @@ private struct AgentPillBackground: View {
     let glow: Bool
 
     private static let rim = AngularGradient(gradient: Gradient(stops: [
-        .init(color: AgentDrivingColors.violet.opacity(0.75), location: 0),
-        .init(color: AgentDrivingColors.violet.opacity(0.35), location: 0.16),
-        .init(color: AgentDrivingColors.lilac, location: 0.40),
-        .init(color: AgentDrivingColors.violet.opacity(0.85), location: 0.55),
-        .init(color: AgentDrivingColors.violet.opacity(0.30), location: 0.70),
-        .init(color: AgentDrivingColors.lilac, location: 0.88),
-        .init(color: AgentDrivingColors.violet.opacity(0.75), location: 1)
+        .init(color: AgentDrivingColors.violet.opacity(0.45), location: 0),
+        .init(color: AgentDrivingColors.violet.opacity(0.2), location: 0.16),
+        .init(color: AgentDrivingColors.lilac.opacity(0.7), location: 0.40),
+        .init(color: AgentDrivingColors.violet.opacity(0.45), location: 0.55),
+        .init(color: AgentDrivingColors.violet.opacity(0.18), location: 0.70),
+        .init(color: AgentDrivingColors.lilac.opacity(0.7), location: 0.88),
+        .init(color: AgentDrivingColors.violet.opacity(0.45), location: 1)
     ]), center: .center)
 
     var body: some View {
         let shape = Capsule(style: .continuous)
         ZStack {
-            shape.fill(LinearGradient(colors: [Color(red: 0.075, green: 0.055, blue: 0.17), Color(red: 0.02, green: 0.016, blue: 0.05)],
+            shape.fill(LinearGradient(colors: [Color(red: 0.045, green: 0.035, blue: 0.09), Color.black],
                                       startPoint: .top, endPoint: .bottom))
-            // A soft violet light behind the orb.
-            shape.fill(RadialGradient(colors: [AgentDrivingColors.violet.opacity(0.30), .clear],
-                                      center: UnitPoint(x: 0.05, y: 0.5), startRadius: 0, endRadius: 130))
-            // Glass sheen along the top.
-            shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.22), .white.opacity(0)], startPoint: .top, endPoint: .center),
-                               lineWidth: 1)
-            shape.strokeBorder(Self.rim, lineWidth: 1.6)
+            // A faint violet light behind the orb.
+            shape.fill(RadialGradient(colors: [AgentDrivingColors.violet.opacity(0.16), .clear],
+                                      center: UnitPoint(x: 0.04, y: 0.5), startRadius: 0, endRadius: 70))
+            // A hairline of glass along the top.
+            shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.12), .white.opacity(0)], startPoint: .top, endPoint: .center),
+                               lineWidth: 0.8)
+            shape.strokeBorder(Self.rim, lineWidth: 1)
         }
-        .shadow(color: AgentDrivingColors.violet.opacity(glow ? 0.75 : 0.45), radius: glow ? 16 : 10)
-        .shadow(color: AgentDrivingColors.deep.opacity(0.45), radius: 3)
+        .shadow(color: AgentDrivingColors.violet.opacity(glow ? 0.35 : 0.22), radius: glow ? 9 : 6)
     }
 }
 
@@ -318,12 +314,11 @@ private struct AgentOrb: View {
                     .resizable()
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fit)
-                    .frame(height: size * 0.5)
-                    .shadow(color: .black.opacity(0.25), radius: 1, y: 0.5)
+                    .frame(height: size * 0.52)
             }
         }
         .frame(width: size, height: size)
-        .shadow(color: AgentDrivingColors.violet.opacity(glowing ? 0.9 : 0.5), radius: glowing ? 10 : 6)
+        .shadow(color: AgentDrivingColors.violet.opacity(glowing ? 0.55 : 0.3), radius: glowing ? 5 : 3)
         .accessibilityHidden(true)
     }
 }
@@ -335,12 +330,12 @@ private struct AgentVoiceWave: View {
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30, paused: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)) { context in
             let time = context.date.timeIntervalSinceReferenceDate
-            HStack(alignment: .center, spacing: 2.6) {
+            HStack(alignment: .center, spacing: 2) {
                 ForEach(AgentWaveShape.heights.indices, id: \.self) { index in
                     Capsule()
-                        .fill(LinearGradient(colors: [AgentDrivingColors.lilac, AgentDrivingColors.violet, AgentDrivingColors.deep],
+                        .fill(LinearGradient(colors: [AgentDrivingColors.lilac, AgentDrivingColors.violet],
                                              startPoint: .top, endPoint: .bottom))
-                        .frame(width: 2.8, height: max(2.8, 28 * AgentWaveShape.level(index, time: time, speaking: speaking)))
+                        .frame(width: 2, height: max(2, 16 * AgentWaveShape.level(index, time: time, speaking: speaking)))
                 }
             }
         }
@@ -351,7 +346,7 @@ private struct AgentVoiceWave: View {
 /// How tall each bar of the sound wave is (0…1 of its full height), at a moment.
 enum AgentWaveShape {
     /// Tallest in the middle, like a voice.
-    static let heights: [CGFloat] = [0.18, 0.28, 0.42, 0.6, 0.82, 1.0, 0.86, 1.0, 0.82, 0.6, 0.42, 0.28, 0.18]
+    static let heights: [CGFloat] = [0.25, 0.45, 0.7, 0.9, 1.0, 0.9, 0.7, 0.45, 0.25]
 
     static func level(_ index: Int, time: TimeInterval, speaking: Bool) -> CGFloat {
         let base = heights[index]

@@ -116,6 +116,13 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private var lastOneStep: ScreenStep?
     /// The click held back last round (the same click twice in a row); asked for again, Bibbles stops.
     private var heldClick: ScreenStep?
+    /// One step per look: clicks that worked in this task (told to the planner, so a way through menus that
+    /// worked can be replayed in one look), this round's steps, and whether this round is such a replay.
+    private var knownClicks: [ScreenStep] = []
+    private var roundSteps: [ScreenStep] = []
+    private var replaysClicks = false
+    /// Failed steps looked at again in a row, instead of ending the task (one step per look).
+    private var recoveries = 0
     private var roundLimit: Int { oneStep ? Self.oneStepRounds : Self.maxRounds }
     private var stepLimit: Int { oneStep ? Self.oneStepTotalSteps : Self.maxTotalSteps }
     /// Why Bibbles stopped by itself (shown while testing): a limit hit, or a repeat.
@@ -238,6 +245,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         oneStep = false
         lastOneStep = nil
         heldClick = nil
+        knownClicks = []
+        roundSteps = []
+        replaysClicks = false
+        recoveries = 0
         stopReason = nil
         apiOnly = ConnectedAppRouting.isAPIOnly(request.text, among: ConnectedAppsStore.shared.connectedApps)
             && !ScreenAgentDetector.isDetailsFill(request.text)
@@ -416,7 +427,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     let userMessage = ScreenAgentPrompt.user(request: text,
                                                              snapshot: snapshot.describe(details: details)
                                                                 + (apiOnly ? ScreenAgentPrompt.apiOnlyNote : "")
-                                                                + (self.oneStep ? ScreenOneStep.note : ""),
+                                                                + (self.oneStep ? ScreenOneStep.note + ScreenOneStep.knownClicks(self.knownClicks) : ""),
                                                              history: self.history, checklist: self.checklist)
                     let system = ScreenAgentPrompt.system(replyLanguage: ToolGate.replyLanguageRule)
                         + ScreenAgentPrompt.connectedApps(ConnectedAppsStore.shared.connectedApps, request: text)
@@ -471,7 +482,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                         return
                     }
                     // One step per look: only the first step runs; Bibbles looks again after it.
-                    var thisPlan = self.oneStep ? ScreenOneStep.first(of: parsedPlan) : parsedPlan
+                    var thisPlan = self.oneStep ? ScreenOneStep.first(of: parsedPlan, earlierClicks: self.knownClicks) : parsedPlan
                     if self.oneStep {
                         if ScreenOneStep.hasScript(parsedPlan) { self.history.append(ScreenOneStep.scriptsOffLine) }
                         if let heldClick = self.heldClick, let step = thisPlan.steps.first, step.repeats(heldClick) {
@@ -490,6 +501,11 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                         }
                         // The step that runs last this look (a look may run two: type 50, then OK).
                         self.lastOneStep = thisPlan.steps.last
+                        self.roundSteps = thisPlan.steps
+                        self.replaysClicks = ScreenOneStep.replayLength(thisPlan.steps, earlierClicks: self.knownClicks) >= 2
+                        if self.replaysClicks {
+                            Diagnostics.log("screen_agent", ["event": "replayClicks", "round": self.round, "clicks": thisPlan.steps.count])
+                        }
                     }
                     plan = thisPlan
                     if isFirst { self.firstPlan = parsedPlan }
@@ -688,6 +704,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         let executor = self.executor ?? ScreenExecutor(inserter: inserter)
         executor.stepBudget = max(0, stepLimit - totalStepsDone)
         executor.clicksByPlace = oneStep
+        executor.checksReplayedClicks = oneStep && replaysClicks
         executor.confirm = { [weak self] action, app in
             guard let self else { return false }
             return await self.askUser(action, in: app)
@@ -699,10 +716,35 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
 
     /// After a round's steps ran: what they did goes in the history, then the task ends or the next look starts.
     private func afterRun(_ roundResult: ScreenRunResult, actions: [ScreenAction], lines: [String], roundStarted: Date) {
+        var roundResult = roundResult
+        // One step per look: a step that failed is looked at again (another way), rather than ending the task.
+        var failedLine: String?
+        if oneStep, ScreenStepRecovery.recovers(roundResult.firstError, stoppedByUser: phase == .stopping
+                                                  || (executor?.stopRequested ?? false), inARow: recoveries),
+           let problem = roundResult.firstError {
+            recoveries += 1
+            let at = roundResult.done - 1
+            failedLine = ScreenStepRecovery.line(step: lines.indices.contains(at) ? lines[at] : nil, problem: problem)
+            roundResult.firstError = nil
+            roundResult.stopped = false
+            planDone = false
+            Diagnostics.log("screen_agent", ["event": "stepRecovered", "round": round, "inARow": recoveries])
+        } else if roundResult.firstError == nil {
+            recoveries = 0
+        }
+        // Clicks that worked, where they were: a way through menus can be replayed later.
+        if oneStep, actions.count == roundSteps.count {
+            let worked = roundResult.done - (failedLine == nil && roundResult.firstError == nil ? 0 : 1)
+            for step in roundSteps.prefix(max(0, worked)) { ScreenOneStep.remember(step, in: &knownClicks) }
+            // A step that failed didn't run: the same-click-twice check compares with the last one that did.
+            if failedLine != nil { lastOneStep = worked > 0 ? roundSteps[worked - 1] : nil }
+        }
         self.merge(roundResult)
         if let switched = roundResult.switchedApp { self.app = switched }
         // Pauses are not steps: left out of the count and of what the next look reads.
-        self.history += lines.prefix(roundResult.done).filter { !$0.hasPrefix("Wait ") }
+        let ran = failedLine == nil ? roundResult.done : roundResult.done - 1
+        self.history += lines.prefix(max(0, ran)).filter { !$0.hasPrefix("Wait ") }
+        if let failedLine { self.history.append(failedLine) }
         // What a web search found: the next look plans with it (kept in full).
         self.history += roundResult.foundOnWeb
         self.knownFiles += roundResult.knownFiles
@@ -1174,7 +1216,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         let other = result.done - result.waits - result.filled - result.failed
         if other > 0 {
             // Say which steps ran, so a task that ended early shows where it stopped.
-            let ran = history.filter { !$0.hasPrefix("Not done (skipped): ") && !$0.hasPrefix("Remember: ") && !$0.hasPrefix("The user did this themselves") && !$0.hasPrefix("CHECK before finishing") && !ScreenAgentPrompt.isData($0) }
+            let ran = history.filter { !$0.hasPrefix("Not done (skipped): ") && !$0.hasPrefix("Remember: ") && !$0.hasPrefix("The user did this themselves") && !$0.hasPrefix("CHECK before finishing") && !$0.hasPrefix(ScreenStepRecovery.prefix) && !ScreenAgentPrompt.isData($0) }
             let listed = ran.prefix(5).map { $0.count > 60 ? String($0.prefix(60)) + "…" : $0 }.joined(separator: " → ")
             sentences.append("Did \(other) step\(other == 1 ? "" : "s")" + (round > 1 ? " in \(round) parts" : "")
                              + (listed.isEmpty ? "." : ": " + listed + (ran.count > 5 ? " → …" : "") + "."))
@@ -1276,7 +1318,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                                                 seconds: checklist.seconds(of: index, since: startedAt)))
             }
         } else {
-            let ran = history.filter { !$0.hasPrefix("Not done (skipped): ") && !$0.hasPrefix("Remember: ") && !$0.hasPrefix("The user did this themselves") && !$0.hasPrefix("CHECK before finishing") && !ScreenAgentPrompt.isData($0) }
+            let ran = history.filter { !$0.hasPrefix("Not done (skipped): ") && !$0.hasPrefix("Remember: ") && !$0.hasPrefix("The user did this themselves") && !$0.hasPrefix("CHECK before finishing") && !$0.hasPrefix(ScreenStepRecovery.prefix) && !ScreenAgentPrompt.isData($0) }
             lines = ran.suffix(4).map { AgentTaskCard.Step(text: String($0.prefix(80)), done: true, seconds: nil) }
         }
         var card = AgentTaskCard(title: title, headline: headline, detail: detail.joined(separator: " · "), status: status,
