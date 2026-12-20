@@ -611,6 +611,27 @@ final class LiveFlowTests: XCTestCase {
         XCTAssertEqual(((properties?["steps"] as? [String: Any])?["items"] as? [String: Any])?["type"] as? String, "object")
     }
 
+    func testLiveMakesTheAgentsStyledTable() throws {
+        // Live's fields come as text: rows as a JSON array, sources comma separated.
+        let spec = try XCTUnwrap(ScreenTableSpec.live([
+            "title": "Flights from Kochi to Delhi · 15 Jan 2027",
+            "rows": #"[["Airline","Flight","Price (INR)"],["IndiGo","6E-6239","₹11,927"],["IndiGo","6E-475",11280]]"#,
+            "subtitle": "MakeMyTrip flight search results", "sources": "MakeMyTrip, Google Flights"]))
+        XCTAssertEqual(spec.title, "Flights from Kochi to Delhi · 15 Jan 2027")
+        XCTAssertEqual(spec.rows, [["Airline", "Flight", "Price (INR)"], ["IndiGo", "6E-6239", "₹11,927"], ["IndiGo", "6E-475", "11280"]])
+        XCTAssertEqual(spec.subtitle, "MakeMyTrip flight search results")
+        XCTAssertEqual(spec.sources, ["MakeMyTrip", "Google Flights"])
+        XCTAssertNil(spec.note)
+        // CSV lines work too; no rows, no table.
+        XCTAssertEqual(ScreenTableSpec.live(["title": "T", "rows": "A,B\n1,2"])?.rows, [["A", "B"], ["1", "2"]])
+        XCTAssertNil(ScreenTableSpec.live(["title": "T", "rows": "  "]))
+        // make_table is a Live tool that needs only a title and rows.
+        let tool = try XCTUnwrap(LiveActions.declarations(gemini: true).first { $0["name"] as? String == "make_table" })
+        XCTAssertEqual((tool["parameters"] as? [String: Any])?["required"] as? [String], ["title", "rows"])
+        XCTAssertTrue(LiveActions.names.contains("make_table"))
+        XCTAssertTrue(LiveActions.rules.contains("call make_table"))
+    }
+
     func testDuplexOneCostIsSessionTimeAndThinking() throws {
         // 2 minutes of audio, 1 of them with video, 100k thinking tokens in and 10k out.
         let line = try XCTUnwrap(LiveCost.duplex(["total_audio_seconds": 120, "total_audio_video_seconds": 60,

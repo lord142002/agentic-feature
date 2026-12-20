@@ -31,6 +31,10 @@ final class LiveActions {
         match the request (places, date, item); if not, fill the site's form. To see more of a page, scroll. \
         Read the important results to the user in one or two short sentences. Never log in, book or pay: \
         stop before that and tell the user.
+        - To make a NEW spreadsheet or table (flights and prices you found, a comparison, a list), call make_table \
+        once with a clear title, every row (the header first), a short subtitle and the sources. It makes a \
+        styled sheet. Never build a new sheet with app_script or by typing cells: app_script is for changing \
+        a sheet that is already open.
         - In an app with AppleScript (Excel, Numbers, Pages, Keynote, Word, PowerPoint, Notes, Reminders, Calendar, \
         Mail, Music, Photos…), do its work with app_script, like an expert, never by clicking through its menus: \
         first a script that READS what is there (the used range and header row, which column holds what, whether \
@@ -120,6 +124,15 @@ final class LiveActions {
         Tool(name: "create_note", description: "Make a new note in Apple Notes with this text, in one step, and show it.",
              fields: [("title", "The note's title, for example Mumbai → Delhi flights, 11 Jan."),
                       ("text", "The note's text, one item per line, for example IndiGo 6E 2134 · 06:00–08:10 · ₹5,233.")]),
+        Tool(name: "make_table", description: "Make a new, styled spreadsheet in Excel (else Numbers) in one step: a big "
+             + "title, a line under it, a coloured header, striped rows and the sources. For any new table or sheet.",
+             fields: [("title", "The sheet's title, for example Flights from Kochi to Delhi · 15 Jan 2027."),
+                      ("rows", "Every row as a JSON array of arrays, the first row is the header, for example "
+                       + "[[\"Airline\",\"Flight\",\"Departure\",\"Arrival\",\"Duration\",\"Stops\",\"Price (INR)\"],"
+                       + "[\"IndiGo\",\"6E-6239\",\"02:20 COK\",\"05:30 DEL\",\"3h 10m\",\"Non stop\",\"₹11,927\"]]."),
+                      ("subtitle", "Optional: one short line under the title, for example MakeMyTrip flight search results."),
+                      ("note", "Optional: one line under the table, for example Prices for Friday, 15 Jan 2027."),
+                      ("sources", "Optional: where the facts came from, comma separated, for example MakeMyTrip.")]),
         Tool(name: "do_steps", description: "Run the Bibbles agent's own steps (play, save_screenshot, drag, click at "
              + "a spot, menu, compose_email, make_table, look_up, calculate, file steps…), with its safety checks.",
              fields: [("steps", "A JSON array of steps, for example [{\"action\":\"save_screenshot\",\"folder\":\"Downloads\"}].")]),
@@ -169,6 +182,7 @@ final class LiveActions {
             }
             var required = tool.fields.map { $0.0 }
             if tool.name == "move_files" { required = ["to"] }
+            if tool.name == "make_table" { required = ["title", "rows"] }
             if tool.name == "act" {
                 properties["steps"] = stepsSchema(gemini: gemini)
                 required = ["steps"]
@@ -358,6 +372,7 @@ final class LiveActions {
         if name == "arrange_windows" { return await arrangeWindows(args["windows"]) }
         if name == "open_website" { return await openWebsite(args["url"] as? String ?? "") }
         if name == "create_note" { return createNote(args) }
+        if name == "make_table" { return await makeTable(args) }
         if name == "show_desktop" { return await showDesktop(LiveDesktop.mode(args["mode"])) }
         if name == "clear_drawing" {
             let all = (args["which"] as? String)?.lowercased() == "all"
@@ -908,6 +923,18 @@ final class LiveActions {
     }
 
     /// The agent's own note maker (Notes by AppleScript): no clicking or typing in Notes.
+    /// The agent's styled sheet (ScreenTable), never cells typed or scripted one by one.
+    private func makeTable(_ args: [String: Any]) async -> [String: Any] {
+        guard let spec = ScreenTableSpec.live(args) else {
+            return ["error": "Give the rows as a JSON array of arrays, the header first."]
+        }
+        let app = ScreenTable.appName(preferred: spec.app)
+        onStep("Making the table in \(app)…")
+        if let problem = await ScreenTable.make(spec) { return ["error": problem + ". Tell the user."] }
+        Diagnostics.log("live", ["table": true, "rows": spec.rows.count, "columns": spec.rows.map(\.count).max() ?? 0])
+        return ["ok": "The table “\(spec.title)” is made in \(app): \(max(0, spec.rows.count - 1)) rows under the header."]
+    }
+
     private func createNote(_ args: [String: Any]) -> [String: Any] {
         guard let note = LiveContext.note(title: args["title"] as? String, text: args["text"] as? String) else {
             return ["error": "Give the note's text."]

@@ -371,6 +371,34 @@ struct ScreenTableSpec: Equatable {
     var sources: [String] = []
 }
 
+extension ScreenTableSpec {
+    /// Live's make_table call: the same table the agent makes. Live's fields come as text, so rows (and the
+    /// header and sources) may be a JSON array written as text, CSV / tab lines, or a list.
+    static func live(_ args: [String: Any]) -> ScreenTableSpec? {
+        func value(_ key: String) -> Any? {
+            guard let text = (args[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) else { return args[key] }
+            if text.hasPrefix("["), let data = text.data(using: .utf8),
+               let list = try? JSONSerialization.jsonObject(with: data) as? [Any] { return list }
+            return text.isEmpty ? nil : text
+        }
+        func text(_ key: String, _ limit: Int) -> String? {
+            guard let text = (args[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+            return String(text.prefix(limit))
+        }
+        let rows = ScreenTable.rows(from: value("rows"), header: value("header"))
+        guard !rows.isEmpty else { return nil }
+        var sources: [String] = []
+        if let list = value("sources") as? [Any] {
+            sources = list.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        } else if let line = value("sources") as? String {
+            sources = line.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        }
+        return ScreenTableSpec(title: text("title", 80) ?? "Table", rows: rows, app: text("app", 40),
+                               subtitle: text("subtitle", 120), note: text("note", 200),
+                               sources: sources.filter { !$0.isEmpty }.prefix(4).map { String($0.prefix(80)) })
+    }
+}
+
 extension Array {
     subscript(safe index: Int) -> Element? { indices.contains(index) ? self[index] : nil }
 }
