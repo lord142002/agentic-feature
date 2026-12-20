@@ -29,6 +29,23 @@ final class LiveDrawingOverlay {
     private static let lifetime: UInt64 = 10 * 60 * 1_000_000_000
 
     var isEmpty: Bool { groups.isEmpty }
+    /// Esc takes the drawing away (Bibbles' own key presses don't).
+    private var escapeMonitors: [Any] = []
+
+    private func watchEscape(_ on: Bool) {
+        escapeMonitors.forEach(NSEvent.removeMonitor)
+        escapeMonitors = []
+        guard on else { return }
+        if let global = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
+            guard event.keyCode == 53,
+                  event.cgEvent?.getIntegerValueField(.eventSourceUserData) != ScreenAX.postedMarker else { return }
+            Task { @MainActor in self?.clear() }
+        }) { escapeMonitors.append(global) }
+        if let local = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
+            if event.keyCode == 53 { Task { @MainActor in self?.clear() } }
+            return event
+        }) { escapeMonitors.append(local) }
+    }
 
     /// Draws the strokes (points global, top-left origin). Returns how many were drawn.
     @discardableResult
@@ -150,6 +167,7 @@ final class LiveDrawingOverlay {
         }
         guard !group.isEmpty else { return 0 }
         groups.append(group)
+        if escapeMonitors.isEmpty { watchEscape(true) }
         if groups.count > 20 { groups.removeFirst().forEach { $0.removeFromSuperlayer() } }
         dismissTask?.cancel()
         dismissTask = Task { [weak self] in
@@ -170,6 +188,7 @@ final class LiveDrawingOverlay {
     }
 
     func clear() {
+        watchEscape(false)
         dismissTask?.cancel()
         dismissTask = nil
         groups = []

@@ -172,6 +172,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     var onFinished: ((String) -> Void)?
     /// A plan is ready and waits for Start/Continue (said or clicked).
     var onWaiting: (() -> Void)?
+    /// Esc while the island waits on the user (a preview, "Nothing Bibbles can do…"): close it as Close does.
+    var onDismiss: (() -> Void)?
+    /// This task drew on the screen: closing its island takes the drawing away.
+    private(set) var drewOnScreen = false
 
     /// Still working or waiting: "stop" and "continue" said by voice apply to it.
     var isActive: Bool {
@@ -276,6 +280,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 guard let self else { return }
                 switch self.phase {
                 case .looking, .planning, .running: self.stop()
+                case .preview: self.onDismiss?()
                 default: break
                 }
             }
@@ -427,7 +432,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     let userMessage = ScreenAgentPrompt.user(request: text,
                                                              snapshot: snapshot.describe(details: details)
                                                                 + (apiOnly ? ScreenAgentPrompt.apiOnlyNote : "")
-                                                                + (self.oneStep ? ScreenOneStep.note + ScreenOneStep.knownClicks(self.knownClicks) : ""),
+                                                                + (self.oneStep ? ScreenOneStep.note + ScreenOneStep.knownClicks(self.knownClicks) : "")
+                                                                + (LiveDrawingOverlay.shared.isEmpty ? "" : ScreenQuickPlan.drawingNote),
                                                              history: self.history, checklist: self.checklist)
                     let system = ScreenAgentPrompt.system(replyLanguage: ToolGate.replyLanguageRule)
                         + ScreenAgentPrompt.connectedApps(ConnectedAppsStore.shared.connectedApps, request: text)
@@ -601,6 +607,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     } else {
                         self.finish()
                     }
+                } else if preview.isEmpty, preview.dropped.isEmpty, plan.done, !(plan.answer ?? "").isEmpty {
+                    // Nothing to do on the screen, only an answer: show it, not "Nothing Bibbles can do safely here".
+                    self.finish()
                 } else if preview.isEmpty || (AgentSettings.askBeforeStart && (isFirst || preview.needsApproval)) {
                     self.phase = .preview
                     if !preview.isEmpty { self.onWaiting?() }
@@ -673,7 +682,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     }
 
     func answerConfirmation(_ yes: Bool) {
-        guard let waiting = confirmation else { pendingConfirmation = nil; return }
+        // Only when one is waiting: setting it again re-published it, and the island (watching it)
+        // showed itself again right after Close hid it, so Close seemed to do nothing (20 Dec).
+        guard let waiting = confirmation else { if pendingConfirmation != nil { pendingConfirmation = nil }; return }
         confirmation = nil
         pendingConfirmation = nil
         pendingFiles = []
@@ -717,6 +728,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// After a round's steps ran: what they did goes in the history, then the task ends or the next look starts.
     private func afterRun(_ roundResult: ScreenRunResult, actions: [ScreenAction], lines: [String], roundStarted: Date) {
         var roundResult = roundResult
+        if actions.contains(where: { if case .draw(let drawing) = $0 { return !drawing.clear } else { return false } }) {
+            drewOnScreen = true
+        }
         // One step per look: a step that failed is looked at again (another way), rather than ending the task.
         var failedLine: String?
         if oneStep, ScreenStepRecovery.recovers(roundResult.firstError, stoppedByUser: phase == .stopping

@@ -182,6 +182,19 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(parsed.dropped[2].reason, "“fly” isn't something Bibbles can do")
     }
 
+    func testClearingTheDrawingNeedsNoAI() {
+        for text in ["clear the drawing", "erase the drawing please", "Remove the drawings", "hatao drawing", "bibbles wipe the sketch"] {
+            XCTAssertTrue(ScreenQuickPlan.isClearDrawing(text), text)
+            guard let plan = ScreenQuickPlan.plan(for: text), case .draw(let json)? = plan.steps.first else { return XCTFail(text) }
+            XCTAssertEqual(json, "")
+            XCTAssertTrue(plan.done)
+        }
+        for text in ["draw a circle and remove the square", "delete the drawing.png file", "clear the cells in column B",
+                     "draw the solar system"] {
+            XCTAssertFalse(ScreenQuickPlan.isClearDrawing(text), text)
+        }
+    }
+
     func testTheAgentCanDrawAndTakeTheDrawingAway() {
         let plan = ScreenPlanParser.parse(#"{"summary":"Draw the solar system","done":true,"answer":"The Sun is in the middle…","steps":[{"action":"draw","shapes":[{"shape":"circle","x":500,"y":500,"r":40,"fill":"gold"}]},{"action":"clear_drawing"}]}"#).plan
         guard case .draw(let json)? = plan?.steps.first else { return XCTFail("a draw step") }

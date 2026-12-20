@@ -58,6 +58,10 @@ final class AgentIslandController {
     /// A new Screen agent task: the island shows it from now on.
     func follow(_ session: ScreenAgentSession) {
         self.session = session
+        session.onDismiss = { [weak self, weak session] in
+            guard let self, let session, self.session === session else { return }
+            self.close()
+        }
         panel.allowsKeyboard = false
         appsSession = nil
         filesSession = nil
@@ -127,6 +131,8 @@ final class AgentIslandController {
             return
         }
         guard let session else { hide(); return }
+        // The task's drawing goes with its island (the answer explaining it is closed too).
+        if session.drewOnScreen { LiveDrawingOverlay.shared.clear() }
         if session.pendingConfirmation != nil { session.answerConfirmation(false) }
         switch session.phase {
         case .looking, .planning, .preview:

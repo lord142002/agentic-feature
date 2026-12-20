@@ -1655,6 +1655,23 @@ enum ScreenQuickPlan {
         return text.hasPrefix("http") ? text : "https://" + text
     }
 
+    /// "clear the drawing", "erase it", "remove the drawings": no AI needed (the screenshot can't show
+    /// Bibbles' own drawing, so the planner saw nothing to take away and stopped: 20 Dec).
+    static func isClearDrawing(_ text: String) -> Bool {
+        let folded = " " + ToolGateText.fold(text).replacingOccurrences(of: #"[^\p{L}\p{N} ]"#, with: " ", options: .regularExpression) + " "
+        let verbs = [" clear ", " erase ", " remove ", " delete ", " wipe ", " undo ", " take away ", " get rid of ", " hide ", " mitao ", " hatao "]
+        let things = [" drawing ", " drawings ", " sketch ", " diagram ", " annotation ", " annotations ", " scribble ", " scribbles "]
+        // "draw a circle and remove the square", "delete the drawing.png file": not this.
+        let other = [" draw ", " file ", " files ", " folder ", " photo ", " image "]
+        guard verbs.contains(where: folded.contains), things.contains(where: folded.contains),
+              !other.contains(where: folded.contains) else { return false }
+        return folded.split(separator: " ").count <= 10
+    }
+
+    /// Told to the planner while a drawing is up: its own screenshot never shows it.
+    static let drawingNote = "\n\nBibbles' own drawing is on the screen now (the screenshot doesn't show it). "
+        + "If the user wants it gone, use clear_drawing {} with \"done\": true."
+
     /// Starts with "open …" and says nothing about what's on screen: the
     /// first plan needs no screenshot (the next rounds still look).
     static func isOpenRequest(_ text: String) -> Bool {
@@ -1670,6 +1687,7 @@ enum ScreenQuickPlan {
 
     @MainActor
     static func plan(for text: String) -> ScreenPlan? {
+        if isClearDrawing(text) { return ScreenPlan(summary: "Take away the drawing", steps: [.draw("")], done: true) }
         guard let target = target(of: text) else { return nil }
         if let url = webAddress(target) {
             return ScreenPlan(summary: "Open \(url)", steps: [.mac(AgentToolCall(name: "open_website", input: ["url": .string(url)]))])
