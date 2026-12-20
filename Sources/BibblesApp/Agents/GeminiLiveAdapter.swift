@@ -58,6 +58,8 @@ final class GeminiLiveAdapter {
     private var duplexStarted = Date()
     /// Google said this connection is draining (it closes soon; Live starts again).
     private var duplexDraining = false
+    /// Every Duplex event name seen this session, with its count (names only), for the diagnostics log.
+    private var duplexEventCounts: [String: Int] = [:]
     /// The Mac's own speakers play the model's voice (no headphones): the mic would hear it.
     private var echoGate = false
     /// When the model's audio already queued finishes, and when its last speech (not silence) does.
@@ -200,7 +202,9 @@ final class GeminiLiveAdapter {
                 self.socket = socket
                 socket.resume()
                 if duplex {
-                    try await socket.send(Self.wire(Self.duplexCreate(share: share, actsItself: actsItself)))
+                    let create = Self.duplexCreate(share: share, actsItself: actsItself)
+                    Diagnostics.log("live", ["duplexTools": (create["tools"] as? [Any])?.count ?? 0])
+                    try await socket.send(Self.wire(create))
                 } else if direct && !qwen {
                     try await socket.send(Self.wire(Self.directSetup(share: share, actsItself: actsItself, vertex: vertex, model: model)))
                 }
@@ -503,7 +507,13 @@ final class GeminiLiveAdapter {
     /// Gemini Live Duplex 1's events (Google's Live Interactions API), turned into the same steps as Gemini Live's.
     private func handleDuplex(_ event: [String: Any], inputDevice: AudioDeviceID?) throws {
         func forward(_ payload: [String: Any]) throws { try handle(payload, inputDevice: inputDevice) }
-        switch event["event_type"] as? String {
+        let type = event["event_type"] as? String ?? "?"
+        if duplexEventCounts[type] != nil || duplexEventCounts.count < 40 { duplexEventCounts[type, default: 0] += 1 }
+        // A step's kind and tool name (never its text), to see whether tool calls come as steps.
+        if type == "step.start", let step = event["step"] as? [String: Any] {
+            Diagnostics.log("live", ["duplexStep": step["type"] as? String ?? "?", "name": step["name"] as? String ?? ""])
+        }
+        switch type {
         case "interaction.created", "interaction.connected":
             duplexStarted = Date()
             echoGate = LiveSpeakerRoute.mayEcho()
@@ -560,6 +570,7 @@ final class GeminiLiveAdapter {
                   id.count <= 128, calls.count < 8, !seen.contains(id), !canceled.contains(id) else { break }
             taskMetrics.modelTurn()
             calls[id] = name
+            Diagnostics.log("live", ["duplexCall": name])
             try forward(["type": "call", "id": id, "name": name, "args": event["arguments"] as? [String: Any] ?? [:]])
         default:
             break
@@ -1311,6 +1322,10 @@ final class GeminiLiveAdapter {
         ready = false
         if !qwen {
             logGeminiTurn()
+            if duplex {
+                let seen = duplexEventCounts.keys.sorted().map { "\($0):\(duplexEventCounts[$0] ?? 0)" }.joined(separator: ",")
+                Diagnostics.log("live", ["duplexEvents": seen])
+            }
             if duplex, let usage = duplexUsage, let line = LiveCost.duplex(usage) {
                 LiveCost.record(line, metrics: LiveTaskMetrics(), fallbackStart: duplexStarted)
             }
