@@ -96,7 +96,7 @@ enum AppSkills {
     }
 
     /// What the planner reads on a look in this app: the built-in parts and the lessons, numbered.
-    static func plannerNote(bundleID: String?, appName: String?, appVersion: String?, lessons: [Lesson]) -> String {
+    static func plannerNote(bundleID: String?, appName: String?, appVersion: String?, lessons: [Lesson], firstNumber: Int = 1) -> String {
         guard let bundleID else { return "" }
         let builtIn = BuiltInSkills.text(for: bundleID)
         guard !builtIn.isEmpty || !lessons.isEmpty else { return "" }
@@ -106,7 +106,7 @@ enum AppSkills {
         if !lessons.isEmpty {
             lines.append("Learned on earlier tasks in \(name) (by number; say \"wrong_lesson\" if one proves wrong):")
             for (index, lesson) in lessons.enumerated() {
-                var line = "\(index + 1). \(lesson.text)"
+                var line = "\(index + firstNumber). \(lesson.text)"
                 if isOutdated(lesson, appVersion: appVersion) { line += " (learned on version \(lesson.version): may be outdated)" }
                 lines.append(line)
             }

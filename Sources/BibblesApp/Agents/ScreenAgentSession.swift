@@ -167,7 +167,11 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private var startBundleID: String?
     /// Skills: the app and lessons the planner saw on this look, and per app what the task taught,
     /// what proved wrong and what was shown (applied when the task ends).
-    private var lookSkill: (bundleID: String, appName: String, version: String, lessons: [AppSkills.Lesson])?
+    private struct SkillApp { let bundleID: String; let appName: String; let version: String; let lessons: [AppSkills.Lesson] }
+    private var lookSkills: [SkillApp] = []
+    /// The app the request names ("… in TextEdit"), found once: its skill is read even before it is in front.
+    private var namedApp: (bundleID: String, name: String, url: URL)?
+    private var namedAppChecked = false
     private var skillOutcomes: [String: AppSkills.Outcome] = [:]
     private var learnedThisTask: [(bundleID: String, appName: String, lessons: [String])] = []
 
@@ -1198,28 +1202,70 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
 
     /// The front app's skill for this look (built-in parts and learned lessons), remembered so the
     /// planner's "lesson" / "wrong_lesson" go to the right app.
+    /// The skills for this look: the app in front, and the app the request names when that is another one
+    /// (20 Dec: "write a poem in TextEdit" was planned while Terminal was in front, so TextEdit's skill
+    /// was never read). Lessons are numbered across both.
     private func skillNote(for app: NSRunningApplication) -> String {
-        guard let bundleID = app.bundleIdentifier, !AppSkills.neverLearns(bundleID) else { lookSkill = nil; return "" }
-        let name = app.localizedName ?? bundleID
-        let version = app.bundleURL.flatMap { Bundle(url: $0)?.infoDictionary?["CFBundleShortVersionString"] as? String } ?? ""
-        let lessons = AppSkills.lessons(for: bundleID)
-        lookSkill = (bundleID, name, version, lessons)
-        if !lessons.isEmpty {
-            var outcome = skillOutcomes[bundleID] ?? AppSkills.Outcome(bundleID: bundleID, appName: name, appVersion: version)
-            for lesson in lessons where !outcome.shown.contains(lesson.text) { outcome.shown.append(lesson.text) }
-            skillOutcomes[bundleID] = outcome
+        var apps: [SkillApp] = []
+        func version(_ url: URL?) -> String {
+            url.flatMap { Bundle(url: $0)?.infoDictionary?["CFBundleShortVersionString"] as? String } ?? ""
         }
-        return AppSkills.plannerNote(bundleID: bundleID, appName: name, appVersion: version, lessons: lessons)
+        if let bundleID = app.bundleIdentifier, !AppSkills.neverLearns(bundleID) {
+            apps.append(SkillApp(bundleID: bundleID, appName: app.localizedName ?? bundleID, version: version(app.bundleURL),
+                                 lessons: AppSkills.lessons(for: bundleID)))
+        }
+        if !namedAppChecked {
+            namedAppChecked = true
+            namedApp = ScreenApps.mentioned(in: request.text).flatMap { ScreenApps.find($0) }.flatMap { target in
+                target.bundleURL.flatMap { url in Bundle(url: url)?.bundleIdentifier.map { (bundleID: $0, name: target.name, url: url) } }
+            }
+        }
+        if let named = namedApp, named.bundleID != app.bundleIdentifier, !AppSkills.neverLearns(named.bundleID) {
+            apps.append(SkillApp(bundleID: named.bundleID, appName: named.name, version: version(named.url),
+                                 lessons: AppSkills.lessons(for: named.bundleID)))
+        }
+        lookSkills = apps
+        var notes: [String] = []
+        var number = 1
+        for skill in apps {
+            if !skill.lessons.isEmpty {
+                var outcome = skillOutcomes[skill.bundleID]
+                    ?? AppSkills.Outcome(bundleID: skill.bundleID, appName: skill.appName, appVersion: skill.version)
+                for lesson in skill.lessons where !outcome.shown.contains(lesson.text) { outcome.shown.append(lesson.text) }
+                skillOutcomes[skill.bundleID] = outcome
+            }
+            let note = AppSkills.plannerNote(bundleID: skill.bundleID, appName: skill.appName, appVersion: skill.version,
+                                             lessons: skill.lessons, firstNumber: number)
+            if !note.isEmpty { notes.append(note) }
+            number += skill.lessons.count
+        }
+        return notes.joined(separator: "\n\n")
     }
 
     private func noteSkill(from plan: ScreenPlan) {
-        guard let look = lookSkill, plan.lesson != nil || plan.wrongLesson != nil else { return }
-        var outcome = skillOutcomes[look.bundleID] ?? AppSkills.Outcome(bundleID: look.bundleID, appName: look.appName, appVersion: look.version)
-        if let lesson = plan.lesson { outcome.learned.append(lesson) }
-        if let number = plan.wrongLesson, look.lessons.indices.contains(number - 1) {
-            outcome.wrong.append(look.lessons[number - 1].text)
+        guard !lookSkills.isEmpty, plan.lesson != nil || plan.wrongLesson != nil else { return }
+        func add(_ skill: SkillApp, _ change: (inout AppSkills.Outcome) -> Void) {
+            var outcome = skillOutcomes[skill.bundleID]
+                ?? AppSkills.Outcome(bundleID: skill.bundleID, appName: skill.appName, appVersion: skill.version)
+            change(&outcome)
+            skillOutcomes[skill.bundleID] = outcome
         }
-        skillOutcomes[look.bundleID] = outcome
+        if let lesson = plan.lesson {
+            // The app the lesson names ("In TextEdit: …"), else the app in front.
+            let folded = lesson.lowercased()
+            let skill = lookSkills.first { folded.contains($0.appName.lowercased()) } ?? lookSkills[0]
+            add(skill) { $0.learned.append(lesson) }
+        }
+        if var number = plan.wrongLesson {
+            for skill in lookSkills {
+                if skill.lessons.indices.contains(number - 1) {
+                    let text = skill.lessons[number - 1].text
+                    add(skill) { $0.wrong.append(text) }
+                    break
+                }
+                number -= skill.lessons.count
+            }
+        }
     }
 
     /// Lessons are added only when the task finished well; wrong ones go in any case; shown ones are scored.
