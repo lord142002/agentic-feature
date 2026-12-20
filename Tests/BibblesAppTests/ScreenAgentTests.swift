@@ -493,6 +493,23 @@ final class ScreenAgentTests: XCTestCase {
         }
     }
 
+    func testALetterGoesOnADocumentsPageWholeEvenInWPS() {
+        XCTAssertTrue(ScreenAX.isDocumentApp("com.kingsoft.wpsoffice.mac"))
+        XCTAssertTrue(ScreenAX.isDocumentApp("org.libreoffice.script"))
+        XCTAssertTrue(ScreenAX.isDocumentApp("com.microsoft.Word"))
+        XCTAssertFalse(ScreenAX.isDocumentApp("com.apple.Safari"))
+        XCTAssertFalse(ScreenAX.isDocumentApp(nil))
+        let letter = "My love,\n\nEvery morning with you feels like the first page of a story I never want to finish."
+        XCTAssertTrue(ScreenAX.pastesOntoPage(letter, bundleID: "com.kingsoft.wpsoffice.mac"))
+        XCTAssertTrue(ScreenAX.pastesOntoPage(letter, bundleID: "com.microsoft.Word"))
+        XCTAssertFalse(ScreenAX.pastesOntoPage("12", bundleID: "com.microsoft.Excel"))
+        XCTAssertFalse(ScreenAX.pastesOntoPage(letter, bundleID: "com.microsoft.Excel"))
+        XCTAssertFalse(ScreenAX.pastesOntoPage("Hi", bundleID: "com.microsoft.Word"))
+        XCTAssertFalse(ScreenAX.pastesOntoPage(letter, bundleID: "com.apple.Safari"))
+        let prompt = ScreenAgentPrompt.system(replyLanguage: "")
+        XCTAssertTrue(prompt.contains("WPS Writer") && prompt.contains("never type into those"))
+    }
+
     func testRoutingOnlyWhileTheToggleIsOn() {
         AgentSettings.screenTestOverride = false
         AgentSettings.testOverride = false

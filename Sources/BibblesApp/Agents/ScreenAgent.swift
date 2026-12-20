@@ -2422,6 +2422,21 @@ enum ScreenAX {
     /// Spreadsheet, document and slide apps whose page takes typed keys whatever it reports.
     nonisolated static let documentApps: Set<String> = ["com.microsoft.Excel", "com.microsoft.Word", "com.microsoft.Powerpoint",
                                                         "com.apple.iWork.Numbers", "com.apple.iWork.Pages", "com.apple.iWork.Keynote"]
+    /// Office suites whose page draws its own text, so it shows no text box: WPS Office, LibreOffice, OpenOffice.
+    nonisolated static let documentAppPrefixes = ["com.kingsoft.wpsoffice", "org.libreoffice", "org.openoffice"]
+    /// Spreadsheets: a cell takes its value typed, one cell at a time (never pasted as a whole letter).
+    nonisolated static let spreadsheetApps: Set<String> = ["com.microsoft.Excel", "com.apple.iWork.Numbers"]
+
+    nonisolated static func isDocumentApp(_ bundleID: String?) -> Bool {
+        guard let bundleID else { return false }
+        return documentApps.contains(bundleID) || documentAppPrefixes.contains { bundleID.hasPrefix($0) }
+    }
+
+    /// Text written onto a document's page (a letter, an essay) goes in as one paste: whole, at once, any
+    /// length, instead of key by key. Spreadsheets keep typing their cells.
+    nonisolated static func pastesOntoPage(_ text: String, bundleID: String?) -> Bool {
+        isDocumentApp(bundleID) && !spreadsheetApps.contains(bundleID ?? "") && (text.count > 80 || text.contains("\n"))
+    }
 
     /// The keyboard focus is on the content itself (a cell, a table, a page), not on a text box: typing
     /// with keys goes where a person's typing would. Never in a browser (there a box that didn't open
@@ -2440,7 +2455,7 @@ enum ScreenAX {
             if keyboardSurfaceRoles.contains(string(current, kAXRoleAttribute) ?? "") { return nil }
             item = element(current, kAXParentAttribute)
         }
-        if documentApps.contains(app.bundleIdentifier ?? "") { return nil }
+        if isDocumentApp(app.bundleIdentifier) { return nil }
         return role
     }
 
@@ -3532,7 +3547,7 @@ enum ScreenAgentPrompt {
         - toggle {"target":"Remember me","on":false}; choose {"target":"Country","option":"India"}: picks an option of a pop-up; "target" is the pop-up as listed (its name, or the option it shows now) and "option" one of its listed options, word for word. Never click an option's text instead: it isn't on screen until the pop-up opens.
         - save {"folder":"Desktop","name":"holi final"}: in an open save/export sheet; folder and name only when the user said them.
         - click {"x":512,"y":300,"label":"Search box"}: a point on the SCREENSHOT, x and y from 0 to 1000 (top-left is 0,0). Use it for things the description doesn't list (web pages, canvases). Aim at the centre of the target.
-        - type {"text":"Hello Sam, …"}: types text where the cursor is (click the field first, with a label naming it, e.g. "Message body"). You may write new text (an email, a message, a search) when the user asked for it. Don't sign it with the user's name unless they asked. In a sheet that is already open (Excel, Numbers): click the cell (or press cmd+up/arrows to reach it), type its value, then key "tab" (next column) or "return" (next row); the selected cell takes typing without a text box. One cell per type step.
+        - type {"text":"Hello Sam, …"}: types text where the cursor is (click the field first, with a label naming it, e.g. "Message body"). You may write new text (an email, a message, a search) when the user asked for it. Don't sign it with the user's name unless they asked. In a sheet that is already open (Excel, Numbers): click the cell (or press cmd+up/arrows to reach it), type its value, then key "tab" (next column) or "return" (next row); the selected cell takes typing without a text box. One cell per type step. In a document that is open (Word, Pages, WPS Writer, LibreOffice Writer) the page itself takes writing, even when the list shows no body box and only toolbar boxes such as the font name and size (never type into those): click the white page where the text goes (click x/y on the screenshot, label "Page"), then write the WHOLE text (a letter, an essay) in ONE type step with line breaks; it goes in at once.
         - click {"element":7,"label":"Reply"}: the item numbered [7] in the description. Use this for anything listed with a number: it is exact. Use x/y only for things the description doesn't list. Search boxes on websites (From, To, a city, an airport) only take a place once its suggestion is picked: Bibbles clicks the matching suggestion right after typing; if the next screenshot still shows the list open or the box still empty, click the right suggestion yourself before going on. A click that OPENS something to choose from (a calendar or date picker, a dropdown, a travellers/class pop-up) ends your answer: set "done": false and choose from it in your next answer, when you can see it; never guess where a date or option will be. In a calendar, click the day by its element number (cells are listed as "cell: Wed Dec 16 2026" or "cell: 16") or its centre on the screenshot, after checking the month shown is the right one (use the next-month arrow if not). The screenshot has faint pink guide lines every 100, numbered on its top and left edges: use them to read x and y exactly, and click the centre of the thing itself, never its row's edge or a nearby tab.
         Always give click steps a "label" with the button's or field's visible name ("Reply", "Send", "Message body"): Bibbles presses it by that name when it can, which is exact.
         - key {"keys":"return"}: one key or shortcut: return, tab, escape, space, delete, arrows, pageup, pagedown, letters, digits, with cmd/shift/option/ctrl (e.g. "cmd+l", "cmd+n" for a new note or document). "keys" is always ONE text like "cmd+shift+n", never a list and never inside "notes" ("notes" is only for play).
@@ -4224,14 +4239,21 @@ final class ScreenExecutor {
                 // (Calculator, games), or the focus on the content itself (a spreadsheet's cell, a
                 // table, a document's page). Otherwise the right box didn't open: stop.
                 let refused = ScreenAX.hasTextBox(in: app) ? ScreenAX.refusesTypedKeys(in: app) : nil
-                guard refused == nil, text.count <= 500 else {
+                // A document's page (Word, Pages, WPS, LibreOffice) takes a whole letter as one paste.
+                let pastes = refused == nil && ScreenAX.pastesOntoPage(text, bundleID: app.bundleIdentifier)
+                guard refused == nil, pastes || text.count <= 500 else {
                     // The role only (never the text): which apps still need a way in.
                     Diagnostics.log("screen", ["typeRefused": refused ?? "too long", "app": app.bundleIdentifier ?? "?"])
                     return "the cursor isn't in a text box, so nothing was typed (the box may not have opened)"
                 }
                 _ = app.activate(options: [])
                 try? await Task.sleep(nanoseconds: 200_000_000)
-                await ScreenAX.typeKeys(text)
+                if pastes {
+                    do { try inserter.paste(text, restoringClipboard: true) } catch { return "couldn't write the text on the page" }
+                    Diagnostics.log("screen", ["pastedOnPage": text.count, "app": app.bundleIdentifier ?? "?"])
+                } else {
+                    await ScreenAX.typeKeys(text)
+                }
                 try? await Task.sleep(nanoseconds: 450_000_000)
                 break
             }
