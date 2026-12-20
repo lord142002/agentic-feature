@@ -76,9 +76,9 @@ enum AgentSize: String, CaseIterable, Codable {
     var models: [ModelChoice] {
         switch self {
         // Light tasks: Gemini 3.5 Flash Lite (the Gemini key), stepping up to Haiku 5.5 (asked for, 20 Dec).
-        case .small: return geminiOnly ? [ModelCatalog.gemini35FlashLite] : [ModelCatalog.gemini35FlashLite, ModelCatalog.haiku55]
+        case .small: return AgentSize.geminiOnly ? [ModelCatalog.gemini35FlashLite] : [ModelCatalog.gemini35FlashLite, ModelCatalog.haiku55]
         case .medium: return AgentSize.mediumModels
-        case .hard: return hardIsOn ? [ModelCatalog.sonnet55, ModelCatalog.gpt61Sol] : AgentSize.medium.models
+        case .hard: return AgentSize.hardIsOn ? [ModelCatalog.sonnet55, ModelCatalog.gpt61Sol] : AgentSize.medium.models
         }
     }
 
