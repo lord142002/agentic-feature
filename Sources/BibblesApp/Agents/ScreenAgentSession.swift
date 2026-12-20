@@ -160,6 +160,11 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private(set) var apiOnly = false
     /// The app the task started in (task memory is per app).
     private var startBundleID: String?
+    /// Skills: the app and lessons the planner saw on this look, and per app what the task taught,
+    /// what proved wrong and what was shown (applied when the task ends).
+    private var lookSkill: (bundleID: String, appName: String, version: String, lessons: [AppSkills.Lesson])?
+    private var skillOutcomes: [String: AppSkills.Outcome] = [:]
+    private var learnedThisTask: [(bundleID: String, appName: String, lessons: [String])] = []
 
     /// A final action (Send, Buy…) waiting for the user's OK, in the user's words
     /// ("Press “Send” in Mail"). The robot shows a red 1; the card asks.
@@ -424,11 +429,12 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     }
                     let sizing = self.sizing
                     let models = sizing?.size.models ?? [ModelCatalog.selected(.screenAgent), ModelCatalog.selected(.agentBackup)]
+                    let skillNote = apiOnly ? "" : self.skillNote(for: app)
                     let userMessage = ScreenAgentPrompt.user(request: text,
                                                              snapshot: snapshot.describe(details: details)
                                                                 + (apiOnly ? ScreenAgentPrompt.apiOnlyNote : "")
                                                                 + (self.oneStep ? ScreenOneStep.note + ScreenOneStep.knownClicks(self.knownClicks) : ""),
-                                                             history: self.history, checklist: self.checklist)
+                                                             history: self.history, checklist: self.checklist, skill: skillNote)
                     let system = ScreenAgentPrompt.system(replyLanguage: ToolGate.replyLanguageRule)
                         + ScreenAgentPrompt.connectedApps(ConnectedAppsStore.shared.connectedApps, request: text)
                     func ask(_ message: String, models: [ModelChoice]) async throws -> (AgentPlannerReply, ScreenParseResult) {
@@ -473,6 +479,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     }
                     try Task.checkCancellation()
                     guard let parsedPlan = parsed.plan else { throw AgentError.planFailed("invalid plan") }
+                    self.noteSkill(from: parsedPlan)
                     self.log.estimatedCost = (self.log.estimatedCost ?? 0) + (reply.estimatedCost ?? 0)
                     if apiOnly, parsedPlan.steps.contains(where: { !$0.worksWithoutScreen }) {
                         // This part needs the screen after all: look at it, then plan this part again.
@@ -1173,6 +1180,57 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         onPaused?(card)
     }
 
+    // MARK: Skills
+
+    /// The front app's skill for this look (built-in parts and learned lessons), remembered so the
+    /// planner's "lesson" / "wrong_lesson" go to the right app.
+    private func skillNote(for app: NSRunningApplication) -> String {
+        guard let bundleID = app.bundleIdentifier, !AppSkills.neverLearns(bundleID) else { lookSkill = nil; return "" }
+        let name = app.localizedName ?? bundleID
+        let version = app.bundleURL.flatMap { Bundle(url: $0)?.infoDictionary?["CFBundleShortVersionString"] as? String } ?? ""
+        let lessons = AppSkills.lessons(for: bundleID)
+        lookSkill = (bundleID, name, version, lessons)
+        if !lessons.isEmpty {
+            var outcome = skillOutcomes[bundleID] ?? AppSkills.Outcome(bundleID: bundleID, appName: name, appVersion: version)
+            for lesson in lessons where !outcome.shown.contains(lesson.text) { outcome.shown.append(lesson.text) }
+            skillOutcomes[bundleID] = outcome
+        }
+        return AppSkills.plannerNote(bundleID: bundleID, appName: name, appVersion: version, lessons: lessons)
+    }
+
+    private func noteSkill(from plan: ScreenPlan) {
+        guard let look = lookSkill, plan.lesson != nil || plan.wrongLesson != nil else { return }
+        var outcome = skillOutcomes[look.bundleID] ?? AppSkills.Outcome(bundleID: look.bundleID, appName: look.appName, appVersion: look.version)
+        if let lesson = plan.lesson { outcome.learned.append(lesson) }
+        if let number = plan.wrongLesson, look.lessons.indices.contains(number - 1) {
+            outcome.wrong.append(look.lessons[number - 1].text)
+        }
+        skillOutcomes[look.bundleID] = outcome
+    }
+
+    /// Lessons are added only when the task finished well; wrong ones go in any case; shown ones are scored.
+    /// Returns "Learned … about WPS Office." for the result.
+    private func applySkills(wentWell: Bool) -> String? {
+        guard !skillOutcomes.isEmpty else { return nil }
+        let userStopped = handedOver || (result.stopped && result.firstError == nil && stopReason == nil)
+        let end: AppSkills.TaskEnd = wentWell ? .wentWell : userStopped ? .stoppedByUser : .failed
+        let details = MyDetailsStore.load()
+        let values = MyDetails.Key.allCases.map { details.value($0) }
+        var learnedIn: [String] = []
+        for outcome in skillOutcomes.values {
+            let added = AppSkills.finish(outcome, end: end, details: values)
+            Diagnostics.log("skills", ["app": outcome.bundleID, "learned": added.count, "wrong": outcome.wrong.count,
+                                       "shown": outcome.shown.count, "end": "\(end)"])
+            if !added.isEmpty {
+                learnedThisTask.append((outcome.bundleID, outcome.appName, added))
+                learnedIn.append(outcome.appName)
+            }
+        }
+        skillOutcomes = [:]
+        guard !learnedIn.isEmpty else { return nil }
+        return "Learned something new about \(learnedIn.joined(separator: " and "))."
+    }
+
     /// Task memory: keep a plan that worked in one part; drop a remembered one that failed.
     /// A step in a few readable words, for the stop reason: "click “Send”", "type “hello”".
     static func stepName(_ step: ScreenStep) -> String {
@@ -1230,6 +1288,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         else if result.stopped { sentences.append(strings.stopped(result.done, result.total)) }
         // The task plan: all ticked when it finished well, else where it stopped.
         let wentWell = result.firstError == nil && !result.stopped && planDone && !handedOver
+        if let learned = applySkills(wentWell: wentWell) { sentences.append(learned) }
         if wentWell { checklist.complete() } else if !handedOver { checklist.stop() }
         if handedOver, let handoff { sentences.append("Almost done: your turn. \(handoff.ask).") }
         if !checklist.isEmpty, !wentWell, checklist.doneCount < checklist.items.count {
@@ -1344,6 +1403,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         phase = .undoing
         canUndo = false
         let entryDate = log.date
+        // Undone: what the task taught is forgotten too.
+        for learned in learnedThisTask { AppSkills.forget(learned.lessons, bundleID: learned.bundleID, appName: learned.appName) }
+        learnedThisTask = []
         work = Task { [weak self] in
             _ = await executor.undo(result, in: app)
             guard let self else { return }
