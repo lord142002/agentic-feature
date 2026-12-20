@@ -705,15 +705,11 @@ enum SpeechRoute {
     }
 }
 
-/// Google's Vertex AI with an API key (express mode): keys that start with "AQ." work there, not on the
-/// Gemini API (AI Studio). It has its own row in Developer settings; task planning and the voice go to Vertex
-/// when one is saved (asked for, 20 Dec: the $300 Google Cloud credit). Gemini Live uses it too.
+/// Google's Vertex AI with an API key (express mode). It has its own row in Developer settings, and the row
+/// decides where a key goes, never its prefix (AI Studio keys can start with "AQ." too). Task planning, the
+/// voice and Gemini 3.8 Live go to Vertex when one is saved (asked for, 20 Dec: the $300 Google Cloud credit).
 enum GoogleVertex {
     static let base = "https://aiplatform.googleapis.com/v1/publishers/google/models/"
-
-    static func isVertexKey(_ key: String?) -> Bool {
-        (key ?? "").trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("AQ.")
-    }
 
     /// A Vertex key is saved (Settings → Developer → Google Vertex AI).
     static var isOn: Bool { !(DeveloperKeychain.read(.vertex) ?? "").isEmpty }

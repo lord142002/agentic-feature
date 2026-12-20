@@ -44,7 +44,7 @@ final class GeminiLiveAdapter {
     private var actsItself: Bool { actions != nil }
     /// Qwen 3.8 Omni Flash Realtime (EmpirioLabs, OpenAI Realtime-style events) instead of Gemini.
     private var qwen = false
-    /// Gemini Live runs on Vertex AI (AQ. key) instead of the Gemini API (AIza key).
+    /// Gemini Live runs on Vertex AI (the Vertex row's key) instead of the Gemini API.
     private var vertex = false
     /// Google's model code: gemini-3.8-live or gemini-live-1 (the Live voice model picker).
     private var model = LiveVoiceModel.geminiModel
@@ -130,13 +130,15 @@ final class GeminiLiveAdapter {
         return url.url
     }
 
+    /// `vertex`: the key came from the Vertex AI row. The row decides, never the key's
+    /// prefix (AI Studio keys can start with AQ. too).
     func start(window: ScreenTaskWindow?, share: Bool, inputDevice: AudioDeviceID?, directKey: String? = nil,
-               qwenKey: String? = nil, actions: LiveActions? = nil) {
+               qwenKey: String? = nil, vertex: Bool = false, actions: LiveActions? = nil) {
         self.actions = actions
         qwen = qwenKey != nil
         framePacer = qwen ? .qwen : .gemini
         direct = directKey != nil || qwen
-        vertex = !qwen && GoogleVertex.isVertexKey(directKey)
+        self.vertex = !qwen && directKey != nil && vertex
         model = LiveVoiceModel.geminiModel
         followsActiveWindow = share && direct
         self.window = share ? window : nil
@@ -199,12 +201,25 @@ final class GeminiLiveAdapter {
                 }
             } catch {
                 if !Task.isCancelled {
+                    logClose(error)
                     fail(qwen ? "Qwen Live disconnected. Check the EmpirioLabs key and your internet, then try again."
                          : vertex ? "Gemini Live on Vertex disconnected. Check the Vertex AI key and your internet, then try again."
                          : "Gemini Live disconnected. Check the Google key and your internet, then try again.")
                 }
             }
         }
+    }
+
+    /// Why the socket closed: the HTTP status of a refused handshake, or Google's close code and reason.
+    private func logClose(_ error: Error) {
+        guard !qwen, let socket else { return }
+        var fields: [String: Any] = ["model": model, "vertex": vertex, "error": String(describing: error).prefix(200)]
+        if let status = (socket.response as? HTTPURLResponse)?.statusCode { fields["http"] = status }
+        if socket.closeCode != .invalid { fields["closeCode"] = socket.closeCode.rawValue }
+        if let reason = socket.closeReason, !reason.isEmpty {
+            fields["closeReason"] = String(decoding: reason, as: UTF8.self).prefix(300)
+        }
+        Diagnostics.log("live", fields)
     }
 
     private static func wire(_ event: [String: Any]) throws -> URLSessionWebSocketTask.Message {
@@ -214,7 +229,7 @@ final class GeminiLiveAdapter {
     static let liveModel = "gemini-3.8-live"
     static let live1Model = "gemini-live-1"
 
-    /// Vertex AI (AQ. key, express mode) or the Gemini API (AIza key). Both read the key from x-goog-api-key.
+    /// Vertex AI (express mode) or the Gemini API (AI Studio). Both read the key from x-goog-api-key.
     static func directURL(vertex: Bool) -> URL {
         URL(string: vertex
             ? "wss://aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent"
@@ -419,7 +434,13 @@ final class GeminiLiveAdapter {
 
     private func handleDirect(_ event: [String: Any], inputDevice: AudioDeviceID?) throws {
         func forward(_ payload: [String: Any]) throws { try handle(payload, inputDevice: inputDevice) }
-        if event["error"] != nil || event["goAway"] != nil { fail("Google ended the \(LiveVoiceModel.geminiName(model)) session."); return }
+        if event["error"] != nil || event["goAway"] != nil {
+            // Google's own words, for the diagnostics log (never the key).
+            let reason = (event["error"] as? [String: Any])?["message"] as? String
+                ?? (event["error"] as? String) ?? (event["goAway"] != nil ? "goAway" : "error")
+            Diagnostics.log("live", ["googleEnded": String(reason.prefix(300)), "model": model, "vertex": vertex])
+            fail("Google ended the \(LiveVoiceModel.geminiName(model)) session."); return
+        }
         if event["setupComplete"] != nil { try forward(["type": "ready"]) }
         if let usage = event["usageMetadata"] as? [String: Any] { turnUsage = usage }
         if let cancellation = event["toolCallCancellation"] as? [String: Any],

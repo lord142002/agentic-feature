@@ -15,8 +15,8 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
         case .anthropic: return "Anthropic"
         case .deepgram: return "Deepgram"
         case .openai: return "OpenAI (GPT-Live, optional)"
-        case .google: return "Google Gemini API (AIza key)"
-        case .vertex: return "Google Vertex AI (AQ. key)"
+        case .google: return "Google Gemini API (AI Studio key)"
+        case .vertex: return "Google Vertex AI (Google Cloud key)"
         case .empirio: return "EmpirioLabs (Live, optional)"
         case .composio: return "Composio (connected apps)"
         }
@@ -29,8 +29,8 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
         case .anthropic: return "Deep tasks, light backup, AI router, agent backup."
         case .deepgram: return "Backup speech to text."
         case .openai: return "GPT-Live 1.2 with GPT Sol 6.2 in Live mode, when Live uses GPT-Live (Settings → Developer → Live). Also for calling OpenAI models directly."
-        case .google: return "Gemini Live (3.8 Live or Live 1), Bibbles' voice and Gemini task planning, straight from Google, only when no Vertex key is saved."
-        case .vertex: return "Gemini task planning (light and medium tasks), Bibbles' voice and Gemini Live on Vertex AI, billed to your Google Cloud project and its credits. Gemini Live uses it too. Used before the Gemini API key when saved."
+        case .google: return "A key from AI Studio (AIza… or AQ.…). Always used for Gemini Live 1. Also Gemini 3.8 Live, Bibbles' voice and Gemini task planning when no Vertex key is saved."
+        case .vertex: return "A Vertex AI key from Google Cloud. Gemini task planning (light and medium tasks), Bibbles' voice and Gemini 3.8 Live on Vertex AI, billed to your Google Cloud project and its credits. Used before the Gemini API key when saved; Gemini Live 1 is not on Vertex yet."
         case .empirio: return "Qwen 3.8 Omni Flash Realtime, when Live uses Qwen (Settings → Developer → Live)."
         case .composio: return "Lets agents use apps you connect below (Notion, Gmail, Calendar…) through their own API, off-screen."
         }
@@ -42,8 +42,8 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
         case .anthropic: return "sk-ant-…"
         case .deepgram: return "Deepgram key"
         case .openai: return "sk-…"
-        case .google: return "AIza…"
-        case .vertex: return "AQ.…"
+        case .google: return "AIza… or AQ.…"
+        case .vertex: return "Vertex AI key"
         case .empirio: return "EmpirioLabs key"
         case .composio: return "Composio project key"
         }
@@ -53,9 +53,9 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
 /// Which model listens and watches in Live mode.
 enum LiveVoiceModel {
     static let key = "bibbles.dev.liveVoiceModel"
-    /// Gemini 3.8 Live straight from Google (the Vertex key, else the Gemini API key).
+    /// Gemini 3.8 Live straight from Google (the Vertex row's key, else the Gemini API row's).
     static let gemini = "gemini"
-    /// Gemini Live 1 (Dec 2026, Google's recommended Live model), same keys and connection as 3.8 Live.
+    /// Gemini Live 1 (Dec 2026, Google's recommended Live model): the Gemini API key only (not on Vertex yet).
     static let geminiLive1 = "geminiLive1"
     /// Qwen 3.8 Omni Flash Realtime through EmpirioLabs (the EmpirioLabs key).
     static let qwen = "qwen"
@@ -267,10 +267,6 @@ enum DeveloperKeyTester {
 
     static func test(_ slot: DeveloperKeySlot, session: URLSession = .shared) async -> DeveloperKeyTestResult {
         guard let key = DeveloperKeychain.read(slot), !key.isEmpty else { return .other("not set") }
-        // A Vertex key in the Gemini API row: it only works on Vertex.
-        if slot == .google, GoogleVertex.isVertexKey(key) {
-            return .other("this is a Vertex key (AQ.): paste it in the Vertex AI row")
-        }
         do {
             let (data, response) = try await session.data(for: request(for: slot, key: key))
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -305,7 +301,7 @@ enum DeveloperKeyTester {
             return "Vertex: the Vertex AI API is off in this key's project. Turn on “Vertex AI API” in Google Cloud"
         }
         if raw.contains("API_KEY_INVALID") || raw.lowercased().contains("api key not valid") {
-            return "Vertex: Google says this key is not valid. Copy the AQ. key again"
+            return "Vertex: Google says this key is not valid. Copy the Vertex AI key again"
         }
         let object = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
         let message = ((object?["error"] as? [String: Any])?["message"] as? String ?? "")

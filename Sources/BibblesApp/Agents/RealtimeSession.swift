@@ -279,15 +279,19 @@ final class RealtimeSession: ObservableObject {
         }
         if !dryRun && self.automaticCommands && !deviceVoiceOnly {
             let qwen = LiveVoiceModel.usesQwen && !nativeAudioPreferred
-            // Gemini Live uses the Vertex AI key when one is saved, like agent tasks and voice.
-            let vertexKey = qwen ? nil : DeveloperKeychain.read(.vertex, refresh: true).flatMap { $0.isEmpty ? nil : $0 }
+            // The row the key is saved in decides where it goes. Gemini 3.8 Live: the Vertex row's
+            // key when saved, else the Gemini API row's. Gemini Live 1 isn't on Vertex yet: Gemini API row only.
+            let live1 = !qwen && LiveVoiceModel.usesGeminiLive1
+            let vertexKey = qwen || live1 ? nil : DeveloperKeychain.read(.vertex, refresh: true).flatMap { $0.isEmpty ? nil : $0 }
             guard let key = vertexKey ?? DeveloperKeychain.read(qwen ? .empirio : .google, refresh: true), !key.isEmpty else {
                 fail(qwen ? "Add an EmpirioLabs key in Settings → Developer → API keys to use Qwen Live."
+                     : live1 ? "Add a Google Gemini API (AI Studio) key in Settings → Developer → API keys to use Gemini Live 1."
                      : "Add a Google Vertex AI key (or a Gemini API key) in Settings → Developer → API keys to use Gemini Live.")
                 return
             }
             guard prepareForCapture() else { fail("Finish dictation before starting Live."); return }
-            startManagedGemini(target: target, inputDevice: inputDevice, directKey: qwen ? nil : key, qwenKey: qwen ? key : nil)
+            startManagedGemini(target: target, inputDevice: inputDevice, directKey: qwen ? nil : key, qwenKey: qwen ? key : nil,
+                               vertex: vertexKey != nil)
             return
         }
         cloudProvider = LiveVoiceModel.usesQwen ? .qwen : .openrouter
@@ -1172,7 +1176,7 @@ final class RealtimeSession: ObservableObject {
     }
 
     private func startManagedGemini(target: ScreenTaskWindow?, inputDevice: AudioDeviceID?, directKey: String? = nil,
-                                    qwenKey: String? = nil) {
+                                    qwenKey: String? = nil, vertex: Bool = false) {
         let direct = directKey != nil || qwenKey != nil
         let brand = qwenKey != nil ? "Qwen Live" : "Gemini Live"
         // A direct Live session does the task itself; the agent isn't used.
@@ -1247,7 +1251,7 @@ final class RealtimeSession: ObservableObject {
             adapter.fixtureAudio = fixtureAudio
         }
         adapter.start(window: target, share: managedGeminiShareScreen, inputDevice: input, directKey: directKey,
-                      qwenKey: qwenKey, actions: actions)
+                      qwenKey: qwenKey, vertex: vertex, actions: actions)
         onActivityChanged?()
     }
 

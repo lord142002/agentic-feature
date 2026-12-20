@@ -136,7 +136,10 @@ final class DeveloperKeychainTests: XCTestCase {
 
     func testTheVertexKeyHasItsOwnRowAndTest() throws {
         XCTAssertTrue(DeveloperKeySlot.allCases.contains(.vertex))
-        XCTAssertEqual(DeveloperKeySlot.vertex.placeholder, "AQ.…")
+        XCTAssertEqual(DeveloperKeySlot.vertex.placeholder, "Vertex AI key")
+        // The row decides, never the prefix: an AI Studio key that starts with AQ. is tested on the Gemini API.
+        let studio = DeveloperKeyTester.request(for: .google, key: "AQ.studio")
+        XCTAssertEqual(studio.url?.host, "generativelanguage.googleapis.com")
         let request = DeveloperKeyTester.request(for: .vertex, key: "AQ.test")
         XCTAssertEqual(request.url?.host, "aiplatform.googleapis.com")
         XCTAssertEqual(request.url?.lastPathComponent, GoogleVertex.testModel + ":generateContent")
@@ -152,8 +155,6 @@ final class DeveloperKeychainTests: XCTestCase {
         XCTAssertTrue(DeveloperKeyTester.classifyVertex(status: 403, body: disabled).text.contains("is off"))
         let other = Data(#"{"error":{"code":403,"message":"Permission denied on resource.","status":"PERMISSION_DENIED"}}"#.utf8)
         XCTAssertEqual(DeveloperKeyTester.classifyVertex(status: 403, body: other).text, "Vertex (http 403): Permission denied on resource.")
-        XCTAssertTrue(GoogleVertex.isVertexKey(" AQ.abc"))
-        XCTAssertFalse(GoogleVertex.isVertexKey("AIzaabc"))
     }
 
     func testVertexPlansAreAskedAndReadInGooglesFormat() throws {
