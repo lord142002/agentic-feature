@@ -1,6 +1,6 @@
 import Foundation
 
-struct PCMFrame: Equatable {
+struct PCMFrame: Equatable, Sendable {
     static let sampleRate = 16_000
     static let channelCount = 1
     static let bytesPerSample = 2

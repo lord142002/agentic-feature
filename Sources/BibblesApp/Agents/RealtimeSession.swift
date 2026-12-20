@@ -136,6 +136,10 @@ final class RealtimeSession: ObservableObject {
     private var cloudStartedAt = 0.0
     private var video: Task<Void, Never>?
     private var timeout: Task<Void, Never>?
+    private var safetyTimer: Timer?
+    private let audioIngress = LiveAudioIngress()
+    private var sleepObserver: NSObjectProtocol?
+    private var displayObserver: NSObjectProtocol?
     private var lookup: Task<Void, Never>?
     private var warmControls: Task<Void, Never>?
     private var initialControls: WindowGuideObservation?
@@ -322,6 +326,7 @@ final class RealtimeSession: ObservableObject {
         status = onDevice ? "Starting on-device voice…" : "Connecting to \(cloudProvider.name) · " + targetName
         LiveCompanion.shared.thinking()
         phase = .connecting
+        armSafetyMonitor()
         let id = UUID()
         generation = id
         onActivityChanged?()
@@ -656,54 +661,56 @@ final class RealtimeSession: ObservableObject {
         }
         status = request == nil ? "Listening · Connecting to \(cloudProvider.name)…"
             : "Listening · Say “Find Share” or “Scroll down now”"
-        mic.onFrame = { [weak self] frame in
-            Task { @MainActor in
-                guard let self, self.generation == id, self.phase == .listening else { return }
-                do {
-                    let recent = frame.capturedAt.duration(to: .now) < .seconds(1)
-                    self.capturedFrames += 1
-                    let level = VoiceLevel.normalizedRMS(frame.linearPCM16)
-                    if level >= 0.24 { self.lastAudibleAt = frame.capturedAt }
-                    if frame.sequence % 2 == 0, !self.isWorking() { LiveCompanion.shared.listen(level: Double(level)) }
-                    if !self.voiceDetected {
-                        if frame.sequence == 250 { self.microphoneQuiet = true }
-                        if level >= 0.24 {
-                            if self.activeSoundFrames == 0 { self.soundOnset = frame.capturedAt }
-                            self.activeSoundFrames += 1
-                            if self.activeSoundFrames >= 2 {
-                                self.voiceDetected = true
-                                self.microphoneQuiet = false
-                            }
-                        } else {
-                            self.activeSoundFrames = 0
-                            self.soundOnset = nil
-                        }
-                    }
-                    if self.quick != nil {
-                        self.quick?.append(frame.linearPCM16, detected: self.voiceDetected)
-                        if frame.sequence >= 750 || (self.elapsedSinceSound() ?? 0) > 1500 { self.stopQuick() }
-                    }
-                    self.meter.receive(frame)
-                    if let request = self.request, let format = self.format,
-                       let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 320),
-                       let samples = buffer.int16ChannelData?[0] {
-                        buffer.frameLength = 320
-                        frame.linearPCM16.copyBytes(to: UnsafeMutableRawBufferPointer(start: samples, count: PCMFrame.byteCount))
-                        request.append(buffer)
-                    }
-                    if !self.localOnly, self.cloudProvider == .google, self.connected, recent {
-                        try self.sendNativeAudio(frame.linearPCM16, at: frame.capturedAt, audible: level >= 0.24)
-                    } else if !self.localOnly, self.cloudProvider == .openrouter, recent {
-                        // Local dictation keeps the whole utterance. Send a short lead-in and
-                        // drop stale cloud audio during a slow connect instead of bursting it.
-                        let capacity = self.request != nil || !self.partial.isEmpty ? 50 : 850
-                        if !self.connected, self.waitingAudio.count >= capacity { self.waitingAudio.removeFirst() }
-                        if self.connected, self.waitingAudio.count >= max(100, capacity + 20) { throw RealtimeError.backlog }
-                        self.waitingAudio.append(frame.linearPCM16)
-                        if self.connected { try self.flushAudio() }
-                    }
-                } catch { self.connectionFailed(error as? RealtimeError ?? .transport) }
+        audioIngress.start(mic: mic) { [weak self] frame in
+            guard let self, self.generation == id, self.phase == .listening else { return }
+            guard !LiveSecurity.secureInput(), AXIsProcessTrusted() else {
+                self.stop("Protected input or Accessibility revocation stopped Live.")
+                return
             }
+            do {
+                let recent = frame.capturedAt.duration(to: .now) < .seconds(1)
+                self.capturedFrames += 1
+                let level = VoiceLevel.normalizedRMS(frame.linearPCM16)
+                if level >= 0.24 { self.lastAudibleAt = frame.capturedAt }
+                if frame.sequence % 2 == 0, !self.isWorking() { LiveCompanion.shared.listen(level: Double(level)) }
+                if !self.voiceDetected {
+                    if frame.sequence == 250 { self.microphoneQuiet = true }
+                    if level >= 0.24 {
+                        if self.activeSoundFrames == 0 { self.soundOnset = frame.capturedAt }
+                        self.activeSoundFrames += 1
+                        if self.activeSoundFrames >= 2 {
+                            self.voiceDetected = true
+                            self.microphoneQuiet = false
+                        }
+                    } else {
+                        self.activeSoundFrames = 0
+                        self.soundOnset = nil
+                    }
+                }
+                if self.quick != nil {
+                    self.quick?.append(frame.linearPCM16, detected: self.voiceDetected)
+                    if frame.sequence >= 750 || (self.elapsedSinceSound() ?? 0) > 1500 { self.stopQuick() }
+                }
+                self.meter.receive(frame)
+                if let request = self.request, let format = self.format,
+                   let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 320),
+                   let samples = buffer.int16ChannelData?[0] {
+                    buffer.frameLength = 320
+                    frame.linearPCM16.copyBytes(to: UnsafeMutableRawBufferPointer(start: samples, count: PCMFrame.byteCount))
+                    request.append(buffer)
+                }
+                if !self.localOnly, self.cloudProvider == .google, self.connected, recent {
+                    try self.sendNativeAudio(frame.linearPCM16, at: frame.capturedAt, audible: level >= 0.24)
+                } else if !self.localOnly, self.cloudProvider == .openrouter, recent {
+                    // Local dictation keeps the whole utterance. Send a short lead-in and
+                    // drop stale cloud audio during a slow connect instead of bursting it.
+                    let capacity = self.request != nil || !self.partial.isEmpty ? 50 : 850
+                    if !self.connected, self.waitingAudio.count >= capacity { self.waitingAudio.removeFirst() }
+                    if self.connected, self.waitingAudio.count >= max(100, capacity + 20) { throw RealtimeError.backlog }
+                    self.waitingAudio.append(frame.linearPCM16)
+                    if self.connected { try self.flushAudio() }
+                }
+            } catch { self.connectionFailed(error as? RealtimeError ?? .transport) }
         }
         mic.onError = { [weak self] _ in
             Task { @MainActor in
@@ -1019,7 +1026,8 @@ final class RealtimeSession: ObservableObject {
     private func postScroll(_ delta: Int32, bounds: CGRect, scope: WindowGuideTarget) {
         guard !dryRun, !isWorking() else { return }
         let center = CGPoint(x: bounds.midX, y: bounds.midY)
-        guard let hit = ScreenControlAnchor.hitTest(center),
+        guard !LiveSecurity.secureInput(), AXIsProcessTrusted(), LiveSecurity.onDisplay(center),
+              let hit = ScreenControlAnchor.hitTest(center),
               let owner = FormFieldScanner.element(hit, kAXWindowAttribute),
               scope.matchesWindow(owner), validTarget,
               let event = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1,
@@ -1149,7 +1157,9 @@ final class RealtimeSession: ObservableObject {
         fixtureSpeaking = false
         fixtureAudio = nil
         meter.end()
+        audioIngress.stop()
         mic.stop()
+        mic.onFrame = nil
         request?.endAudio()
         request = nil
         if phase != .draining {
@@ -1196,6 +1206,7 @@ final class RealtimeSession: ObservableObject {
         desktopVoice = !managedGeminiShareScreen
         targetName = desktopVoice ? "Microphone only" : (!direct ? target?.appName ?? "Selected window" : "Window in front")
         phase = .connecting
+        armSafetyMonitor()
         status = "Connecting to \(brand)…"
         LiveCompanion.shared.thinking()
         let id = UUID()
@@ -1270,6 +1281,7 @@ final class RealtimeSession: ObservableObject {
         desktopVoice = !managedGeminiShareScreen
         targetName = desktopVoice ? "Microphone only" : "Window in front"
         phase = .connecting
+        armSafetyMonitor()
         status = "Connecting to \(brand)…"
         LiveCompanion.shared.thinking()
         let id = UUID()
@@ -1313,7 +1325,39 @@ final class RealtimeSession: ObservableObject {
         onActivityChanged?()
     }
 
+    /// Permission revocation has no public notification; a low-rate timer complements
+    /// immediate input/capture checks. Sleep and display changes have explicit notifications.
+    private func armSafetyMonitor() {
+        disarmSafetyMonitor()
+        let deadline = ContinuousClock.now + .seconds(20 * 60)
+        safetyTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.active else { return }
+                if ContinuousClock.now >= deadline { self.stop("Live session time limit reached. Start Live again.") }
+                else if !AXIsProcessTrusted() || LiveSecurity.secureInput() {
+                    self.stop("Live stopped because Accessibility was revoked or protected keyboard input is active.")
+                }
+            }
+        }
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in if self?.active == true { self?.stop("Live stopped before Mac sleep. Start Live again after waking.") } }
+        }
+        displayObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in if self?.active == true { self?.stop("Display configuration changed. Restart Live to refresh coordinates.") } }
+        }
+    }
+
+    private func disarmSafetyMonitor() {
+        safetyTimer?.invalidate()
+        safetyTimer = nil
+        if let sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver) }
+        if let displayObserver { NotificationCenter.default.removeObserver(displayObserver) }
+        sleepObserver = nil
+        displayObserver = nil
+    }
+
     private func stop(_ message: String, keepWords: Bool = false) {
+        disarmSafetyMonitor()
         managedGemini?.stop()
         managedGemini = nil
         gptLive?.stop()

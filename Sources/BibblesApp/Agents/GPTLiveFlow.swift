@@ -139,7 +139,7 @@ enum GPTLive {
                       let data = try? JSONSerialization.data(withJSONObject: object) {
                 arguments = String(decoding: data, as: UTF8.self)
             } else {
-                arguments = "{}"
+                arguments = ""
             }
             return .call(id: id, name: name, arguments: arguments)
         case "response.completed", "response.done", "response.incomplete":

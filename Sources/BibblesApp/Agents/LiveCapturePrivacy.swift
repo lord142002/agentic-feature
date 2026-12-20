@@ -201,10 +201,14 @@ final class LiveCapturePrivacy {
     }
 
     private func inspect(size: CGSize) throws -> Mask {
-        guard AXIsProcessTrusted(), let window = FormFieldScanner.element(app, kAXFocusedWindowAttribute) else {
+        guard !LiveSecurity.secureInput() else { return .hidden(.password) }
+        guard AXIsProcessTrusted(), CGPreflightScreenCaptureAccess(), let window = FormFieldScanner.element(app, kAXFocusedWindowAttribute) else {
             throw InspectionError.unknown
         }
         AXUIElementSetMessagingTimeout(window, 0.035)
+        if let title = FormFieldScanner.string(window, kAXTitleAttribute), LiveSecurity.sensitiveTitle(title) {
+            return .hidden(.password)
+        }
         guard let frame = ScreenControlAnchor.frame(of: window),
               abs(bounds.minX - frame.minX) <= 1, abs(bounds.minY - frame.minY) <= 1,
               abs(bounds.maxX - frame.maxX) <= 1, abs(bounds.maxY - frame.maxY) <= 1 else {

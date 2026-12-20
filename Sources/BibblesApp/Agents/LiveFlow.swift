@@ -240,13 +240,35 @@ enum LiveBatch {
                   tools.contains(tool) else {
                 return .invalid("Step \(index + 1) must be one of click, type_text, press_keys, scroll.")
             }
-            var args: [String: String] = [:]
-            for (key, value) in object where !["tool", "name", "action"].contains(key) {
-                if let text = value as? String { args[key] = text } else if let number = value as? NSNumber { args[key] = number.stringValue }
-            }
+            let fields = object.filter { !["tool", "name", "action"].contains($0.key) }
+            guard let args = validated(tool, fields) else { return .invalid("Step \(index + 1) has invalid or unexpected arguments.") }
             steps.append(LiveStep(tool: tool, args: args))
         }
         return .steps(steps)
+    }
+
+    static func validated(_ tool: String, _ args: [String: Any]) -> [String: String]? {
+        let key: String
+        switch tool {
+        case "click": key = "id"
+        case "type_text": key = "text"
+        case "press_keys": key = "keys"
+        case "scroll": key = "direction"
+        default: return nil
+        }
+        guard args.count == 1, let value = args[key] as? String, !value.isEmpty else { return nil }
+        switch tool {
+        case "click":
+            guard value.utf8.count <= 64, value.first == "c", value.dropFirst().allSatisfy(\.isASCII),
+                  !value.dropFirst().isEmpty, value.dropFirst().allSatisfy(\.isNumber) else { return nil }
+        case "type_text":
+            guard value.utf8.count <= 8_000, value.count <= 2_000,
+                  !value.unicodeScalars.contains(where: { $0.value < 32 && ![9, 10, 13].contains($0.value) }) else { return nil }
+        case "press_keys": guard value.utf8.count <= 80, ScreenKeys.parse(value) != nil else { return nil }
+        case "scroll": guard ["up", "down"].contains(value.lowercased()) else { return nil }
+        default: return nil
+        }
+        return [key: value]
     }
 
     enum Gate: Equatable {
@@ -313,10 +335,13 @@ struct LiveUserActivity {
     private(set) var lastInput = Date.distantPast
     private var actingUntil = Date.distantPast
     private var acting = false
+    var isActing: Bool { acting }
 
     mutating func input(at time: Date) {
         if !acting && time > actingUntil { lastInput = time }
     }
+
+    mutating func physicalInput(at time: Date) { lastInput = max(lastInput, time) }
 
     mutating func beginActing() { acting = true }
 
@@ -1002,6 +1027,34 @@ struct LiveFileMove: Equatable {
 /// it) run one at a time, in arrival order: a click never overlaps another. Calls that don't touch
 /// the screen (files, reminders, volume…) have a lane of their own, so they don't wait behind a click.
 /// A cancelled call that hasn't started never runs; a running one is stopped at its next safe point.
+/// Tool argument deltas are data, never executable until a final event arrives.
+struct LiveToolFragments {
+    private struct Fragment { var text = ""; var bytes = 0 }
+    private var values: [String: Fragment] = [:]
+    static let maxBytes = 100_000
+    static let maxCalls = 16
+
+    mutating func append(id: String, delta: String) -> Bool {
+        guard !id.isEmpty, id.utf8.count <= 128,
+              values[id] != nil || values.count < Self.maxCalls else { return false }
+        var fragment = values.removeValue(forKey: id) ?? Fragment()
+        let bytes = delta.utf8.count
+        guard bytes <= Self.maxBytes - fragment.bytes else { return false }
+        fragment.text.append(delta)
+        fragment.bytes += bytes
+        values[id] = fragment
+        return true
+    }
+
+    mutating func complete(id: String, alias: String?, final: Any?) -> Any? {
+        let direct = values.removeValue(forKey: id)
+        let alternate = alias.flatMap { values.removeValue(forKey: $0) }
+        if let final = final as? String, !final.isEmpty { return final }
+        if let final = final as? [String: Any] { return final }
+        return direct?.text ?? alternate?.text
+    }
+}
+
 struct LiveCallQueue: Equatable {
     enum Lane: Hashable { case screen, offScreen }
     enum Cancelled: Equatable {

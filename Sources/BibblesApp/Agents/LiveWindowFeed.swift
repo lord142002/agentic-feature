@@ -92,7 +92,8 @@ final class LiveWindowFeed {
     var videoPrivacyMessage: String? { samples?.videoPrivacyMessage }
 
     func begin(_ target: ScreenTaskWindow, protectingVideo: Bool = false) {
-        guard #available(macOS 14.2, *), CGPreflightScreenCaptureAccess(),
+        guard #available(macOS 14.2, *), CGPreflightScreenCaptureAccess(), AXIsProcessTrusted(),
+              let app = NSRunningApplication(processIdentifier: target.pid), LiveSecurity.captureAllowed(app),
               NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid,
               let frame = target.bounds(), frame.width > 0, frame.height > 0 else {
             stop()
@@ -153,6 +154,8 @@ final class LiveWindowFeed {
 
     func image(for target: ScreenTaskWindow) -> (image: CGImage, frame: CGRect)? {
         guard window == target, let bounds, let top = NSScreen.screens.first?.frame.maxY,
+              CGPreflightScreenCaptureAccess(), AXIsProcessTrusted(), !LiveSecurity.secureInput(),
+              let app = NSRunningApplication(processIdentifier: target.pid), LiveSecurity.captureAllowed(app),
               NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid,
               target.bounds() == bounds, let pixels = samples?.latest(since: boundary) else { return nil }
         let source = CIImage(cvPixelBuffer: pixels)
@@ -163,7 +166,15 @@ final class LiveWindowFeed {
     // Static windows emit idle events. Repeat the last complete frame at a
     // lower rate for the video encoder, never for the action planner.
     func currentFrame() throws -> (time: Double, value: CVPixelBuffer)? {
-        try samples?.current()
+        guard let window, let bounds, let app = NSRunningApplication(processIdentifier: window.pid),
+              CGPreflightScreenCaptureAccess(), AXIsProcessTrusted(), LiveSecurity.captureAllowed(app),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == window.pid,
+              window.bounds() == bounds else {
+            stop()
+            throw ScreenCaptureServiceError.invalidFrame
+        }
+        guard let frame = try samples?.current(), frame.time >= boundary else { return nil }
+        return frame
     }
 
     func stop() {

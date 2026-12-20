@@ -194,9 +194,13 @@ final class LiveControlCache {
     /// On a web page: quiet for 400 ms (a page fills in bit by bit), 2.5 s at most.
     func waitUntilSettled(since started: Date) async {
         let page = pageItems > 0
-        while !Task.isCancelled, !LiveSettle.isSettled(now: Date(), started: started, lastChange: lastChange,
-                                                       quiet: page ? 0.4 : 0.15, maxWait: page ? 2.5 : 1) {
-            try? await Task.sleep(nanoseconds: 25_000_000)
+        let quiet = page ? 0.4 : 0.15
+        let deadline = started.addingTimeInterval(page ? 2.5 : 1)
+        while !Task.isCancelled {
+            let next = min(deadline, max(started, lastChange).addingTimeInterval(quiet))
+            let remaining = next.timeIntervalSinceNow
+            guard remaining > 0 else { return }
+            do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
         }
     }
 

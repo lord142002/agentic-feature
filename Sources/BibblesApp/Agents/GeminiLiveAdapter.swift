@@ -26,9 +26,9 @@ final class GeminiLiveAdapter {
     private let notify: (Event) -> Void
     private let player = AVAudioPlayerNode()
     private let engine = AVAudioEngine()
-    private let format = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1)!
+    private let format = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1)
     private let imageContext = CIContext(options: [.cacheIntermediates: false])
-    private let colors = CGColorSpace(name: CGColorSpace.sRGB)!
+    private let colors = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     private let redirectDelegate = NoRedirect()
     private var session: URLSession?
     private var socket: URLSessionWebSocketTask?
@@ -39,6 +39,9 @@ final class GeminiLiveAdapter {
     private var observer: NSObjectProtocol?
     private var queue: [String] = []
     private var queuedVideo: String?
+    private var queuedVideoAt: ContinuousClock.Instant?
+    private let audioIngress = LiveAudioIngress()
+    private var captureFailures = 0
     private var direct = false
     /// Live does the task itself with these tools (no handoff to the agent).
     private var actions: LiveActions?
@@ -71,6 +74,7 @@ final class GeminiLiveAdapter {
     /// and the event types seen this turn (names only) for the diagnostics log.
     private var qwenCallNames: [String: String] = [:]
     private var qwenDispatched = Set<String>()
+    private var argumentFragments = LiveToolFragments()
     /// Qwen rejects response.create while a response is still running, so the next step waits for response.done.
     private var qwenResponseActive = false
     private var qwenResponsePending = false
@@ -244,12 +248,9 @@ final class GeminiLiveAdapter {
     /// Why the socket closed: the HTTP status of a refused handshake, or Google's close code and reason.
     private func logClose(_ error: Error) {
         guard !qwen, let socket else { return }
-        var fields: [String: Any] = ["model": model, "vertex": vertex, "error": String(describing: error).prefix(200)]
+        var fields: [String: Any] = ["model": model, "vertex": vertex, "errorCode": (error as NSError).code]
         if let status = (socket.response as? HTTPURLResponse)?.statusCode { fields["http"] = status }
         if socket.closeCode != .invalid { fields["closeCode"] = socket.closeCode.rawValue }
-        if let reason = socket.closeReason, !reason.isEmpty {
-            fields["closeReason"] = String(decoding: reason, as: UTF8.self).prefix(300)
-        }
         Diagnostics.log("live", fields)
     }
 
@@ -372,27 +373,38 @@ final class GeminiLiveAdapter {
     private func qwenFunctionItem(_ item: [String: Any], final: Bool, forward: ([String: Any]) throws -> Void) throws {
         guard item["type"] as? String == "function_call" else { return }
         let callID = item["call_id"] as? String ?? item["id"] as? String ?? ""
+        guard !callID.isEmpty, callID.utf8.count <= 128, qwenCallNames.count < 512 else {
+            fail("Qwen Live tool call IDs exceeded the protocol limit."); return
+        }
         if let name = item["name"] as? String {
             qwenCallNames[callID] = name
             if let itemID = item["id"] as? String { qwenCallNames[itemID] = name }
         }
         guard final else { return }
-        try qwenCall(id: callID, name: item["name"] as? String ?? qwenCallNames[callID],
+        try qwenCall(id: callID, alias: item["id"] as? String, name: item["name"] as? String ?? qwenCallNames[callID],
                      arguments: item["arguments"], forward: forward)
     }
 
     /// Runs a Qwen function call once, whichever event announced it.
-    private func qwenCall(id: String, name: String?, arguments: Any?, forward: ([String: Any]) throws -> Void) throws {
-        guard !id.isEmpty, id.count <= 128, let name, calls.count < 8, !seen.contains(id),
-              qwenDispatched.insert(id).inserted else { return }
-        let args: [String: Any]
-        if let text = arguments as? String {
-            args = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] ?? [:]
-        } else {
-            args = arguments as? [String: Any] ?? [:]
+    private func qwenCall(id: String, alias: String? = nil, name: String?, arguments: Any?, forward: ([String: Any]) throws -> Void) throws {
+        guard !seen.contains(id), !qwenDispatched.contains(id) else { return }
+        guard !id.isEmpty, id.utf8.count <= 128, let name, calls.count < 8, qwenDispatched.count < 256 else {
+            fail("Qwen Live sent an invalid or excessive tool call."); return
         }
+        qwenDispatched.insert(id)
+        let arguments = argumentFragments.complete(id: id, alias: alias, final: arguments)
         calls[id] = name
         qwenResults.called(id)
+        let args: [String: Any]?
+        if let text = arguments as? String, text.utf8.count <= 100_000 {
+            args = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any]
+        } else {
+            args = arguments as? [String: Any]
+        }
+        guard let args else {
+            result(id, ["error": "Malformed or incomplete tool arguments. Resubmit a complete JSON object."])
+            return
+        }
         Diagnostics.log("live", ["qwenTool": name])
         try forward(["type": "call", "id": id, "name": name, "args": args])
     }
@@ -464,7 +476,8 @@ final class GeminiLiveAdapter {
                      ? "EmpirioLabs rejected the key. Update it in Settings → Developer → API keys."
                      : "Qwen Live couldn't start (\(code.isEmpty ? "error" : code)).")
             } else {
-                Diagnostics.log("realtime", ["qwenError": code])
+                Diagnostics.log("realtime", ["qwenError": true])
+                fail("Qwen Live reported an API error. Start Live again.")
             }
         case "response.text.delta", "response.output_text.delta", "response.audio_transcript.delta":
             if let text = event["delta"] as? String { try forward(["type": "caption", "text": text]) }
@@ -494,11 +507,16 @@ final class GeminiLiveAdapter {
             if let item = event["item"] as? [String: Any] {
                 try qwenFunctionItem(item, final: kind == "response.output_item.done", forward: forward)
             }
+        case "response.function_call_arguments.delta":
+            guard let id = (event["call_id"] ?? event["item_id"]) as? String,
+                  let delta = event["delta"] as? String, argumentFragments.append(id: id, delta: delta) else {
+                fail("Qwen Live tool arguments exceeded the protocol limit."); return
+            }
         case "response.function_call_arguments.done":
             let callID = event["call_id"] as? String ?? ""
             let itemID = event["item_id"] as? String ?? ""
             let name = event["name"] as? String ?? qwenCallNames[callID] ?? qwenCallNames[itemID]
-            try qwenCall(id: callID.isEmpty ? itemID : callID, name: name, arguments: event["arguments"], forward: forward)
+            try qwenCall(id: callID.isEmpty ? itemID : callID, alias: itemID, name: name, arguments: event["arguments"], forward: forward)
         default:
             break
         }
@@ -521,8 +539,7 @@ final class GeminiLiveAdapter {
             try forward(["type": "ready"])
         case "error":
             let error = event["error"] as? [String: Any]
-            let reason = error?["message"] as? String ?? "error"
-            Diagnostics.log("live", ["googleEnded": String(reason.prefix(300)), "code": error?["code"] as? String ?? "", "model": model])
+            Diagnostics.log("live", ["googleEnded": true, "code": error?["code"] as? Int ?? -1, "model": model])
             fail("Google ended the Gemini Live Duplex 1 session.")
         case "interaction.status_update":
             if let usage = event["usage"] as? [String: Any] { duplexUsage = usage }
@@ -562,12 +579,13 @@ final class GeminiLiveAdapter {
                 newCaption = true
             }
         case "function_call":
+            guard calls.count < 8 else { fail("Too many Gemini Live tool calls are pending."); return }
             guard let id = event["call_id"] as? String, let name = event["name"] as? String,
                   id.count <= 128, calls.count < 8, !seen.contains(id), !canceled.contains(id) else { break }
             taskMetrics.modelTurn()
             calls[id] = name
             Diagnostics.log("live", ["duplexCall": name])
-            try forward(["type": "call", "id": id, "name": name, "args": event["arguments"] as? [String: Any] ?? [:]])
+            try forward(["type": "call", "id": id, "name": name, "args": event["arguments"] ?? NSNull()])
         default:
             break
         }
@@ -576,10 +594,7 @@ final class GeminiLiveAdapter {
     private func handleDirect(_ event: [String: Any], inputDevice: AudioDeviceID?) throws {
         func forward(_ payload: [String: Any]) throws { try handle(payload, inputDevice: inputDevice) }
         if event["error"] != nil || event["goAway"] != nil {
-            // Google's own words, for the diagnostics log (never the key).
-            let reason = (event["error"] as? [String: Any])?["message"] as? String
-                ?? (event["error"] as? String) ?? (event["goAway"] != nil ? "goAway" : "error")
-            Diagnostics.log("live", ["googleEnded": String(reason.prefix(300)), "model": model, "vertex": vertex])
+            Diagnostics.log("live", ["googleEnded": true, "goAway": event["goAway"] != nil, "model": model, "vertex": vertex])
             fail("Google ended the \(LiveVoiceModel.geminiName(model)) session."); return
         }
         if event["setupComplete"] != nil { try forward(["type": "ready"]) }
@@ -598,6 +613,7 @@ final class GeminiLiveAdapter {
         if let tool = event["toolCall"] as? [String: Any], let proposals = tool["functionCalls"] as? [[String: Any]] {
             taskMetrics.modelTurn()
             for var proposal in proposals {
+                guard calls.count < 8 else { fail("Too many Gemini Live tool calls are pending."); return }
                 guard let id = proposal["id"] as? String, let name = proposal["name"] as? String,
                       id.count <= 128, calls.count < 8, !seen.contains(id), !canceled.contains(id) else { continue }
                 calls[id] = name
@@ -625,6 +641,7 @@ final class GeminiLiveAdapter {
     private func handle(_ event: [String: Any], inputDevice: AudioDeviceID?) throws {
         switch event["type"] as? String {
         case "ready" where !ready:
+            guard let format else { fail("The required Live audio format is unavailable."); return }
             ready = true
             deadline?.cancel()
             if direct, !qwen, !duplex {
@@ -635,9 +652,7 @@ final class GeminiLiveAdapter {
             engine.attach(player)
             engine.connect(player, to: engine.mainMixerNode, format: format)
             try engine.start()
-            mic.onFrame = { [weak self] frame in
-                Task { @MainActor in self?.audioInput(frame) }
-            }
+            audioIngress.start(mic: mic) { [weak self] frame in self?.audioInput(frame) }
             mic.onError = { [weak self] _ in
                 Task { @MainActor in self?.fail("Microphone input changed. Restart Gemini Live.") }
             }
@@ -747,23 +762,31 @@ final class GeminiLiveAdapter {
                 qwenRequestResponse()
             }
         case "call" where ready:
-            guard let id = event["id"] as? String, seen.count < 256,
+            guard seen.count < 256 else { fail("Live tool call limit reached. Start Live again."); return }
+            guard let id = event["id"] as? String,
                   !canceled.contains(id), seen.insert(id).inserted else { return }
-            if let response = tool(event["name"] as? String, id: id, args: event["args"] as? [String: Any] ?? [:]) {
-                result(id, response)
+            guard let args = event["args"] as? [String: Any] else {
+                result(id, ["error": "Malformed tool arguments. Send a complete JSON object."])
+                return
             }
+            if let response = tool(event["name"] as? String, id: id, args: args) { result(id, response) }
         default: break
         }
     }
 
     private func audioInput(_ frame: PCMFrame) {
+        guard !LiveSecurity.secureInput(), AXIsProcessTrusted() else {
+            fail("Live stopped during protected input or permission revocation.")
+            return
+        }
         guard ready, !closed, frame.capturedAt.duration(to: .now) < .milliseconds(300) else { return }
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             fail("Microphone permission was revoked.")
             return
         }
         if followsActiveWindow && !CGPreflightScreenCaptureAccess() {
-            endScreenSharing("Screen Recording permission was revoked.")
+            fail("Screen Recording permission was revoked. Restart Live.")
+            return
         } else if !followsActiveWindow, let window,
            !CGPreflightScreenCaptureAccess() || NSWorkspace.shared.frontmostApplication?.processIdentifier != window.pid {
             endScreenSharing("Screen sharing ended because window access changed.")
@@ -802,14 +825,20 @@ final class GeminiLiveAdapter {
     }
 
     private func screenTick() {
+        guard AXIsProcessTrusted(), !LiveSecurity.secureInput() else {
+            fail("Live stopped because protected input is active or Accessibility access was revoked.")
+            return
+        }
         if followsActiveWindow {
-            guard CGPreflightScreenCaptureAccess() else { endScreenSharing("Screen Recording permission was revoked."); return }
+            guard CGPreflightScreenCaptureAccess() else { fail("Screen Recording permission was revoked. Restart Live."); return }
             let active = ScreenTaskWindow.capture()
             if active != window || active?.bounds() != windowBounds {
                 if let pendingAction, pendingAction.version != nil {
                     result(pendingAction.id, ["error": "Active window changed before the action."])
                     clearAction()
                 }
+                queuedVideo = nil
+                queuedVideoAt = nil
                 window = active
                 windowBounds = active?.bounds()
                 targets.removeAll()
@@ -817,20 +846,24 @@ final class GeminiLiveAdapter {
                 lastImage = nil
                 framePacer.reset()
                 // Only the app's own window, with password boxes and unverified frames hidden.
-                if let active, !ScreenApps.isNeverSwitch(active.appName) {
+                if let active, let app = NSRunningApplication(processIdentifier: active.pid), LiveSecurity.captureAllowed(app) {
                     feed.begin(active, protectingVideo: true)
                 } else {
                     feed.stop()
                 }
             }
             // The desktop, Bibbles itself or a never-shared app: no picture at all.
-            guard let window, !ScreenApps.isNeverSwitch(window.appName) else { return }
+            guard let window, let app = NSRunningApplication(processIdentifier: window.pid), LiveSecurity.captureAllowed(app) else {
+                queuedVideo = nil
+                return
+            }
         } else if !validWindow() {
             endScreenSharing("Screen sharing ended because window access changed.")
             return
         }
         do {
             guard let jpeg = try screenJPEG() else { return }
+            captureFailures = 0
             let signature = fingerprint(jpeg)
             // A frame when the picture changes; Qwen also gets a keep-alive on a still screen
             // (and nothing before audio starts, which it would refuse).
@@ -852,9 +885,17 @@ final class GeminiLiveAdapter {
             targets.removeAll()
             enqueue(["type": "video", "data": jpeg.base64EncodedString()])
         } catch {
+            captureFailures += 1
+            if captureFailures >= 3 {
+                fail("Live screen capture repeatedly failed. Restart Live after checking permissions.")
+                return
+            }
             if followsActiveWindow {
                 // This window's frames couldn't be protected: none of them go out. The next window starts afresh.
                 feed.stop()
+                queuedVideo = nil
+                window = nil
+                windowBounds = nil
                 Diagnostics.log("livePrivacy", ["state": "windowDropped"])
             } else {
                 endScreenSharing("Protected screen capture ended.")
@@ -1160,8 +1201,9 @@ final class GeminiLiveAdapter {
             }
             return
         }
-        guard let window, let app = NSRunningApplication(processIdentifier: window.pid) else {
-            result(click.id, ["error": "The shared app closed."])
+        guard let window, let app = NSRunningApplication(processIdentifier: window.pid),
+              LiveSecurity.inputProblem(in: app) == nil else {
+            result(click.id, ["error": "The shared app closed or is protected."])
             return
         }
         guard Self.spokenClickMatches(request, label: target.control.title) else {
@@ -1176,8 +1218,12 @@ final class GeminiLiveAdapter {
             result(click.id, ["error": "Control changed or is ambiguous."])
             return
         }
+        guard LiveSecurity.inputProblem(in: app) == nil else {
+            result(click.id, ["error": "Input context changed."])
+            return
+        }
         let pressed = ScreenAX.press(fresh.element)
-        result(click.id, ["pressed": pressed])
+        result(click.id, pressed ? ["pressed": true] : ["error": "The control refused the press. Refresh the screen."])
     }
 
     /// Asks Qwen for its next step once every tool result is in and no response is running.
@@ -1260,7 +1306,10 @@ final class GeminiLiveAdapter {
         guard video || queue.count < 75 else { fail("Gemini Live connection fell behind."); return }
         guard let data = try? JSONSerialization.data(withJSONObject: payload),
               let text = String(data: data, encoding: .utf8) else { return }
-        if video { queuedVideo = text } else { queue.append(text) }
+        if video {
+            queuedVideo = text
+            queuedVideoAt = .now
+        } else { queue.append(text) }
         guard send == nil else { return }
         send = Task { [weak self] in
             guard let self else { return }
@@ -1268,8 +1317,14 @@ final class GeminiLiveAdapter {
             while !Task.isCancelled {
                 let next: String
                 if let video = queuedVideo, queue.count <= 3 {
-                    next = video
+                    let captured = queuedVideoAt
                     queuedVideo = nil
+                    queuedVideoAt = nil
+                    guard let captured, captured.duration(to: .now) <= .seconds(2),
+                          !LiveSecurity.secureInput(), CGPreflightScreenCaptureAccess(), AXIsProcessTrusted(),
+                          let window, ScreenTaskWindow.capture() == window, window.bounds() == windowBounds,
+                          let app = NSRunningApplication(processIdentifier: window.pid), LiveSecurity.captureAllowed(app) else { continue }
+                    next = video
                 } else if !queue.isEmpty {
                     next = queue.removeFirst()
                 } else { break }
@@ -1284,7 +1339,7 @@ final class GeminiLiveAdapter {
         let count = data.count / 2
         // Up to 30 s queued: Gemini sends a reply faster than it plays.
         guard count <= 48_000, queuedSamples + count <= 720_000,
-              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)),
+              let format, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)),
               let samples = buffer.floatChannelData?[0] else { return }
         buffer.frameLength = AVAudioFrameCount(count)
         data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
@@ -1351,6 +1406,7 @@ final class GeminiLiveAdapter {
         localSpeech?.endAudio()
         localRecognition?.cancel()
         fixturePlayback?.cancel()
+        audioIngress.stop()
         mic.stop()
         mic.onFrame = nil
         mic.onError = nil
@@ -1366,7 +1422,12 @@ final class GeminiLiveAdapter {
             socket.send(.string(#"{"event_type":"interaction.complete"}"#)) { _ in
                 socket.cancel(with: .normalClosure, reason: nil)
             }
-            session?.finishTasksAndInvalidate()
+            let endingSession = session
+            Task {
+                if !Task.isCancelled { try? await Task.sleep(for: .seconds(1)) }
+                socket.cancel(with: .normalClosure, reason: nil)
+                endingSession?.invalidateAndCancel()
+            }
         } else {
             socket?.cancel(with: .normalClosure, reason: nil)
             session?.invalidateAndCancel()

@@ -282,11 +282,18 @@ final class LiveActions {
     /// Escape reaches the app instead of stopping Live.
     var escapeCapture: (Bool) -> Void = { _ in }
     private var inputMonitor: Any?
+    private var closed = false
+    private var budget = LiveSecurity.Budget()
+    private var usedCallIDs = Set<String>()
+    private var claimedCalls = Set<String>()
 
     func stop() {
+        closed = true
         executor.stop()
         stoppedForCancel = false
         for id in calls.dropAll() { resume(id, startsNow: false) }
+        early?.task.cancel()
+        early = nil
         drawing.clear()
         cache.detach()
         if let inputMonitor { NSEvent.removeMonitor(inputMonitor) }
@@ -297,21 +304,34 @@ final class LiveActions {
     private func watchUser() {
         guard inputMonitor == nil else { return }
         inputMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown, .rightMouseDown,
-                                                                    .leftMouseDragged, .scrollWheel, .keyDown]) { [weak self] _ in
+                                                                    .leftMouseDragged, .scrollWheel, .keyDown]) { [weak self] event in
+            if let cg = event.cgEvent,
+               cg.getIntegerValueField(.eventSourceUserData) == ScreenAX.postedMarker
+                || cg.getIntegerValueField(.eventSourceUnixProcessID) == Int64(ProcessInfo.processInfo.processIdentifier) { return }
             let time = Date()
-            Task { @MainActor in self?.activity.input(at: time) }
+            Task { @MainActor in
+                guard let self, !self.closed else { return }
+                self.activity.physicalInput(at: time)
+                if self.activity.isActing {
+                    self.executor.stop()
+                    self.stoppedForCancel = true
+                }
+            }
         }
     }
 
     /// Waits while the user is using the Mac. nil to go ahead; otherwise why not.
     private func waitForUser() async -> String? {
+        guard !closed, !Task.isCancelled, !executor.stopRequested else { return "Live was stopped." }
         guard activity.mustPause(now: Date()) else { return nil }
         onStep("Paused while you use the Mac…")
         let end = Date().addingTimeInterval(LiveUserActivity.longestPause)
         while !activity.mayResume(now: Date()) {
-            if executor.stopRequested { return "Stopped by the user." }
+            if closed || executor.stopRequested || Task.isCancelled { return "Stopped by the user." }
             if Date() > end { return "The user is using the Mac. Ask whether to go on." }
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            let deadline = min(end, activity.lastInput.addingTimeInterval(LiveUserActivity.resumeAfter))
+            do { try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow))) }
+            catch { return "Stopped by the user." }
         }
         return nil
     }
@@ -335,7 +355,8 @@ final class LiveActions {
     /// A call arrived (in the order the model made it). Call before `run`, at once, so the order
     /// is the model's even if the tasks that run them start in another order.
     func admit(_ id: String, name: String) {
-        guard admitted.insert(id).inserted else { return }
+        guard !closed, !id.isEmpty, id.utf8.count <= 128, usedCallIDs.count < 512,
+              usedCallIDs.insert(id).inserted, admitted.insert(id).inserted else { return }
         if calls.arrive(id, lane: LiveCallQueue.lane(name)) { decided[id] = true }
     }
 
@@ -359,7 +380,10 @@ final class LiveActions {
     }
 
     func run(_ name: String, args: [String: Any], id: String = UUID().uuidString) async -> [String: Any] {
-        admit(id, name: name)
+        guard !closed, Self.names.contains(name) else { return ["error": "Live is stopped or the tool is not allowed."] }
+        if !admitted.contains(id) { admit(id, name: name) }
+        guard admitted.contains(id), claimedCalls.insert(id).inserted else { return ["error": "Duplicate, expired or excessive tool call."] }
+        defer { claimedCalls.remove(id) }
         let lane = LiveCallQueue.lane(name)
         let startsNow: Bool
         if let known = decided.removeValue(forKey: id) {
@@ -371,13 +395,21 @@ final class LiveActions {
         guard startsNow else { return ["error": "Cancelled before it started."] }
         defer {
             // A call stopped because it was cancelled: the calls after it may run.
-            if lane == .screen, stoppedForCancel {
+            if lane == .screen, stoppedForCancel, !closed {
                 stoppedForCancel = false
                 executor.clearStop()
             }
             if let next = calls.finished(id, lane: lane) { resume(next, startsNow: true) }
         }
-        if name != "get_screen", let stopped = loop.stopped { return ["error": stopped] }
+        guard !closed, !Task.isCancelled else { return ["error": "Cancelled before it started."] }
+        if name != "get_screen" {
+            if let stopped = loop.stopped { return ["error": stopped] }
+            let count: Int
+            if name == "act", case .steps(let steps) = LiveBatch.parse(args["steps"]) { count = steps.count }
+            else if name == "do_steps" { count = LiveAgentSteps.list(args["steps"])?.count ?? 1 }
+            else { count = 1 }
+            if let error = budget.reserve(count) { return ["error": error] }
+        }
         var response = await perform(name, args: args)
         if name != "get_screen" {
             // Typed text doesn't show in the control list: typing that worked is progress.
@@ -395,7 +427,9 @@ final class LiveActions {
     }
 
     private func perform(_ name: String, args: [String: Any]) async -> [String: Any] {
-        guard AXIsProcessTrusted() else { return ["error": "Bibbles needs Accessibility permission. Tell the user."] }
+        guard !closed, !Task.isCancelled, AXIsProcessTrusted(), !LiveSecurity.secureInput() else {
+            return ["error": "Live is stopped or protected input is active. Finish the protected interaction yourself."]
+        }
         watchUser()
         if name != "get_screen", let reason = await waitForUser() { return ["error": reason] }
         if name == "open_app" { return await openApp(args["name"] as? String ?? "") }
@@ -449,8 +483,7 @@ final class LiveActions {
             return await changes(report, since: before, started: started)
         default:
             guard LiveBatch.tools.contains(name) else { return ["error": "Unknown tool."] }
-            var strings: [String: String] = [:]
-            for (key, value) in args { if let text = value as? String { strings[key] = text } }
+            guard let strings = LiveBatch.validated(name, args) else { return ["error": "Invalid arguments for \(name)."] }
             let before = cache.state(for: app)
             let started = Date()
             let outcome = await execute(name, args: strings, in: app)
@@ -483,6 +516,7 @@ final class LiveActions {
     private func execute(_ name: String, args: [String: String], in app: NSRunningApplication) async -> [String: Any] {
         // Between batch steps too: the user taking over pauses Live.
         if let reason = await waitForUser() { return ["error": reason] }
+        if let reason = LiveSecurity.inputProblem(in: app) { return ["error": reason] }
         defer { if name != "type_text" { menuOpenedByTyping = false } }
         switch name {
         case "click":
@@ -564,13 +598,14 @@ final class LiveActions {
     private static func frontApp() -> NSRunningApplication? {
         guard let app = NSWorkspace.shared.frontmostApplication,
               app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
-              !ScreenApps.isNeverSwitch(app.localizedName ?? "") else { return nil }
+              LiveSecurity.captureAllowed(app) else { return nil }
         return app
     }
 
     /// The front app's controls as short lines (`c3 button "Reply"`), far fewer tokens than JSON.
     /// Answered from the cache, which Accessibility notifications keep current.
     private func screen(of app: NSRunningApplication) -> [String: Any] {
+        if let problem = LiveSecurity.inputProblem(in: app) { return ["error": problem] }
         let lines = cache.current(for: app).map(\.line)
         var result: [String: Any] = ["app": app.localizedName ?? "App", "controls": lines.joined(separator: "\n")]
         if ScreenAX.focusedEditable(in: app) != nil { result["text_box_focused"] = true }
@@ -585,13 +620,14 @@ final class LiveActions {
     }
 
     private func runAction(_ action: ScreenAction, in app: NSRunningApplication, done: String) async -> [String: Any] {
+        if let problem = LiveSecurity.inputProblem(in: app) { return ["error": problem] }
         activity.beginActing()
+        defer { activity.endActing(at: Date()) }
         var escape = false
         if case .key(let keys, _) = action, keys.lowercased() == "escape" || keys.lowercased() == "esc" { escape = true }
         if escape { escapeCapture(false) }
         let result = await executor.run([action], in: app) { _, _ in }
         if escape { escapeCapture(true) }
-        activity.endActing(at: Date())
         if result.stopped && result.firstError == nil { return ["error": "Stopped. Tell the user."] }
         return result.firstError.map { ["error": $0] } ?? ["ok": done]
     }
@@ -639,11 +675,13 @@ final class LiveActions {
 
     /// Opens or focuses the app a request clearly names, while the user is still talking. Nothing else happens early.
     func openEarly(fromTranscript transcript: String) -> Bool {
+        userSpoke()
         heard = transcript
-        guard early == nil, !busy, !executor.stopRequested, !activity.mustPause(now: Date()),
+        guard !closed, !LiveSecurity.secureInput(), early == nil, !busy, !executor.stopRequested, !activity.mustPause(now: Date()),
               let name = LiveEarlyApp.named(in: transcript, apps: appNames),
               let target = Self.target(named: name) else { return false }
         if NSWorkspace.shared.frontmostApplication?.localizedName == target.name { return false }
+        guard budget.reserve(1) == nil else { return false }
         onStep("Opening \(target.name)…")
         early = (target.name, Task { await ScreenApps.activate(target) })
         Diagnostics.log("live", ["earlyApp": true])
@@ -651,9 +689,12 @@ final class LiveActions {
     }
 
     /// The next spoken task starts fresh.
+    func userSpoke() {
+        if budget.heard() { loop.reset() }
+    }
+
     func endTurn() {
         early = nil
-        loop.reset()
     }
 
     private static func target(named name: String) -> ScreenAppTarget? {
@@ -663,7 +704,8 @@ final class LiveActions {
             // Near matches the agent's exact lookup misses ("chrome" → Google Chrome).
             target = ScreenAppTarget(name: url.deletingPathExtension().lastPathComponent, bundleURL: url, processID: nil)
         }
-        guard let target, !ScreenApps.isNeverSwitch(target.name) else { return nil }
+        guard let target,
+              !LiveSecurity.restricted(bundleID: target.bundleURL.flatMap { Bundle(url: $0)?.bundleIdentifier }, name: target.name) else { return nil }
         return target
     }
 
@@ -706,7 +748,9 @@ final class LiveActions {
         activity.beginActing()
         let approved = Self.ask(question.title, question.detail)
         activity.endActing(at: Date())
-        guard approved else { return ["error": "The user said no. Nothing was moved."] }
+        guard approved, !closed, !Task.isCancelled, !LiveSecurity.secureInput() else {
+            return ["error": "File move cancelled before execution."]
+        }
         onStep("Moving \(preview.moves) files…")
         let operations = preview.operations
         let result = await Task.detached { AgentExecutor().run(operations) }.value
@@ -797,7 +841,7 @@ final class LiveActions {
     /// The agent's own steps, checked by its validator (never-press words, names only from the request,
     /// folders in the home folder…) and run by its executor, which asks before anything final.
     private func doSteps(_ raw: Any?, in app: NSRunningApplication) async -> [String: Any] {
-        guard let objects = LiveAgentSteps.list(raw) else {
+        guard let objects = LiveAgentSteps.list(raw), !objects.isEmpty, objects.count <= LiveSecurity.Budget.intentLimit else {
             return ["error": "Give steps as a JSON array, for example [{\"action\":\"save_screenshot\",\"folder\":\"Downloads\"}]."]
         }
         let primaryHeight = ScreenGeometry.primaryHeight
@@ -824,7 +868,7 @@ final class LiveActions {
                 unread.append("step \(index + 1) (\(object["action"] as? String ?? "no action"))")
             }
         }
-        guard !steps.isEmpty else { return ["error": "Couldn't read " + unread.joined(separator: ", ") + ". Check the step's fields."] }
+        guard !steps.isEmpty, unread.isEmpty else { return ["error": "Couldn't read " + unread.joined(separator: ", ") + ". No steps executed."] }
         // The screen's controls, menus and fields only for the steps that name them (reading them takes a moment).
         let namesControls = steps.contains { step in
             switch step {
@@ -842,9 +886,10 @@ final class LiveActions {
                                                   details: MyDetailsStore.load())
         var skipped = preview.dropped.map { "step \($0.index + 1): \($0.reason)" }
         if !unread.isEmpty { skipped.append("couldn't read " + unread.joined(separator: ", ")) }
-        guard !preview.actions.isEmpty else {
-            return ["error": "Nothing could run: " + (skipped.isEmpty ? "no steps" : skipped.joined(separator: "; "))]
+        guard !preview.actions.isEmpty, skipped.isEmpty else {
+            return ["error": "Plan rejected before execution: " + (skipped.isEmpty ? "no steps" : skipped.joined(separator: "; "))]
         }
+        if let problem = LiveSecurity.inputProblem(in: app) { return ["error": problem] }
         let before = cache.state(for: app)
         let started = Date()
         onStep((preview.lines.first?.text ?? "Working") + "…")
@@ -852,12 +897,17 @@ final class LiveActions {
         let result = await executor.run(preview.actions, in: app) { _, _ in }
         activity.endActing(at: Date())
         var response: [String: Any] = ["ok": "Done: " + preview.lines.map(\.text).joined(separator: "; ")]
+        if preview.looksAgain || result.looksAgain {
+            response["continuation_required"] = true
+        }
         if !result.foundOnWeb.isEmpty { response["found"] = String(result.foundOnWeb.joined(separator: "\n").prefix(4000)) }
         if let saved = result.savedFile { response["saved"] = saved.lastPathComponent }
         if !skipped.isEmpty { response["skipped"] = skipped.joined(separator: "; ") }
-        if result.stopped { response = ["error": "Stopped. Tell the user."] }
-        else if let error = result.firstError, result.done == 0 { response = ["error": error] }
-        else if let error = result.firstError { response["problem"] = error }
+        if result.stopped || result.firstError != nil {
+            response.removeValue(forKey: "ok")
+            response["error"] = result.firstError ?? "Stopped before completing the plan."
+            response["completed_steps"] = max(0, result.done - result.failed)
+        }
         Diagnostics.log("live", ["doSteps": steps.count, "ran": result.done, "skipped": skipped.count])
         return await changes(response, since: before, started: started)
     }
@@ -974,8 +1024,9 @@ final class LiveActions {
             activity.beginActing()
             let yes = Self.confirm(about + "?", button: "Do it")
             activity.endActing(at: Date())
-            guard yes else { return ["error": "The user said no. Nothing was done."] }
+            guard yes, !closed, !Task.isCancelled, !LiveSecurity.secureInput() else { return ["error": "Action cancelled before execution."] }
         }
+        guard !closed, !Task.isCancelled, !LiveSecurity.secureInput() else { return ["error": "Live was stopped."] }
         onStep(about + "…")
         activity.beginActing()
         defer { activity.endActing(at: Date()) }
