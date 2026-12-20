@@ -1010,7 +1010,7 @@ enum LiveCost {
     private static func count(_ value: Any?) -> Int { (value as? NSNumber)?.intValue ?? 0 }
 
     /// Gemini Live's usageMetadata: tokens split by modality (TEXT, AUDIO, IMAGE, VIDEO).
-    static func gemini(_ usage: [String: Any]) -> Line? {
+    static func gemini(_ usage: [String: Any], model code: String = "gemini-3.8-live") -> Line? {
         let prompt = count(usage["promptTokenCount"])
         let response = count(usage["responseTokenCount"]) + count(usage["candidatesTokenCount"])
         let thoughts = count(usage["thoughtsTokenCount"])
@@ -1034,7 +1034,7 @@ enum LiveCost {
         let textOut = max(0, response - audioOut) + thoughts
         let cost = (Double(textIn) * Gemini.textIn + Double(audioIn) * Gemini.audioIn + Double(imageIn) * Gemini.imageIn
                     + Double(textOut) * Gemini.textOut + Double(audioOut) * Gemini.audioOut) / 1_000_000
-        let model = "Gemini 3.8 Live (in: audio \(audioIn), image \(imageIn), text \(textIn) · out: audio \(audioOut), text \(textOut))"
+        let model = "\(LiveVoiceModel.geminiName(code)) (in: audio \(audioIn), image \(imageIn), text \(textIn) · out: audio \(audioOut), text \(textOut))"
         return Line(model: model, input: prompt, output: response + thoughts, cost: cost)
     }
 

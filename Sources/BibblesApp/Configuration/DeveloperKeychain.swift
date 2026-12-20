@@ -29,7 +29,7 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
         case .anthropic: return "Deep tasks, light backup, AI router, agent backup."
         case .deepgram: return "Backup speech to text."
         case .openai: return "GPT-Live 1.2 with GPT Sol 6.2 in Live mode, when Live uses GPT-Live (Settings → Developer → Live). Also for calling OpenAI models directly."
-        case .google: return "Gemini 3.8 Live in Live mode, straight from Google. Also Bibbles' voice and Gemini task planning when no Vertex key is saved."
+        case .google: return "Gemini Live (3.8 Live or Live 1), Bibbles' voice and Gemini task planning, straight from Google, only when no Vertex key is saved."
         case .vertex: return "Gemini task planning (light and medium tasks), Bibbles' voice and Gemini Live on Vertex AI, billed to your Google Cloud project and its credits. Gemini Live uses it too. Used before the Gemini API key when saved."
         case .empirio: return "Qwen 3.8 Omni Flash Realtime, when Live uses Qwen (Settings → Developer → Live)."
         case .composio: return "Lets agents use apps you connect below (Notion, Gmail, Calendar…) through their own API, off-screen."
@@ -53,8 +53,10 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
 /// Which model listens and watches in Live mode.
 enum LiveVoiceModel {
     static let key = "bibbles.dev.liveVoiceModel"
-    /// Gemini 3.8 Live straight from Google (the Google key).
+    /// Gemini 3.8 Live straight from Google (the Vertex key, else the Gemini API key).
     static let gemini = "gemini"
+    /// Gemini Live 1 (Dec 2026, Google's recommended Live model), same keys and connection as 3.8 Live.
+    static let geminiLive1 = "geminiLive1"
     /// Qwen 3.8 Omni Flash Realtime through EmpirioLabs (the EmpirioLabs key).
     static let qwen = "qwen"
 
@@ -63,6 +65,11 @@ enum LiveVoiceModel {
 
     static var usesQwen: Bool { UserDefaults.standard.string(forKey: key) == qwen }
     static var usesGPTLive: Bool { UserDefaults.standard.string(forKey: key) == gptLive }
+    static var usesGeminiLive1: Bool { UserDefaults.standard.string(forKey: key) == geminiLive1 }
+
+    /// Google's model code for the picked Gemini Live model.
+    static var geminiModel: String { usesGeminiLive1 ? "gemini-live-1" : "gemini-3.8-live" }
+    static func geminiName(_ model: String) -> String { model == "gemini-live-1" ? "Gemini Live 1" : "Gemini 3.8 Live" }
 }
 
 /// Provider keys, stored ONLY in this Mac's Keychain (one item per provider,

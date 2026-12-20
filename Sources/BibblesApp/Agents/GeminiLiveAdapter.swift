@@ -46,6 +46,8 @@ final class GeminiLiveAdapter {
     private var qwen = false
     /// Gemini Live runs on Vertex AI (AQ. key) instead of the Gemini API (AIza key).
     private var vertex = false
+    /// Google's model code: gemini-3.8-live or gemini-live-1 (the Live voice model picker).
+    private var model = LiveVoiceModel.geminiModel
     private var qwenAudioStarted = false
     private var qwenConfigured = false
     /// Qwen: function names by call/item id (some events carry only the id), calls already run,
@@ -135,6 +137,7 @@ final class GeminiLiveAdapter {
         framePacer = qwen ? .qwen : .gemini
         direct = directKey != nil || qwen
         vertex = !qwen && GoogleVertex.isVertexKey(directKey)
+        model = LiveVoiceModel.geminiModel
         followsActiveWindow = share && direct
         self.window = share ? window : nil
         self.windowBounds = self.window?.bounds()
@@ -177,7 +180,7 @@ final class GeminiLiveAdapter {
                 socket.maximumMessageSize = qwen ? 4_000_000 : 300_000
                 self.socket = socket
                 socket.resume()
-                if direct && !qwen { try await socket.send(Self.wire(Self.directSetup(share: share, actsItself: actsItself, vertex: vertex))) }
+                if direct && !qwen { try await socket.send(Self.wire(Self.directSetup(share: share, actsItself: actsItself, vertex: vertex, model: model))) }
                 while !Task.isCancelled {
                     let data: Data
                     switch try await socket.receive() {
@@ -209,6 +212,7 @@ final class GeminiLiveAdapter {
     }
 
     static let liveModel = "gemini-3.8-live"
+    static let live1Model = "gemini-live-1"
 
     /// Vertex AI (AQ. key, express mode) or the Gemini API (AIza key). Both read the key from x-goog-api-key.
     static func directURL(vertex: Bool) -> URL {
@@ -217,12 +221,13 @@ final class GeminiLiveAdapter {
             : "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")!
     }
 
-    static func directSetup(share: Bool, actsItself: Bool = false, vertex: Bool = false) -> [String: Any] {
-        let setup = geminiAPISetup(share: share, actsItself: actsItself)
+    static func directSetup(share: Bool, actsItself: Bool = false, vertex: Bool = false,
+                            model: String = liveModel) -> [String: Any] {
+        let setup = geminiAPISetup(share: share, actsItself: actsItself, model: model)
         guard vertex, var fields = setup["setup"] as? [String: Any] else { return setup }
         // Vertex names the model by publisher and has no "behavior" on functions
         // (BLOCKING is what every call does anyway).
-        fields["model"] = "publishers/google/models/" + liveModel
+        fields["model"] = "publishers/google/models/" + model
         fields = withoutBehavior(fields) as? [String: Any] ?? fields
         return ["setup": fields]
     }
@@ -236,11 +241,11 @@ final class GeminiLiveAdapter {
         return value
     }
 
-    private static func geminiAPISetup(share: Bool, actsItself: Bool) -> [String: Any] {
+    private static func geminiAPISetup(share: Bool, actsItself: Bool, model: String) -> [String: Any] {
         if actsItself {
             let declarations = LiveActions.declarations(gemini: true)
             return ["setup": [
-                "model": "models/" + liveModel,
+                "model": "models/" + model,
                 "generationConfig": ["responseModalities": ["AUDIO"]],
                 "inputAudioTranscription": [:], "outputAudioTranscription": [:],
                 "systemInstruction": ["parts": [["text": LiveActions.instructions]]],
@@ -262,7 +267,7 @@ final class GeminiLiveAdapter {
             ]
         }
         return ["setup": [
-            "model": "models/" + liveModel,
+            "model": "models/" + model,
             "generationConfig": ["responseModalities": ["AUDIO"]],
             "inputAudioTranscription": [:], "outputAudioTranscription": [:],
             "systemInstruction": ["parts": [["text": """
@@ -308,7 +313,7 @@ final class GeminiLiveAdapter {
     private func logGeminiTurn() {
         if let usage = turnUsage {
             taskMetrics.modelTurn()
-            if let line = LiveCost.gemini(usage) { LiveCost.record(line, metrics: taskMetrics, fallbackStart: turnStarted) }
+            if let line = LiveCost.gemini(usage, model: model) { LiveCost.record(line, metrics: taskMetrics, fallbackStart: turnStarted) }
         }
         finishTask()
         turnUsage = nil
@@ -414,7 +419,7 @@ final class GeminiLiveAdapter {
 
     private func handleDirect(_ event: [String: Any], inputDevice: AudioDeviceID?) throws {
         func forward(_ payload: [String: Any]) throws { try handle(payload, inputDevice: inputDevice) }
-        if event["error"] != nil || event["goAway"] != nil { fail("Google ended the Gemini 3.8 Live session."); return }
+        if event["error"] != nil || event["goAway"] != nil { fail("Google ended the \(LiveVoiceModel.geminiName(model)) session."); return }
         if event["setupComplete"] != nil { try forward(["type": "ready"]) }
         if let usage = event["usageMetadata"] as? [String: Any] { turnUsage = usage }
         if let cancellation = event["toolCallCancellation"] as? [String: Any],

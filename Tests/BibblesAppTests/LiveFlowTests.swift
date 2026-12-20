@@ -574,7 +574,13 @@ final class LiveFlowTests: XCTestCase {
             let tools = try XCTUnwrap((vertex["tools"] as? [[String: Any]])?.first?["functionDeclarations"] as? [[String: Any]])
             XCTAssertFalse(tools.isEmpty)
             XCTAssertTrue(tools.allSatisfy { $0["behavior"] == nil && $0["name"] != nil })
+            // Gemini Live 1 is the same setup with its own model code.
+            let live1 = try XCTUnwrap(GeminiLiveAdapter.directSetup(share: true, actsItself: actsItself, vertex: true,
+                                                                    model: GeminiLiveAdapter.live1Model)["setup"] as? [String: Any])
+            XCTAssertEqual(live1["model"] as? String, "publishers/google/models/gemini-live-1")
         }
+        XCTAssertEqual(LiveVoiceModel.geminiName("gemini-live-1"), "Gemini Live 1")
+        XCTAssertEqual(LiveVoiceModel.geminiName("gemini-3.8-live"), "Gemini 3.8 Live")
     }
     #endif
 }
