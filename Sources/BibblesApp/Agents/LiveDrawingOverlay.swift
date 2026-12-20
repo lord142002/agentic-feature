@@ -54,116 +54,142 @@ final class LiveDrawingOverlay {
         let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let stagger = Self.stagger(count: strokes.count)
         var group: [CALayer] = []
+        var drawn = 0
         for (index, item) in strokes.enumerated() {
-            // AppKit points (bottom-left origin), on the display holding the stroke's first point.
-            let points = item.points.map { CGPoint(x: $0.x, y: primaryHeight - $0.y) }
-            guard let first = points.first,
-                  let screen = NSScreen.screens.first(where: { $0.frame.contains(first) }) ?? NSScreen.main,
-                  let canvas = canvas(on: screen) else { continue }
-            let local = points.map { CGPoint(x: $0.x - canvas.frame.minX, y: $0.y - canvas.frame.minY) }
-            let color = Self.color(item.stroke.color)
-            let start = CACurrentMediaTime() + Double(index) * stagger
-            if let words = item.stroke.text, let spot = local.first {
-                // A text item: words at the spot (centred on it), readable on light and dark pages.
-                let font = NSFont.systemFont(ofSize: CGFloat(item.stroke.textSize), weight: .semibold)
-                let lines = words.components(separatedBy: "\n")
-                let width = (lines.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0) + 16
-                let height = CGFloat(lines.count) * font.boundingRectForFont.height + 8
-                let text = CATextLayer()
-                text.string = words
-                text.font = font
-                text.fontSize = font.pointSize
-                text.foregroundColor = Self.readable(color).cgColor
-                text.backgroundColor = NSColor.white.withAlphaComponent(0.93).cgColor
-                text.cornerRadius = 10
-                text.borderColor = color.withAlphaComponent(0.5).cgColor
-                text.borderWidth = 1
-                text.shadowColor = NSColor(srgbRed: 0.35, green: 0.25, blue: 0.85, alpha: 1).cgColor
-                text.shadowOpacity = 0.3
-                text.shadowRadius = 6
-                text.shadowOffset = .zero
-                text.alignmentMode = .center
-                text.contentsScale = screen.backingScaleFactor
-                var origin = CGPoint(x: spot.x - width / 2, y: spot.y - height / 2)
-                origin.x = min(max(origin.x, 4), canvas.frame.width - width - 4)
-                origin.y = min(max(origin.y, 4), canvas.frame.height - height - 4)
-                text.frame = CGRect(x: origin.x, y: origin.y, width: width, height: height)
-                if animate { Self.fadeIn(text, at: start) }
-                canvas.root.addSublayer(text)
-                group.append(text)
-                continue
-            }
-            let path = item.stroke.smooth ? Self.smoothPath(local, closed: item.stroke.closed) : {
-                let path = CGMutablePath()
-                path.addLines(between: local)
-                if item.stroke.closed { path.closeSubpath() }
-                return path
-            }()
-            if let fill = item.stroke.fill {
-                // Under the outline: a glow (when asked) and a shaded, round-looking fill.
-                for layer in Self.filled(path, color: Self.color(fill), glow: item.stroke.glow, scale: screen.backingScaleFactor) {
-                    if animate { Self.fadeIn(layer, at: start) }
-                    canvas.root.addSublayer(layer)
-                    group.append(layer)
+            guard let first = item.points.first else { continue }
+            let extent = item.points.reduce(CGRect(origin: first, size: .zero)) { $0.union(CGRect(origin: $1, size: .zero)) }
+            // Clip the same global path on every intersected display, including negative origins.
+            let region = CGRect(x: extent.minX, y: primaryHeight - extent.maxY,
+                                width: extent.width, height: extent.height).insetBy(dx: -1, dy: -1)
+            let screens = NSScreen.screens.filter { $0.frame.intersects(region) }
+            guard let owner = screens.max(by: {
+                let a = $0.frame.intersection(region)
+                let b = $1.frame.intersection(region)
+                return a.width * a.height < b.width * b.height
+            }) else { continue }
+            let countBefore = group.count
+            for screen in screens {
+                guard let canvas = canvas(on: screen) else { continue }
+                let local = item.points.map { CGPoint(x: $0.x - canvas.frame.minX, y: primaryHeight - $0.y - canvas.frame.minY) }
+                let color = Self.color(item.stroke.color)
+                let start = CACurrentMediaTime() + Double(index) * stagger
+                if let words = item.stroke.text, let spot = local.first {
+                    guard screen == owner else { continue }
+                    // A text item: words at the spot (centred on it), readable on light and dark pages.
+                    let font = NSFont.systemFont(ofSize: CGFloat(item.stroke.textSize), weight: .semibold)
+                    let lines = words.components(separatedBy: "\n")
+                    let width = (lines.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0) + 16
+                    let height = CGFloat(lines.count) * font.boundingRectForFont.height + 8
+                    let text = CATextLayer()
+                    text.string = words
+                    text.font = font
+                    text.fontSize = font.pointSize
+                    text.foregroundColor = Self.readable(color).cgColor
+                    text.backgroundColor = NSColor.white.withAlphaComponent(0.93).cgColor
+                    text.cornerRadius = 10
+                    text.borderColor = color.withAlphaComponent(0.5).cgColor
+                    text.borderWidth = 1
+                    text.shadowColor = NSColor(srgbRed: 0.35, green: 0.25, blue: 0.85, alpha: 1).cgColor
+                    text.shadowOpacity = 0.3
+                    text.shadowRadius = 6
+                    text.shadowOffset = .zero
+                    text.alignmentMode = .center
+                    text.contentsScale = screen.backingScaleFactor
+                    var origin = CGPoint(x: spot.x - width / 2, y: spot.y - height / 2)
+                    origin.x = min(max(origin.x, 4), canvas.frame.width - width - 4)
+                    origin.y = min(max(origin.y, 4), canvas.frame.height - height - 4)
+                    text.frame = CGRect(x: origin.x, y: origin.y, width: width, height: height)
+                    if animate { Self.fadeIn(text, at: start) }
+                    canvas.root.addSublayer(text)
+                    group.append(text)
+                    continue
+                }
+                let path = item.stroke.smooth ? Self.smoothPath(local, closed: item.stroke.closed) : {
+                    let path = CGMutablePath()
+                    path.addLines(between: local)
+                    if item.stroke.closed { path.closeSubpath() }
+                    return path
+                }()
+                if let fill = item.stroke.fill, !item.stroke.highlight {
+                    // Under the outline: a glow (when asked) and a shaded, round-looking fill.
+                    for layer in Self.filled(path, color: Self.color(fill), glow: item.stroke.glow, scale: screen.backingScaleFactor) {
+                        if animate { Self.fadeIn(layer, at: start) }
+                        canvas.root.addSublayer(layer)
+                        group.append(layer)
+                    }
+                }
+                let shape = CAShapeLayer()
+                shape.path = path
+                shape.strokeColor = color.cgColor
+                shape.fillColor = item.stroke.highlight ? color.withAlphaComponent(0.23).cgColor : NSColor.clear.cgColor
+                if item.stroke.dashed { shape.lineDashPattern = [7, 6] }
+                shape.lineWidth = CGFloat(item.stroke.width)
+                shape.lineCap = .round
+                shape.lineJoin = .round
+                shape.contentsScale = screen.backingScaleFactor
+                if item.stroke.glow && item.stroke.fill == nil {
+                    // A glowing line: its own colour as the halo.
+                    shape.shadowColor = color.cgColor
+                    shape.shadowOpacity = 0.9
+                    shape.shadowRadius = 8
+                } else {
+                    // A soft shadow keeps light lines visible on light and dark pages.
+                    shape.shadowColor = NSColor.black.cgColor
+                    shape.shadowOpacity = 0.35
+                    shape.shadowRadius = 2
+                }
+                shape.shadowOffset = .zero
+                canvas.root.addSublayer(shape)
+                group.append(shape)
+                if animate {
+                    let drawIn = CABasicAnimation(keyPath: "strokeEnd")
+                    drawIn.fromValue = 0
+                    drawIn.toValue = 1
+                    drawIn.duration = 0.35
+                    drawIn.beginTime = start
+                    drawIn.fillMode = .backwards
+                    shape.add(drawIn, forKey: "drawIn")
+                }
+                if let label = item.stroke.label, screen == owner {
+                    let text = CATextLayer()
+                    text.string = label
+                    text.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+                    text.fontSize = 13
+                    text.foregroundColor = Self.readable(color).cgColor
+                    text.backgroundColor = NSColor.white.withAlphaComponent(0.92).cgColor
+                    text.cornerRadius = 9.5
+                    text.borderColor = color.withAlphaComponent(0.55).cgColor
+                    text.borderWidth = 1
+                    text.shadowColor = NSColor(srgbRed: 0.35, green: 0.25, blue: 0.85, alpha: 1).cgColor
+                    text.shadowOpacity = 0.25
+                    text.shadowRadius = 4
+                    text.shadowOffset = .zero
+                    text.alignmentMode = .center
+                    text.contentsScale = screen.backingScaleFactor
+                    let width = (label as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold)]).width + 12
+                    let occupied = (canvas.root.sublayers ?? []).compactMap { ($0 as? CATextLayer)?.frame }
+                    let box = path.boundingBoxOfPath
+                    text.frame = LiveDrawing.labelFrame(around: box, size: CGSize(width: min(width, canvas.frame.width - 8), height: 20),
+                                                        in: canvas.root.bounds, avoiding: occupied)
+                    text.truncationMode = .end
+                    let leader = CAShapeLayer()
+                    let connector = CGMutablePath()
+                    let center = CGPoint(x: text.frame.midX, y: text.frame.midY)
+                    connector.move(to: CGPoint(x: min(max(center.x, box.minX), box.maxX),
+                                               y: min(max(center.y, box.minY), box.maxY)))
+                    connector.addLine(to: center)
+                    leader.path = connector
+                    leader.strokeColor = color.cgColor
+                    leader.lineWidth = 1.5
+                    if animate { Self.fadeIn(leader, at: start + 0.3) }
+                    canvas.root.addSublayer(leader)
+                    group.append(leader)
+                    if animate { Self.fadeIn(text, at: start + 0.3) }
+                    canvas.root.addSublayer(text)
+                    group.append(text)
                 }
             }
-            let shape = CAShapeLayer()
-            shape.path = path
-            shape.strokeColor = color.cgColor
-            shape.fillColor = NSColor.clear.cgColor
-            if item.stroke.dashed { shape.lineDashPattern = [7, 6] }
-            shape.lineWidth = CGFloat(item.stroke.width)
-            shape.lineCap = .round
-            shape.lineJoin = .round
-            shape.contentsScale = screen.backingScaleFactor
-            if item.stroke.glow && item.stroke.fill == nil {
-                // A glowing line: its own colour as the halo.
-                shape.shadowColor = color.cgColor
-                shape.shadowOpacity = 0.9
-                shape.shadowRadius = 8
-            } else {
-                // A soft shadow keeps light lines visible on light and dark pages.
-                shape.shadowColor = NSColor.black.cgColor
-                shape.shadowOpacity = 0.35
-                shape.shadowRadius = 2
-            }
-            shape.shadowOffset = .zero
-            canvas.root.addSublayer(shape)
-            group.append(shape)
-            if animate {
-                let drawIn = CABasicAnimation(keyPath: "strokeEnd")
-                drawIn.fromValue = 0
-                drawIn.toValue = 1
-                drawIn.duration = 0.35
-                drawIn.beginTime = start
-                drawIn.fillMode = .backwards
-                shape.add(drawIn, forKey: "drawIn")
-            }
-            if let label = item.stroke.label, let end = local.last {
-                let text = CATextLayer()
-                text.string = label
-                text.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-                text.fontSize = 13
-                text.foregroundColor = Self.readable(color).cgColor
-                text.backgroundColor = NSColor.white.withAlphaComponent(0.92).cgColor
-                text.cornerRadius = 9.5
-                text.borderColor = color.withAlphaComponent(0.55).cgColor
-                text.borderWidth = 1
-                text.shadowColor = NSColor(srgbRed: 0.35, green: 0.25, blue: 0.85, alpha: 1).cgColor
-                text.shadowOpacity = 0.25
-                text.shadowRadius = 4
-                text.shadowOffset = .zero
-                text.alignmentMode = .center
-                text.contentsScale = screen.backingScaleFactor
-                let width = (label as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold)]).width + 12
-                var origin = CGPoint(x: end.x + 6, y: end.y + 4)
-                origin.x = min(max(origin.x, 4), canvas.frame.width - width - 4)
-                origin.y = min(max(origin.y, 4), canvas.frame.height - 24)
-                text.frame = CGRect(x: origin.x, y: origin.y, width: width, height: 19)
-                if animate { Self.fadeIn(text, at: start + 0.3) }
-                canvas.root.addSublayer(text)
-                group.append(text)
-            }
+            if group.count > countBefore { drawn += 1 }
         }
         guard !group.isEmpty else { return 0 }
         groups.append(group)
@@ -175,7 +201,7 @@ final class LiveDrawingOverlay {
             guard !Task.isCancelled else { return }
             self?.clear()
         }
-        return strokes.count
+        return drawn
     }
 
     /// Takes away the last drawing. false when there is none.

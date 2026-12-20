@@ -590,7 +590,8 @@ final class LiveFlowTests: XCTestCase {
     }
 
     #if BIBBLES_WEBRTC && !BIBBLES_DISTRIBUTION
-    func testGeminiLiveOnVertexNamesThePublisherModelAndDropsBehavior() throws {
+    @MainActor
+    func testGeminiLiveOnVertexNamesThePublisherModelAndDropsBehavior() async throws {
         XCTAssertEqual(GeminiLiveAdapter.directURL(vertex: true).host, "aiplatform.googleapis.com")
         XCTAssertEqual(GeminiLiveAdapter.directURL(vertex: false).host, "generativelanguage.googleapis.com")
         for actsItself in [false, true] {
@@ -611,7 +612,8 @@ final class LiveFlowTests: XCTestCase {
         XCTAssertEqual(LiveVoiceModel.geminiName(LiveVoiceModel.duplexModel), "Gemini Live Duplex 1")
     }
 
-    func testDuplexOneStartsALiveInteractionWithJSONSchemaTools() throws {
+    @MainActor
+    func testDuplexOneStartsALiveInteractionWithJSONSchemaTools() async throws {
         XCTAssertEqual(GeminiLiveAdapter.duplexURL.absoluteString, "wss://generativelanguage.googleapis.com/v1beta/interactions/live")
         for actsItself in [false, true] {
             let create = GeminiLiveAdapter.duplexCreate(share: true, actsItself: actsItself)
@@ -638,7 +640,8 @@ final class LiveFlowTests: XCTestCase {
         XCTAssertEqual(((properties?["steps"] as? [String: Any])?["items"] as? [String: Any])?["type"] as? String, "object")
     }
 
-    func testLiveMakesTheAgentsStyledTable() throws {
+    @MainActor
+    func testLiveMakesTheAgentsStyledTable() async throws {
         // Live's fields come as text: rows as a JSON array, sources comma separated.
         let spec = try XCTUnwrap(ScreenTableSpec.live([
             "title": "Flights from Kochi to Delhi · 15 Jan 2027",

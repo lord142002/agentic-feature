@@ -53,7 +53,7 @@ final class TaskHistoryTests: XCTestCase {
     }
 }
 
-final class TaskFollowUpTests: XCTestCase {
+final class TaskHistoryFollowUpTests: XCTestCase {
     func testNewTasksAreNotFollowUps() {
         XCTAssertFalse(TaskHistory.isFollowUp("Seeing on my screen"))
         XCTAssertFalse(TaskHistory.isFollowUp("Find the immediate resistance and support of this chart"))

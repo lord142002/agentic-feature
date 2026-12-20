@@ -66,6 +66,10 @@ final class LiveActions {
         copy_files / rename_file / convert_images · copy_to_note {"title":"…","select_all":true} · \
         open_file {"name":"…"} · attach {"name":"…"} · wait {"ms":1000}. The result gives what was found (files, \
         text, search results, sums) and what changed.
+        - To explain the interface, use get_screen then draw with current control ids. Use highlight for emphasis,
+        underline for text, arrow for a precise pointer and callout with short numbered labels for steps.
+        Example [{"shape":"callout","id":"c3","label":"1. Choose Export"},{"shape":"highlight","id":"c7"}].
+        Refresh and redraw after navigation. If a click has no visible effect, inspect before continuing. Never repeat blindly.
         - To draw on the screen (a shape, a diagram to explain something such as the solar system or a triangle's \
         angles, an arrow or circle around something, lines on a chart such as support and resistance), call draw \
         once with every piece: ready-made shapes are exact and quick ({"shape":"circle","x":500,"y":500,"r":60,\
@@ -107,7 +111,7 @@ final class LiveActions {
         """
 
     static let tools: [Tool] = [
-        Tool(name: "get_screen", description: "List the front app's clickable controls and text boxes. Only call it when you must click or type.", fields: []),
+        Tool(name: "get_screen", description: "List the front app's clickable controls and text boxes. Use before clicking, typing or anchoring UI annotations.", fields: []),
         Tool(name: "click", description: "Click a control from the latest get_screen by its id.",
              fields: [("id", "The control id from get_screen, for example c12.")]),
         Tool(name: "type_text", description: "Type text into the text box that has focus. Click the box first.",
@@ -142,7 +146,7 @@ final class LiveActions {
              fields: [("steps", "A JSON array of steps, for example [{\"action\":\"save_screenshot\",\"folder\":\"Downloads\"}].")]),
         Tool(name: "draw", description: "Draw shapes, diagrams, text and lines on the screen, in one step; the pieces "
              + "appear one after another.",
-             fields: [("strokes", "A JSON array. Shapes: {\"shape\":\"circle\",\"x\":500,\"y\":500,\"r\":60,"
+             fields: [("strokes", "A JSON array. For UI use id from get_screen with shape highlight, underline, callout, ellipse or arrow and optional label. For regions use x,y,w,h. Shapes: {\"shape\":\"circle\",\"x\":500,\"y\":500,\"r\":60,"
                        + "\"color\":\"orange\",\"fill\":\"gold\",\"label\":\"Sun\"}; shape is circle, dot, ellipse (rx, ry), "
                        + "triangle, square, pentagon, hexagon, octagon, polygon (sides), star, rect (x,y top-left, w, h), "
                        + "line or arrow (from [x,y], to [x,y]), arc (start, end degrees), text (text, size). "
@@ -412,11 +416,16 @@ final class LiveActions {
             let started = Date()
             let report = await LiveBatch.run(steps, isStopped: { executor.stopRequested },
                                              gate: { gate($0, in: app) }) { step in
+                let prior = step.tool == "click" ? cache.state(for: app) : nil
                 let stepStarted = Date()
                 let outcome = await execute(step.tool, args: step.args, in: app)
                 // The next step's id must find the screen as it is now.
                 await cache.waitUntilSettled(since: stepStarted)
                 cache.refresh()
+                if let prior, outcome["error"] == nil,
+                   LiveScreenDelta.make(before: prior, after: cache.state(for: app))["changes"] as? String == "none visible" {
+                    return ["error": "Click sent but no visible result yet. Inspect before continuing. Do not repeat automatically."]
+                }
                 return outcome
             }
             return await changes(report, since: before, started: started)
@@ -427,7 +436,12 @@ final class LiveActions {
             let before = cache.state(for: app)
             let started = Date()
             let outcome = await execute(name, args: strings, in: app)
-            return await changes(outcome, since: before, started: started)
+            var response = await changes(outcome, since: before, started: started)
+            if name == "click", response["ok"] != nil, response["changes"] as? String == "none visible" {
+                response["ok"] = "Click sent. No visible change yet. Inspect before continuing or repeating."
+                response["verified"] = false
+            }
+            return response
         }
     }
 
@@ -892,7 +906,25 @@ final class LiveActions {
             window = CGRect(x: screen.frame.minX, y: primaryHeight - screen.frame.maxY, width: screen.frame.width, height: screen.frame.height)
         }
         let strokes: [LiveDrawing.Stroke]
-        switch LiveDrawing.parse(raw, aspect: window.width / max(window.height, 1)) {
+        var resolved = raw
+        if var list = LiveAgentSteps.list(raw), list.contains(where: { $0["id"] != nil }) {
+            guard list.count <= LiveDrawing.maxStrokes else { return ["error": "Too many annotations."] }
+            cache.attach(app)
+            cache.refresh()
+            for index in list.indices where list[index]["id"] != nil {
+                guard let id = list[index]["id"] as? String, let entry = cache.entry(id),
+                      let frame = ScreenAX.frame(of: entry.element),
+                      LiveTargeting.point(in: frame.intersection(window), hits: {
+                          ScreenWebElements.isOnTop(entry.element, at: $0)
+                      }) != nil,
+                      let shape = LiveDrawing.anchored(list[index], frame: frame, window: window) else {
+                    return ["error": "Annotation target unavailable or unsupported. Refresh get_screen and use a visible control."]
+                }
+                list[index] = shape
+            }
+            resolved = list
+        }
+        switch LiveDrawing.parse(resolved, aspect: window.width / max(window.height, 1)) {
         case .failure(let problem): return ["error": problem.message]
         case .success(let parsed): strokes = parsed
         }

@@ -192,7 +192,8 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertFalse(ScreenAction.lookUp("weather").takesControl)
     }
 
-    func testClearingTheDrawingNeedsNoAI() {
+    @MainActor
+    func testClearingTheDrawingNeedsNoAI() async {
         for text in ["clear the drawing", "erase the drawing please", "Remove the drawings", "hatao drawing", "bibbles wipe the sketch"] {
             XCTAssertTrue(ScreenQuickPlan.isClearDrawing(text), text)
             guard let plan = ScreenQuickPlan.plan(for: text), case .draw(let json)? = plan.steps.first else { return XCTFail(text) }

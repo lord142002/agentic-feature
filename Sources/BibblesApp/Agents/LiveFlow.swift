@@ -670,6 +670,7 @@ enum LiveDrawing {
         var dashed = false
         /// Free points drawn as a smooth curve instead of straight pieces.
         var smooth = false
+        var highlight = false
     }
 
     static let maxStrokes = 60
@@ -693,7 +694,7 @@ enum LiveDrawing {
     }
 
     static let shapeNames = ["circle", "ellipse", "oval", "polygon", "triangle", "square", "pentagon", "hexagon", "octagon",
-                             "star", "rect", "rectangle", "line", "arrow", "arc", "text", "label", "dot"]
+                             "star", "rect", "rectangle", "line", "arrow", "arc", "text", "label", "dot", "highlight", "callout", "underline"]
 
     /// draw's argument: a JSON array of strokes {points:[[x,y],…], color, width, closed, label} or shapes
     /// {shape:"circle", x, y, r, fill, label…}. `aspect` is the picture's width / height: sizes (r, rx, ry)
@@ -747,7 +748,8 @@ enum LiveDrawing {
                                   glow: object["glow"] as? Bool ?? false,
                                   dashed: (object["dashed"] as? Bool ?? false) || (object["dash"] as? Bool ?? false),
                                   // Hand-drawn outlines look drawn, not jagged; a 2-4 point line stays straight.
-                                  smooth: object["shape"] == nil && (object["smooth"] as? Bool ?? (points.count >= 5))))
+                                  smooth: object["shape"] == nil && (object["smooth"] as? Bool ?? (points.count >= 5)),
+                                  highlight: (object["shape"] as? String)?.lowercased() == "highlight"))
         }
         return .success(strokes)
     }
@@ -814,20 +816,21 @@ enum LiveDrawing {
             let r = size ?? 60
             guard r > 0, r <= 600 else { return .failure(LiveStepProblem("r is from 1 to 600.")) }
             return .success((regular(sides, x, y, r, inner: shape == "star" ? (number(object["inner"]) ?? 0.45) : nil), true, nil))
-        case "rect", "rectangle":
+        case "rect", "rectangle", "highlight", "callout", "underline":
             let w = number(object["w"]) ?? number(object["width_units"]) ?? 200
             let h = number(object["h"]) ?? number(object["height"]) ?? 120
             guard let x, let y, w > 0, h > 0 else { return .failure(LiveStepProblem("give x, y (top-left corner), w and h.")) }
             let corners = [CGPoint(x: x, y: y), CGPoint(x: x + w, y: y), CGPoint(x: x + w, y: y + h), CGPoint(x: x, y: y + h)]
+            if shape == "underline" { return .success(([clamp(corners[3]), clamp(corners[2])], false, nil)) }
             return .success((corners.map(clamp), true, nil))
         case "line", "arrow":
             guard let from = pair(object["from"]), let to = pair(object["to"]) else {
                 return .failure(LiveStepProblem("give from [x,y] and to [x,y].")) }
             guard shape == "arrow" else { return .success(([clamp(from), clamp(to)], false, nil)) }
-            let angle = atan2(to.y - from.y, to.x - from.x)
-            let head = min(28, max(10, hypot(to.x - from.x, to.y - from.y) * 0.18))
-            let left = CGPoint(x: to.x - head * cos(angle - 0.45), y: to.y - head * sin(angle - 0.45))
-            let right = CGPoint(x: to.x - head * cos(angle + 0.45), y: to.y - head * sin(angle + 0.45))
+            let angle = atan2((to.y - from.y) / aspect, to.x - from.x)
+            let head = min(28, max(10, hypot(to.x - from.x, (to.y - from.y) / aspect) * 0.18))
+            let left = CGPoint(x: to.x - head * cos(angle - 0.45), y: to.y - head * aspect * sin(angle - 0.45))
+            let right = CGPoint(x: to.x - head * cos(angle + 0.45), y: to.y - head * aspect * sin(angle + 0.45))
             return .success(([from, to, left, to, right].map(clamp), false, nil))
         case "text", "label":
             guard let x, let y else { return .failure(LiveStepProblem("give x and y for the text.")) }

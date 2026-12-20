@@ -2241,25 +2241,6 @@ enum ScreenAX {
         click(at: point, restoring: userPointer)
     }
 
-    /// A click the way a hand makes it, for menus that Accessibility can't press (Office's): the
-    /// pointer comes onto the item from a few points to its left, so the app sees it arrive even when
-    /// the user's own pointer was resting right there, and stays a moment so the item lights up before
-    /// the press. Once (20 Dec), a press straight onto Excel's "Text that Contains…" closed the menu
-    /// with nothing chosen. Why isn't known for sure; the user's pointer was resting on that item.
-    static func hoverAndClick(at point: CGPoint) async {
-        let saved = userPointer
-        letThrough(at: point)
-        AgentPointerController.shared.move(to: point)
-        let source = CGEventSource(stateID: .combinedSessionState)
-        for spot in [CGPoint(x: point.x - 6, y: point.y), point] {
-            CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: spot, mouseButton: .left)?
-                .post(tap: .cghidEventTap)
-            try? await Task.sleep(nanoseconds: 40_000_000)
-        }
-        try? await Task.sleep(nanoseconds: 60_000_000)
-        click(at: point, restoring: saved)
-    }
-
     private static func click(at point: CGPoint, restoring saved: CGPoint?) {
         letThrough(at: point)
         AgentPointerController.shared.move(to: point)
@@ -4055,6 +4036,85 @@ final class ScreenExecutor {
     }
 
     /// nil when it worked, otherwise the problem in plain words.
+    /// Hover can open a different menu. Validate after hover and always pair down with up.
+    private func physicalClick(at point: CGPoint, valid: () -> Bool) async -> Bool {
+        let saved = ScreenAX.userPointer
+        defer { ScreenAX.restoreUserPointer(saved) }
+        ScreenAX.letThrough(at: point)
+        AgentPointerController.shared.move(to: point)
+        let source = CGEventSource(stateID: .combinedSessionState)
+        func event(_ type: CGEventType, at location: CGPoint) -> CGEvent? {
+            let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: location, mouseButton: .left)
+            event?.flags = []
+            event?.setIntegerValueField(.eventSourceUserData, value: ScreenAX.postedMarker)
+            return event
+        }
+        if clicksByPlace {
+            event(.mouseMoved, at: CGPoint(x: point.x - 6, y: point.y))?.post(tap: .cghidEventTap)
+            try? await Task.sleep(nanoseconds: 40_000_000)
+        }
+        event(.mouseMoved, at: point)?.post(tap: .cghidEventTap)
+        try? await Task.sleep(nanoseconds: clicksByPlace ? 100_000_000 : 65_000_000)
+        guard !stopRequested, !Task.isCancelled, valid(),
+              let down = event(.leftMouseDown, at: point), let up = event(.leftMouseUp, at: point) else { return false }
+        down.setIntegerValueField(.mouseEventClickState, value: 1)
+        up.setIntegerValueField(.mouseEventClickState, value: 1)
+        down.post(tap: .cghidEventTap)
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        up.post(tap: .cghidEventTap)
+        AgentPointerController.shared.tap()
+        return true
+    }
+
+    /// Re-read geometry after scrolling, confirmation and pointer travel. A covered
+    /// centre is common in scrolling lists. Only accept hits on this element's subtree.
+    private func activateControl(_ element: AXUIElement, label: String, final: Bool,
+                                 in app: NSRunningApplication) async -> String? {
+        let stale = "“\(label)” moved, is covered or disabled. Refresh the screen before continuing."
+        let originalName = ScreenAX.title(element)
+        let role = ScreenAX.string(element, kAXRoleAttribute) ?? ""
+        let field = ScreenAX.textRoles.contains(role)
+        func target() -> CGPoint? {
+            guard !stopRequested, !Task.isCancelled, app.isActive,
+                  ScreenAX.value(element, kAXEnabledAttribute) as? Bool != false,
+                  ScreenAX.title(element) == originalName,
+                  let frame = ScreenAX.frame(of: element) else { return nil }
+            return LiveTargeting.point(in: frame) { ScreenWebElements.isOnTop(element, at: $0) }
+        }
+        ScreenAX.scrollIntoView(element)
+        try? await Task.sleep(nanoseconds: 65_000_000)
+        guard let first = target() else { return stale }
+        let titles = [originalName, label, ScreenAX.titleAt(first) ?? ""]
+        if let denied = titles.first(where: { ScreenSafety.neverWord(in: $0) != nil }) {
+            return "Bibbles never presses “\(denied)”"
+        }
+        let sensitive = titles.first { ScreenSafety.blockedWord(in: $0) != nil }
+        if final || sensitive != nil {
+            guard await confirm("Click “\(sensitive ?? label)”", app) else { return "Stopped before clicking." }
+        }
+        await AgentPointerController.shared.fly(to: first)
+        guard let point = target() else { return stale }
+        let previous = ScreenAX.value(element, kAXValueAttribute) as? NSNumber
+        let useMouse = field || clicksByPlace || role == "AXRow" || role == "AXCell"
+            || Self.menuRoles.contains(role) || role == "AXButton" || role == "AXLink"
+        guard (ScreenAX.titleAt(point) ?? "") == titles.last else { return stale }
+        if useMouse || !ScreenAX.press(element) {
+            let delivered = await physicalClick(at: point) {
+                target() == point && (ScreenAX.titleAt(point) ?? "") == titles.last
+            }
+            guard delivered else { return stale }
+        }
+        try? await Task.sleep(nanoseconds: 180_000_000)
+        if field, ScreenAX.value(element, kAXFocusedAttribute) as? Bool == false {
+            return "The requested field did not receive focus. Check the screen before typing."
+        }
+        if ["AXCheckBox", "AXSwitch"].contains(role), let previous,
+           ScreenAX.value(element, kAXValueAttribute) as? NSNumber == previous {
+            return "The control value has not changed. Check the screen before trying again."
+        }
+        return nil
+    }
+
     private func perform(_ action: ScreenAction, in app: NSRunningApplication, result: inout ScreenRunResult) async -> String? {
         switch action {
         case .fill, .type, .composeEmail, .save:
@@ -4186,29 +4246,7 @@ final class ScreenExecutor {
             }
             if await pickSuggestion(for: text, box: field.element, before: shownBefore) == .notPicked { result.looksAgain = true }
         case .pressElement(let element, let label, let isFinalStep):
-            // The same checks as a click, on the element itself, and on what is really under its middle.
-            ScreenAX.scrollIntoView(element)
-            guard let middle = ScreenAX.center(of: element) else { return "“\(label)” is gone from the screen" }
-            let underneath = ScreenAX.titleAt(middle) ?? ""
-            if ScreenSafety.neverWord(in: label) != nil || ScreenSafety.neverWord(in: underneath) != nil {
-                return "“\(underneath.isEmpty ? label : underneath)” is never pressed by Bibbles"
-            }
-            if isFinalStep || ScreenSafety.blockedWord(in: label) != nil || ScreenSafety.blockedWord(in: underneath) != nil {
-                guard await confirm("Click “\(label)”", app) else { return "you stopped before “\(label)”" }
-            }
-            let role = ScreenAX.string(element, kAXRoleAttribute) ?? ""
-            // Bibbles' pointer flies there first, so each press shows where it happens.
-            await AgentPointerController.shared.fly(to: middle)
-            if ScreenAX.textRoles.contains(role) {
-                AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-                ScreenAX.click(at: middle)
-            } else if clicksByPlace {
-                await ScreenAX.hoverAndClick(at: middle)
-            } else if role == "AXRow" || role == "AXCell" || Self.menuRoles.contains(role) || !ScreenAX.press(element) {
-                // Rows are selected by a real click; pressing them does nothing in most apps.
-                ScreenAX.click(at: middle)
-            }
-            try? await Task.sleep(nanoseconds: 150_000_000)
+            return await activateControl(element, label: label, final: isFinalStep, in: app)
         case .click(let point, let label, let isFinalStep):
             clicksThisRun += 1
             // By name first: a real "Reply" button or "Message body" box is exact.
@@ -4216,23 +4254,10 @@ final class ScreenExecutor {
                let found = await ScreenAX.findControl(label, roles: ScreenAX.controlRoles.union(ScreenAX.textRoles), in: app,
                                                       timeout: 1.5, near: point) {
                 let name = found.control.title
-                // Lower on a web page or a long list: bring it into view first.
-                ScreenAX.scrollIntoView(found.element)
-                if ScreenSafety.neverWord(in: name) != nil { return "“\(name)” is never pressed by Bibbles" }
-                if isFinalStep || ScreenSafety.blockedWord(in: name) != nil {
-                    guard await confirm("Click “\(name)”", app) else { return "you stopped before “\(name)”" }
+                if let error = await activateControl(found.element, label: name, final: isFinalStep, in: app) {
+                    return error
                 }
-                if let middle = ScreenAX.center(of: found.element) { await AgentPointerController.shared.fly(to: middle) }
-                if ScreenAX.textRoles.contains(found.control.role) {
-                    AXUIElementSetAttributeValue(found.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-                    if let middle = ScreenAX.center(of: found.element) { ScreenAX.click(at: middle) }
-                } else if Self.menuRoles.contains(found.control.role), let middle = ScreenAX.center(of: found.element) {
-                    ScreenAX.click(at: middle)
-                } else if !ScreenAX.press(found.element) {
-                    guard let middle = ScreenAX.center(of: found.element) else { return "couldn't press “\(name)”" }
-                    ScreenAX.click(at: middle)
-                }
-                try? await Task.sleep(nanoseconds: 600_000_000)
+                try? await Task.sleep(nanoseconds: 420_000_000)
                 // Verify the click landed.
                 switch await verifyPress(name, in: app) {
                 case .confirmed: result.verified += 1
@@ -4243,22 +4268,7 @@ final class ScreenExecutor {
             }
             // A page item read through Accessibility: the item itself, wherever it is now.
             if let web = ScreenWebElements.item(at: point) {
-                let name = web.title
-                if ScreenSafety.neverWord(in: name) != nil { return "“\(name)” is never pressed by Bibbles" }
-                if isFinalStep || ScreenSafety.blockedWord(in: name) != nil {
-                    guard await confirm("Click “\(name)”", app) else { return "you stopped before “\(name)”" }
-                }
-                ScreenAX.scrollIntoView(web.element)
-                try? await Task.sleep(nanoseconds: 200_000_000)
-                if let now = ScreenAX.center(of: web.element), ScreenWebElements.isOnTop(web.element, at: now) {
-                    await AgentPointerController.shared.fly(to: now)
-                    ScreenAX.click(at: now)          // a real click, where it is now
-                } else if !ScreenAX.press(web.element) {
-                    guard let now = ScreenAX.center(of: web.element) else { return "couldn't click “\(name)”: it's gone from the page" }
-                    ScreenAX.click(at: now)
-                }
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                return nil
+                return await activateControl(web.element, label: web.title, final: isFinalStep, in: app)
             }
             // Otherwise the point on the screenshot. Whatever is really under it decides, not only the plan's label.
             var target = point
@@ -4278,7 +4288,7 @@ final class ScreenExecutor {
                         return ScreenOneStep.notThereLine(label)
                     }
                     target = snapped
-                    underneath = label
+                    underneath = ScreenAX.titleAt(snapped) ?? ""
                 }
             }
             // An open menu's item missed by a row or a column (Luna once clicked "Format as Table" for
@@ -4288,17 +4298,20 @@ final class ScreenExecutor {
                                                     items: ScreenAX.openMenuItems(in: app, deadline: Date().addingTimeInterval(0.35))) {
                 Diagnostics.log("screen_agent", ["event": "click_snapped", "dx": Int(snapped.x - point.x), "dy": Int(snapped.y - point.y)])
                 target = snapped
-                underneath = label
+                underneath = ScreenAX.titleAt(snapped) ?? ""
             }
             if ScreenSafety.neverWord(in: underneath) != nil || ScreenSafety.neverWord(in: label) != nil {
                 return "“\(underneath.isEmpty ? label : underneath)” is never pressed by Bibbles"
             }
-            if isFinalStep || ScreenSafety.blockedWord(in: underneath) != nil {
+            if isFinalStep || ScreenSafety.blockedWord(in: underneath) != nil || ScreenSafety.blockedWord(in: label) != nil {
                 let name = [underneath, label].first { !$0.isEmpty } ?? "this"
                 guard await confirm("Click “\(name)”", app) else { return "you stopped before “\(name)”" }
             }
             await AgentPointerController.shared.fly(to: target)
-            if clicksByPlace { await ScreenAX.hoverAndClick(at: target) } else { ScreenAX.click(at: target) }
+            let delivered = await physicalClick(at: target) {
+                app.isActive && (ScreenAX.titleAt(target) ?? "") == underneath
+            }
+            guard delivered else { return "The click target changed. Inspect the current screen." }
             try? await Task.sleep(nanoseconds: 450_000_000)
         case .type(let text):
             // Only into a text box: never type into nothing (a box that didn't open).
