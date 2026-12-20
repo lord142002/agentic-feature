@@ -32,6 +32,13 @@ final class SpeechTailTests: XCTestCase {
         XCTAssertEqual(plain.pcm.count, voiced(2).count * 2)
     }
 
+    /// The 9:36 PM recording: a dense 0.15 s burst about 0.5 s after every line's last word.
+    func testASoundLongAfterTheLastWordIsCut() {
+        let burst = voiced(0.05) + silence(0.02) + voiced(0.1)
+        XCTAssertGreaterThanOrEqual(SpeechTail.cleaned(pcm(voiced(2) + silence(0.55) + burst)).trimmedMilliseconds, 400)
+        XCTAssertEqual(SpeechTail.cleaned(pcm(voiced(2) + silence(0.4) + voiced(0.35))).trimmedMilliseconds, 0)
+    }
+
 #if BIBBLES_DEVELOPER
     func testTheFallbackVoiceMatchesTheChosenOne() throws {
         XCTAssertEqual(OpenAISpeech.voice(like: "Achird"), "ash")

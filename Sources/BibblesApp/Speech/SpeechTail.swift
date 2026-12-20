@@ -15,6 +15,12 @@ enum SpeechTail {
     static let window = 0.01
     static let longestBurst = 0.3
     static let shortestGap = 0.06
+    /// After a long silence, a short sound at the very end is never a last word (a sentence's own pauses
+    /// are shorter): cut, whatever it sounds like. 20 Dec, 9:36 PM recording: every line ended, about
+    /// 0.5 s after its last word, with the same dense 0.15 s burst, louder than the voice, that the
+    /// click-and-hiss test missed.
+    static let longSilence = 0.3
+    static let shortSound = 0.25
     static let fadeIn = 0.005
     static let fadeOut = 0.015
 
@@ -51,7 +57,8 @@ enum SpeechTail {
                 let hasSpeechBefore = levels[..<max(0, first - gap)].contains { $0 > quiet }
                 if hasSpeechBefore, Double(burstWindows) * window <= longestBurst, Double(gap) * window >= shortestGap {
                     let part = samples[(first * size)..<min(samples.count, (last + 1) * size)]
-                    if isNoise(part) { end = (first - gap / 2) * size }
+                    let afterLongSilence = Double(gap) * window >= longSilence && Double(burstWindows) * window <= shortSound
+                    if afterLongSilence || isNoise(part) { end = (first - gap / 2) * size }
                 }
             }
         }

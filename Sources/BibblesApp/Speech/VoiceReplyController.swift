@@ -541,8 +541,8 @@ enum VoicePreviewCache {
 /// ~/Library/Application Support/Bibbles/ThinkingCues. Made once each.
 enum ThinkingCueCache {
     static let lines = ["Ok, let me think first.", "Give me a moment.", "Let me look at this properly."]
-    /// v2: remade cleaned, and in the chosen voice whichever service says them.
-    private static let version = "v2"
+    /// v3: remade cleaned (the burst after the last word too), in the chosen voice whichever service says them.
+    private static let version = "v3"
     private static let rotationKey = "bibbles.thinkingCueNext"
 
     static var folder: URL? {
