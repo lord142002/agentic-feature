@@ -680,7 +680,8 @@ private struct ScreenAgentCardView: View {
         switch session.phase {
         case .looking, .planning:
             VStack(alignment: .leading, spacing: 12) {
-                working(session.phase == .looking ? (session.round > 1 ? "Looking again…" : "Looking at the app…") : strings.planning)
+                working(session.verifying ? "Checking the work…"
+                        : session.phase == .looking ? (session.round > 1 ? "Looking again…" : "Looking at the app…") : strings.planning)
                 if session.round > 1 {
                     Text("Part \(session.round) · \(session.history.count) steps done").font(.system(size: 12)).foregroundStyle(.primary.opacity(0.55))
                     HStack { Spacer(); agentCardButton(strings.stop, prominent: false) { session.stop() } }

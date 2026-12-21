@@ -1,0 +1,151 @@
+#if BIBBLES_DEVELOPER
+import XCTest
+@testable import BibblesApp
+
+/// verifyTask: no real screen or model; pixels, boxes and answers are made up here.
+final class ScreenVerifierTests: XCTestCase {
+    private func pixels(_ values: [UInt8], columns: Int = 96, rows: Int = 62) -> ScreenPixels {
+        ScreenPixels(columns: columns, rows: rows, values: values, sourceWidth: 1_512)
+    }
+
+    func testWhatTheTaskChangedIsFoundByComparingTheScreenBeforeAndAfter() {
+        let columns = 96, rows = 62
+        let before = [UInt8](repeating: 200, count: columns * rows)
+        var after = before
+        // Three cards in a row, two blocks apart: one result.
+        for card in 0..<3 { for row in 20...35 { for column in (30 + card * 13)...(40 + card * 13) { after[row * columns + column] = 255 } } }
+        after[5 * columns + 90] = 0   // a caret blinking somewhere else
+        let box = ScreenPixels.changedBox(before: pixels(before), after: pixels(after))
+        XCTAssertEqual(Double(box?.minX ?? 0), 30.0 / 96, accuracy: 0.001)
+        XCTAssertEqual(Double(box?.maxX ?? 0), 67.0 / 96, accuracy: 0.001, "the three cards are one box")
+        XCTAssertEqual(Double(box?.minY ?? 0), 20.0 / 62, accuracy: 0.001)
+        XCTAssertNil(ScreenPixels.changedBox(before: pixels(before), after: pixels(before)), "nothing changed")
+        var lone = before
+        lone[5 * columns + 90] = 0
+        XCTAssertNil(ScreenPixels.changedBox(before: pixels(before), after: pixels(lone)), "one block alone is noise")
+        let inWindow = ScreenPixels.changedBox(before: pixels(before), after: pixels(after),
+                                               within: CGRect(x: 0.5, y: 0, width: 0.5, height: 1))
+        XCTAssertGreaterThanOrEqual(Double(inWindow?.minX ?? 0), 0.5, "only inside the app's window")
+        XCTAssertNil(ScreenPixels.changedBox(before: pixels(before), after: pixels([1, 2], columns: 2, rows: 1)),
+                     "two looks of different screens aren't compared")
+    }
+
+    func testThePlannersBoxAndTheChangedPartAreOneCropWhenCloseAndTwoWhenFar() {
+        let planner = CGRect(x: 0.30, y: 0.30, width: 0.40, height: 0.30)
+        XCTAssertEqual(ScreenVerifier.cropBoxes(planner: planner,
+                                                changed: CGRect(x: 0.32, y: 0.32, width: 0.36, height: 0.28)).count, 1)
+        let small = CGRect(x: 0.40, y: 0.30, width: 0.15, height: 0.15)
+        XCTAssertEqual(ScreenVerifier.cropBoxes(planner: small, changed: CGRect(x: 0.02, y: 0.85, width: 0.06, height: 0.06)).count,
+                       2, "one big box over both would make everything small again")
+        XCTAssertTrue(ScreenVerifier.cropBoxes(planner: CGRect(x: 0, y: 0, width: 0.9, height: 0.9), changed: nil).isEmpty,
+                      "a crop of most of the screen is the screen")
+        XCTAssertTrue(ScreenVerifier.cropBoxes(planner: CGRect(x: 0.5, y: 0.5, width: 0.002, height: 0.3), changed: nil).isEmpty)
+        XCTAssertTrue(ScreenVerifier.cropBoxes(planner: nil, changed: nil).isEmpty, "no box: the whole screen, sharp")
+        let crop = ScreenVerifier.cropBoxes(planner: small, changed: nil)[0]
+        XCTAssertLessThan(crop.minX, small.minX)
+        XCTAssertGreaterThan(crop.maxX, small.maxX, "a margin keeps what is at the edge")
+        XCTAssertEqual(ScreenVerifier.normalized(appKit: CGRect(x: 100, y: 100, width: 800, height: 500),
+                                                 in: CGRect(x: 0, y: 0, width: 1_000, height: 1_000)),
+                       CGRect(x: 0.1, y: 0.4, width: 0.8, height: 0.5), "a window measured from the top")
+    }
+
+    func testThePlannerSaysWhereTheResultIsWhenItIsDone() {
+        let parsed = ScreenPlanParser.parse(#"{"summary":"Done","done":true,"steps":[],"result_box":{"x":120,"y":200,"to_x":420,"to_y":520}}"#)
+        let box = parsed.plan?.resultBox
+        XCTAssertEqual(Double(box?.minX ?? 0), 0.12, accuracy: 0.0001)
+        XCTAssertEqual(Double(box?.maxY ?? 0), 0.52, accuracy: 0.0001)
+        XCTAssertNil(ScreenPlanParser.parse(#"{"summary":"x","steps":[],"result_box":null}"#).plan?.resultBox)
+        XCTAssertNotNil(ScreenPlanParser.resultBox(from: [420, 520, 120, 200]), "corners in any order")
+        XCTAssertNil(ScreenPlanParser.resultBox(from: ["x": 10, "y": 10, "to_x": 10, "to_y": 900]), "no width: no box")
+        XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("\"result_box\""))
+        let strict = ScreenPlanParser.strictSchema["required"] as? [String]
+        XCTAssertTrue(strict?.contains("result_box") ?? false, "OpenAI's strict format lists every field")
+    }
+
+    func testTheCheckersAnswerIsReadPartByPart() {
+        let reply = #"""
+        {"items":[{"ask":"grey circle","status":"fail","missing":"ovals","fix":"make width and height equal"},
+        {"ask":"Basic","status":"pass","missing":"x","fix":"y"},{"ask":"auto layout","status":"cant_see","missing":"","fix":""},
+        {"ask":"","status":"pass"}]}
+        """#
+        let verdict = ScreenVerifier.verdict(from: reply)
+        XCTAssertEqual(verdict?.items.count, 3, "a part with no name is left out")
+        XCTAssertEqual(verdict?.failed.map(\.ask), ["grey circle"])
+        XCTAssertEqual(verdict?.unseen.count, 1)
+        XCTAssertEqual(verdict?.items[1].fix, "", "a pass has nothing to fix")
+        XCTAssertEqual(verdict?.passes, false)
+        XCTAssertNil(ScreenVerifier.verdict(from: "Looks good!"))
+        XCTAssertEqual(ScreenVerifier.status("Can't see"), .cantSee)
+        XCTAssertEqual(ScreenVerifier.status(true), .pass)
+    }
+
+    func testNothingIsFixedByItselfInATaskThatSendsPaysDeletesOrPosts() {
+        for request in ["Send this email to Rahul", "rahul ko report bhej do", "इसे डिलीट कर दो", "pay the electricity bill",
+                        "post it on Instagram", "submit the form"] {
+            XCTAssertTrue(ScreenVerifier.forbidsAutoFix(request), request)
+        }
+        for request in ["In Figma, create a frame named Pricing with three cards", "present the table nicely",
+                        "mitali's birthday card in Canva"] {
+            XCTAssertFalse(ScreenVerifier.forbidsAutoFix(request), request)
+        }
+    }
+
+    func testTheSameGapComingBackEndsTheFixes() {
+        func gap(_ ask: String) -> ScreenVerifier.Item { ScreenVerifier.Item(ask: ask, status: .fail, missing: "", fix: "") }
+        XCTAssertTrue(ScreenVerifier.nothingFixed(before: [gap("grey circle at the top")], now: [gap("the grey circle at top of card")]))
+        XCTAssertFalse(ScreenVerifier.nothingFixed(before: [gap("grey circle at the top")], now: [gap("button text centred")]),
+                       "the circle was fixed: another part is a new gap")
+        XCTAssertFalse(ScreenVerifier.nothingFixed(before: [], now: [gap("button text centred")]))
+        XCTAssertEqual(ScreenVerifier.maxFixPasses, 2)
+        XCTAssertEqual(ScreenVerifier.maxChecks, 3)
+        let line = ScreenVerifier.fixLine([ScreenVerifier.Item(ask: "grey circle", status: .fail, missing: "ovals", fix: "make w = h")])
+        XCTAssertTrue(line.hasPrefix(ScreenVerifier.fixPrefix))
+        XCTAssertTrue(line.contains("grey circle: ovals. Fix: make w = h."))
+        XCTAssertTrue(line.contains("don't start again"))
+    }
+
+    func testTheScreensTextGoesChangedFirstAndCutShort() {
+        let text = ScreenVerifier.trimmedText(now: "Layers\nPricing\nBasic\nLayers\nPro", before: "Layers\nPages")
+        XCTAssertTrue(text.hasPrefix("Changed or new since the task began:\nPricing\nBasic\nPro\nThe rest of the screen:\nLayers"))
+        let long = (0..<2_000).map { "line \($0) with some words" }.joined(separator: "\n")
+        let cut = ScreenVerifier.trimmedText(now: long, before: nil)
+        XCTAssertLessThanOrEqual(cut.count, ScreenVerifier.maxScreenText + 20)
+        XCTAssertTrue(cut.hasSuffix("… (cut short)"))
+    }
+
+    func testTheInstructionsComeFirstAndEachPictureAfterItsLine() throws {
+        DeveloperKeychain.testOverride = [.openrouter: "or", .anthropic: "an"]
+        defer { DeveloperKeychain.testOverride = nil }
+        let pictures = [ScreenVerifier.Picture(label: "Picture 1: a CROP", jpeg: Data([1])),
+                        ScreenVerifier.Picture(label: "Picture 2: the WHOLE screen", jpeg: Data([2]))]
+        let claude = StubURLProtocol.json(of: try ScreenVerifier.urlRequest(ScreenVerifier.deciding, request: "Make a card",
+                                                                           pictures: pictures, screenText: "Pricing"))
+        let system = claude["system"] as? [[String: Any]]
+        XCTAssertEqual(system?.first?["text"] as? String, ScreenVerifier.instruction, "word for word the same every time")
+        XCTAssertEqual((claude["thinking"] as? [String: Any])?["type"] as? String, "disabled", "the deciding checker doesn't think")
+        let content = ((claude["messages"] as? [[String: Any]])?.first?["content"] as? [[String: Any]]) ?? []
+        XCTAssertEqual(content.map { $0["type"] as? String ?? "" }, ["text", "text", "image", "text", "image", "text"])
+        XCTAssertEqual(content[1]["text"] as? String, "Picture 1: a CROP", "each picture comes after its line")
+        XCTAssertTrue((content[0]["text"] as? String ?? "").contains("Make a card"))
+
+        func effort(_ checker: ScreenVerifier.Checker) throws -> String? {
+            let body = StubURLProtocol.json(of: try ScreenVerifier.urlRequest(checker, request: "x", pictures: pictures, screenText: ""))
+            XCTAssertNotNil(body["response_format"])
+            return (body["reasoning"] as? [String: Any])?["effort"] as? String
+        }
+        XCTAssertEqual(ScreenVerifier.compared.map(\.model.id), [ModelCatalog.gpt6Luna.id, ModelCatalog.gpt62Sol.id])
+        XCTAssertEqual(try effort(ScreenVerifier.compared[0]), "none", "the first compared checker doesn't think")
+        XCTAssertEqual(try effort(ScreenVerifier.compared[1]), "low", "the other can't stop thinking: its least")
+        XCTAssertTrue(AgentPlanner.mustThink.contains(ScreenVerifier.compared[1].model.id))
+        XCTAssertEqual(ScreenVerifier.deciding.model.id, ModelCatalog.haiku55.id)
+    }
+
+    func testACropSaysWhichPartOfTheScreenItIs() {
+        let label = ScreenVerifier.cropLabel(number: 1, box: CGRect(x: 0.38, y: 0.28, width: 0.19, height: 0.19), zoom: 3.94,
+                                             another: false)
+        XCTAssertTrue(label.hasPrefix("Picture 1: a CROP of the part of the screen"))
+        XCTAssertTrue(label.contains("from 38% to 57% across and 28% to 47% down"))
+        XCTAssertTrue(label.contains("about 3.9 times bigger"))
+    }
+}
+#endif

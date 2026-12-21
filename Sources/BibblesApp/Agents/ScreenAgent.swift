@@ -188,6 +188,8 @@ struct ScreenPlan: Equatable {
     var needsUser: ScreenHandoff?
     /// The answer to a question in the request ("which pages are in Favorites?"), read from the screen.
     var answer: String?
+    /// With "done": where on the screenshot the task's result is (0…1, origin top-left): what the check crops.
+    var resultBox: CGRect?
 }
 
 /// The task's plan, shown to the user and ticked off as Bibbles goes
@@ -367,6 +369,8 @@ enum ScreenPlanParser {
                                                                          "then": ["type": "string"]]],
                            "checklist": ["type": "array", "maxItems": ScreenChecklist.maxItems, "items": ["type": "string"]],
                            "working_on": ["type": "integer"],
+                           "result_box": ["type": "object", "properties": ["x": ["type": "number"], "y": ["type": "number"],
+                                                                         "to_x": ["type": "number"], "to_y": ["type": "number"]]],
                            "steps": ["type": "array", "maxItems": maxSteps, "items": step]]
         ]
     }
@@ -418,7 +422,7 @@ enum ScreenPlanParser {
         let step: [String: Any] = ["type": "object", "additionalProperties": false, "required": Array(stepProperties.keys).sorted(),
                                    "properties": stepProperties]
         return [
-            "type": "object", "additionalProperties": false, "required": ["answer", "checklist", "done", "needs_user", "steps", "summary", "title", "working_on"],
+            "type": "object", "additionalProperties": false, "required": ["answer", "checklist", "done", "needs_user", "result_box", "steps", "summary", "title", "working_on"],
             "properties": ["summary": ["type": "string"], "done": ["type": "boolean"], "title": nullable("string"),
                            "answer": nullable("string"),
                            "needs_user": ["type": ["object", "null"], "additionalProperties": false, "required": ["ask", "kind", "then"],
@@ -426,6 +430,8 @@ enum ScreenPlanParser {
                                                          "ask": ["type": "string"], "then": nullable("string")]],
                            "checklist": ["type": ["array", "null"], "items": ["type": "string"]],
                            "working_on": nullable("integer"),
+                           "result_box": nullableObject(["x": ["type": "number"], "y": ["type": "number"],
+                                                         "to_x": ["type": "number"], "to_y": ["type": "number"]]),
                            "steps": ["type": "array", "items": step]]
         ]
     }
@@ -458,7 +464,24 @@ enum ScreenPlanParser {
         if let answer = (object["answer"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !answer.isEmpty {
             plan.answer = String(answer.prefix(400))
         }
+        plan.resultBox = resultBox(from: object["result_box"])
         return ScreenParseResult(plan: plan, dropped: dropped)
+    }
+
+    /// "result_box": {"x","y","to_x","to_y"} (or four numbers) from 0 to 1000; nil when it isn't a box.
+    static func resultBox(from value: Any?) -> CGRect? {
+        let corners: [Double]
+        if let box = value as? [String: Any] {
+            corners = [box["x"], box["y"], box["to_x"], box["to_y"]].compactMap { unit($0) }
+        } else if let list = value as? [Any] {
+            corners = list.compactMap { unit($0) }
+        } else {
+            return nil
+        }
+        guard corners.count == 4 else { return nil }
+        let box = CGRect(x: min(corners[0], corners[2]), y: min(corners[1], corners[3]),
+                         width: abs(corners[2] - corners[0]), height: abs(corners[3] - corners[1]))
+        return box.width > 0.005 && box.height > 0.005 ? box : nil
     }
 
     /// The plan's "steps" list read one element at a time (a streamed round reads its first ones the same way).
@@ -3897,6 +3920,7 @@ enum ScreenAgentPrompt {
         You operate the user's Mac for Bibbles, like a careful person at the keyboard. You get the user's request, a TEXT description of the front app (menus, buttons, checkboxes, pop-ups, fields, saved-detail placeholders), what was already done, and usually a SCREENSHOT of the screen. Return ONE JSON object only:
         {"summary":"one short sentence","title":"Flights Mumbai → Pune","checklist":["Open MakeMyTrip in Safari","Search Mumbai to Pune on 28 Dec","Read the first 5 flights","Make the Excel table"],"working_on":1,"done":false,"steps":[...]}
         "done": false when more steps will be needed after these (a new page or window must load first); Bibbles then looks again and asks you for the next steps. true when these steps finish the task. done:true with NO steps means you have compared this screen with every part of the request and the task plan, and each one is visible as done: it is the final check, so be sure.
+        "result_box": with "done": true, the box on the SCREENSHOT around everything this task made or changed: {"x":120,"y":200,"to_x":420,"to_y":520} (top-left and bottom-right, 0 to 1000), whole but tight; another model checks what is in it. null otherwise.
         "checklist": the task plan. On your FIRST answer for a task that needs more than one look (several pages, apps or parts), write the whole task as 2 to 8 short big steps in the user's language, in order, and the user sees them ticked off. The plan holds only what the user asked for: never add parts they didn't ask for (a title, colours, rounded corners, extra fields, centring, a nicer layout), however good they would look. Each later answer shows it as "Task plan" with [done], [now] and [to do]: don't write it again (null), unless the plan must change (a way didn't work, or something new turned up); then write the whole new list. For a task done in one answer, leave it null.
         "title": on your FIRST answer only, a short name for the whole task, 2 to 6 words, in the user's language, like a file name a person would give it ("Chelsea – last 5 matches table", "Leave letter in Word", "Flights Mumbai → Pune"). null on later answers.
         "needs_user": when the screen needs something ONLY the user has or may give — a one-time / verification code (email, SMS, authenticator), a CAPTCHA or "I'm not a robot", their password, approving a sign-in on their phone, a link in their email — never guess, invent or look for it: give {"kind":"code|captcha|password|approve|email_link|other","ask":"what the user must do, short, with where it was sent if the page says (\"Enter the 6-digit code sent to you@mail.com\")","then":"what you'll do after (\"Click Verify\")"}, "done": false and NO steps; the user is told, and you look again once they've done it. Never use it for work Bibbles can do itself: uploading or sending a file from the Mac, finding a link, opening a site, anything an action or a step can do. A page that asks for any of these ("Verify your email", "We sent a code", code boxes) means the task is NOT done: never answer done:true with needs_user null there. Otherwise null.

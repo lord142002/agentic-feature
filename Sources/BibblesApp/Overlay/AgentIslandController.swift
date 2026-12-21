@@ -518,7 +518,7 @@ private struct AgentIslandView: View {
         } else {
             switch session.phase {
             case .looking:
-                working(session.apiOnly ? "Working in your connected apps…"
+                working(session.verifying ? "Checking the work…" : session.apiOnly ? "Working in your connected apps…"
                         : session.round > 1 ? "Looking again…" : "Looking at the app…")
             case .planning:
                 working(session.strings.planning)

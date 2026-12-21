@@ -94,6 +94,24 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private var guides: Set<ScreenGuide> = []
     /// A streamed plan used an action without its guide: the guide is in now, and the look is asked again.
     private var guideAddedInStream = false
+    /// verifyTask (asked for, 22 Dec): other models are checking the finished screen against the request.
+    @Published private(set) var verifying = false
+    /// Checks so far, and fixes made after one failed (at most `ScreenVerifier.maxFixPasses`).
+    private var verifyChecks = 0
+    private var fixPasses = 0
+    /// Looks the fix that is going on may still take before the screen is checked again.
+    private var fixLooksLeft: Int?
+    /// The parts the last check found wrong (empty once a check passes).
+    private var verifyGaps: [ScreenVerifier.Item] = []
+    /// For the card when the check passed or didn't answer ("checked: all 6 parts right").
+    private var verifyNote: String?
+    /// Where the planner said the result is, when it said done (0…1 on the screenshot).
+    private var resultBox: CGRect?
+    /// The screen before any step ran (small and grey) and its text: what the task changed is found from them.
+    private var firstLook: (pixels: ScreenPixels, bundleID: String?)?
+    private var firstScreenText: String?
+    /// Something was asked before it was done (a send, a payment…): no fix runs by itself after that.
+    private var confirmsAsked = 0
     /// The answer to a question in the request, read from the screen ("Your favorites: …").
     @Published private(set) var answer: String?
     /// Told to the planner before Done: the screen must show every part of the task.
@@ -263,6 +281,16 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         handoffsDone = 0
         checks = 0
         checking = false
+        verifying = false
+        verifyChecks = 0
+        fixPasses = 0
+        fixLooksLeft = nil
+        verifyGaps = []
+        verifyNote = nil
+        resultBox = nil
+        firstLook = nil
+        firstScreenText = nil
+        confirmsAsked = 0
         answer = nil
         firstPlan = nil
         usedMemory = false
@@ -321,6 +349,15 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     // MARK: Look and plan
 
     private func planRound() {
+        // A fix after a check that failed has a few looks: then the screen is checked again, finished or not.
+        if let left = fixLooksLeft {
+            if left <= 0, let app, !app.isTerminated {
+                fixLooksLeft = nil
+                verifyTask(in: app)
+                return
+            }
+            fixLooksLeft = left - 1
+        }
         phase = .looking
         let text = request.text
         let isFirst = round == 1
@@ -429,7 +466,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 } else {
                     // A screenshot lets the planner click what Accessibility can't describe.
                     // "open the holi7 file in Downloads" needs none: faster and cheaper.
-                    let capture: (jpeg: Data, frame: CGRect)?
+                    let capture: (jpeg: Data, frame: CGRect, pixels: ScreenPixels?)?
                     if apiOnly || (isFirst && ScreenQuickPlan.isOpenRequest(text)) {
                         capture = nil
                     } else if let pendingShot, !(snapshot.isBrowser && snapshot.controls.count < 6) {
@@ -440,6 +477,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     }
                     let careful = isFirst || self.lookCarefully
                     snapshot.screenFrame = capture?.frame
+                    // The screen before any step ran: the check finds what the task changed by comparing with it.
+                    if isFirst, self.firstLook == nil, let pixels = capture?.pixels {
+                        self.firstLook = (pixels, app.bundleIdentifier)
+                    }
                     self.phase = .planning
                     let started = Date()
                     // Jev sizes the task once; the size picks the planner.
@@ -469,6 +510,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                                                          "guides": self.guides.sorted().map(\.rawValue).joined(separator: ","),
                                                          "chars": ScreenGuide.message(self.guides).count])
                     }
+                    if isFirst, self.firstScreenText == nil { self.firstScreenText = snapshot.describe(details: details) }
                     let screenText = snapshot.describe(details: details)
                         + (apiOnly ? ScreenAgentPrompt.apiOnlyNote : "")
                         + (self.oneStep ? ScreenOneStep.note + ScreenOneStep.knownClicks(self.knownClicks) : "")
@@ -651,6 +693,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                                                  "check": wasCheck,
                                                  "kinds": preview.actions.prefix(20).map(\.kindName).joined(separator: ",")])
                 if let answer = plan.answer { self.answer = answer }
+                if plan.done, let box = plan.resultBox { self.resultBox = box }
                 self.checklist.update(with: plan)
                 if self.taskTitle == nil, let title = plan.title { self.taskTitle = title }
                 self.preview = preview
@@ -718,23 +761,29 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     }
 
     /// The screen under the app's window, as JPEG, plus where that display is.
-    private static func screenshot(of app: NSRunningApplication) async -> (jpeg: Data, frame: CGRect)? {
+    private static func screenshot(of app: NSRunningApplication) async -> (jpeg: Data, frame: CGRect, pixels: ScreenPixels?)? {
         let center = windowCenter(of: app) ?? NSEvent.mouseLocation
         return await Task.detached(priority: .userInitiated) { await capture(center: center) }.value
     }
 
     /// Capture, grid and JPEG off the main thread, so reading Accessibility can go on meanwhile.
-    nonisolated private static func capture(center: CGPoint) async -> (jpeg: Data, frame: CGRect)? {
+    /// `pixels`: the same screen small and grey (no grid), to find later what the task changed.
+    nonisolated private static func capture(center: CGPoint) async -> (jpeg: Data, frame: CGRect, pixels: ScreenPixels?)? {
         guard CGPreflightScreenCaptureAccess() else { return nil }
         guard let capture = try? await ScreenCaptureService().captureDisplayOverview(cursor: center, maximumLongEdgePixels: 1_600),
               let jpeg = NSBitmapImageRep(cgImage: ScreenGrid.overlay(capture.image) ?? capture.image)
                 .representation(using: .jpeg, properties: [.compressionFactor: 1.0])
         else { return nil }
-        return (jpeg, capture.descriptor.displayFrameInQuartzPoints)
+        return (jpeg, capture.descriptor.displayFrameInQuartzPoints, ScreenPixels.make(from: capture.image))
     }
 
     /// The front window's centre in AppKit coordinates (picks the display to capture).
     private static func windowCenter(of app: NSRunningApplication) -> CGPoint? {
+        windowFrame(of: app).map { CGPoint(x: $0.midX, y: $0.midY) }
+    }
+
+    /// The front window in AppKit coordinates (origin bottom-left).
+    private static func windowFrame(of app: NSRunningApplication) -> CGRect? {
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         guard let window = ScreenAX.element(appElement, kAXFocusedWindowAttribute),
               let rawPosition = ScreenAX.value(window, kAXPositionAttribute), let rawSize = ScreenAX.value(window, kAXSizeAttribute),
@@ -743,13 +792,14 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         var size = CGSize.zero
         AXValueGetValue(unsafeBitCast(rawPosition, to: AXValue.self), .cgPoint, &position)
         AXValueGetValue(unsafeBitCast(rawSize, to: AXValue.self), .cgSize, &size)
-        return CGPoint(x: position.x + size.width / 2, y: ScreenGeometry.primaryHeight - (position.y + size.height / 2))
+        return CGRect(x: position.x, y: ScreenGeometry.primaryHeight - (position.y + size.height), width: size.width, height: size.height)
     }
 
     // MARK: Asking before final actions
 
     /// Waits for the user's answer in the card (or by voice); Stop or Cancel answers no.
     private func askUser(_ action: String, in app: NSRunningApplication) async -> Bool {
+        confirmsAsked += 1
         answerConfirmation(false)   // never two questions at once
         // A connected-app action runs through the app's API, not in the app on screen ("… in Finder").
         pendingConfirmation = nextConfirm.connectedApp != nil ? action : action + " in " + (app.localizedName ?? "this app")
@@ -1120,8 +1170,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// one look, no AI, for "Verify your email", a code, a CAPTCHA… Else the task is done.
     /// `seenText`: the page text the planner just saw (when it said done with nothing left).
     private func finishOrHandOff(after actions: [ScreenAction], seenText: String = "", checked: Bool = false) {
-        // A longer task: look once more and check the screen shows it all before saying Done.
-        if !checked, shouldCheck {
+        // A longer task: look once more and check the screen shows it all before saying Done (when other models
+        // check it instead, verifyTask, that look isn't taken).
+        if !checked, !shouldVerify, shouldCheck {
             checks += 1
             checking = true
             history.append(Self.checkLine)
@@ -1132,10 +1183,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             return
         }
         // Connected apps answer through their APIs: nothing on screen to check.
-        guard let app, !app.isTerminated, handoffsDone < 2, !apiOnly else { finish(); return }
+        guard let app, !app.isTerminated, handoffsDone < 2, !apiOnly else { finishDone(); return }
         // Only a sign-in, a submit, a "Continue"… can lead to a code or CAPTCHA page: after anything
         // else, done is done (no waiting). Nothing pressed (the planner said done on what it saw): one look now.
-        guard actions.isEmpty || Self.mayLeadToUserStep(actions) else { finish(); return }
+        guard actions.isEmpty || Self.mayLeadToUserStep(actions) else { finishDone(); return }
         let isBrowser = ScreenSnapshot.browserIDs.contains(app.bundleIdentifier ?? "")
         let looks = actions.isEmpty ? 1 : 2
         phase = .looking
@@ -1155,8 +1206,116 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 }
                 if !isBrowser { break }
             }
-            self?.finish()
+            self?.finishDone()
         }
+    }
+
+    // MARK: verifyTask
+
+    /// Done, as far as the planner can tell: another model checks the screen first, when it is a task to check.
+    private func finishDone() {
+        guard shouldVerify, let app else { finish(); return }
+        verifyTask(in: app)
+    }
+
+    /// The tasks the planner checked itself before (several parts or looks), with a screen that may be looked at
+    /// and time left; after a fix, always.
+    private var shouldVerify: Bool {
+        guard ScreenVerifier.isOn, let app, !app.isTerminated, !madeOnMac, !apiOnly, !handedOver,
+              result.firstError == nil, !result.stopped, LiveSecurity.captureAllowed(app),
+              verifyChecks < ScreenVerifier.maxChecks,
+              Date().timeIntervalSince(startedAt) < Self.maxDuration - 20 else { return false }
+        if verifyChecks > 0 { return true }
+        return (sizing.map { $0.size != .small } ?? true) && (checklist.items.count >= 2 || round > 1)
+    }
+
+    /// Looks at the finished screen (sharp crops of where the work is, the whole screen small, its text) and asks the
+    /// checkers about it; the deciding one's answer says Done, or what to fix.
+    private func verifyTask(in app: NSRunningApplication) {
+        verifyChecks += 1
+        let check = verifyChecks
+        verifying = true
+        phase = .looking
+        let text = request.text
+        let plannerBox = resultBox
+        let before = firstLook?.bundleID == app.bundleIdentifier ? firstLook?.pixels : nil
+        let beforeText = firstScreenText
+        work = Task { [weak self] in
+            // The last step's animation (a menu closing, a layer moving) settles first.
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard let self, !Task.isCancelled else { return }
+            let center = Self.windowCenter(of: app) ?? NSEvent.mouseLocation
+            let window = Self.windowFrame(of: app)
+            let pendingShot = Task.detached(priority: .userInitiated) { await ScreenVerifier.capture(center: center) }
+            let snapshot = await ScreenAX.snapshot(of: app)
+            let screenText = ScreenVerifier.trimmedText(now: snapshot.describe(details: MyDetailsStore.load()), before: beforeText)
+            let shot = await pendingShot.value
+            guard !Task.isCancelled else { return }
+            guard let shot else { self.verified(nil, check: check); return }
+            let windowBox = window.flatMap { ScreenVerifier.normalized(appKit: $0, in: shot.display) }
+            let prepared = await Task.detached(priority: .userInitiated) {
+                ScreenVerifier.prepare(shot, plannerBox: plannerBox, before: before, window: windowBox)
+            }.value
+            guard !Task.isCancelled else { return }
+            guard !prepared.pictures.isEmpty else { self.verified(nil, check: check); return }
+            let outcome = await ScreenVerifier.check(request: text, pictures: prepared.pictures, screenText: screenText,
+                                                     check: check, prepared: prepared)
+            guard !Task.isCancelled else { return }
+            self.verified(outcome.verdict, check: check)
+        }
+    }
+
+    /// What the deciding checker said: Done; a fix, from the screen as it is; or the user told what isn't right.
+    private func verified(_ verdict: ScreenVerifier.Verdict?, check: Int) {
+        verifying = false
+        fixLooksLeft = nil
+        guard let verdict else {
+            // No other model as a backup: the task is shown as done, and as not checked.
+            verifyNote = "not checked (the check didn't answer)"
+            Diagnostics.log("verify", ["event": "verifyEnd", "check": check, "end": "notChecked", "fixes": fixPasses])
+            finish()
+            return
+        }
+        let failed = verdict.failed
+        if failed.isEmpty {
+            verifyGaps = []
+            let unseen = verdict.unseen
+            verifyNote = unseen.isEmpty ? "checked: all \(verdict.items.count) parts right"
+                : "checked: \(verdict.passedCount) of \(verdict.items.count) parts right, couldn't see "
+                    + unseen.prefix(3).map(\.ask).joined(separator: ", ")
+            Diagnostics.log("verify", ["event": "verifyEnd", "check": check, "end": "pass", "fixes": fixPasses,
+                                       "cantSee": unseen.count])
+            finish()
+            return
+        }
+        let before = verifyGaps
+        verifyGaps = failed
+        let end: String?
+        if ScreenVerifier.forbidsAutoFix(request.text) || confirmsAsked > 0 {
+            end = "autofixOff"
+        } else if fixPasses >= ScreenVerifier.maxFixPasses {
+            end = "maxFixes"
+        } else if ScreenVerifier.nothingFixed(before: before, now: failed) {
+            end = "sameGap"
+        } else if Date().timeIntervalSince(startedAt) > Self.maxDuration - 60 || round >= roundLimit {
+            end = "noTime"
+        } else {
+            end = nil
+        }
+        if let end {
+            verifyNote = nil
+            Diagnostics.log("verify", ["event": "verifyEnd", "check": check, "end": end, "fixes": fixPasses, "fail": failed.count])
+            finish()
+            return
+        }
+        fixPasses += 1
+        Diagnostics.log("verify", ["event": "verifyFix", "check": check, "fix": fixPasses, "fail": failed.count])
+        history.append(ScreenVerifier.fixLine(failed))
+        planDone = false
+        lookCarefully = true
+        fixLooksLeft = ScreenVerifier.maxLooksPerFix
+        round += 1
+        planRound()
     }
 
     /// Words on a button that can open a code, CAPTCHA or sign-in step.
@@ -1348,6 +1507,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     }
 
     private func finish() {
+        verifying = false
+        fixLooksLeft = nil
         watchEscape(false)
         handoffWatch?.cancel()
         handoffCountdown = nil
@@ -1362,7 +1523,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         let other = result.done - result.waits - result.filled - result.failed
         if other > 0 {
             // Say which steps ran, so a task that ended early shows where it stopped.
-            let ran = history.filter { !$0.hasPrefix("Not done (skipped): ") && !$0.hasPrefix("Remember: ") && !$0.hasPrefix("The user did this themselves") && !$0.hasPrefix("CHECK before finishing") && !$0.hasPrefix(ScreenStepRecovery.prefix) && !ScreenAgentPrompt.isData($0) }
+            let ran = history.filter(Self.isStepLine)
             let listed = ran.prefix(5).map { $0.count > 60 ? String($0.prefix(60)) + "…" : $0 }.joined(separator: " → ")
             sentences.append("Did \(other) step\(other == 1 ? "" : "s")" + (round > 1 ? " in \(round) parts" : "")
                              + (listed.isEmpty ? "." : ": " + listed + (ran.count > 5 ? " → …" : "") + "."))
@@ -1375,9 +1536,16 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         else if let stopReason { sentences.append("Stopped: \(stopReason).") }
         else if result.stopped { sentences.append(strings.stopped(result.done, result.total)) }
         // The task plan: all ticked when it finished well, else where it stopped.
-        let wentWell = result.firstError == nil && !result.stopped && planDone && !handedOver
+        // A check that found parts still wrong: not Done, whatever the planner said.
+        let wentWell = result.firstError == nil && !result.stopped && planDone && !handedOver && verifyGaps.isEmpty
         if wentWell { checklist.complete() } else if !handedOver { checklist.stop() }
         if handedOver, let handoff { sentences.append("Almost done: your turn. \(handoff.ask).") }
+        if !verifyGaps.isEmpty {
+            sentences.append("Checked, and not everything is right yet. Still missing: "
+                             + verifyGaps.prefix(4).map(ScreenVerifier.gapLine).joined(separator: "; ") + ".")
+        } else if let verifyNote, wentWell {
+            sentences.append(verifyNote.prefix(1).uppercased() + verifyNote.dropFirst() + ".")
+        }
         if !checklist.isEmpty, !wentWell, checklist.doneCount < checklist.items.count {
             sentences.append("Plan: \(checklist.doneCount) of \(checklist.items.count) done, stopped at “\(checklist.items[checklist.doneCount])”.")
         }
@@ -1389,6 +1557,13 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         log.stopped = result.stopped
         AgentLog.shared.record(log)
         onFinished?(resultSummary)
+    }
+
+    /// A line of the history that says a step that ran (not a note to the planner: skipped, remembered, a check…).
+    private static func isStepLine(_ line: String) -> Bool {
+        let notes = ["Not done (skipped): ", "Remember: ", "The user did this themselves", "CHECK before finishing",
+                     ScreenVerifier.fixPrefix, ScreenStepRecovery.prefix]
+        return !notes.contains(where: line.hasPrefix) && !ScreenAgentPrompt.isData(line)
     }
 
     /// The clean result: what came out, in which app, the big steps with their times, a table preview.
@@ -1457,6 +1632,13 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             else if status == .stopped { headline = "Stopped after \(steps) step\(steps == 1 ? "" : "s")" }
             if let problem = result.firstError ?? stopReason { detail = [problem.prefix(1).uppercased() + problem.dropFirst()] }
         }
+        if !verifyGaps.isEmpty, status == .stopped, result.firstError == nil, stopReason == nil, !result.stopped {
+            // The check found parts still wrong and no fix could put them right: said plainly, never "Done".
+            headline = "Not all done: \(verifyGaps.count) part\(verifyGaps.count == 1 ? "" : "s") not right yet"
+            detail = ["Still missing: " + verifyGaps.prefix(3).map(ScreenVerifier.gapLine).joined(separator: "; ")]
+        } else if status == .done, let verifyNote {
+            detail.append(verifyNote)
+        }
 
         var lines: [AgentTaskCard.Step] = []
         if !checklist.isEmpty {
@@ -1465,7 +1647,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                                                 seconds: checklist.seconds(of: index, since: startedAt)))
             }
         } else {
-            let ran = history.filter { !$0.hasPrefix("Not done (skipped): ") && !$0.hasPrefix("Remember: ") && !$0.hasPrefix("The user did this themselves") && !$0.hasPrefix("CHECK before finishing") && !$0.hasPrefix(ScreenStepRecovery.prefix) && !ScreenAgentPrompt.isData($0) }
+            let ran = history.filter(Self.isStepLine)
             lines = ran.suffix(4).map { AgentTaskCard.Step(text: String($0.prefix(80)), done: true, seconds: nil) }
         }
         var card = AgentTaskCard(title: title, headline: headline, detail: detail.joined(separator: " · "), status: status,

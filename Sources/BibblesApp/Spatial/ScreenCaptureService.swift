@@ -172,6 +172,40 @@ final class ScreenCaptureService {
         )
     }
 
+    /// The display at its real pixels (twice the points on a Retina screen), never made smaller: the screen
+    /// agent's check cuts the part a task changed out of it, so small shapes stay sharp.
+    func captureDisplayNative(cursor: CGPoint = NSEvent.mouseLocation) async throws -> ScreenCaptureResult {
+        guard CGPreflightScreenCaptureAccess() else {
+            throw ScreenCaptureServiceError.permissionRequired
+        }
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(cursor) }),
+              let displayNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+              let display = content.displays.first(where: { $0.displayID == displayNumber.uint32Value }) else {
+            throw ScreenCaptureServiceError.displayUnavailable
+        }
+        let excludedApps = content.applications.filter { $0.bundleIdentifier == Bundle.main.bundleIdentifier }
+        let pixels = CGSize(width: (screen.frame.width * screen.backingScaleFactor).rounded(),
+                            height: (screen.frame.height * screen.backingScaleFactor).rounded())
+        let image = try await OneShotDisplayCapture.capture(display: display, excludingApplications: excludedApps,
+                                                            pixelSize: pixels)
+        let fullPixels = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        return ScreenCaptureResult(
+            image: image,
+            descriptor: CaptureDescriptor(
+                displayID: display.displayID,
+                displayFrameInQuartzPoints: screen.frame,
+                capturePixelSize: fullPixels.size,
+                cropRectInCapturePixels: fullPixels,
+                cropRectInQuartzPoints: screen.frame,
+                backingScaleFactor: screen.backingScaleFactor,
+                rotationDegrees: normalizedRotation(CGDisplayRotation(display.displayID)),
+                capturedAt: Date()
+            ),
+            fullResolution: image
+        )
+    }
+
     private func normalizedRotation(_ value: Double) -> Int {
         let rounded = Int(value.rounded()) % 360
         return rounded >= 0 ? rounded : rounded + 360
@@ -187,19 +221,22 @@ private final class OneShotDisplayCapture: NSObject, SCStreamOutput, SCStreamDel
     private var completed = false
     private var timeoutTask: Task<Void, Never>?
 
-    static func capture(display: SCDisplay, excludingApplications: [SCRunningApplication]) async throws -> CGImage {
+    /// `pixelSize`: the size to capture at (the display's real pixels); nil, the display's size in points.
+    static func capture(display: SCDisplay, excludingApplications: [SCRunningApplication],
+                        pixelSize: CGSize? = nil) async throws -> CGImage {
         let session = OneShotDisplayCapture()
         return try await withTaskCancellationHandler {
-            try await session.start(display: display, excludingApplications: excludingApplications)
+            try await session.start(display: display, excludingApplications: excludingApplications, pixelSize: pixelSize)
         } onCancel: {
             session.complete(.failure(CancellationError()))
         }
     }
 
-    private func start(display: SCDisplay, excludingApplications: [SCRunningApplication]) async throws -> CGImage {
+    private func start(display: SCDisplay, excludingApplications: [SCRunningApplication],
+                       pixelSize: CGSize?) async throws -> CGImage {
         let configuration = SCStreamConfiguration()
-        configuration.width = display.width
-        configuration.height = display.height
+        configuration.width = pixelSize.map { Int($0.width) } ?? display.width
+        configuration.height = pixelSize.map { Int($0.height) } ?? display.height
         configuration.queueDepth = 1
         configuration.showsCursor = false
         configuration.capturesAudio = false
