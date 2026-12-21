@@ -89,6 +89,11 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private var checks = 0
     /// The next look is such a check.
     private var checking = false
+    /// The action guides this task's messages carry (`ScreenGuide`): only more are added, so the start of the
+    /// message stays the same from look to look.
+    private var guides: Set<ScreenGuide> = []
+    /// A streamed plan used an action without its guide: the guide is in now, and the look is asked again.
+    private var guideAddedInStream = false
     /// The answer to a question in the request, read from the screen ("Your favorites: …").
     @Published private(set) var answer: String?
     /// Told to the planner before Done: the screen must show every part of the task.
@@ -455,14 +460,28 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     }
                     let sizing = self.sizing
                     let models = sizing?.size.models ?? [ModelCatalog.selected(.screenAgent), ModelCatalog.selected(.agentBackup)]
-                    let userMessage = ScreenAgentPrompt.user(request: text,
-                                                             snapshot: snapshot.describe(details: details)
-                                                                + (apiOnly ? ScreenAgentPrompt.apiOnlyNote : "")
-                                                                + (self.oneStep ? ScreenOneStep.note + ScreenOneStep.knownClicks(self.knownClicks) : "")
-                                                                + (LiveDrawingOverlay.shared.isEmpty ? "" : ScreenQuickPlan.drawingNote)
-                                                                + (LiveSecurity.restricted(bundleID: app.bundleIdentifier, name: app.localizedName ?? "")
-                                                                    ? ScreenQuickPlan.protectedAppNote(app.localizedName ?? "The app in front") : ""),
-                                                             history: self.history, checklist: self.checklist)
+                    // The guides this request and the app in front call for (kept for the rest of the task).
+                    let wanted = ScreenGuide.wanted(request: text, appName: snapshot.appName, isBrowser: snapshot.isBrowser,
+                                                    scriptable: snapshot.scriptable)
+                    if !wanted.isSubset(of: self.guides) {
+                        self.guides.formUnion(wanted)
+                        Diagnostics.log("screen_agent", ["event": "guides", "round": self.round,
+                                                         "guides": self.guides.sorted().map(\.rawValue).joined(separator: ","),
+                                                         "chars": ScreenGuide.message(self.guides).count])
+                    }
+                    let screenText = snapshot.describe(details: details)
+                        + (apiOnly ? ScreenAgentPrompt.apiOnlyNote : "")
+                        + (self.oneStep ? ScreenOneStep.note + ScreenOneStep.knownClicks(self.knownClicks) : "")
+                        + (LiveDrawingOverlay.shared.isEmpty ? "" : ScreenQuickPlan.drawingNote)
+                        + (LiveSecurity.restricted(bundleID: app.bundleIdentifier, name: app.localizedName ?? "")
+                            ? ScreenQuickPlan.protectedAppNote(app.localizedName ?? "The app in front") : "")
+                    let history = self.history
+                    let checklist = self.checklist
+                    func makeUserMessage() -> String {
+                        ScreenAgentPrompt.user(request: text, snapshot: screenText, history: history, checklist: checklist,
+                                               guides: self.guides)
+                    }
+                    var userMessage = makeUserMessage()
                     let system = ScreenAgentPrompt.system(replyLanguage: ToolGate.replyLanguageRule)
                         + ScreenAgentPrompt.connectedApps(ConnectedAppsStore.shared.connectedApps, request: text)
                     // Stuck: medium thinking until a round goes through, then low; never stuck: the size's own.
@@ -486,14 +505,20 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     var askModels = models
                     // Streamed: the first steps run while the planner is still writing the next ones.
                     if self.mayStream(screen: snapshot.describe(details: details)), let first = models.first {
+                        self.guideAddedInStream = false
                         switch try await self.planStreamed(model: first, system: system, user: userMessage, image: capture?.jpeg,
                                                            careful: careful, effort: effort,
                                                            app: app, snapshot: snapshot, details: details) {
                         case .reply(let streamedReply, let streamedParse):
                             answer = (streamedReply, streamedParse)
                         case .fellThrough:
-                            // Nothing ran: the usual way, with the next model (as when a plan fails today).
-                            if models.count > 1 { askModels = Array(models.dropFirst()) }
+                            if self.guideAddedInStream {
+                                // Nothing ran: the same model again, now with the guide its plan needed.
+                                userMessage = makeUserMessage()
+                            } else if models.count > 1 {
+                                // Nothing ran: the usual way, with the next model (as when a plan fails today).
+                                askModels = Array(models.dropFirst())
+                            }
                         case .endedEarly:
                             return
                         }
@@ -501,6 +526,15 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     var reply: AgentPlannerReply
                     var parsed: ScreenParseResult
                     if let answer { (reply, parsed) = answer } else { (reply, parsed) = try await ask(userMessage, models: askModels) }
+                    // A step used an action whose guide wasn't in the message: nothing ran; asked once more with it.
+                    let missing = ScreenGuide.needed(by: parsed.plan?.steps ?? []).subtracting(self.guides)
+                    if answer == nil, !missing.isEmpty {
+                        self.guides.formUnion(missing)
+                        Diagnostics.log("screen_agent", ["event": "guideAdded", "round": self.round,
+                                                         "guides": missing.sorted().map(\.rawValue).joined(separator: ",")])
+                        userMessage = makeUserMessage()
+                        (reply, parsed) = try await ask(userMessage, models: askModels)
+                    }
                     // Steps that couldn't be read and nothing usable: ask once more, saying exactly why.
                     if parsed.plan?.steps.isEmpty ?? true, !parsed.dropped.isEmpty {
                         self.dropStreamed()
@@ -642,8 +676,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     self.planRound()
                 } else if preview.isEmpty, !isFirst {
                     // "Done" with nothing left to do: unless the page now waits for a code, a CAPTCHA…
+                    // This look compared the finished screen with the request (the prompt's "done" rule), so it is
+                    // the check: 21 Dec, Figma, a look said done with no steps and a check look said it again.
                     if plan.done, self.result.firstError == nil, !self.result.stopped {
-                        self.finishOrHandOff(after: [], seenText: snapshot.pageText, checked: wasCheck)
+                        self.finishOrHandOff(after: [], seenText: snapshot.pageText, checked: true)
                     } else {
                         self.finish()
                     }
@@ -791,7 +827,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             roundResult.firstError = nil
             roundResult.stopped = false
             planDone = false
-            Diagnostics.log("screen_agent", ["event": "stepRecovered", "round": round, "inARow": recoveries])
+            Diagnostics.log("screen_agent", ["event": "stepRecovered", "round": round, "inARow": recoveries,
+                                             "step": actions.indices.contains(at) ? actions[at].kindName : "unknown",
+                                             "why": ScreenStepRecovery.kind(of: problem)])
         } else if roundResult.firstError == nil {
             recoveries = 0
         }
@@ -885,13 +923,21 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         let request = self.request.text
         let knownFiles = self.knownFiles
         let live = StreamedScreenRound()
+        let guides = self.guides
         live.pipeline = StreamedPipeline<ScreenAction>(check: { [weak self] elements in
-            let (steps, dropped) = ScreenPlanParser.steps(from: elements)
+            let (allSteps, dropped) = ScreenPlanParser.steps(from: elements)
+            // A step whose action guide isn't in the message waits: nothing from it on runs early.
+            let needsGuide = allSteps.firstIndex { step in
+                guard let guide = ScreenGuide.guide(for: step) else { return false }
+                return !guides.contains(guide)
+            }
+            let steps = needsGuide.map { Array(allSteps.prefix($0)) } ?? allSteps
             let preview = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: steps, done: false), snapshot: snapshot,
                                                       request: request, details: details, dropped: dropped, knownFiles: knownFiles)
             // The island shows the steps as they arrive.
             if !preview.isEmpty { self?.preview = preview }
-            let problem: String? = !preview.dropped.isEmpty ? "a step was skipped"
+            let problem: String? = needsGuide != nil ? "a step needs its guide"
+                : !preview.dropped.isEmpty ? "a step was skipped"
                 : preview.looksAgain ? "Bibbles looks again before the next steps" : nil
             return (StreamedRound.Check(lines: preview.lines.map(\.text), asksFirst: preview.lines.map(\.asksFirst), problem: problem), preview.actions)
         }, cancelStream: { [weak live] in live?.stream?.cancel() })
@@ -929,6 +975,17 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             let reply = try await stream.value
             let parsed = ScreenPlanParser.parse(reply.text)
             guard parsed.isValid, live.pipeline.mayRun else { throw AgentError.planFailed("the streamed plan couldn't be used") }
+            // Its steps use an action whose guide wasn't in the message: the guide goes in, and this part is asked
+            // again with it (what ran early stays done).
+            let missing = ScreenGuide.needed(by: parsed.plan?.steps ?? []).subtracting(guides)
+            if !missing.isEmpty {
+                self.guides.formUnion(missing)
+                self.guideAddedInStream = true
+                Diagnostics.log("screen_agent", ["event": "guideAdded", "round": round, "streamed": true,
+                                                 "guides": missing.sorted().map(\.rawValue).joined(separator: ",")])
+                live.pipeline.stop("its next steps needed a guide, now added")
+                throw AgentError.planFailed("a guide was missing")
+            }
             return .reply(reply, parsed)
         } catch {
             let reason: String
@@ -1123,11 +1180,14 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         return lines
     }
 
+    /// One check per task (asked for, 21 Dec): it compares the screen with everything the user asked for.
+    static let maxChecks = 1
+
     /// Tasks of several parts or plan items, planned by the AI, with time and looks left.
     /// Medium tasks too, in every app (21 Dec): with hard tasks off every big task is sized medium, and a Figma
     /// login screen was called done with three unlabelled boxes. Small tasks (one or two steps) aren't checked.
     private var shouldCheck: Bool {
-        checks < 2 && !madeOnMac && !apiOnly && (sizing.map { $0.size != .small } ?? true) && (checklist.items.count >= 2 || round > 1) && round < roundLimit
+        checks < Self.maxChecks && !madeOnMac && !apiOnly && (sizing.map { $0.size != .small } ?? true) && (checklist.items.count >= 2 || round > 1) && round < roundLimit
             && Date().timeIntervalSince(startedAt) < Self.maxDuration - 30
     }
 

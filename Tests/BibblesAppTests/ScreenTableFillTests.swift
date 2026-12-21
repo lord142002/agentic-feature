@@ -64,7 +64,7 @@ final class ScreenTableFillTests: XCTestCase {
         let strict = ScreenPlanParser.strictSchema
         let steps = ((strict["properties"] as? [String: Any])?["steps"] as? [String: Any])?["items"] as? [String: Any]
         XCTAssertNotNil((steps?["properties"] as? [String: Any])?["table_json"], "Sol can send a table")
-        let prompt = ScreenAgentPrompt.system(replyLanguage: "")
+        let prompt = ScreenGuide.table.text
         XCTAssertTrue(prompt.contains("\"rows_from\": \"web\""))
         XCTAssertTrue(prompt.contains("table_json"))
     }

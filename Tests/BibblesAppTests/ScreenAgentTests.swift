@@ -1258,7 +1258,7 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(ScreenPlanValidator.plannedWrite("Poem", in: planned), poem)
         XCTAssertNil(ScreenPlanValidator.plannedWrite("letter.txt", in: planned))
         let prompt = ScreenAgentPrompt.system(replyLanguage: "")
-        XCTAssertTrue(prompt.contains("Never open TextEdit to type it there"))
+        XCTAssertTrue(ScreenGuide.files.text.contains("Never open TextEdit to type it there"))
         XCTAssertTrue(prompt.contains(#"set_brightness {"action":"set|up|down","level":0-100}"#))
     }
 
@@ -1645,6 +1645,45 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual((body["messages"] as? [[String: Any]])?.first?["content"] as? String, long)
         XCTAssertTrue(AgentPlanner.marksCache(long, for: ModelCatalog.haiku55))
         XCTAssertFalse(AgentPlanner.marksCache(long, for: ModelCatalog.gemini4Hydrogen))
+    }
+
+    func testTheInstructionsKeepOneLinePerActionAndTheGuidesComeWhenNeeded() {
+        // 21 Dec: ~30,900 characters on every look; the long how-tos now come only with the tasks that need them.
+        let system = ScreenAgentPrompt.system(replyLanguage: "")
+        XCTAssertLessThan(system.count, 20_000)
+        for guide in ScreenGuide.allCases {
+            XCTAssertFalse(system.contains(guide.text), "\(guide) is in the message only when needed")
+        }
+        for action in ["make_table", "new_note", "copy_to_note", "compose_email", "attach", "list_files", "write_file",
+                       "save_screenshot", "draw", "play", "script", "script_terms"] {
+            XCTAssertTrue(system.contains(action), "\(action) keeps its line")
+        }
+        XCTAssertTrue(system.contains("write the step anyway: Bibbles adds the guide"))
+        // What calls for a guide: the request's words (English and Hindi) and the app in front.
+        func wanted(_ request: String, app: String = "Figma", browser: Bool = false, scriptable: Bool = false) -> Set<ScreenGuide> {
+            ScreenGuide.wanted(request: request, appName: app, isBrowser: browser, scriptable: scriptable)
+        }
+        XCTAssertEqual(wanted("In Figma, create a blue button and turn it into a component"), [])
+        XCTAssertEqual(wanted("make a table of the top 10 phones"), [.table])
+        XCTAssertEqual(wanted("set display brightness to 50%"), [], "play is a word of its own, not part of display")
+        XCTAssertEqual(wanted("play a song on the piano"), [.play])
+        XCTAssertEqual(wanted("mujhe ek email likho sam ko"), [.email])
+        XCTAssertEqual(wanted("एक्सेल में टेबल बनाओ"), [.office, .table])
+        XCTAssertEqual(wanted("colour the cells above 50", app: "Microsoft Excel", scriptable: true), [.office, .script])
+        XCTAssertEqual(wanted("hello", app: "Safari", browser: true), [.web])
+        // What a plan's steps need (a sum needs none; a click needs none).
+        XCTAssertEqual(ScreenGuide.needed(by: [.clickItem(3, label: "OK", final: false), .file(.calculate("2+2"))]), [])
+        XCTAssertEqual(ScreenGuide.needed(by: [.newNote("x"), .draw("[]"), .file(.listFiles(folder: "Desktop", kind: nil))]),
+                       [.notes, .draw, .files])
+        // The guides open the message, always in the same order, so its start stays the same from look to look.
+        let message = ScreenAgentPrompt.user(request: "r", snapshot: "S", guides: [.table, .web])
+        XCTAssertTrue(message.hasPrefix("Guides for this task"))
+        let web = message.range(of: ScreenGuide.web.text), table = message.range(of: ScreenGuide.table.text)
+        XCTAssertNotNil(web)
+        XCTAssertNotNil(table)
+        if let web, let table { XCTAssertLessThan(web.lowerBound, table.lowerBound) }
+        XCTAssertTrue(ScreenAgentPrompt.user(request: "r", snapshot: "S").hasPrefix("User request:"))
+        XCTAssertTrue(ScreenGuide.office.text.contains(ScreenAgentPrompt.excelColours))
     }
 
     func testOnlyWhatWasAskedIsBuilt() {
@@ -2067,7 +2106,7 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertFalse(ScreenClickSnap.lands(label: "Text that Contains…", underneath: "Format as Table"))
         // The prompt knows Excel has no blue preset and how to get one.
         XCTAssertTrue(ScreenAgentPrompt.excelColours.contains("Custom Format…"))
-        XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("Fill tab"))
+        XCTAssertTrue(ScreenGuide.office.text.contains("Fill tab"))
     }
 
     func testScriptStepsAreRead() {
@@ -2082,8 +2121,8 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertNil(ScreenPlanParser.step(from: ["action": "script", "app": "Excel"]))
         XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("READ IT BACK"))
         let system = ScreenAgentPrompt.system(replyLanguage: "")
-        XCTAssertTrue(system.contains("Highlight Cells Rules ▸ Greater Than…"))
-        XCTAssertTrue(system.contains("Name Box"))
+        XCTAssertTrue(ScreenGuide.office.text.contains("Highlight Cells Rules ▸ Greater Than…"))
+        XCTAssertTrue(ScreenGuide.office.text.contains("Name Box"))
         XCTAssertTrue(system.contains("CLEAR THE WAY FIRST"))
     }
 
@@ -2172,7 +2211,7 @@ final class ScreenAgentTests: XCTestCase {
         let whole = #"{"summary":"x","done":true,"steps":[{"action":"take_screenshot"}]}"#
         XCTAssertEqual(ScreenPlanParser.parse(whole).plan?.steps,
                        [.saveScreenshot(x: nil, y: nil, toX: nil, toY: nil, name: nil, folder: nil)])
-        XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("never press cmd+shift+3, 4 or 5"))
+        XCTAssertTrue(ScreenGuide.screenshot.text.contains("never press cmd+shift+3, 4 or 5"))
     }
 
     func testAnActionIsFoundWhateverTheWording() {
