@@ -244,6 +244,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         skipped = []
         result = ScreenRunResult()
         totalStepsDone = 0
+        modelNote = nil
         handoff = nil
         handoffPaused = false
         handedOver = false

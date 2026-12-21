@@ -36,6 +36,8 @@ final class AgentDrivingOverlay {
     /// Small and quiet, like the system's own notch activity: 20 Dec feedback, the first pill was too big.
     static let pillWidth: CGFloat = 400
     static let pillHeight: CGFloat = 40
+    /// With the model line under the step (model · task size · thinking, asked for, 21 Dec).
+    static let pillHeightWithModel: CGFloat = 52
     /// Room round the pill for its glow.
     static let margin: CGFloat = 14
     /// Space between the camera notch (or the top of the screen) and the pill.
@@ -115,7 +117,7 @@ final class AgentDrivingOverlay {
         let notchHeight = screen.flatMap(NotchGeometry.notchRect(on:))?.height ?? 0
         let topPad = Self.topPad(notchHeight: notchHeight)
         let panel = Self.panel(level: NSWindow.Level(rawValue: NotchGeometry.overlayLevel.rawValue + 1))
-        let size = NSSize(width: Self.pillWidth + 2 * Self.margin, height: topPad + Self.pillHeight + Self.margin)
+        let size = NSSize(width: Self.pillWidth + 2 * Self.margin, height: topPad + Self.pillHeightWithModel + Self.margin)
         panel.setContentSize(size)
         let view = AgentDrivingBarView(session: session, voice: AgentVoiceActivity.shared, topPad: topPad)
             .frame(width: size.width, height: size.height, alignment: .top)
@@ -213,6 +215,8 @@ enum AgentDrivingColors {
     static let deep = Color(red: 0.42, green: 0.30, blue: 1.0)
     /// The step's words under the title.
     static let subtext = Color(red: 0.72, green: 0.69, blue: 0.86)
+    /// The model line under the step: violet, so it reads as a label, not as the step.
+    static let modelText = violet.opacity(0.9)
 }
 
 /// The pill: Bibbles' logo in a violet orb, the sound wave, "Bibbles is working…" with the step
@@ -235,6 +239,12 @@ private struct AgentDrivingBarView: View {
         return text.isEmpty ? "Looking at the screen…" : text
     }
 
+    /// "Gemini 3.8 Flash · medium task · low thinking": the model planning this look, and how hard it thinks.
+    private var modelLine: String? {
+        let note = (session.modelNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return note.isEmpty ? nil : note
+    }
+
     var body: some View {
         HStack(spacing: 0) {
             AgentOrb(size: 26, glowing: glow)
@@ -253,6 +263,15 @@ private struct AgentDrivingBarView: View {
                     .truncationMode(.tail)
                     .id(line)
                     .transition(.opacity)
+                if let modelLine {
+                    Text(modelLine)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(AgentDrivingColors.modelText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .id(modelLine)
+                        .transition(.opacity)
+                }
             }
             .padding(.leading, 9)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -263,19 +282,21 @@ private struct AgentDrivingBarView: View {
                 .padding(.leading, 10)
                 .padding(.trailing, 15)
         }
-        .frame(width: AgentDrivingOverlay.pillWidth, height: AgentDrivingOverlay.pillHeight)
+        .frame(width: AgentDrivingOverlay.pillWidth,
+               height: modelLine == nil ? AgentDrivingOverlay.pillHeight : AgentDrivingOverlay.pillHeightWithModel)
         .background(AgentPillBackground(glow: glow))
         .padding(.top, topPad)
         .padding(.horizontal, AgentDrivingOverlay.margin)
         .padding(.bottom, AgentDrivingOverlay.margin)
         .environment(\.colorScheme, .dark)
         .animation(.easeInOut(duration: 0.25), value: line)
+        .animation(.easeInOut(duration: 0.25), value: modelLine)
         .onAppear {
             guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
             withAnimation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true)) { glow = true }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(title) \(line). Press Escape to stop.")
+        .accessibilityLabel("\(title) \(line). \(modelLine.map { $0 + ". " } ?? "")Press Escape to stop.")
     }
 }
 
