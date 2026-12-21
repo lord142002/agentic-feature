@@ -122,10 +122,23 @@ enum ScreenTable {
         return !stripped.isEmpty && Double(stripped.replacingOccurrences(of: "−", with: "-")) != nil
     }
 
+    /// "13 Dec 2026", "13 Dec", "Dec 13, 2026", "13/12/2026", "2026-12-13". Not a rating or a decimal ("3.9" showed
+    /// as "3 Jan 1900", 21 Dec) and not a size ("14 inch"): a month by name, or day, month and year in numbers.
     static func isDate(_ value: String) -> Bool {
-        value.range(of: #"^(\d{1,2}[ \-/.]([A-Za-z]{3,9}|\d{1,2})([ \-/.,]+\d{2,4})?|\d{4}-\d{2}-\d{2}|[A-Za-z]{3,9} \d{1,2},? \d{4})$"#,
-                    options: .regularExpression) != nil
+        let month = "(jan(uary)?|feb(ruary)?|mar(ch)?|apr(il)?|may|june?|july?|aug(ust)?|sept?(ember)?|oct(ober)?|nov(ember)?|dec(ember)?)\\.?"
+        let pattern = "^(\\d{1,2}[ \\-/.]?" + month + "([ \\-/.,]+\\d{2,4})?|" + month + " \\d{1,2}(,? \\d{4})?|"
+            + "\\d{1,2}[\\-/.]\\d{1,2}[\\-/.]\\d{2,4}|\\d{4}-\\d{2}-\\d{2})$"
+        return value.trimmingCharacters(in: .whitespaces).range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
     }
+
+    /// The user asked for Numbers by name ("in Numbers", "Numbers app", "numbers mein"): the planner doesn't always
+    /// pass it on (21 Dec: "…in Numbers" was made in Excel).
+    static func asksForNumbers(_ request: String) -> Bool {
+        request.range(of: #"\b(in|on|using|into|with the)\s+(apple\s+)?numbers\b(?!\s+(of|from|for))|\bnumbers\s+app\b|\bapple\s+numbers\b|(?<!(phone|mobile|contact) )\bnumbers\s+(mein|me|main|pe|par)\b"#,
+                      options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    static func wantsNumbers(_ app: String?) -> Bool { (app ?? "").lowercased().contains("numbers") }
 
     static func kind(header: String, values: [String]) -> ColumnKind {
         let filled = values.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
@@ -190,7 +203,10 @@ enum ScreenTable {
 
         let header = rows.first.map { $0.map { $0.uppercased() } } ?? []
         let body = Array(rows.dropFirst())
-        let subtitle = [spec.subtitle, "Made by Bibbles", shortDate(today)].compactMap { $0 }.joined(separator: "  ·  ")
+        // Today's date once: the planner's subtitle may already end with it ("… · 21 Dec 2026 · Made by Bibbles · 21 Dec 2026").
+        let date = shortDate(today)
+        let subtitle = [spec.subtitle, "Made by Bibbles", spec.subtitle?.contains(date) == true ? nil : date]
+            .compactMap { $0 }.joined(separator: "  ·  ")
         var values = [
             "set value of \(range("A\(layout.titleRow)")) to \(text(spec.title))",
             "set value of \(range("A\(layout.subtitleRow)")) to \(text(subtitle))",

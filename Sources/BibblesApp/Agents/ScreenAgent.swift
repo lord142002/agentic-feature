@@ -3158,7 +3158,11 @@ enum ScreenPlanValidator {
                     add(.file(task), line)
                     if fileStep.givesData { waitsForData = true }
                 }
-            case .makeTable(let spec):
+            case .makeTable(var spec):
+                // "…in Numbers": Numbers, whatever the planner passed on.
+                if ScreenTable.asksForNumbers(request), !ScreenTable.wantsNumbers(spec.app) { spec.app = "Numbers" }
+                let appName = ScreenTable.appName(preferred: spec.app)
+                let noNumbers = ScreenTable.wantsNumbers(spec.app) && appName != "Numbers" ? " (Numbers isn't on this Mac)" : ""
                 let rows = spec.rows
                 let size: String
                 if let fill = spec.fill {
@@ -3168,7 +3172,7 @@ enum ScreenPlanValidator {
                 } else {
                     size = "\(rows.count) row\(rows.count == 1 ? "" : "s") × \(rows.map(\.count).max() ?? 0) columns"
                 }
-                add(.makeTable(spec), "Make a table “\(spec.title)” (\(size)) in \(ScreenTable.appName(preferred: spec.app))")
+                add(.makeTable(spec), "Make a table “\(spec.title)” (\(size)) in \(appName)\(noNumbers)")
             case .copyToNote(let title, let selectAll):
                 add(.copyToNote(title: title, selectAll: selectAll),
                     (selectAll ? "Copy everything" : "Copy the selection") + " into a new note" + (title.map { ": “\($0)”" } ?? ""))

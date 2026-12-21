@@ -1382,6 +1382,28 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(ScreenTable.kind(header: "Score", values: ["5–0", "4–2"]), .short)
         XCTAssertEqual(ScreenTable.kind(header: "Opponent", values: ["Osasuna", "Athletic Club"]), .text)
         XCTAssertEqual(ScreenTable.sheetName("Real Madrid: last 5 [all]"), "Real Madrid  last 5  all")
+        // 21 Dec: Flipkart ratings ("3.9") showed as "3 Jan 1900". Ratings and decimals are numbers; sizes are text.
+        XCTAssertEqual(ScreenTable.kind(header: "Rating", values: ["3.9", "4.2", "N/A", "4.2", "4.2"]), .number)
+        XCTAssertNotEqual(ScreenTable.kind(header: "Display", values: ["15.6 inch", "15.6 inch", "14 inch", "16 inch", "14 inch"]), .date)
+        for date in ["13 Dec", "Dec 13, 2026", "13/12/2026", "2026-12-13", "1 Sept 2026"] { XCTAssertTrue(ScreenTable.isDate(date), date) }
+        for value in ["3.9", "6.94", "14 inch", "8 GB", "5–0"] { XCTAssertFalse(ScreenTable.isDate(value), value) }
+    }
+
+    /// 21 Dec: "…in Numbers" was made in Excel. The user's own words decide.
+    func testNumbersIsUsedWhenTheUserAsksForIt() {
+        for request in ["Make a table of the first 50 elements in Numbers", "use the Numbers app", "numbers mein table bana do"] {
+            XCTAssertTrue(ScreenTable.asksForNumbers(request), request)
+        }
+        for request in ["Make a table of phone numbers", "make a table with numbers", "Make an Excel table"] {
+            XCTAssertFalse(ScreenTable.asksForNumbers(request), request)
+        }
+    }
+
+    func testTheDateIsShownOnceUnderTheTitle() {
+        let date = Date(timeIntervalSince1970: 1_797_811_200)
+        let today = ScreenTable.shortDate(date)
+        let script = ScreenTable.excelScript(ScreenTableSpec(title: "T", rows: [["A"], ["1"]], subtitle: "Sorted by price · " + today), today: date)
+        XCTAssertEqual(script.components(separatedBy: today).count - 1, 1, "the planner's subtitle already has today's date")
     }
 
     func testTheSheetIsLaidOutWithTitleTableAndFooter() {

@@ -954,8 +954,12 @@ final class LocalCostLog {
     /// From a non-streamed reply's `usage` (Anthropic or chat-completion).
     func record(feature: String, model: String, reply: Data, started: Date) {
         let usage = Self.usage(in: reply)
+        // OpenRouter's own figure when the reply has one: it includes what tokens don't, like a web search
+        // (21 Dec: a search logged $0.0006 and cost $0.007).
+        let object = (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any]
+        let reported = ((object?["usage"] as? [String: Any])?["cost"] as? NSNumber)?.doubleValue
         record(Entry(date: Date(), feature: feature, model: model, inputTokens: usage.input, outputTokens: usage.output,
-                     cost: ModelCatalog.estimatedCost(model: model, inputTokens: usage.input, outputTokens: usage.output),
+                     cost: reported ?? ModelCatalog.estimatedCost(model: model, inputTokens: usage.input, outputTokens: usage.output),
                      milliseconds: Int(Date().timeIntervalSince(started) * 1000)))
     }
 

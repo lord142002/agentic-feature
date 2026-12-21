@@ -114,6 +114,10 @@ final class ScreenTableFillTests: XCTestCase {
         // The cost log has OpenRouter's own figure: it includes the web search.
         XCTAssertEqual(LocalCostLog.shared.entries.last?.feature, "table rows (web)")
         XCTAssertEqual(LocalCostLog.shared.entries.last?.cost ?? 0, 0.0071, accuracy: 0.000001)
+        // The usual log entry reads OpenRouter's own figure too (a search logged $0.0006 and cost $0.007).
+        LocalCostLog.shared.record(feature: "search", model: "deepseek/deepseek-v4.1-flash",
+                                   reply: Data(#"{"usage":{"prompt_tokens":2477,"completion_tokens":498,"cost":0.0072}}"#.utf8), started: Date())
+        XCTAssertEqual(LocalCostLog.shared.entries.last?.cost ?? 0, 0.0072, accuracy: 0.000001)
         // Rows from what's known: no web search, still no thinking.
         StubURLProtocol.reset()
         StubURLProtocol.reply = { _ in .init(body: Data(#"{"choices":[{"message":{"content":"India | Indian rupee"}}]}"#.utf8)) }
