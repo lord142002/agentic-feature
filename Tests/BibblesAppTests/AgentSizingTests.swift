@@ -243,27 +243,27 @@ final class AgentSizingTests: XCTestCase {
         }
     }
 
-    func testGemini4GoesToTheAIStudioKeyOnly() throws {
+    func testGemini4GoesToVertexOnly() throws {
         let savedKeys = DeveloperKeychain.testOverride
         defer { DeveloperKeychain.testOverride = savedKeys }
-        // Only a Vertex key: Gemini 4 still wants the AI Studio key, and says so; other Gemini models take Vertex.
-        DeveloperKeychain.testOverride = [.vertex: "test-vertex-key"]
+        // Only a Gemini (AI Studio) key: Gemini 4 still wants the Vertex key, and says so.
+        DeveloperKeychain.testOverride = [.google: "test-gemini-key"]
         for model in [ModelCatalog.gemini4Neon, ModelCatalog.gemini4Hydrogen] {
-            XCTAssertFalse(AgentPlanner.viaVertex(model), model.name)
-            XCTAssertTrue(AgentPlanner.viaGemini(model), model.name)
-            XCTAssertEqual(AgentPlanner.keySlot(model), .google, model.name)
+            XCTAssertTrue(AgentPlanner.viaVertex(model), model.name)
+            XCTAssertEqual(AgentPlanner.keySlot(model), .vertex, model.name)
             XCTAssertThrowsError(try AgentPlanner.request(model: model, system: "S", user: "U"), model.name)
         }
-        XCTAssertTrue(AgentPlanner.viaVertex(ModelCatalog.gemini38Flash), "other Gemini models keep Vertex when saved")
-        // With the AI Studio key (and a Vertex key too): Google's AI Studio address, low thinking at the least.
-        DeveloperKeychain.testOverride = [.google: "test-gemini-key", .vertex: "test-vertex-key"]
+        XCTAssertFalse(AgentPlanner.viaVertex(ModelCatalog.gemini38Flash), "other Gemini models keep the Gemini key")
+        // With the Vertex key: Google's Vertex address, the key in a header, low thinking at the least.
+        DeveloperKeychain.testOverride = [.vertex: "test-vertex-key"]
         let request = try AgentPlanner.request(model: ModelCatalog.gemini4Hydrogen, system: "S", user: "U", effort: "none")
-        XCTAssertEqual(request.url?.host, "generativelanguage.googleapis.com")
-        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer test-gemini-key")
+        XCTAssertEqual(request.url?.host, "aiplatform.googleapis.com")
+        XCTAssertTrue(request.url?.path.hasSuffix("gemini-4-hydrogen:generateContent") ?? false)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "x-goog-api-key"), "test-vertex-key")
         XCTAssertNil(request.url?.query)
         let body = StubURLProtocol.json(of: request)
-        XCTAssertEqual(body["model"] as? String, "gemini-4-hydrogen")
-        XCTAssertEqual(body["reasoning_effort"] as? String, "low")
+        let thinking = ((body["generationConfig"] as? [String: Any])?["thinkingConfig"] as? [String: Any])?["thinkingLevel"] as? String
+        XCTAssertEqual(thinking, "low")
     }
 
 }
