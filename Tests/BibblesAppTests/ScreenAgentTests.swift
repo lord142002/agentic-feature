@@ -967,6 +967,47 @@ final class ScreenAgentTests: XCTestCase {
     }
 
     @MainActor
+    func testTheNextPressAfterOpeningSomethingWaitsForItByNameInTheSameLook() {
+        // 21 Dec, Figma: 8 of 18 looks ran one click each (open a panel, look, press its button, look…).
+        var screen = snapshot(controls: [ScreenControl(role: "AXButton", title: "Assets", isOn: nil, options: [],
+                                                       center: CGPoint(x: 40, y: 40))])
+        screen.screenFrame = CGRect(x: 0, y: 0, width: 1_000, height: 800)
+        let plan = ScreenPlan(summary: "", steps: [.clickItem(1, label: "Assets", final: false), .press("Create component"),
+                                                   .press("Add variant"), .press("Publish")], done: true)
+        let preview = ScreenPlanValidator.preview(plan, snapshot: screen, request: "make it a component with a variant", details: me)
+        XCTAssertEqual(preview.lines.map(\.text), ["Click “Assets”", "Press “Create component”", "Press “Add variant”"],
+                       "the next presses run in the same look, by their exact names, once they show")
+        XCTAssertEqual(preview.actions.dropFirst().map(\.kindName), ["pressWhenShown", "pressWhenShown"])
+        XCTAssertTrue(preview.looksAgain, "a third one in a row is a chain of guesses: Bibbles looks again first")
+        XCTAssertTrue(preview.dropped.isEmpty)
+
+        // Nothing opened before it: a button that isn't on screen is still skipped.
+        let alone = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: [.press("Create component")]), snapshot: screen,
+                                                request: "make it a component", details: me)
+        XCTAssertTrue(alone.lines.isEmpty)
+        XCTAssertEqual(alone.dropped.map(\.index), [0])
+
+        // Safety is the same as for any press: never-pressed words are dropped, final ones ask first.
+        let risky = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: [.clickItem(1, label: "Assets", final: false),
+                                                                               .press("Send")]),
+                                                snapshot: screen, request: "send it", details: me)
+        XCTAssertEqual(risky.lines.last?.text, "Press “Send” (asks you first)")
+        XCTAssertTrue(risky.lines.last?.asksFirst ?? false)
+        XCTAssertEqual(ScreenAction.pressWhenShown("Send").kindName, "pressWhenShown")
+
+        // Not shown: it didn't run, and the next look is told so (not counted as a failure).
+        var result = ScreenRunResult()
+        result.notShown = "Add variant"
+        result.looksAgain = true
+        XCTAssertEqual(result.failed, 0)
+        XCTAssertNil(result.firstError)
+
+        let prompt = ScreenAgentPrompt.system(replyLanguage: "")
+        XCTAssertTrue(prompt.contains("as soon as it shows, in the same look, and looks again if it doesn't"))
+        XCTAssertTrue(prompt.contains("never a guess, a date, or an option in a list or dropdown"))
+    }
+
+    @MainActor
     func testClickByNumberUsesTheRealItem() {
         let reply = CGPoint(x: 300, y: 400)
         var screen = snapshot(fields: [field(10, "Message body"), field(11, "Notes")],

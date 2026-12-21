@@ -864,7 +864,12 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         if roundResult.looksAgain || roundResult.failed > 0 || roundResult.switchedApp != nil { self.lookCarefully = true }
         if roundResult.looksAgain {
             self.planDone = false
-            self.history.append("Typing opened a list of suggestions that Bibbles couldn't pick from: click the right one first")
+            if let notShown = roundResult.notShown {
+                self.history.append("“\(notShown)” didn't show after the step before it, so it wasn't pressed: "
+                                    + "look at what opened and pick from what is on screen now")
+            } else {
+                self.history.append("Typing opened a list of suggestions that Bibbles couldn't pick from: click the right one first")
+            }
         }
         let outOfBudget = self.totalStepsDone >= self.stepLimit
         if roundResult.stopped || roundResult.firstError != nil || self.planDone || self.round >= self.roundLimit || outOfTime || outOfBudget {
@@ -1018,6 +1023,12 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 // The next steps were written for the screen as it was: a new window, a sheet or another
                 // app in front means they may not fit any more. Stop, and look again.
                 let now = Self.screenKey(app)
+                // A press of what the step before opens expects a new window or menu: it waits for its own
+                // button by name. The steps after it compare with the screen as it is now.
+                if case .pressWhenShown = action {
+                    screen = now
+                    return true
+                }
                 if let screen, screen != now {
                     pipeline.stop("the screen changed before the next step")
                     return false

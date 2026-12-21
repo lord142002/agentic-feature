@@ -2358,8 +2358,12 @@ enum ScreenAX {
     /// The items of menus open right now (Office's ribbon menus too) and where they are; never the
     /// menu bar's own menus, which Accessibility lists even while they are closed.
     static func openMenuItems(in app: NSRunningApplication, deadline: Date) -> [(title: String, frame: CGRect)] {
+        openMenuElements(in: app, deadline: deadline).map { (title: $0.title, frame: $0.frame) }
+    }
+
+    static func openMenuElements(in app: NSRunningApplication, deadline: Date) -> [(title: String, frame: CGRect, element: AXUIElement)] {
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
-        var found: [(title: String, frame: CGRect)] = []
+        var found: [(title: String, frame: CGRect, element: AXUIElement)] = []
         var budget = 4_000
         func visit(_ node: AXUIElement, depth: Int, inMenu: Bool) {
             guard budget > 0, depth < 40, Date() < deadline else { return }
@@ -2369,12 +2373,36 @@ enum ScreenAX {
             let menu = inMenu || role == "AXMenu"
             if role == "AXMenuItem" || (menu && ["AXButton", "AXCheckBox", "AXRadioButton"].contains(role)) {
                 let name = title(node)
-                if !name.isEmpty, let box = frame(of: node), box.width > 1, box.height > 1 { found.append((name, box)) }
+                if !name.isEmpty, let box = frame(of: node), box.width > 1, box.height > 1 { found.append((name, box, node)) }
             }
             for child in children(node) { visit(child, depth: depth + 1, inMenu: menu) }
         }
         visit(appElement, depth: 0, inMenu: false)
         return found
+    }
+
+    /// A button, tab or menu item named exactly this, that a step before just opened (a menu, a panel):
+    /// waits up to `timeout` for it to show. Only the exact name, enabled and with a place on screen,
+    /// counts: a partial match could be something else, and Bibbles never guesses.
+    static func shownControl(_ wanted: String, in app: NSRunningApplication,
+                             timeout: TimeInterval = 3) async -> (title: String, element: AXUIElement)? {
+        let key = normalized(wanted)
+        guard !key.isEmpty else { return nil }
+        let end = Date().addingTimeInterval(timeout)
+        repeat {
+            let inWindow = controls(of: app, deadline: Date().addingTimeInterval(1.5), roles: controlRoles.union(["AXMenuItem"]))
+            if let found = inWindow.first(where: { normalized($0.control.title) == key && $0.control.center != nil }) {
+                return (found.control.title, found.element)
+            }
+            // A pop-up menu is its own window, outside the front one.
+            if let item = openMenuElements(in: app, deadline: Date().addingTimeInterval(0.5)).first(where: {
+                normalized($0.title) == key && ((value($0.element, kAXEnabledAttribute) as? Bool) ?? true)
+            }) {
+                return (item.title, item.element)
+            }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        } while Date() < end && !Task.isCancelled
+        return nil
     }
 
     struct Suggestion {
@@ -2602,6 +2630,9 @@ enum ScreenAction {
     case click(CGPoint, label: String, final: Bool)
     /// An exact element the caller already holds (Live's controls): no search by name first.
     case pressElement(AXUIElement, label: String, final: Bool)
+    /// A button, tab or menu item that a step before it in the same answer opens (a menu, a panel):
+    /// pressed by its exact name once it shows, in the same look; if it doesn't show, Bibbles looks again.
+    case pressWhenShown(String)
     case type(String)
     case key(String, final: Bool)
     case play([ScreenPlayNote])
@@ -2691,6 +2722,7 @@ enum ScreenAction {
         switch self {
         case .menu: return "menu"
         case .press: return "press"
+        case .pressWhenShown: return "pressWhenShown"
         case .fill: return "fill"
         case .toggle: return "toggle"
         case .choose: return "choose"
@@ -2762,6 +2794,9 @@ struct ScreenPreview {
 }
 
 enum ScreenPlanValidator {
+    /// At most this many presses, in one answer, of things that aren't on screen yet (a menu and its item,
+    /// a panel and its button): more would be a chain of guesses.
+    static let maxPressesWhenShown = 2
     /// "NOTION_CREATE_NOTION_PAGE" → "create notion page" (for the preview and questions).
     static func toolTitle(_ tool: String, app: ConnectedApp?) -> String {
         var words = tool.lowercased().split(separator: "_").map(String.init)
@@ -2808,6 +2843,8 @@ enum ScreenPlanValidator {
         }
         // A menu command, button, click or key before this step may open a new window.
         var screenChanged = false
+        // Presses of things a step before opens (pressed by exact name once they show).
+        var pressesWhenShown = 0
         // A request about a connected app goes there, not to Bibbles' own way (Apple Mail, a text file).
         let requestApps = ConnectedAppRouting.apps(for: request, among: ConnectedAppsStore.shared.connectedApps)
         func add(_ action: ScreenAction, _ text: String, asksFirst: Bool = false) {
@@ -2889,6 +2926,15 @@ enum ScreenPlanValidator {
                 let existing = control(title, roles: ["AXButton", "AXLink", "AXRadioButton", "AXMenuButton"])
                 let dialogButton = opensDialog && ScreenSafety.dialogButtons.contains(ScreenAX.normalized(title))
                 guard existing != nil || dialogButton else {
+                    // Opened by a step before it in this answer (a menu, a panel, a tab): pressed by its exact
+                    // name as soon as it shows, in this same look, instead of a whole new look for one click
+                    // (21 Dec, Figma: 8 of 18 looks ran a single click). Not shown → Bibbles looks again.
+                    if screenChanged, pressesWhenShown < ScreenPlanValidator.maxPressesWhenShown {
+                        pressesWhenShown += 1
+                        add(.pressWhenShown(title), "Press “\(title)”", asksFirst: isFinal(title))
+                        opensDialog = true
+                        continue
+                    }
                     if looksAgainInstead() { continue }
                     drop(index, "no “\(title)” button on screen"); continue
                 }
@@ -3858,10 +3904,10 @@ enum ScreenAgentPrompt {
         "working_on": the number (from 1) of the checklist item these steps work on. Move it on only once the earlier items are really done. When a step went wrong or was skipped, stay on that item and try another way (keys instead of clicks, a direct web address, a menu) before going on; never mark something done that you didn't see done.
         Step actions (no others):
         HOW TO DO A TASK, like an expert: pick the most direct way, in this order. (1) Connected app actions and the off-screen file tools, when they fit (never edit a document's file while it is open in its app: the app would overwrite it). (2) When the description says the app is "scriptable with AppleScript" (Excel, Numbers, Pages, Keynote, Word, PowerPoint, Notes, Reminders, Calendar, Mail, Music, Photos, Safari…), do its work with script steps: no clicks, exact, and the user can keep working. First READ what is there (the sheet's used range and header row, which column holds what, whether the values are numbers or text), then CHANGE it in one script, then READ IT BACK to check (the rules, values or formats are really there, and a count of what changed). (3) Screen steps (menu, press, click, type…) only for what scripting can't do, when the app isn't scriptable, or when a script failed twice or says Automation is off. Notice edge cases and say them in "answer": values exactly at a limit ("above 50" leaves 50 out), text that looks like numbers, empty cells, a column that isn't there. Don't save, close or print a document unless the user asked. Finish with an "answer" that leads with the result and its counts ("The GST column (D6:D24) is green above 50 and red below: 12 green, 7 red; the one at exactly 50 is left as it is. Not saved.").
-        - menu {"path":["File","Export as PDF…"]}: a menu bar path exactly as listed. A menu item that opens a window ends your answer: set "done": false and fill the window on your next look.
+        - menu {"path":["File","Export as PDF…"]}: a menu bar path exactly as listed. A menu item that opens a window ends your answer (only a press of a button in it whose exact name you know may follow): set "done": false and fill the window on your next look.
         CHECK AS YOU GO, like a careful person: after typing into a box in a window (a value, a name, a number), look at the box on the next screenshot before pressing OK; if it shows something else (an old "0", the text twice), select all in it (cmd+a) and type again. A "the box shows …" line in "Already done" means the typing didn't take: fix it first.
         CLEAR THE WAY FIRST: if something that isn't part of the task covers the work or takes the keys (macOS's screenshot toolbar, a tooltip, a notification, an open menu left from before the task), close it first (key escape, or its close button), then go on. A menu, list or dialog that YOUR last step opened is not in the way: choose from it.
-        - press {"target":"Save"}: a button listed in the description.
+        - press {"target":"Save"}: a button listed in the description. Also the NEXT thing to press when a step before it in this answer opens a menu, panel, tab or window and you know that thing's exact name (a menu item, a tab, a button in the panel): Bibbles presses it by that name as soon as it shows, in the same look, and looks again if it doesn't. Only a name you are sure of, at most 2 such presses an answer; never a guess, a date, or an option in a list or dropdown (pick those on the next look).
         - fill {"field":"Email","value":"{{email}}"}: a listed field; value is a placeholder or words the user said.
         - toggle {"target":"Remember me","on":false}; choose {"target":"Country","option":"India"}: picks an option of a pop-up; "target" is the pop-up as listed (its name, or the option it shows now) and "option" one of its listed options, word for word. Never click an option's text instead: it isn't on screen until the pop-up opens.
         - save {"folder":"Desktop","name":"holi final"}: in an open save/export sheet; folder and name only when the user said them.
@@ -4076,6 +4122,9 @@ struct ScreenRunResult {
     /// A list opened that Bibbles couldn't pick from (a search box's suggestions):
     /// this part ends here and the AI looks at the screen before going on.
     var looksAgain = false
+    /// A press of something a step before was to open never found it by that exact name: it didn't run,
+    /// and the next look picks from what is on screen.
+    var notShown: String?
 }
 
 /// Runs checked actions one at a time on the main thread; Stop halts after
@@ -4293,6 +4342,9 @@ final class ScreenExecutor {
                 }
                 // Later steps depend on this one: stop rather than act on the wrong screen.
                 if case .fill = action {} else { result.stopped = true; result.done += 1; progress(result.done, result.total); break }
+            } else if result.notShown != nil {
+                // Not a failure and not done: the next look sees what opened instead.
+                break
             } else {
                 recordOutcome(actionKind: action.kindName, failed: false)
             }
@@ -4466,6 +4518,24 @@ final class ScreenExecutor {
             if let savingName {
                 if let problem = await replaceProblem(in: app) { return problem }
                 result.savedFile = await locateSaved(savingName, in: nil, since: pressedAt)
+            }
+        case .pressWhenShown(let title):
+            let waitStarted = Date()
+            let found = await ScreenAX.shownControl(title, in: app)
+            Diagnostics.log("screen_agent", ["event": "pressWhenShown", "shown": found != nil,
+                                             "ms": Int(Date().timeIntervalSince(waitStarted) * 1000)])
+            guard let found else {
+                result.notShown = title
+                result.looksAgain = true
+                return nil
+            }
+            if let problem = await askFirstIfFinal(found.title, verb: "Press", in: app) { return problem }
+            guard ScreenAX.press(found.element) else { return "couldn't press “\(title)”" }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            switch await verifyPress(found.title, in: app) {
+            case .confirmed: result.verified += 1
+            case .suspectedNoop: result.unverified += 1
+            case .unverifiable: break
             }
         case .save(let folder, let create, let name):
             guard let sheet = await ScreenAX.waitForSaveSheet(in: app) else { return "the save window didn't open" }
