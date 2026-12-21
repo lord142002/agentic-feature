@@ -1609,6 +1609,33 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertNil(snapshot.item(5 + ScreenSnapshot.describedOffScreenInBrowser + 1))
     }
 
+    func testStreamedLooksKeepTheRealCostAndOneRoutingSession() async throws {
+        let lines = [#"data: {"choices":[{"delta":{"content":"{}"}}]}"#,
+                     #"data: {"choices":[],"usage":{"prompt_tokens":13000,"completion_tokens":900,"cost":0.0123,"prompt_tokens_details":{"cached_tokens":9800}}}"#,
+                     "data: [DONE]"]
+        let stream = AsyncStream<String> { continuation in
+            for line in lines { continuation.yield(line) }
+            continuation.finish()
+        }
+        _ = try await WorkerAPI.collectStream(stream) { _ in }
+        XCTAssertEqual(WorkerAPI.lastCost, 0.0123)
+        XCTAssertEqual(WorkerAPI.lastCachedTokens, 9800)
+        XCTAssertEqual(LocalCostLog.cachedNote(9800), " (9800 cached)")
+        XCTAssertEqual(LocalCostLog.cachedNote(0), "")
+        XCTAssertEqual(LocalCostLog.cachedNote(nil), "")
+        let reply = Data(#"{"choices":[],"usage":{"prompt_tokens":13000,"prompt_tokens_details":{"cached_tokens":9000}}}"#.utf8)
+        XCTAssertEqual(LocalCostLog.cachedTokens(in: reply), 9000)
+        // Every OpenRouter look carries the same routing session, so it goes to the host whose cache holds the instructions.
+        DeveloperKeychain.testOverride = [.openrouter: "or"]
+        defer { DeveloperKeychain.testOverride = nil }
+        let first = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.gemini4Hydrogen, system: "S", user: "U"))
+        let second = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.gemini4Hydrogen, system: "S", user: "V",
+                                                                      stream: true))
+        XCTAssertEqual(first["session_id"] as? String, AgentPlanner.routingSession)
+        XCTAssertEqual(second["session_id"] as? String, AgentPlanner.routingSession)
+        XCTAssertFalse(AgentPlanner.routingSession.isEmpty)
+    }
+
     func testKimiK3IsAScreenAgentChoiceWithItsRealCost() {
         XCTAssertTrue(ModelCatalog.choices(for: .screenAgent).contains(ModelCatalog.kimiK3))
         XCTAssertEqual(ModelCatalog.kimiK3.id, "moonshotai/kimi-k3")

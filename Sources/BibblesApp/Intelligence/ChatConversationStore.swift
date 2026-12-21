@@ -893,6 +893,23 @@ enum ChatStreamParser {
         return (input, output)
     }
 
+    /// OpenRouter's cost (`usage.cost`, dollars) and the input tokens read from
+    /// the cache (`prompt_tokens_details.cached_tokens`, or Anthropic's
+    /// `cache_read_input_tokens`) in a stream event, when it reports them.
+    static func billing(from payload: String) -> (cost: Double?, cached: Int?) {
+        guard payload.contains("usage"), let data = payload.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return (nil, nil) }
+        let usage = (object["usage"] as? [String: Any])
+            ?? ((object["message"] as? [String: Any])?["usage"] as? [String: Any])
+        guard let usage else { return (nil, nil) }
+        return ((usage["cost"] as? NSNumber)?.doubleValue, cachedTokens(inUsage: usage))
+    }
+
+    static func cachedTokens(inUsage usage: [String: Any]) -> Int? {
+        ((usage["prompt_tokens_details"] as? [String: Any])?["cached_tokens"] as? NSNumber)?.intValue
+            ?? (usage["cache_read_input_tokens"] as? NSNumber)?.intValue
+    }
+
     static func parse(_ payload: String) -> ChatStreamEvent? {
         guard let data = payload.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }

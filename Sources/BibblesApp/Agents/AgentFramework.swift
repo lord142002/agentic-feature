@@ -667,7 +667,8 @@ enum AgentPlanner {
                                       reportedCost: model.provider == .openrouter && !viaOpenAI(model) && !viaGemini(model)
                                           ? AgentPlannerReply.reportedCost(in: data) : nil)
         LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: schemaName.replacingOccurrences(of: "_", with: " ") + (careful ? "" : " (quick)")
-                                                          + (backup ? " (backup)" : ""),
+                                                          + (backup ? " (backup)" : "")
+                                                          + (vertex ? "" : LocalCostLog.cachedNote(LocalCostLog.cachedTokens(in: data))),
                                                       model: loggedModel(model), inputTokens: usage.input, outputTokens: usage.output,
                                                       cost: reply.estimatedCost, milliseconds: reply.milliseconds))
         return reply
@@ -706,10 +707,15 @@ enum AgentPlanner {
         var text = result.text
         if !prefix.isEmpty, !text.trimmingCharacters(in: .whitespaces).hasPrefix("{") { text = prefix + text }
         let usage = WorkerAPI.lastUsage
+        // OpenRouter reports the real cost in the stream's last event (cached input is cheaper): the log
+        // showed full-price estimates for every streamed look before.
         let reply = AgentPlannerReply(text: text, model: model, milliseconds: Int(Date().timeIntervalSince(started) * 1000),
-                                      inputTokens: usage?.input, outputTokens: usage?.output, usedBackup: false)
+                                      inputTokens: usage?.input, outputTokens: usage?.output, usedBackup: false,
+                                      reportedCost: model.provider == .openrouter && !viaOpenAI(model) && !viaGemini(model)
+                                          ? WorkerAPI.lastCost : nil)
         LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: schemaName.replacingOccurrences(of: "_", with: " ")
-                                                          + (careful ? "" : " (quick)") + " (streamed)",
+                                                          + (careful ? "" : " (quick)") + " (streamed)"
+                                                          + LocalCostLog.cachedNote(WorkerAPI.lastCachedTokens),
                                                       model: loggedModel(model), inputTokens: usage?.input, outputTokens: usage?.output,
                                                       cost: reply.estimatedCost, milliseconds: reply.milliseconds))
         return reply
@@ -842,7 +848,10 @@ enum AgentPlanner {
                 "max_tokens": maxTokens,
                 "provider": LocalBackend.privacy,
                 "reasoning": ["effort": effort ?? reasoningEffort(for: model, careful: careful)],
-                "usage": ["include": true]
+                "usage": ["include": true],
+                // One routing session per launch: OpenRouter keeps sending the looks to the same host, whose
+                // cache already holds the instructions (a quarter of the price), from the first look on.
+                "session_id": routingSession
             ]
             if model.id.hasPrefix("openai/"), let strictSchema {
                 // OpenAI's strict mode: the reply must match the format exactly.
@@ -1049,6 +1058,9 @@ enum AgentPlanner {
 
     /// Claude models through OpenRouter keep the instructions cached between looks
     /// (a tenth of the price after the first); other models cache them by themselves.
+    /// A random id, the same for every planner call while the app runs (no user data in it).
+    static let routingSession = UUID().uuidString
+
     static func cachedSystem(_ system: String, for model: ModelChoice) -> Any {
         guard model.id.hasPrefix("anthropic/") else { return system }
         return [["type": "text", "text": system, "cache_control": ["type": "ephemeral"]]] as [[String: Any]]

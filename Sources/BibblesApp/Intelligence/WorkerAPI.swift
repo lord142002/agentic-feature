@@ -89,6 +89,10 @@ enum WorkerAPI {
     /// Token counts of the latest streamed chat reply, when the stream
     /// reports them (developer Tool Gate log only).
     static var lastUsage: (input: Int?, output: Int?)?
+    /// OpenRouter's own cost of the latest stream (`usage.cost`, dollars), and how many
+    /// of its input tokens were read from the provider's cache.
+    static var lastCost: Double?
+    static var lastCachedTokens: Int?
     enum VisionTier: String { case light, deep }
 
     static func mode(for model: String, search: Bool = false) -> Mode {
@@ -193,12 +197,17 @@ enum WorkerAPI {
                                                     onUpdate: @MainActor (String) -> Void) async throws -> ChatStreamResult
         where Lines.Element == String {
         var collector = ChatStreamCollector()
+        lastCost = nil
+        lastCachedTokens = nil
         for try await line in lines {
             try Task.checkCancellation()
             guard line.hasPrefix("data:") else { continue }
             let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
             if let usage = ChatStreamParser.usage(from: payload) {
                 lastUsage = (input: usage.input ?? lastUsage?.input, output: usage.output ?? lastUsage?.output)
+                let billing = ChatStreamParser.billing(from: payload)
+                lastCost = billing.cost ?? lastCost
+                lastCachedTokens = billing.cached ?? lastCachedTokens
             }
             if try collector.consume(payload) { await onUpdate(collector.text) }
             if collector.sawDone { break }

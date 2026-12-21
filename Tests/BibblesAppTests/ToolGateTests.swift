@@ -241,6 +241,16 @@ final class ToolGateTests: XCTestCase {
         XCTAssertNil(ChatStreamParser.usage(from: #"{"type":"content_block_delta"}"#))
     }
 
+    func testStreamCostAndCachedTokensAreRead() {
+        let openRouter = #"{"choices":[],"usage":{"prompt_tokens":13000,"completion_tokens":900,"cost":0.0123,"prompt_tokens_details":{"cached_tokens":9800}}}"#
+        XCTAssertEqual(ChatStreamParser.billing(from: openRouter).cost, 0.0123)
+        XCTAssertEqual(ChatStreamParser.billing(from: openRouter).cached, 9800)
+        let anthropic = #"{"type":"message_start","message":{"usage":{"input_tokens":12,"cache_read_input_tokens":4000,"output_tokens":1}}}"#
+        XCTAssertEqual(ChatStreamParser.billing(from: anthropic).cached, 4000)
+        XCTAssertNil(ChatStreamParser.billing(from: anthropic).cost)
+        XCTAssertNil(ChatStreamParser.billing(from: #"{"choices":[{"delta":{"content":"hi"}}]}"#).cached)
+    }
+
     @MainActor func testLogNeverStoresTextAndIsOffByDefault() {
         let log = ToolGateLog.shared
         let wasRecording = log.isRecording

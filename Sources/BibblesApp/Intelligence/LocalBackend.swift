@@ -1037,6 +1037,20 @@ final class LocalCostLog {
         return (number("input_tokens") ?? number("prompt_tokens"), number("output_tokens") ?? number("completion_tokens"))
     }
 
+    /// Input tokens the provider read from its cache: OpenRouter / OpenAI
+    /// `prompt_tokens_details.cached_tokens`, or Anthropic `cache_read_input_tokens`.
+    static func cachedTokens(in reply: Data) -> Int? {
+        guard let object = (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any],
+              let usage = object["usage"] as? [String: Any] else { return nil }
+        return ChatStreamParser.cachedTokens(inUsage: usage)
+    }
+
+    /// For the Feature column: " (9812 cached)" when part of the input came from the cache.
+    static func cachedNote(_ tokens: Int?) -> String {
+        guard let tokens, tokens > 0 else { return "" }
+        return " (\(tokens) cached)"
+    }
+
     /// A Markdown table for the clipboard.
     func table() -> String {
         var lines = ["| Time | Feature | Model | In | Out | Est. cost | ms |", "|---|---|---|---|---|---|---|"]
