@@ -308,6 +308,14 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         stopReason = nil
         apiOnly = ConnectedAppRouting.isAPIOnly(request.text, among: ConnectedAppsStore.shared.connectedApps)
             && !ScreenAgentDetector.isDetailsFill(request.text)
+        // The app the user was last in may have quit, or been a background helper: the task then
+        // starts where the user is now (or on the desktop), never with "click into an app".
+        let picked = ScreenApps.workingApp(after: app)
+        if picked.from != "last" {
+            Diagnostics.log("screen_agent", ["event": "appPicked", "from": picked.from, "lastWas": picked.lastWas,
+                                             "app": picked.app?.bundleIdentifier ?? "none"])
+        }
+        app = picked.app
         startBundleID = app?.bundleIdentifier
         startedAt = Date()
         log = AgentLogEntry(route: "agent_screen", layer: layer)

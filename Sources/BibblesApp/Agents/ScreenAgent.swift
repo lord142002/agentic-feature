@@ -1572,6 +1572,40 @@ enum ScreenApps {
 
     nonisolated static func isNeverSwitch(_ name: String) -> Bool { neverSwitch.contains(cleaned(name)) }
 
+    /// The app a task starts in. The app the user was last in, while it still runs as an ordinary app
+    /// (not one that quit, not a background helper such as the screenshot tool). Else the app in front
+    /// now, else the app of the top window on the screen, else the Finder: the desktop, always there.
+    /// Guesses never pick an app where typing runs commands (Terminal): the desktop is safer.
+    /// `from` and `lastWas` are for the log.
+    static func workingApp(after last: NSRunningApplication?) -> (app: NSRunningApplication?, from: String, lastWas: String) {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        func runs(_ app: NSRunningApplication?) -> NSRunningApplication? {
+            guard let app, !app.isTerminated, app.processIdentifier != ownPID, app.activationPolicy == .regular else { return nil }
+            return app
+        }
+        func guessable(_ app: NSRunningApplication?) -> NSRunningApplication? {
+            guard let app = runs(app), !isNeverSwitch(app.localizedName ?? "") else { return nil }
+            return app
+        }
+        if let app = runs(last) { return (app, "last", "fine") }
+        let lastWas: String
+        if let last {
+            lastWas = last.isTerminated ? "quit" : last.processIdentifier == ownPID ? "bibbles" : "background"
+        } else {
+            lastWas = "none"
+        }
+        if let app = guessable(NSWorkspace.shared.frontmostApplication) { return (app, "front", lastWas) }
+        // Front to back; layer 0 holds ordinary windows (not the menu bar, the Dock or Bibbles' notch).
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        for window in windows where (window[kCGWindowLayer as String] as? Int) == 0 {
+            guard let pid = window[kCGWindowOwnerPID as String] as? Int,
+                  let app = guessable(NSRunningApplication(processIdentifier: pid_t(pid))) else { continue }
+            return (app, "window", lastWas)
+        }
+        let desktop = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first
+        return (runs(desktop), "desktop", lastWas)
+    }
+
     /// The app the request names ("open apple mail" → Mail): running apps and installed ones.
     static func mentioned(in request: String) -> String? {
         var names = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.compactMap(\.localizedName)
