@@ -566,7 +566,8 @@ struct LocalBackend: Backend {
     }
 
     static func openRouterChatRequest(model: String, messages: [[String: Any]], maxTokens: Int,
-                                      stream: Bool, search: Bool, key: String, effort: String? = nil) throws -> URLRequest {
+                                      stream: Bool, search: Bool, key: String, effort: String? = nil,
+                                      quick: Bool = false) throws -> URLRequest {
         var body: [String: Any] = [
             "model": model,
             "messages": messages,
@@ -578,9 +579,10 @@ struct LocalBackend: Backend {
         if search { body["plugins"] = [["id": "web", "max_results": 5]] }
         if let effort {
             body["reasoning"] = ["effort": effort]
-        } else if search, model.hasPrefix("deepseek/") {
-            // A search only writes up what the web found: DeepSeek answers straight away, without thinking
-            // first (by default it thought for about a third of its answer; tested 21 Dec with thinking off: a full answer).
+        } else if search || quick, model.hasPrefix("deepseek/") {
+            // A search only writes up what the web found (and a table's rows are written out, `quick`): DeepSeek
+            // answers straight away, without thinking first (by default it thought for about a third of its
+            // answer; tested 21 Dec with thinking off: a full answer).
             body["reasoning"] = ["enabled": false]
         }
         var request = try openRouterRequest(path: "chat/completions", json: body, key: key)

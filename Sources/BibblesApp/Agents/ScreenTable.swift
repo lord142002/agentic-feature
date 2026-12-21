@@ -369,6 +369,9 @@ struct ScreenTableSpec: Equatable {
     var note: String? = nil
     /// Where the facts came from (site names).
     var sources: [String] = []
+    /// Rows Bibbles has written by the light model (from the web or from what it knows) before making the
+    /// table; `rows` then holds only the header until they come.
+    var fill: ScreenTableFill? = nil
 }
 
 extension ScreenTableSpec {

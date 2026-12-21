@@ -351,7 +351,11 @@ enum ScreenPlanParser {
                 "max_size": ["type": "integer"], "query": ["type": "string"],
                 "app_tool": ["type": "string"], "arguments": ["type": "object"], "arguments_json": ["type": "string"],
                 "code": ["type": "string"], "about": ["type": "string"],
-                "shapes": ["type": "array", "items": ["type": "object"]], "shapes_json": ["type": "string"]
+                "shapes": ["type": "array", "items": ["type": "object"]], "shapes_json": ["type": "string"],
+                "title": ["type": "string"], "subtitle": ["type": "string"], "note": ["type": "string"],
+                "rows": ["type": "array", "items": ["type": "array"]], "columns": ["type": "array", "items": ["type": "string"]],
+                "sources": ["type": "array", "items": ["type": "string"]], "rows_from": ["type": "string", "enum": ["web", "known"]],
+                "count": ["type": "integer"], "table_json": ["type": "string"]
             ]
         ]
         return [
@@ -407,7 +411,9 @@ enum ScreenPlanParser {
             "max_size": nullable("integer"),
             "app_tool": nullable("string"), "arguments_json": nullable("string"),
             "code": nullable("string"), "about": nullable("string"), "query": nullable("string"),
-            "shapes_json": nullable("string")
+            "shapes_json": nullable("string"),
+            // make_table as text: the strict format has no room for rows of any width (21 Dec: Sol couldn't give rows).
+            "table_json": nullable("string")
         ]
         let step: [String: Any] = ["type": "object", "additionalProperties": false, "required": Array(stepProperties.keys).sorted(),
                                    "properties": stepProperties]
@@ -681,7 +687,7 @@ enum ScreenPlanParser {
                                        "switch_app": "an app name", "remember": "text", "attach": "a file name",
                                        "open_file": "a file name", "compose_email": "recipients, a subject or a body",
                                        "new_note": "the note's text", "copy_to_note": "nothing",
-                                       "look_up": "what to search for", "make_table": "rows",
+                                       "look_up": "what to search for", "make_table": "rows, or columns and rows_from",
                                        "find_app_action": "a connected app and what to do", "app_action": "an app action name from find_app_action",
                                        "save_screenshot": "nothing, or the box corners x, y, to_x, to_y from 0 to 1000",
                                        "script": "the AppleScript in \"code\" (and the app)", "script_terms": "the app and words to look up"]
@@ -735,6 +741,52 @@ enum ScreenPlanParser {
         guard let number = (value as? NSNumber)?.doubleValue ?? (value as? String).flatMap(Double.init),
               number.isFinite, (0...1_000).contains(number) else { return nil }
         return number / 1_000
+    }
+
+    /// make_table: the rows written out, or the columns with rows_from (Bibbles has the rows written).
+    /// A strict format gives the step as text in table_json, and rows may come as text in rows_json.
+    static func tableStep(from step: [String: Any]) -> ScreenStep? {
+        var object = step
+        if let json = step["table_json"] as? String, let data = json.data(using: .utf8),
+           let table = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            for (key, value) in table where object[key] == nil || object[key] is NSNull { object[key] = value }
+        }
+        func text(_ key: String, _ limit: Int = 200) -> String? {
+            guard let value = (object[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+            return String(value.prefix(limit))
+        }
+        // A list, or a list written as JSON text.
+        func list(_ key: String) -> Any? {
+            if let value = object[key] as? String, value.trimmingCharacters(in: .whitespaces).hasPrefix("["),
+               let data = value.data(using: .utf8), let decoded = try? JSONSerialization.jsonObject(with: data) { return decoded }
+            return object[key] is NSNull ? nil : object[key]
+        }
+        let rows = ScreenTable.rows(from: list("rows") ?? list("rows_json") ?? list("data") ?? list("table") ?? list("csv"),
+                                    header: list("header") ?? list("headers") ?? list("columns"))
+        let title = text("title") ?? text("name") ?? "Table"
+        let sources: [String]
+        if let items = list("sources") as? [Any] {
+            sources = items.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        } else {
+            sources = text("sources").map { [$0] } ?? text("source").map { [$0] } ?? []
+        }
+        var spec = ScreenTableSpec(title: String(title.prefix(80)), rows: rows, app: text("app"),
+                                   subtitle: text("subtitle").map { String($0.prefix(120)) },
+                                   note: text("note").map { String($0.prefix(200)) },
+                                   sources: sources.prefix(4).map { String($0.prefix(80)) })
+        // Only a header, and where the rows come from: Bibbles has them written. Rows already written are used as they are.
+        if rows.count < 2, let source = ScreenTableFill.source(text("rows_from") ?? text("fill") ?? text("from")) {
+            let columns = Array((rows.first ?? []).filter { !$0.isEmpty }.prefix(ScreenTable.maxColumns))
+            guard !columns.isEmpty else { return nil }
+            let asked = (object["count"] as? NSNumber)?.intValue ?? (object["rows_wanted"] as? NSNumber)?.intValue
+                ?? text("count").flatMap { Int($0) } ?? ScreenTableFill.defaultCount
+            spec.rows = [columns]
+            spec.fill = ScreenTableFill(source: source, query: text("query", 300) ?? text("about", 300) ?? spec.title,
+                                        columns: columns, count: min(max(asked, 1), ScreenTable.maxRows))
+            return .makeTable(spec)
+        }
+        guard !rows.isEmpty else { return nil }
+        return .makeTable(spec)
     }
 
     static func step(from object: [String: Any]) -> ScreenStep? {
@@ -802,20 +854,7 @@ enum ScreenPlanParser {
             guard let query = text("query") ?? text("text") ?? text("q") else { return nil }
             return .lookUp(String(query.prefix(200)))
         case "make_table":
-            let rows = ScreenTable.rows(from: object["rows"] ?? object["data"] ?? object["table"] ?? object["csv"],
-                                        header: object["header"] ?? object["headers"] ?? object["columns"])
-            guard !rows.isEmpty else { return nil }
-            let title = text("title") ?? text("name") ?? "Table"
-            let sources: [String]
-            if let list = object["sources"] as? [Any] {
-                sources = list.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-            } else {
-                sources = text("sources").map { [$0] } ?? text("source").map { [$0] } ?? []
-            }
-            return .makeTable(ScreenTableSpec(title: String(title.prefix(80)), rows: rows, app: text("app"),
-                                              subtitle: text("subtitle").map { String($0.prefix(120)) },
-                                              note: text("note").map { String($0.prefix(200)) },
-                                              sources: sources.prefix(4).map { String($0.prefix(80)) }))
+            return tableStep(from: object)
         case "list_files":
             return .file(.listFiles(folder: text("folder") ?? text("path") ?? "Downloads", kind: text("kind") ?? text("type")))
         case "read_file":
@@ -3118,7 +3157,13 @@ enum ScreenPlanValidator {
                 }
             case .makeTable(let spec):
                 let rows = spec.rows
-                let size = "\(rows.count) row\(rows.count == 1 ? "" : "s") × \(rows.map(\.count).max() ?? 0) columns"
+                let size: String
+                if let fill = spec.fill {
+                    size = "\(fill.count) row\(fill.count == 1 ? "" : "s") × \(fill.columns.count) columns, "
+                        + (fill.source == .web ? "rows found on the web" : "rows from what's known")
+                } else {
+                    size = "\(rows.count) row\(rows.count == 1 ? "" : "s") × \(rows.map(\.count).max() ?? 0) columns"
+                }
                 add(.makeTable(spec), "Make a table “\(spec.title)” (\(size)) in \(ScreenTable.appName(preferred: spec.app))")
             case .copyToNote(let title, let selectAll):
                 add(.copyToNote(title: title, selectAll: selectAll),
@@ -3647,8 +3692,8 @@ enum ScreenAgentPrompt {
         - scroll {"direction":"down","amount":3,"x":500,"y":600}: scrolls the page or list under the point (x/y optional: the window's middle). amount 1 (a little) to 10 (a lot). Use it when what you need is below or above what's visible (items without "@ x,y" in the description are off screen), then set "done": false so Bibbles looks again.
         - switch_app {"app":"Mail"}: brings another app to the front (opens it if needed). Use it for tasks across apps ("take the total from this PDF and email it to Sam"). Make it the LAST step and set "done": false: Bibbles looks at that app next.
         - new_note {"text":"Next 5 matches\n1. Atalanta vs Genoa, 23:00\n2. …"}: creates a NEW note in Apple Notes with this text (the first line is its title) and shows it. Use it from ANY app whenever the user wants something written down in a note: never switch to Notes, click New Note, press cmd+n or type for that. Write it in the same answer as your last "remember", once you have everything.
-        - look_up {"query":"Real Madrid last 5 matches results"}: when the task needs facts that aren't on screen and change (scores, results, news, prices, weather, schedules), Bibbles searches the web and gives you what it found in "Already done" on the next look. Make it the LAST step of your answer with "done": false. Never make such facts up, and never open a browser to search when look_up can.
-        - make_table {"title":"Real Madrid – Last 5 Matches","subtitle":"Men's first team · all competitions","app":"Excel","rows":[["Date","Competition","Venue","Opponent","Score","Result"],["13 Dec 2026","La Liga","Home","Osasuna","5–0","W"]],"note":"Score shows Real Madrid's goals first.","sources":["LaLiga.com","ESPN"]}: makes a NEW, designed spreadsheet in Excel (or Numbers when the user named it or Excel isn't installed) and shows it: title, subtitle, styled header, banded rows, columns aligned by what they hold, and status words (W/D/L, Win/Loss, Yes/No, Done/Pending, Paid/Unpaid…) coloured green, amber or red. Use it from ANY app whenever the user wants a table or sheet made, for any subject: Bibbles opens the app itself, so don't open the app first, and never type a table cell by cell. The first row is the header (short names). One value per cell; dates like "13 Dec 2026"; a status column in such words where it helps. Give a short title in title case, a one-line subtitle (what it covers), a note only when something needs explaining, and sources (site names) when the facts came from look_up.
+        - look_up {"query":"Real Madrid last 5 matches results"}: when the task needs facts that aren't on screen and change (scores, results, news, prices, weather, schedules), Bibbles searches the web and gives you what it found in "Already done" on the next look. Make it the LAST step of your answer with "done": false. Never make such facts up, and never open a browser to search when look_up can. For a table of such facts, make_table with "rows_from": "web" searches by itself: no look_up first.
+        - make_table {"title":"Real Madrid – Last 5 Matches","subtitle":"Men's first team · all competitions","app":"Excel","rows":[["Date","Competition","Venue","Opponent","Score","Result"],["13 Dec 2026","La Liga","Home","Osasuna","5–0","W"]],"note":"Score shows Real Madrid's goals first.","sources":["LaLiga.com","ESPN"]}: makes a NEW, designed spreadsheet in Excel (or Numbers when the user named it or Excel isn't installed) and shows it: title, subtitle, styled header, banded rows, columns aligned by what they hold, and status words (W/D/L, Win/Loss, Yes/No, Done/Pending, Paid/Unpaid…) coloured green, amber or red. Use it from ANY app whenever the user wants a table or sheet made, for any subject: Bibbles opens the app itself, so don't open the app first, and never type a table cell by cell. The first row is the header (short names). One value per cell; dates like "13 Dec 2026"; a status column in such words where it helps. Give a short title in title case, a one-line subtitle (what it covers), a note only when something needs explaining, and sources (site names) when the facts came from look_up. When the rows come from the web or from general knowledge, don't look_up first and don't write the rows yourself: give "columns" (the header), "rows_from": "web" (facts that change: prices, rankings, results, rates, current products) or "known" (facts that don't change: countries, capitals, currencies, elements, history), "query" (exactly which rows: what, where, when and any limit, like "phones under ₹50,000 in India, December 2026") and "count" (how many rows: what the user asked for, or all of them for "every …", at most 200). Example: {"action":"make_table","title":"Countries and Their Currencies","subtitle":"Every UN member state","app":"Excel","columns":["Country","Currency","Code"],"rows_from":"known","query":"every UN member state with its currency name and ISO 4217 code","count":193}. Bibbles has the rows written and put straight into the sheet (with the sources, for web rows), so it can be your last step with "done": true; you won't see those rows, so your "answer" says what the table lists without naming any of its values. Write the rows yourself only when you already have them (from the screen, "Already done" or the user's own words). If your answer format has no field for rows or columns, give the whole step except "action" as one JSON string in "table_json".
         - copy_to_note {"title":"df data","select_all":true}: copies from the front app with the keyboard (Cmd+A when select_all, then Cmd+C) and puts EXACTLY what was copied in a new note (spreadsheet cells become "a | b | c"). Use it, not new_note, when the user wants a whole sheet, document, table or page exported, copied or moved to Notes: it is exact for any size, so never read such data off the screenshot or scroll through it. Use "select_all": false after selecting just the part they want (drag over it, or click its first cell and shift-click its last). Click inside the content first if a text box or the address bar may have the cursor. Bibbles confirms the note itself.
         - remember {"text":"Invoice total: ₹4,250"}: keeps a fact you can see now for later steps in another app (it appears in "Already done"). Copy it exactly from the screen; never guess.
         Off-screen tools: they work on the Mac's files directly, with no clicking, so they are fast and the user can keep working. For anything about files and folders use them, never clicks in Finder:
@@ -4598,9 +4643,23 @@ final class ScreenExecutor {
                 result.foundOnWeb.append("Connected app \(appName), \(tool) FAILED: \(problem.message)\n"
                     + "Fix the arguments from this and try app_action once more, or use another action or the screen.")
             }
-        case .makeTable(let spec):
+        case .makeTable(var spec):
+            // Rows from the light model first (rows_from): written once, cheaply, straight into the sheet.
+            var filledNote: String?
+            if let fill = spec.fill {
+                switch await ScreenTableFill.rows(for: fill) {
+                case .success(let filled):
+                    spec.rows = [fill.columns] + filled.rows
+                    if spec.sources.isEmpty { spec.sources = filled.sources }
+                    filledNote = ScreenTableFill.note(filled, fill: fill, title: spec.title,
+                                                      app: ScreenTable.appName(preferred: spec.app))
+                case .failure(let problem):
+                    return problem.message
+                }
+            }
             if let problem = await ScreenTable.make(spec) { return problem }
             result.madeTables.append(spec)
+            if let filledNote { result.foundOnWeb.append(filledNote) }
         case .file(let task):
             let outcome = await ScreenFileTools.run(task)
             result.foundOnWeb += outcome.found
