@@ -24,13 +24,16 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// Watching the code boxes stops after this (Continue, Resume and "continue" still work).
     static let handoffWatchLimit: TimeInterval = 30 * 60
 
-    static let maxRounds = 15
+    /// Looks a task may take (each is a paid call): 25 since 21 Dec, so a task built in an app (a screen in a design
+    /// app, a document, a form) can finish; the 10-minute limit and the stall guard still stop one that goes nowhere.
+    static let maxRounds = 25
     /// One step per look (Office and apps whose buttons can't be read): more, smaller rounds.
     static let oneStepRounds = 40
     static let oneStepTotalSteps = 60
     static let maxDuration: TimeInterval = 10 * 60
-    /// Total steps across all rounds before the agent stops (borrowed from Hermes' iteration budget).
-    static let maxTotalSteps = 40
+    /// Total steps across all rounds before the agent stops (borrowed from Hermes' iteration budget). Steps cost
+    /// nothing (looks do): 120 since 21 Dec, after a Figma login screen stopped at 40 halfway, in any app.
+    static let maxTotalSteps = 120
 
     let id = UUID()
     let request: AgentRequest

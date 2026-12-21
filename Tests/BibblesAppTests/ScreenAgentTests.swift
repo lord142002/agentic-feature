@@ -913,8 +913,12 @@ final class ScreenAgentTests: XCTestCase {
     // MARK: - Step budget cap
 
     @MainActor
-    func testMaxTotalStepsIs30() {
-        XCTAssertEqual(ScreenAgentSession.maxTotalSteps, 30)
+    func testATaskHasRoomToFinish() {
+        // Steps cost nothing, looks do: a task built in an app (any app) has 120 steps over 25 looks.
+        XCTAssertEqual(ScreenAgentSession.maxTotalSteps, 120)
+        XCTAssertEqual(ScreenAgentSession.maxRounds, 25)
+        // Only what the user asked for: no extra parts.
+        XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("The plan holds only what the user asked for"))
     }
 
     // MARK: - Stall guard threshold
