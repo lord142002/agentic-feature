@@ -477,11 +477,12 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                             ? ScreenQuickPlan.protectedAppNote(app.localizedName ?? "The app in front") : "")
                     let history = self.history
                     let checklist = self.checklist
-                    func makeUserMessage() -> String {
+                    // The guides go in as a value: a local function can't read the session's own state.
+                    func makeUserMessage(_ guides: Set<ScreenGuide>) -> String {
                         ScreenAgentPrompt.user(request: text, snapshot: screenText, history: history, checklist: checklist,
-                                               guides: self.guides)
+                                               guides: guides)
                     }
-                    var userMessage = makeUserMessage()
+                    var userMessage = makeUserMessage(self.guides)
                     let system = ScreenAgentPrompt.system(replyLanguage: ToolGate.replyLanguageRule)
                         + ScreenAgentPrompt.connectedApps(ConnectedAppsStore.shared.connectedApps, request: text)
                     // Stuck: medium thinking until a round goes through, then low; never stuck: the size's own.
@@ -514,7 +515,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                         case .fellThrough:
                             if self.guideAddedInStream {
                                 // Nothing ran: the same model again, now with the guide its plan needed.
-                                userMessage = makeUserMessage()
+                                userMessage = makeUserMessage(self.guides)
                             } else if models.count > 1 {
                                 // Nothing ran: the usual way, with the next model (as when a plan fails today).
                                 askModels = Array(models.dropFirst())
@@ -532,7 +533,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                         self.guides.formUnion(missing)
                         Diagnostics.log("screen_agent", ["event": "guideAdded", "round": self.round,
                                                          "guides": missing.sorted().map(\.rawValue).joined(separator: ",")])
-                        userMessage = makeUserMessage()
+                        userMessage = makeUserMessage(self.guides)
                         (reply, parsed) = try await ask(userMessage, models: askModels)
                     }
                     // Steps that couldn't be read and nothing usable: ask once more, saying exactly why.
