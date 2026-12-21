@@ -119,6 +119,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// Rounds that only made unseen parts show, and whether this round is one (only steps that look run).
     private var lookCloserPasses = 0
     private var lookingCloser = false
+    /// The last round started an app: the next look waits until it has loaded (free, on this Mac).
+    private var appJustLaunched = false
     /// The answer to a question in the request, read from the screen ("Your favorites: …").
     @Published private(set) var answer: String?
     /// Told to the planner before Done: the screen must show every part of the task.
@@ -302,6 +304,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         verifyUnseen = []
         lookCloserPasses = 0
         lookingCloser = false
+        appJustLaunched = false
         answer = nil
         firstPlan = nil
         usedMemory = false
@@ -417,6 +420,13 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     && !(isFirst && (ScreenQuickPlan.isOpenRequest(text) || ScreenAgentDetector.isDetailsFill(text)))
                 // One step per look: the menu the last click opened has time to appear on the screenshot.
                 if !isFirst, self.oneStep { try? await Task.sleep(nanoseconds: ScreenOneStep.settleNanoseconds) }
+                // An app that just started shows a splash and loads: waited for here, free, not with a paid look.
+                if self.appJustLaunched {
+                    self.appJustLaunched = false
+                    let waited = await Self.waitUntilStill(app)
+                    Diagnostics.log("screen_agent", ["event": "appSettled", "still": waited.still, "ms": waited.ms])
+                    try Task.checkCancellation()
+                }
                 let shotCenter = Self.windowCenter(of: app) ?? NSEvent.mouseLocation
                 let pendingShot = wantsScreenshot ? Task.detached(priority: .userInitiated) { await Self.capture(center: shotCenter) } : nil
                 var snapshot = apiOnly ? ScreenSnapshot(appName: app.localizedName ?? "this app", menus: [], controls: [], fields: [])
@@ -539,10 +549,13 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     let history = self.history
                     let checklist = self.checklist
                     let checked = self.checkerFindings
+                    // Done is checked by another model (the same test as `shouldVerify`): no look only to confirm.
+                    let checkedAfter = ScreenVerifier.isOn && !apiOnly && !self.lookingCloser
+                        && (sizing.map { $0.size != .small } ?? true) && (checklist.items.count >= 2 || self.round > 1)
                     // The guides go in as a value: a local function can't read the session's own state.
                     func makeUserMessage(_ guides: Set<ScreenGuide>) -> String {
                         ScreenAgentPrompt.user(request: text, snapshot: screenText, history: history, checklist: checklist,
-                                               guides: guides, checked: checked)
+                                               guides: guides, checked: checked, checkedAfter: checkedAfter)
                     }
                     var userMessage = makeUserMessage(self.guides)
                     let system = ScreenAgentPrompt.system(replyLanguage: ToolGate.replyLanguageRule)
@@ -806,6 +819,43 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         return (jpeg, capture.descriptor.displayFrameInQuartzPoints, ScreenPixels.make(from: capture.image))
     }
 
+    /// A just-started app (DaVinci Resolve, Xcode, Photoshop) shows a splash and loads for many seconds; 22 Dec, the
+    /// look after opening one only said "wait" (a paid look). Bibbles waits itself until the app has a window and
+    /// the screen stays still for about two seconds, at most 20 seconds; the planner looks after that.
+    static let launchWaitLimit: TimeInterval = 20
+
+    private static func waitUntilStill(_ app: NSRunningApplication) async -> (still: Bool, ms: Int) {
+        let started = Date()
+        var last: ScreenPixels?
+        var stillLooks = 0
+        while Date().timeIntervalSince(started) < launchWaitLimit, !Task.isCancelled, !app.isTerminated {
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            guard let center = windowCenter(of: app) else {
+                last = nil
+                stillLooks = 0
+                continue
+            }
+            guard let pixels = await Task.detached(priority: .utility, operation: { await stillPixels(center: center) }).value
+            else { break }
+            if let previous = last, ScreenPixels.changedBox(before: previous, after: pixels) == nil {
+                stillLooks += 1
+            } else {
+                stillLooks = 0
+            }
+            last = pixels
+            if stillLooks >= 2 { return (true, Int(Date().timeIntervalSince(started) * 1000)) }
+        }
+        return (false, Int(Date().timeIntervalSince(started) * 1000))
+    }
+
+    /// The screen small and grey (Bibbles' own windows left out), only to see whether it still changes.
+    nonisolated private static func stillPixels(center: CGPoint) async -> ScreenPixels? {
+        guard CGPreflightScreenCaptureAccess(),
+              let capture = try? await ScreenCaptureService().captureDisplayOverview(cursor: center, maximumLongEdgePixels: 800)
+        else { return nil }
+        return ScreenPixels.make(from: capture.image)
+    }
+
     /// The front window's centre in AppKit coordinates (picks the display to capture).
     private static func windowCenter(of app: NSRunningApplication) -> CGPoint? {
         windowFrame(of: app).map { CGPoint(x: $0.midX, y: $0.midY) }
@@ -930,6 +980,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         }
         self.merge(roundResult)
         if let switched = roundResult.switchedApp { self.app = switched }
+        if roundResult.launchedApp { self.appJustLaunched = true }
         // Pauses are not steps: left out of the count and of what the next look reads.
         let ran = failedLine == nil ? roundResult.done : roundResult.done - 1
         self.history += lines.prefix(max(0, ran)).filter { !$0.hasPrefix("Wait ") }

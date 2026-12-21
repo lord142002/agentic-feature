@@ -134,6 +134,9 @@ final class ScreenVerifierTests: XCTestCase {
         XCTAssertLessThan(ScreenVerifier.lookCloserLine(2).count, 160, "a line of \"Already done\" is cut at 160")
         XCTAssertEqual(ScreenVerifier.unseenHeadline(1), "Done, but 1 part couldn't be checked")
         XCTAssertEqual(ScreenVerifier.maxLookCloser, 1)
+        XCTAssertEqual(ScreenVerifier.maxLooksToSee, 1, "one look to make it show, then the check")
+        XCTAssertTrue(ScreenVerifier.instruction.contains("HOW IT WAS DONE is judged by its result"),
+                      "22 Dec: \"from the Desktop\" can't be seen in an editor; the clip in the project can")
 
         let point = CGPoint(x: 10, y: 10)
         let actions: [ScreenAction] = [.click(point, label: "middle clip", final: false), .click(point, label: "Delete", final: false),

@@ -93,6 +93,8 @@ enum WorkerAPI {
     /// of its input tokens were read from the provider's cache.
     static var lastCost: Double?
     static var lastCachedTokens: Int?
+    /// The host OpenRouter sent the latest stream to (the cost log's Model column).
+    static var lastProvider: String?
     enum VisionTier: String { case light, deep }
 
     static func mode(for model: String, search: Bool = false) -> Mode {
@@ -199,10 +201,17 @@ enum WorkerAPI {
         var collector = ChatStreamCollector()
         lastCost = nil
         lastCachedTokens = nil
+        lastProvider = nil
         for try await line in lines {
             try Task.checkCancellation()
             guard line.hasPrefix("data:") else { continue }
             let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+            // Every OpenRouter chunk names the host: read from the first one only.
+            if lastProvider == nil, payload.contains("\"provider\""),
+               let object = (try? JSONSerialization.jsonObject(with: Data(payload.utf8))) as? [String: Any],
+               let name = (object["provider"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                lastProvider = String(name.prefix(40))
+            }
             if let usage = ChatStreamParser.usage(from: payload) {
                 lastUsage = (input: usage.input ?? lastUsage?.input, output: usage.output ?? lastUsage?.output)
                 let billing = ChatStreamParser.billing(from: payload)

@@ -156,8 +156,9 @@ enum ScreenVerifier {
     static let maxFixPasses = 2
     /// Rounds that only make parts the checker couldn't see show (asked for, 22 Dec: "can't see" is not a pass).
     static let maxLookCloser = 1
-    /// Looks such a round may take before the screen is checked again.
-    static let maxLooksToSee = 2
+    /// Looks such a round may take before the screen is checked again: one (22 Dec: two looks of clicking, $0.044,
+    /// and the part still couldn't be seen).
+    static let maxLooksToSee = 1
     /// The first check, one after each fix and one after looking closer: at most four a task.
     static var maxChecks: Int { maxFixPasses + maxLookCloser + 1 }
     /// Looks one fix may take before the screen is checked again.
@@ -196,6 +197,7 @@ enum ScreenVerifier {
     - "pass": you can see it is done as asked.
     - "fail": you can see it is missing or wrong. Say exactly what is wrong in "missing". In "fix", write the action that puts it right: start with the verb, name the thing on the screen, and give numbers when they matter ("delete the placeholder line that reads Title Text Here", "make the circle's width equal its height: 64"). Never a goal such as "make the title correct".
     - "cant_see": it isn't shown in the pictures or the text (outside the crops, too small, or not on screen). Never pass something you can't see. In "to_see", say the one thing that would show it without changing the work: what to select, hover, open (an inspector, an info panel) or zoom into, and which number or label to read there ("select the middle clip on the timeline and read its length"). Leave "to_see" empty when nothing on the screen could show it (a sound, something sent away).
+    HOW IT WAS DONE is judged by its result: a part about where something came from or the way it was done (a file "from the Desktop", "using the File menu", "by dragging") passes when the result it leads to is there (the file is in the project, the clip is on the timeline). Mark such a part "cant_see" only when the result itself isn't shown, and never give it a "to_see" that asks to see the way it was done.
     EXACT NUMBERS: for a part with an exact amount (a time, a length, a size, a position, a count), pass only when you read that exact amount, or work it out from exact numbers on the screen (after cuts at 6 and 12 seconds, the middle piece is 6.0s long). A rounded readout is not proof: a timer showing "00:12" can be anywhere from 12.0 to 12.99, so that part is "cant_see", or "fail" when a number on the screen shows it is off.
     Judge shapes, sizes, alignment and text on the crops, not on the small whole-screen picture. Read each thing as a person would expect it: a circle is round, not an oval; a button's label sits in its middle; text can be read; nothing overlaps or is cut off. Only what the user asked for counts: never fail a part they didn't ask for.
     Answer with ONE JSON object and nothing else:

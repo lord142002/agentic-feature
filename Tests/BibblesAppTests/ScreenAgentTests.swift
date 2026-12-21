@@ -941,6 +941,12 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(ScreenAgentSession.maxRounds, 25)
         // Only what the user asked for: no extra parts.
         XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("The plan holds only what the user asked for"))
+        // 22 Dec: when another model checks after done, no look only to confirm (one paid look each task).
+        let checkedAfter = ScreenAgentPrompt.user(request: "Make a project", snapshot: "Resolve", checkedAfter: true)
+        XCTAssertTrue(checkedAfter.contains(ScreenAgentPrompt.checkedAfterNote))
+        XCTAssertTrue(checkedAfter.hasSuffix(ScreenAgentPrompt.onlyWhatWasAsked + "\n") || checkedAfter.hasSuffix(ScreenAgentPrompt.onlyWhatWasAsked),
+                      "the reminder stays last")
+        XCTAssertFalse(ScreenAgentPrompt.user(request: "Make a project", snapshot: "Resolve").contains("AFTER DONE"))
         // 22 Dec: a split asked at 12 s was made at 12.8 s because the timer read "00:12".
         XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("EXACT NUMBERS: when the request gives an exact amount"))
         XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("Never answer done on a rounded readout alone."))
@@ -1680,8 +1686,8 @@ final class ScreenAgentTests: XCTestCase {
     }
 
     func testStreamedLooksKeepTheRealCostAndOneRoutingSession() async throws {
-        let lines = [#"data: {"choices":[{"delta":{"content":"{}"}}]}"#,
-                     #"data: {"choices":[],"usage":{"prompt_tokens":13000,"completion_tokens":900,"cost":0.0123,"prompt_tokens_details":{"cached_tokens":9800}}}"#,
+        let lines = [#"data: {"provider":"Google AI Studio","choices":[{"delta":{"content":"{}"}}]}"#,
+                     #"data: {"provider":"Google AI Studio","choices":[],"usage":{"prompt_tokens":13000,"completion_tokens":900,"cost":0.0123,"prompt_tokens_details":{"cached_tokens":9800}}}"#,
                      "data: [DONE]"]
         let stream = AsyncStream<String> { continuation in
             for line in lines { continuation.yield(line) }
@@ -1690,6 +1696,12 @@ final class ScreenAgentTests: XCTestCase {
         _ = try await WorkerAPI.collectStream(stream) { _ in }
         XCTAssertEqual(WorkerAPI.lastCost, 0.0123)
         XCTAssertEqual(WorkerAPI.lastCachedTokens, 9800)
+        // 22 Dec: 2 of 14 looks read the cache; the host of each look shows why.
+        XCTAssertEqual(WorkerAPI.lastProvider, "Google AI Studio")
+        XCTAssertEqual(LocalCostLog.providerNote(WorkerAPI.lastProvider), " via Google AI Studio")
+        XCTAssertEqual(LocalCostLog.providerNote(nil), "")
+        XCTAssertEqual(LocalCostLog.provider(in: Data(#"{"provider":"Google Vertex","choices":[]}"#.utf8)), "Google Vertex")
+        XCTAssertNil(LocalCostLog.provider(in: Data(#"{"choices":[]}"#.utf8)))
         XCTAssertEqual(LocalCostLog.cachedNote(9800), " (9800 cached)")
         XCTAssertEqual(LocalCostLog.cachedNote(0), "")
         XCTAssertEqual(LocalCostLog.cachedNote(nil), "")

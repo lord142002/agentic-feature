@@ -678,7 +678,8 @@ enum AgentPlanner {
         LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: schemaName.replacingOccurrences(of: "_", with: " ") + (careful ? "" : " (quick)")
                                                           + (backup ? " (backup)" : "")
                                                           + (vertex ? "" : LocalCostLog.cachedNote(LocalCostLog.cachedTokens(in: data))),
-                                                      model: loggedModel(model), inputTokens: usage.input, outputTokens: usage.output,
+                                                      model: loggedModel(model) + LocalCostLog.providerNote(vertex ? nil : LocalCostLog.provider(in: data)),
+                                                      inputTokens: usage.input, outputTokens: usage.output,
                                                       cost: reply.estimatedCost, milliseconds: reply.milliseconds))
         return reply
     }
@@ -734,7 +735,8 @@ enum AgentPlanner {
         LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: schemaName.replacingOccurrences(of: "_", with: " ")
                                                           + (careful ? "" : " (quick)") + " (streamed)"
                                                           + LocalCostLog.cachedNote(WorkerAPI.lastCachedTokens),
-                                                      model: loggedModel(model), inputTokens: usage?.input, outputTokens: usage?.output,
+                                                      model: loggedModel(model) + LocalCostLog.providerNote(WorkerAPI.lastProvider),
+                                                      inputTokens: usage?.input, outputTokens: usage?.output,
                                                       cost: reply.estimatedCost, milliseconds: reply.milliseconds))
         return reply
     }

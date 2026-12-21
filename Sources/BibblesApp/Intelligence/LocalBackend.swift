@@ -1051,6 +1051,23 @@ final class LocalCostLog {
         return " (\(tokens) cached)"
     }
 
+    /// The host OpenRouter sent a request to ("Google AI Studio", "Google Vertex"): a cache lives on one host, so a
+    /// look sent to another reads nothing from it (22 Dec: 2 of 14 looks read the instructions from the cache).
+    static func provider(in reply: Data) -> String? {
+        guard let object = (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any] else { return nil }
+        return providerName(object["provider"])
+    }
+
+    static func providerName(_ value: Any?) -> String? {
+        guard let name = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return nil }
+        return String(name.prefix(40))
+    }
+
+    /// For the Model column: " via Google AI Studio".
+    static func providerNote(_ name: String?) -> String {
+        name.map { " via " + $0 } ?? ""
+    }
+
     /// A Markdown table for the clipboard.
     func table() -> String {
         var lines = ["| Time | Feature | Model | In | Out | Est. cost | ms |", "|---|---|---|---|---|---|---|"]
