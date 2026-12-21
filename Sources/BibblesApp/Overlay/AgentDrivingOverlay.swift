@@ -34,7 +34,8 @@ final class AgentVoiceActivity: ObservableObject {
 @MainActor
 final class AgentDrivingOverlay {
     /// Small and quiet, like the system's own notch activity: 20 Dec feedback, the first pill was too big.
-    static let pillWidth: CGFloat = 400
+    /// 424, not 400: room for the model line's longest form ("… · medium task · medium thinking", 21 Dec).
+    static let pillWidth: CGFloat = 424
     static let pillHeight: CGFloat = 40
     /// With the model line under the step (model · task size · thinking, asked for, 21 Dec).
     static let pillHeightWithModel: CGFloat = 52
@@ -268,7 +269,7 @@ private struct AgentDrivingBarView: View {
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(AgentDrivingColors.modelText)
                         .lineLimit(1)
-                        .truncationMode(.middle)
+                        .truncationMode(.tail)
                         .id(modelLine)
                         .transition(.opacity)
                 }
