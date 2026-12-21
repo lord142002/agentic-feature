@@ -1344,7 +1344,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         }
         return actions.contains { action in
             switch action {
-            case let .click(_, label, final): return final || matches(label)
+            // A spot's label with a final word ("Pay") counts too: the plan no longer marks it final itself.
+            case let .click(_, label, final): return final || matches(label) || ScreenSafety.blockedWord(in: label) != nil
             case let .key(keys, final): return final || ["return", "enter"].contains(keys.lowercased())
             case let .press(target): return matches(target)
             default: return false

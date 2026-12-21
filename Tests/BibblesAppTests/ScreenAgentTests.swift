@@ -342,6 +342,28 @@ final class ScreenAgentTests: XCTestCase {
                        "unknown placeholders are never filled")
     }
 
+    /// 22 Dec: Bibbles asked "Click “done”?" before a checkmark that only finishes an edit. A spot's label is
+    /// the planner's guess at a name: the click carries only the planner's own "final", and the real name under
+    /// the point is checked when clicking (the label still counts for a nameless icon). The preview stays careful.
+    @MainActor
+    func testASpotsLabelIsCheckedAgainstTheRealNameWhenClicking() {
+        var screen = snapshot()
+        screen.screenFrame = CGRect(x: 0, y: 0, width: 1_000, height: 800)
+        let plan = ScreenPlan(summary: "", steps: [.click(x: 0.5, y: 0.5, label: "Apply", final: false)])
+        let preview = ScreenPlanValidator.preview(plan, snapshot: screen, request: "add a title", details: me)
+        guard case .click(_, let label, let final)? = preview.actions.first else { return XCTFail("click") }
+        XCTAssertEqual(label, "Apply")
+        XCTAssertFalse(final, "only the planner's own final travels; the label is checked against the real name")
+        XCTAssertTrue(preview.lines.first?.asksFirst == true, "the preview still says it may ask")
+        let marked = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: [.click(x: 0.4, y: 0.9, label: "", final: true)]),
+                                                 snapshot: screen, request: "reply and send", details: me)
+        guard case .click(_, _, let send)? = marked.actions.first else { return XCTFail("click") }
+        XCTAssertTrue(send, "a step the planner marked final always asks")
+        let system = ScreenAgentPrompt.system(replyLanguage: "")
+        XCTAssertTrue(system.contains("Not final: a step that only finishes or changes what is being edited in the app"))
+        XCTAssertTrue(system.contains("Done, a checkmark"))
+    }
+
     @MainActor
     func testSendIsDroppedWhenAnEarlierStepWasSkipped() {
         var screen = snapshot()

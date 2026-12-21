@@ -2641,7 +2641,8 @@ enum ScreenAX {
     }
 
     /// The title of the button or link under a screen point (to catch a "Buy" the plan called something else).
-    static func titleAt(_ point: CGPoint, retried: Bool = false) -> String? {
+    /// `parent: false`: the element's own name only, "" for a nameless icon (not its group's name).
+    static func titleAt(_ point: CGPoint, retried: Bool = false, parent: Bool = true) -> String? {
         var hit: AXUIElement?
         guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success,
               let element = hit else { return nil }
@@ -2651,10 +2652,10 @@ enum ScreenAX {
             let covering = bibblesWindows(at: point)
             covering.forEach { $0.orderOut(nil) }
             defer { covering.forEach { $0.orderFrontRegardless() } }
-            return Self.titleAt(point, retried: true)
+            return Self.titleAt(point, retried: true, parent: parent)
         }
         let name = title(element)
-        if !name.isEmpty { return name }
+        if !name.isEmpty || !parent { return name }
         return Self.element(element, kAXParentAttribute).map { title($0) }
     }
 
@@ -3092,8 +3093,9 @@ enum ScreenPlanValidator {
                 if let reason = blockedReason(label) { drop(index, reason); continue }
                 guard let target = point(x, y) else { drop(index, "Bibbles needs Screen Recording to click on screen"); continue }
                 let name = label.isEmpty ? "the spot shown" : "“\(label)”"
+                // The label is the planner's guess at a name: the click checks it against the real name there.
                 let asks = markedFinal || isFinal(label)
-                add(.click(target, label: label, final: asks), "Click \(name)", asksFirst: asks)
+                add(.click(target, label: label, final: markedFinal), "Click \(name)", asksFirst: asks)
             case .clickItem(let number, _, let markedFinal):
                 // The number names the exact item Accessibility found: no guessing from the screenshot.
                 switch snapshot.item(number) {
@@ -3996,7 +3998,7 @@ enum ScreenAgentPrompt {
         - mac {"tool":"open_website","input":{"url":"https://…"}} | set_dark_mode {"mode":"on|off|toggle"} | set_volume {"action":"set|up|down|mute|unmute","level":0-100} | set_brightness {"action":"set|up|down","level":0-100} | open_app {"name"}.
         Prefer menu, press, fill and save (exact) over click (approximate). For Mac-wide dark mode, volume or brightness use one mac step.
         To use the user's own details write ONLY placeholders: {{firstName}} {{lastName}} {{fullName}} {{email}} {{phone}} {{street}} {{city}} {{postalCode}} {{country}} {{company}} {{jobTitle}} {{website}}. You never see the values. Never fill passwords, card, bank, ID or one-time-code fields.
-        Final actions (send, submit, buy, pay, order, post, delete, sign up) are allowed only when the user asked for them: mark such click and key steps with "final": true. Bibbles asks the user before each one. Never empty the Trash, delete an account, quit apps, log out or shut down.
+        Final actions (send, submit, buy, pay, order, post, delete, sign up) are allowed only when the user asked for them: mark such click and key steps with "final": true. Bibbles asks the user before each one. Not final: a step that only finishes or changes what is being edited in the app, which the app can undo (Done, a checkmark, OK on a settings or formatting sheet, Close, deleting text you are editing): never mark these. Never empty the Trash, delete an account, quit apps, log out or shut down.
         After open_website, open_app, switch_app or open_file, stop there and set "done": false: Bibbles looks at the new window and asks you for the next steps. Without a screenshot, plan only steps that need none.
         Collecting several things ("the next 5 matches", "the top 10 results"): count the ones you can see. If fewer than asked are visible, "remember" those, then scroll down (or click "More"/"Show more") and set "done": false, and collect the rest in your next answer. Only switch_app once you have them ALL. Never write placeholders such as "(visible below)", "more below" or "not visible": go and read the real thing first.
         For a task in two apps: do the part in this app, "remember" what you need from it, then switch_app (or open_file). To email something you see, write compose_email right away in the same answer (no switch_app needed). To put something you see in a note, use new_note the same way (no switch_app). Once you have switched to another app, don't switch back unless something is really missing. Never type a value you didn't see or the user didn't say.
@@ -4222,6 +4224,13 @@ final class ScreenExecutor {
     var aboutNextConfirm: @MainActor (_ files: [URL], _ connectedApp: String?) -> Void = { _, _ in }
 
     init(inserter: FocusedTextInserter) { self.inserter = inserter }
+
+    /// Why Bibbles asks before a step: the planner marked it final, the real name has a final word, or only the
+    /// planner's label does. Only the kind and the word from Bibbles' own list, never text from the screen.
+    static func logAsk(plannerFinal: Bool, nameWord: String?, labelWord: String?) {
+        let why = plannerFinal ? "plannerFinal" : nameWord != nil ? "name" : "label"
+        Diagnostics.log("screen_agent", ["event": "asksFirst", "why": why, "word": nameWord ?? labelWord ?? ""])
+    }
 
     /// nil when it may go ahead; otherwise why it stopped.
     private func askFirstIfFinal(_ title: String, verb: String, in app: NSRunningApplication) async -> String? {
@@ -4515,6 +4524,7 @@ final class ScreenExecutor {
         }
         let sensitive = titles.first { ScreenSafety.blockedWord(in: $0) != nil }
         if final || sensitive != nil {
+            Self.logAsk(plannerFinal: final, nameWord: sensitive.flatMap(ScreenSafety.blockedWord(in:)), labelWord: nil)
             guard await confirm("Click “\(sensitive ?? label)”", app) else { return "Stopped before clicking." }
         }
         await AgentPointerController.shared.fly(to: first)
@@ -4748,7 +4758,14 @@ final class ScreenExecutor {
             if ScreenSafety.neverWord(in: underneath) != nil || ScreenSafety.neverWord(in: label) != nil {
                 return "“\(underneath.isEmpty ? label : underneath)” is never pressed by Bibbles"
             }
-            if isFinalStep || ScreenSafety.blockedWord(in: underneath) != nil || ScreenSafety.blockedWord(in: label) != nil {
+            // The real name under the point decides when the thing there has one of its own; the planner's label
+            // (its guess at a name) counts only for a nameless icon, such as a send arrow. 22 Dec: Bibbles asked
+            // "Click “done”?" before a harmless checkmark that finishes an edit.
+            let ownName = ScreenAX.titleAt(target, parent: false) ?? ""
+            let nameWord = ScreenSafety.blockedWord(in: underneath)
+            let labelWord = ownName.isEmpty ? ScreenSafety.blockedWord(in: label) : nil
+            if isFinalStep || nameWord != nil || labelWord != nil {
+                Self.logAsk(plannerFinal: isFinalStep, nameWord: nameWord, labelWord: labelWord)
                 let name = [underneath, label].first { !$0.isEmpty } ?? "this"
                 guard await confirm("Click “\(name)”", app) else { return "you stopped before “\(name)”" }
             }
@@ -4834,6 +4851,7 @@ final class ScreenExecutor {
         case .key(let keys, let isFinalStep):
             guard let parsed = ScreenKeys.parse(keys) else { return "Bibbles doesn't press \(keys)" }
             if isFinalStep {
+                Self.logAsk(plannerFinal: true, nameWord: nil, labelWord: nil)
                 guard await confirm("Press \(keys)", app) else { return "you stopped before \(keys)" }
                 // The question took the focus: put the cursor back where the text was typed.
                 if let lastTextElement {
