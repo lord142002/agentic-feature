@@ -2780,6 +2780,9 @@ enum ScreenPlanValidator {
         var opensDialog = false
         // Folders a make_folder of this answer makes (a later move may go into them).
         var madeFolders: [URL] = []
+        // Files a write_file of this answer makes (the name asked for, where it will be), so an
+        // open_file after it in the same answer opens it: one look for "write it in TextEdit".
+        var plannedWrites: [(asked: String, url: URL)] = []
         // A step that gives the planner something to read (look_up, list_files, read_file, calculate):
         // only more of those may follow, then Bibbles looks again with what they gave.
         var waitsForData = false
@@ -3155,6 +3158,9 @@ enum ScreenPlanValidator {
                 case .failure(let problem): drop(index, problem.reason)
                 case .success(let (task, line)):
                     if case .makeFolder(let url) = task { madeFolders.append(url.standardizedFileURL) }
+                    if case .writeFile(let url, _) = task {
+                        plannedWrites.append((url.lastPathComponent, ScreenFileTools.freeURL(url)))
+                    }
                     add(.file(task), line)
                     if fileStep.givesData { waitsForData = true }
                 }
@@ -3254,6 +3260,10 @@ enum ScreenPlanValidator {
                 guard !parts.isEmpty else { drop(index, "nothing to write into the email"); continue }
                 add(.composeEmail(parts), "Write the email — " + described.joined(separator: " · "))
             case .openFile(let name, let folder):
+                if let written = plannedWrite(name, in: plannedWrites) {
+                    add(.openFile(written), "Open “\(written.lastPathComponent)” from \(ScreenSaveLocation.display(written.deletingLastPathComponent()))")
+                    continue
+                }
                 if let made = knownFile(name, in: knownFiles), !ScreenFileFinder.runnable.contains(made.pathExtension.lowercased()) {
                     add(.openFile(made), "Open “\(made.lastPathComponent)” from \(ScreenSaveLocation.display(made.deletingLastPathComponent()))")
                     continue
@@ -3280,6 +3290,16 @@ enum ScreenPlanValidator {
             if !preview.notes.contains(note) { preview.notes.append(note) }
         }
         return preview
+    }
+
+    /// The file a write_file earlier in this answer will make, when open_file names it (with or
+    /// without its extension).
+    static func plannedWrite(_ name: String, in planned: [(asked: String, url: URL)]) -> URL? {
+        let wanted = ToolGateText.fold((name as NSString).lastPathComponent)
+        return planned.last { entry in
+            let asked = ToolGateText.fold(entry.asked)
+            return asked == wanted || ToolGateText.fold((entry.asked as NSString).deletingPathExtension) == wanted
+        }?.url
     }
 
     /// A file this task listed or made, named exactly (still there).
@@ -3708,6 +3728,7 @@ enum ScreenAgentPrompt {
         - list_files {"folder":"Downloads","kind":"pdf"}: the folder's files, newest first, with type, size and date (kind optional: pdf, image, document, spreadsheet, video, audio, archive, or an extension). You get the list on the next look.
         - read_file {"name":"Invoice March.pdf","folder":"Downloads"}: the text of a PDF, Word, RTF, web, text or CSV file, on the next look. Read only what the task needs.
         - write_file {"name":"Trip plan.md","folder":"Desktop","text":"…"}: a NEW .txt, .md, .csv, .html or .json file with this text (default folder Desktop).
+          Text the user wants written in TextEdit (a poem, letter, application, notes, a list), or saved as a text file, takes ONE answer: write_file with the whole text (a name from the request or the one they gave, .txt unless they said otherwise; their folder, else Desktop), then open_file with that name in the same answer so it shows in TextEdit, "done": false (Bibbles checks it once). Never open TextEdit to type it there, and never use its Open or Save windows. The same when the app they named for it (Pages, Word) isn't on this Mac: say so in your answer.
         - make_folder {"name":"Invoices","folder":"Desktop"}
         - move_files {"files":["a.pdf","b.pdf"],"folder":"Downloads","to":"Desktop/Invoices"}; copy_files the same, to copy. A folder that isn't there yet: make_folder first, in the same answer.
         - rename_file {"name":"IMG_2041.jpg","folder":"Downloads","new_name":"Goa beach.jpg"}
@@ -3722,7 +3743,7 @@ enum ScreenAgentPrompt {
         Items: the description numbers every button and field it can see ([n]) and gives "@ x,y" (0-1000 on the screenshot) for those on screen. To click a listed item use {"element": n} with its exact name as the label. In a browser, items listed as "page link", "page button", "page day", "page option"… were read from the web page by the browser itself: their names and places are exact, so click them by element number rather than x/y, and read names, prices, times and dates from "Visible page text" rather than from the picture.
         Searching a website: when you know its search address, open the results directly with open_website instead of filling its form (one look instead of several), e.g. MakeMyTrip flights https://www.makemytrip.com/flight/search?itinerary=BOM-PNQ-28/12/2026&tripType=O&paxType=A-1_C-0_I-0&intl=false&cabinClass=E (airport codes, date DD/MM/YYYY, intl=true when a city is abroad, A-2 for 2 adults), Google Flights https://www.google.com/travel/flights?q=Flights%20from%20Mumbai%20to%20Pune%20on%202026-12-28, Amazon https://www.amazon.in/s?k=wireless+earbuds, Flipkart https://www.flipkart.com/search?q=wireless+earbuds, YouTube https://www.youtube.com/results?search_query=lofi+music, Google https://www.google.com/search?q=…; use the site and browser the user named. On the next look check that the results match the request (places, date, item); if not, fill the form instead. A date without a year is the next one from today.
         "Cheapest", "fastest", "earliest", "best rated" and the like: first use the site's own Sort or Filter (or its sort in the address), then read the results; never take them from an unsorted first page.
-        - mac {"tool":"open_website","input":{"url":"https://…"}} | set_dark_mode {"mode":"on|off|toggle"} | set_volume {"action":"set|up|down|mute|unmute","level":0-100} | set_brightness {"action":"up|down"} | open_app {"name"}.
+        - mac {"tool":"open_website","input":{"url":"https://…"}} | set_dark_mode {"mode":"on|off|toggle"} | set_volume {"action":"set|up|down|mute|unmute","level":0-100} | set_brightness {"action":"set|up|down","level":0-100} | open_app {"name"}.
         Prefer menu, press, fill and save (exact) over click (approximate). For Mac-wide dark mode, volume or brightness use one mac step.
         To use the user's own details write ONLY placeholders: {{firstName}} {{lastName}} {{fullName}} {{email}} {{phone}} {{street}} {{city}} {{postalCode}} {{country}} {{company}} {{jobTitle}} {{website}}. You never see the values. Never fill passwords, card, bank, ID or one-time-code fields.
         Final actions (send, submit, buy, pay, order, post, delete, sign up) are allowed only when the user asked for them: mark such click and key steps with "final": true. Bibbles asks the user before each one. Never empty the Trash, delete an account, quit apps, log out or shut down.

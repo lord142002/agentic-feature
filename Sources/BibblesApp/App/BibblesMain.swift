@@ -289,6 +289,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     private var pendingSelectionMark: Task<CGRect?, Never>?
     private var appActivationObserver: NSObjectProtocol?
     private var resumeObserver: NSObjectProtocol?
+    private var timerObserver: NSObjectProtocol?
     private let formScanner = FormFieldScanner()
     /// How long after a screenshot its on-screen marks may still be drawn.
     private static let markMaximumAge: TimeInterval = 30
@@ -2628,6 +2629,10 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != ownPID {
             lastExternalApp = front
         }
+        timerObserver = NotificationCenter.default.addObserver(forName: BibblesTimers.ended, object: nil, queue: .main) { [weak self] note in
+            let message = note.userInfo?["message"] as? String ?? "Time's up."
+            Task { @MainActor in self?.showTimerEnded(message) }
+        }
         #if BIBBLES_DEVELOPER
         resumeObserver = NotificationCenter.default.addObserver(forName: .bibblesResumeAgentTask, object: nil, queue: .main) { [weak self] note in
             let messageID = note.userInfo?["message"] as? UUID
@@ -2894,6 +2899,15 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         dismissTask?.cancel()
         overlay.hide()
         return true
+    }
+
+    /// A timer ended (it has rung): said in the answer card, unless Bibbles is busy with something
+    /// else right now, which the card would cut off.
+    private func showTimerEnded(_ message: String) {
+        guard case .idle = interaction.state else { return }
+        interaction.transition(to: .transcript(message, isFinal: true))
+        overlay.showNearCursor()
+        scheduleDismissal(afterNanoseconds: 10_000_000_000)
     }
 
     /// When a Files or Apps agent is done and its card is closed, the

@@ -118,7 +118,15 @@ struct MusicAction {
             guard #available(macOS 14.0, *) else {
                 throw MacActionError.failed("Catalog playback requires macOS 14 or newer. This track isn't in your local Music library.")
             }
-            return try await AppleMusicCatalog.play(query: query, kind: kind == "genre" ? .genre : .song)
+            do {
+                return try await AppleMusicCatalog.play(query: query, kind: kind == "genre" ? .genre : .song)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Bibbles' own player needs Apple Music access (MusicKit) for this app: without it, the
+                // Music app shows the song instead, one click from playing.
+                return try openInMusicApp(because: error.localizedDescription)
+            }
         }
         return MacActionResult(message: "\(operation.rawValue.capitalized) requested in \(player.name)\(query.isEmpty ? "" : ": \(query)").")
     }
@@ -130,6 +138,24 @@ struct MusicAction {
             throw MacActionError.failed("Couldn't open \(player.name) search.")
         }
         return MacActionResult(message: "Opened \(player.name) results for ‘\(query)’. Select a result and press Play. I haven't started playback.", showsDetails: true)
+    }
+
+    @MainActor
+    private func openInMusicApp(because problem: String) throws -> MacActionResult {
+        try Task.checkCancellation()
+        guard let app = MusicPlayer.appleMusic.installedURL else { throw MacActionError.appNotFound(MusicPlayer.appleMusic.name) }
+        NSWorkspace.shared.open([Self.searchURL(player: .appleMusic, query: query)], withApplicationAt: app,
+                                configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
+        Diagnostics.log("music", ["event": "openedInMusicApp", "problem": String(problem.prefix(160))])
+        return MacActionResult(message: "Opened ‘\(query)’ in the Music app: press Play on it there. Bibbles couldn't play it itself (\(Self.shortProblem(problem))).",
+                               showsDetails: true)
+    }
+
+    /// The MusicKit reason, without the advice sentence that follows it.
+    static func shortProblem(_ problem: String) -> String {
+        let reason = problem.replacingOccurrences(of: "Apple Music couldn't start playback: ", with: "")
+        let first = reason.components(separatedBy: ". ").first ?? reason
+        return String(first.trimmingCharacters(in: CharacterSet(charactersIn: ". ")).prefix(120))
     }
 
     private static func execute(script: String, query: String, player: MusicPlayer) async throws -> String {

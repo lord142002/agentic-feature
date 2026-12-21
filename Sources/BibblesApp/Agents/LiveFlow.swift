@@ -589,7 +589,7 @@ enum LiveContext {
 enum LiveMacTools {
     static let names: Set<String> = ["music", "lock_screen", "open_folder", "find_files", "create_folder", "rename_item",
                                      "create_reminder", "create_calendar_event", "set_volume", "set_brightness",
-                                     "set_dark_mode"]
+                                     "set_dark_mode", "set_timer"]
 
     /// One agent tool ({name, description, input_schema}) as a Live declaration. Gemini spells types in
     /// capitals; Qwen (OpenAI style) adds "type": "function".
@@ -1070,7 +1070,7 @@ struct LiveCallQueue: Equatable {
     /// Tools that never touch the screen or the app in front.
     static let offScreenTools: Set<String> = ["move_files", "undo_files", "create_reminder", "create_calendar_event",
                                               "set_volume", "set_brightness", "set_dark_mode", "find_files", "create_folder",
-                                              "rename_item", "clear_drawing"]
+                                              "rename_item", "clear_drawing", "set_timer"]
 
     static func lane(_ tool: String) -> Lane { offScreenTools.contains(tool) ? .offScreen : .screen }
 

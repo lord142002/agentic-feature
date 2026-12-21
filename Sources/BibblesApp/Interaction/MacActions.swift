@@ -351,12 +351,45 @@ enum MacControls {
         }
     }
 
-    /// Presses the system brightness keys (works for built-in displays).
-    static func brightness(action: String, steps: Int?) -> MacActionResult {
-        let up = action.lowercased() != "down"
-        let count = max(1, min(steps ?? 4, 16))
+    /// Brighter or dimmer with the system brightness keys (built-in screen), or "set" to a
+    /// percentage: exactly where the system allows it, else in the keys' 16 steps.
+    static func brightness(action: String, steps: Int?, level: Int? = nil) -> MacActionResult {
+        let action = action.lowercased()
+        if action == "set" || (action != "up" && action != "down" && level != nil) {
+            let percent = max(0, min(level ?? 50, 100))
+            if setExactBrightness(Float(max(percent, 1)) / 100) {
+                return MacActionResult(message: "Brightness set to \(percent)%")
+            }
+            guard builtInDisplay() != nil else {
+                return MacActionResult(message: "Brightness can only be set on the Mac's built-in screen")
+            }
+            // From the nearer end, so the screen never goes dark on the way to a bright level.
+            let target = keySteps(forPercent: percent)
+            if percent >= 50 {
+                pressBrightnessKey(up: true, times: brightnessKeySteps)
+                pressBrightnessKey(up: false, times: brightnessKeySteps - target)
+            } else {
+                pressBrightnessKey(up: false, times: brightnessKeySteps)
+                pressBrightnessKey(up: true, times: target)
+            }
+            return MacActionResult(message: "Brightness set to about \(percent)%")
+        }
+        let up = action != "down"
+        pressBrightnessKey(up: up, times: max(1, min(steps ?? 4, brightnessKeySteps)))
+        return MacActionResult(message: up ? "Brightness up" : "Brightness down")
+    }
+
+    /// The brightness keys move the built-in screen in 16 steps.
+    static let brightnessKeySteps = 16
+
+    /// Key presses up from the bottom for a percentage: at least one, so the screen stays lit.
+    static func keySteps(forPercent percent: Int) -> Int {
+        max(1, min(brightnessKeySteps, Int((Double(max(0, min(percent, 100))) * Double(brightnessKeySteps) / 100).rounded())))
+    }
+
+    private static func pressBrightnessKey(up: Bool, times: Int) {
         let key: Int = up ? 2 : 3 // NX_KEYTYPE_BRIGHTNESS_UP / _DOWN
-        for _ in 0..<count {
+        for _ in 0..<max(0, times) {
             for down in [true, false] {
                 let flags = NSEvent.ModifierFlags(rawValue: down ? 0xa00 : 0xb00)
                 let data1 = (key << 16) | ((down ? 0xa : 0xb) << 8)
@@ -366,7 +399,31 @@ enum MacControls {
                 event?.cgEvent?.post(tap: .cghidEventTap)
             }
         }
-        return MacActionResult(message: up ? "Brightness up" : "Brightness down")
+    }
+
+    static func builtInDisplay() -> CGDirectDisplayID? {
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return nil }
+        var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetOnlineDisplayList(count, &displays, &count) == .success else { return nil }
+        return displays.prefix(Int(count)).first { CGDisplayIsBuiltin($0) != 0 }
+    }
+
+    private typealias SetBrightness = @convention(c) (CGDirectDisplayID, Float) -> Int32
+    private typealias GetBrightness = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
+    private static let displayServices = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY)
+
+    /// The built-in screen's exact brightness (0–1) through the system's DisplayServices, read back
+    /// to be sure it took; false where that isn't available, and the keys are used instead.
+    private static func setExactBrightness(_ value: Float) -> Bool {
+        guard let handle = displayServices, let display = builtInDisplay(),
+              let setSymbol = dlsym(handle, "DisplayServicesSetBrightness"),
+              let getSymbol = dlsym(handle, "DisplayServicesGetBrightness") else { return false }
+        let set = unsafeBitCast(setSymbol, to: SetBrightness.self)
+        let get = unsafeBitCast(getSymbol, to: GetBrightness.self)
+        guard set(display, value) == 0 else { return false }
+        var now: Float = -1
+        return get(display, &now) == 0 && abs(now - value) < 0.07
     }
 
     static func darkMode(_ mode: String) throws -> MacActionResult {
@@ -379,5 +436,61 @@ enum MacControls {
         try runAppleScript("tell application \"System Events\" to tell appearance preferences to set dark mode to \(value)")
         let isDark = (try? runAppleScript("tell application \"System Events\" to tell appearance preferences to get dark mode"))?.booleanValue
         return MacActionResult(message: isDark == false ? "Light mode on" : "Dark mode on")
+    }
+}
+
+/// Timers Bibbles keeps itself ("set a timer for 5 minutes"): when one ends it rings and Bibbles
+/// says so. They last while Bibbles is open.
+@MainActor
+enum BibblesTimers {
+    nonisolated static let ended = Notification.Name("BibblesTimerEnded")
+    static let longest: Double = 24 * 60 * 60
+    private static var running: [UUID: Task<Void, Never>] = [:]
+
+    static func start(seconds: Double, label: String?) throws -> MacActionResult {
+        guard seconds.isFinite, seconds >= 1, seconds <= longest else {
+            throw MacActionError.failed("A timer can run from 1 second to 24 hours.")
+        }
+        let length = Int(seconds.rounded())
+        let name = label?.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60)
+        let title = name.flatMap { $0.isEmpty ? nil : " “\($0)”" } ?? ""
+        let id = UUID()
+        running[id] = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(length) * 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            running[id] = nil
+            ring()
+            NotificationCenter.default.post(name: ended, object: nil,
+                                            userInfo: ["message": "Time's up: your \(describe(length)) timer\(title) is done."])
+        }
+        let end = Date().addingTimeInterval(TimeInterval(length))
+        let time = DateFormatter.localizedString(from: end, dateStyle: .none, timeStyle: length < 60 ? .medium : .short)
+        return MacActionResult(message: "Timer\(title) set for \(describe(length)): it rings at \(time). Keep Bibbles open.")
+    }
+
+    static func cancelAll() -> MacActionResult {
+        let count = running.count
+        running.values.forEach { $0.cancel() }
+        running = [:]
+        return MacActionResult(message: count == 0 ? "No timer is running" : count == 1 ? "Timer cancelled" : "\(count) timers cancelled")
+    }
+
+    /// "45 sec", "5 min", "2 min 30 sec", "1 hr 30 min".
+    nonisolated static func describe(_ seconds: Int) -> String {
+        let hours = seconds / 3_600, minutes = seconds % 3_600 / 60, rest = seconds % 60
+        var parts: [String] = []
+        if hours > 0 { parts.append("\(hours) hr") }
+        if minutes > 0 { parts.append("\(minutes) min") }
+        if rest > 0 || parts.isEmpty { parts.append("\(rest) sec") }
+        return parts.joined(separator: " ")
+    }
+
+    private static func ring() {
+        Task { @MainActor in
+            for _ in 0..<3 {
+                NSSound(named: "Glass")?.play()
+                try? await Task.sleep(nanoseconds: 1_100_000_000)
+            }
+        }
     }
 }

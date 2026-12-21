@@ -29,6 +29,40 @@ final class CommandAgentTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testTimersAreCommandsBibblesKeeps() throws {
+        let router = IntentRouter()
+        for command in ["Set a timer for 5 minutes", "set a 10 minute timer", "Start a timer for 30 seconds",
+                        "Timer for 2 minutes", "5 min ka timer laga do", "Cancel the timer"] {
+            XCTAssertTrue(router.isCommandRequest(command), command)
+        }
+        XCTAssertFalse(router.isCommandRequest("What is a kitchen timer"))
+        XCTAssertTrue(CommandAgent.tools.contains { $0["name"] as? String == "set_timer" })
+        XCTAssertTrue(CommandAgent.harmlessTools.contains("set_timer"))
+        XCTAssertEqual(BibblesTimers.describe(45), "45 sec")
+        XCTAssertEqual(BibblesTimers.describe(300), "5 min")
+        XCTAssertEqual(BibblesTimers.describe(150), "2 min 30 sec")
+        XCTAssertEqual(BibblesTimers.describe(5_400), "1 hr 30 min")
+        for bad in [0, -5, .nan, .infinity, 1e100, 25 * 3_600] as [Double] {
+            XCTAssertThrowsError(try BibblesTimers.start(seconds: bad, label: nil), "\(bad)")
+        }
+        let set = try BibblesTimers.start(seconds: 300, label: "Tea")
+        XCTAssertTrue(set.message.hasPrefix("Timer “Tea” set for 5 min: it rings at "), set.message)
+        XCTAssertEqual(BibblesTimers.cancelAll().message, "Timer cancelled")
+        XCTAssertEqual(BibblesTimers.cancelAll().message, "No timer is running")
+    }
+
+    func testBrightnessCanBeSetToAPercentage() {
+        let schema = CommandAgent.tools.first { $0["name"] as? String == "set_brightness" }?["input_schema"] as? [String: Any]
+        XCTAssertNotNil((schema?["properties"] as? [String: Any])?["level"])
+        // The keys' 16 steps, and never all the way to a dark screen.
+        XCTAssertEqual(MacControls.keySteps(forPercent: 50), 8)
+        XCTAssertEqual(MacControls.keySteps(forPercent: 100), 16)
+        XCTAssertEqual(MacControls.keySteps(forPercent: 75), 12)
+        XCTAssertEqual(MacControls.keySteps(forPercent: 0), 1)
+        XCTAssertEqual(MacControls.keySteps(forPercent: 140), 16)
+    }
+
     func testParsesToolCalls() throws {
         let response: [String: Any] = ["content": [
             ["type": "text", "text": "Opening it."],

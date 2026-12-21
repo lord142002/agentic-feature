@@ -16,6 +16,13 @@ final class MusicActionTests: XCTestCase {
         }
     }
 
+    func testMusicKitProblemIsShortWhenTheMusicAppTakesOver() {
+        XCTAssertEqual(MusicAction.shortProblem("Apple Music couldn't start playback: Failed to request developer token. Check your subscription and Bibbles' MusicKit app service."),
+                       "Failed to request developer token")
+        XCTAssertEqual(MusicAction.shortProblem("Apple Music access isn't ready. Check Bibbles' MusicKit app service and your Apple Music sign-in."),
+                       "Apple Music access isn't ready")
+    }
+
     func testLocalControlsAndModelConfirmation() {
         let plan = MusicRequest.localPlan("Skip this track!")!
         XCTAssertEqual(plan.calls[0].string("action"), "next")

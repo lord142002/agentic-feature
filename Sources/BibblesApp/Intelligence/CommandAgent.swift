@@ -90,8 +90,12 @@ enum CommandAgent {
         tool("set_volume", "Change the Mac's sound volume.",
              ["action": prop("string", "set, up, down, mute or unmute"),
               "level": prop("integer", "For set: 0-100. For up/down: how much to change, default 15")], required: ["action"]),
-        tool("set_brightness", "Make the built-in screen brighter or dimmer.",
-             ["action": prop("string", "up or down"), "steps": prop("integer", "1-16, default 4")], required: ["action"]),
+        tool("set_brightness", "Make the built-in screen brighter or dimmer, or set it to a percentage.",
+             ["action": prop("string", "up, down or set"), "steps": prop("integer", "For up/down: 1-16, default 4"),
+              "level": prop("integer", "For set: 0-100 percent")], required: ["action"]),
+        tool("set_timer", "Start a countdown timer that rings when it ends (Bibbles keeps it while it is open), or cancel the running timers.",
+             ["minutes": prop("number", "Length in minutes, e.g. 5, 90 or 0.5"), "seconds": prop("integer", "Extra seconds, optional"),
+              "label": prop("string", "Optional name, e.g. Tea"), "action": prop("string", "start (default) or cancel")], required: []),
         tool("set_dark_mode", "Switch macOS dark mode.",
              ["mode": prop("string", "on, off or toggle")], required: ["mode"])
     ]
@@ -115,6 +119,7 @@ enum CommandAgent {
         You are Bibbles, carrying out the user's spoken command on their Mac with the tools provided. The request may be in English or Hinglish and come from speech recognition, so fix obvious mis-hearings.
         Current local time: \(formatter.string(from: now)) (\(timeZone.identifier)). Resolve times like "tomorrow at 10" or "in 20 minutes" against this, and always include the UTC offset in dates.
         Call the tool or tools needed, in order, without asking follow-up questions; pick sensible defaults (desktop for folders, one hour for meetings). For "open X": use open_app for apps and open_website for websites (YouTube, Gmail, etc.).
+        For "set a timer for 5 minutes" (or "5 min ka timer laga do") use set_timer; for an exact brightness ("brightness 50%") use set_brightness with action set and level.
         If no tool can do the request (for example deleting files, sending messages, Do Not Disturb), reply in one short sentence saying what you can do instead.
         """ + (ToolGate.isEnabled ? "\n" + ToolGate.replyLanguageRule : "")
     }
@@ -170,7 +175,7 @@ enum CommandAgent {
 
     /// Tools that only look things up, or make small changes the user can undo
     /// in a second (volume, brightness, dark mode, showing a folder).
-    static let harmlessTools: Set<String> = ["find_files", "open_folder", "set_volume", "set_brightness", "set_dark_mode"]
+    static let harmlessTools: Set<String> = ["find_files", "open_folder", "set_volume", "set_brightness", "set_dark_mode", "set_timer"]
 
     /// The model chooses the tools, so anything lasting, or anything the user
     /// didn't clearly name, is shown to them and confirmed before it runs.
@@ -301,7 +306,18 @@ enum CommandAgent {
         case "set_volume":
             return try MacControls.volume(action: call.string("action") ?? "set", level: call.int("level"))
         case "set_brightness":
-            return MacControls.brightness(action: call.string("action") ?? "up", steps: call.int("steps"))
+            return MacControls.brightness(action: call.string("action") ?? (call.int("level") == nil ? "up" : "set"),
+                                          steps: call.int("steps"), level: call.int("level"))
+        case "set_timer":
+            if call.string("action")?.lowercased() == "cancel" { return BibblesTimers.cancelAll() }
+            func number(_ key: String) -> Double {
+                switch call.input[key] {
+                case .number(let value)?: return value
+                case .string(let value)?: return Double(value) ?? 0
+                default: return 0
+                }
+            }
+            return try BibblesTimers.start(seconds: number("minutes") * 60 + number("seconds"), label: call.string("label"))
         case "set_dark_mode":
             return try MacControls.darkMode(call.string("mode") ?? "toggle")
         default:

@@ -25,7 +25,7 @@ enum RouterPrompt {
     screen: needs to SEE the screen: what is this, where is X, explain this error/setting/chart/page, how do I do X in this app.
     search: an ANSWER that needs live or changing information from the web: news, prices, rates, scores, results, fixtures, weather, today, latest, current versions, opening hours.
     deep: a genuinely hard task: complex debugging without visible code, multi-step maths or logic, long analysis, careful comparison, strategy, big documents.
-    command: ONE quick action on the Mac and nothing more: open or quit one app or website, play/pause/skip music, volume, brightness, dark mode, lock screen, reminders, calendar events.
+    command: ONE quick action on the Mac and nothing more: open or quit one app or website, play/pause/skip music, volume, brightness, dark mode, lock screen, reminders, calendar events, a timer.
     form_fill: fill in a form that is on screen (sign-up, checkout, application, contact form).
     file_action: find, rename, move, organise or create files or folders on the Mac.
     unclear: you cannot tell what the user wants.

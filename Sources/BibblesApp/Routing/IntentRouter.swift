@@ -165,14 +165,18 @@ struct IntentRouter {
             // volume, brightness, dark mode
             #"(?:set|turn|increase|decrease|raise|lower|reduce|change|make|put|switch|enable|disable)\b.*\b(?:volume|sound|brightness|dark mode|light mode)\b"#,
             #"(?:mute|unmute|volume|brightness|dark mode|light mode)\b"#,
-            #"(?:make|turn) (?:the )?(?:screen|display) (?:brighter|dimmer|darker)\b"#
+            #"(?:make|turn) (?:the )?(?:screen|display) (?:brighter|dimmer|darker)\b"#,
+            // timers
+            #"(?:set|start|put|add|create|make|cancel|stop) (?:a |an |the |my )?(?:\d+[\w ]{0,20} )?timer\b"#,
+            #"timer (?:for|of) \d"#
         ]
         if patterns.contains(where: { normalized.range(of: prefix + $0, options: .regularExpression) != nil }) {
             return true
         }
         let hinglish = ["kholo", "khol do", "khol de", "yaad dila", "reminder laga", "reminder set kar",
                         "volume badha", "volume kam", "awaaz badha", "awaaz kam", "brightness badha", "brightness kam",
-                        "dark mode on", "dark mode off", "dhundo", "dhoondo", "dhund do", "meeting laga", "meeting set kar"]
+                        "dark mode on", "dark mode off", "dhundo", "dhoondo", "dhund do", "meeting laga", "meeting set kar",
+                        "timer laga", "timer set kar", "timer lagao"]
         return hinglish.contains(where: normalized.contains)
     }
 

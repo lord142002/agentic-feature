@@ -1236,6 +1236,17 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertNotNil(stepFields?["files"])
     }
 
+    func testATextFileIsWrittenAndOpenedInOneLook() {
+        let poem = URL(fileURLWithPath: "/Users/me/Desktop/poem 2.txt")
+        let planned = [(asked: "poem.txt", url: poem)]
+        XCTAssertEqual(ScreenPlanValidator.plannedWrite("poem.txt", in: planned), poem)
+        XCTAssertEqual(ScreenPlanValidator.plannedWrite("Poem", in: planned), poem)
+        XCTAssertNil(ScreenPlanValidator.plannedWrite("letter.txt", in: planned))
+        let prompt = ScreenAgentPrompt.system(replyLanguage: "")
+        XCTAssertTrue(prompt.contains("Never open TextEdit to type it there"))
+        XCTAssertTrue(prompt.contains(#"set_brightness {"action":"set|up|down","level":0-100}"#))
+    }
+
     @MainActor
     func testStepsThatGiveDataEndTheAnswer() {
         // A sum and a web search may go together; the table that needs them waits for the next look.
