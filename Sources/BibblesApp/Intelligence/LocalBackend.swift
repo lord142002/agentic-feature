@@ -576,7 +576,13 @@ struct LocalBackend: Backend {
             "usage": ["include": true]
         ]
         if search { body["plugins"] = [["id": "web", "max_results": 5]] }
-        if let effort { body["reasoning"] = ["effort": effort] }
+        if let effort {
+            body["reasoning"] = ["effort": effort]
+        } else if search, model.hasPrefix("deepseek/") {
+            // A search only writes up what the web found: DeepSeek answers straight away, without thinking
+            // first (by default it thought for about a third of its answer; tested 21 Dec with thinking off: a full answer).
+            body["reasoning"] = ["enabled": false]
+        }
         var request = try openRouterRequest(path: "chat/completions", json: body, key: key)
         if stream { request.timeoutInterval = streamTimeout }
         return request

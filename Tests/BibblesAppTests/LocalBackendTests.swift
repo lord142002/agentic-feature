@@ -264,6 +264,8 @@ final class LocalBackendTests: XCTestCase {
         let search = StubURLProtocol.json(of: StubURLProtocol.requests[1])
         XCTAssertEqual((search["plugins"] as? [[String: Any]])?.first?["id"] as? String, "web")
         XCTAssertEqual((search["plugins"] as? [[String: Any]])?.first?["max_results"] as? Int, 5)
+        XCTAssertEqual((search["reasoning"] as? [String: Any])?["enabled"] as? Bool, false, "a search answers without thinking first")
+        XCTAssertNil(light["reasoning"], "light chat keeps the model's own setting")
         let deep = StubURLProtocol.json(of: StubURLProtocol.requests[2])
         XCTAssertEqual(StubURLProtocol.requests[2].url?.absoluteString, "https://api.anthropic.com/v1/messages")
         XCTAssertEqual(deep["model"] as? String, "claude-sonnet-5-5")
