@@ -1806,6 +1806,9 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertTrue(system.contains("\"answer\""))
         XCTAssertTrue(system.contains("press escape before return"))
         XCTAssertTrue(ScreenAgentSession.checkLine.hasPrefix("CHECK before finishing"))
+        // What the user named must be recognisable as it: labelled, not a plain shape (any app; Figma, 21 Dec).
+        XCTAssertTrue(ScreenAgentSession.checkLine.contains("a plain shape or an empty box isn't it yet"))
+        XCTAssertTrue(system.contains("A plain shape or an empty box is not that thing yet."))
     }
 
     func testOfficeAppsGoOneStepAtATime() {

@@ -91,7 +91,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// Told to the planner before Done: the screen must show every part of the task.
     static let checkLine = "CHECK before finishing: you said the task is done. Look at this screen and confirm that every item "
         + "of the task plan and of the request is really visible as done (the item in the list, the star filled, the right "
-        + "page or result open, the text on the page). If anything is missing or wrong, give the steps to do it now. "
+        + "page or result open, the text on the page). Everything the user named must be recognisable on screen as that "
+        + "thing: a field, button, heading, column or slide shows its label, placeholder or text (an Email box shows "
+        + "\"Email\", a Login button says \"Login\"); a plain shape or an empty box isn't it yet. "
+        + "If anything is missing or wrong, give the steps to do it now. "
         + "If everything is right, answer done:true with NO steps, and the answer if the user asked something. "
         + "Work done through a connected app (\"Connected app …, … done\" in Already done) is not on this screen: "
         + "it is done, never do it again."
@@ -1111,8 +1114,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     }
 
     /// Tasks of several parts or plan items, planned by the AI, with time and looks left.
+    /// Medium tasks too, in every app (21 Dec): with hard tasks off every big task is sized medium, and a Figma
+    /// login screen was called done with three unlabelled boxes. Small tasks (one or two steps) aren't checked.
     private var shouldCheck: Bool {
-        checks < 2 && !madeOnMac && !apiOnly && (sizing.map { $0.size == .hard } ?? true) && (checklist.items.count >= 2 || round > 1) && round < roundLimit
+        checks < 2 && !madeOnMac && !apiOnly && (sizing.map { $0.size != .small } ?? true) && (checklist.items.count >= 2 || round > 1) && round < roundLimit
             && Date().timeIntervalSince(startedAt) < Self.maxDuration - 30
     }
 
