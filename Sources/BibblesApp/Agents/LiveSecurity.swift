@@ -6,8 +6,8 @@ import Carbon
 enum LiveSecurity {
     static let restrictedBundles: Set<String> = [
         "com.apple.terminal", "com.googlecode.iterm2", "dev.warp.warp-stable",
-        "com.apple.keychainaccess", "com.apple.passwords", "com.apple.systempreferences",
-        "com.apple.systemsettings", "com.apple.scripteditor2", "com.apple.automator",
+        "com.apple.keychainaccess", "com.apple.passwords",
+        "com.apple.scripteditor2", "com.apple.automator",
         "com.apple.activitymonitor", "com.apple.diskutility", "com.apple.console",
         "com.apple.securityagent", "com.apple.authorizationhost", "com.apple.loginwindow",
         "com.1password.1password", "com.agilebits.onepassword7", "com.bitwarden.desktop",
@@ -18,7 +18,7 @@ enum LiveSecurity {
         let id = (bundleID ?? "").lowercased()
         let cleaned = ScreenApps.cleaned(name)
         return restrictedBundles.contains(id) || ScreenApps.isNeverSwitch(name)
-            || ["system settings", "system preferences", "passwords", "1password", "bitwarden", "lastpass", "dashlane"].contains(cleaned)
+            || ["passwords", "1password", "bitwarden", "lastpass", "dashlane"].contains(cleaned)
             || id.hasPrefix("com.1password.") || id.hasPrefix("com.bitwarden.")
     }
 

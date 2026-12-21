@@ -22,7 +22,8 @@ final class LiveSecurityTests: XCTestCase {
 
     func testBundleIdentityAndSensitiveWindow() {
         XCTAssertTrue(LiveSecurity.restricted(bundleID: "com.apple.Terminal", name: "Renamed"))
-        XCTAssertTrue(LiveSecurity.restricted(bundleID: "com.apple.systempreferences", name: "Settings"))
+        XCTAssertFalse(LiveSecurity.restricted(bundleID: "com.apple.systempreferences", name: "System Settings"))
+        XCTAssertFalse(LiveSecurity.restricted(bundleID: "com.apple.systemsettings", name: "System Settings"))
         XCTAssertTrue(LiveSecurity.sensitiveTitle("Bank account sign in"))
         XCTAssertFalse(LiveSecurity.restricted(bundleID: "com.apple.TextEdit", name: "TextEdit"))
     }
