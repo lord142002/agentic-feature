@@ -28,10 +28,10 @@ final class AgentSizingTests: XCTestCase {
         withPicks(light: ModelCatalog.haiku55, medium: ModelCatalog.sonnet55, hard: ModelCatalog.gpt61Sol) {
             XCTAssertTrue(AgentSize.isOn)
             XCTAssertEqual(AgentSize.small.models.map(\.id), [ModelCatalog.gpt6Luna.id])
-            XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gemini38Flash.id])
+            XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt62Sol.id])
             // Hard tasks off: hard runs on the medium model.
             XCTAssertFalse(AgentSize.hardIsOn)
-            XCTAssertEqual(AgentSize.hard.models.map(\.id), [ModelCatalog.gemini38Flash.id])
+            XCTAssertEqual(AgentSize.hard.models.map(\.id), [ModelCatalog.gpt62Sol.id])
             XCTAssertEqual(AgentSize.medium.larger, .medium)
             XCTAssertFalse(AgentSize.geminiOnly, "Luna isn't a Gemini model")
             // Luna on light tasks answers with no thinking; Gemini 3.8 Flash on medium thinks at low.
@@ -225,5 +225,46 @@ final class AgentSizingTests: XCTestCase {
     static func gptEffort(_ body: [String: Any]) -> String? {
         (body["reasoning"] as? [String: Any])?["effort"] as? String ?? body["reasoning_effort"] as? String
     }
+
+    func testMediumOffersGemini4AndNotGemini38Flash() throws {
+        try XCTSkipIf(AgentSize.locked, "the models are locked")
+        let medium = AgentSize.medium.choices.map(\.id)
+        XCTAssertFalse(medium.contains(ModelCatalog.gemini38Flash.id))
+        XCTAssertTrue(medium.contains(ModelCatalog.gemini4Neon.id))
+        XCTAssertTrue(medium.contains(ModelCatalog.gemini4Hydrogen.id))
+        XCTAssertTrue(AgentSize.small.choices.map(\.id).contains(ModelCatalog.gemini38Flash.id), "light and hard keep it")
+        XCTAssertEqual(AgentSize.medium.defaultModel.id, ModelCatalog.gpt62Sol.id)
+        // Gemini 3.8 Flash saved for medium before: medium runs on the default instead.
+        withPicks(medium: ModelCatalog.gemini38Flash) {
+            XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt62Sol.id])
+        }
+        withPicks(medium: ModelCatalog.gemini4Hydrogen) {
+            XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gemini4Hydrogen.id])
+        }
+    }
+
+    func testGemini4GoesToVertexOnly() throws {
+        let savedKeys = DeveloperKeychain.testOverride
+        defer { DeveloperKeychain.testOverride = savedKeys }
+        // Only a Gemini (AI Studio) key: Gemini 4 still wants the Vertex key, and says so.
+        DeveloperKeychain.testOverride = [.google: "test-gemini-key"]
+        for model in [ModelCatalog.gemini4Neon, ModelCatalog.gemini4Hydrogen] {
+            XCTAssertTrue(AgentPlanner.viaVertex(model), model.name)
+            XCTAssertEqual(AgentPlanner.keySlot(model), .vertex, model.name)
+            XCTAssertThrowsError(try AgentPlanner.request(model: model, system: "S", user: "U"), model.name)
+        }
+        XCTAssertFalse(AgentPlanner.viaVertex(ModelCatalog.gemini38Flash), "other Gemini models keep the Gemini key")
+        // With the Vertex key: Google's Vertex address, the key in a header, low thinking at the least.
+        DeveloperKeychain.testOverride = [.vertex: "test-vertex-key"]
+        let request = try AgentPlanner.request(model: ModelCatalog.gemini4Hydrogen, system: "S", user: "U", effort: "none")
+        XCTAssertEqual(request.url?.host, "aiplatform.googleapis.com")
+        XCTAssertTrue(request.url?.path.hasSuffix("gemini-4-hydrogen:generateContent") ?? false)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "x-goog-api-key"), "test-vertex-key")
+        XCTAssertNil(request.url?.query)
+        let body = StubURLProtocol.json(of: request)
+        let thinking = ((body["generationConfig"] as? [String: Any])?["thinkingConfig"] as? [String: Any])?["thinkingLevel"] as? String
+        XCTAssertEqual(thinking, "low")
+    }
+
 }
 #endif

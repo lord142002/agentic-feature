@@ -15,9 +15,15 @@ enum AgentSize: String, CaseIterable, Codable {
     // MARK: Models (Settings → Developer → Agent models)
 
     /// The models a size can be given in Settings → Developer: all see screenshots and answer in JSON.
-    static let pickable: [ModelChoice] = [ModelCatalog.gemini35FlashLite, ModelCatalog.gemini38Flash, ModelCatalog.haiku55,
+    static let pickable: [ModelChoice] = [ModelCatalog.gemini35FlashLite, ModelCatalog.gemini38Flash, ModelCatalog.gemini4Hydrogen,
+                                          ModelCatalog.gemini4Neon, ModelCatalog.haiku55,
                                           ModelCatalog.gpt6Luna, ModelCatalog.gpt61Terra, ModelCatalog.kimiK3,
                                           ModelCatalog.gpt62Sol, ModelCatalog.gpt61Sol, ModelCatalog.sonnet55]
+
+    /// This size's picker: medium has no Gemini 3.8 Flash (asked for, 21 Dec).
+    var choices: [ModelChoice] {
+        self == .medium ? AgentSize.pickable.filter { $0.id != ModelCatalog.gemini38Flash.id } : AgentSize.pickable
+    }
 
     /// Where this size's model is saved.
     var modelKey: String { "bibbles.dev.agentModel." + rawValue }
@@ -26,12 +32,13 @@ enum AgentSize: String, CaseIterable, Codable {
     /// tasks switch still works). False (asked for, 21 Dec): Jev and the three pickers can be changed again.
     static let locked = false
 
-    /// The models while locked (and until one is picked when not): light GPT-6 Luna, medium Gemini 3.8 Flash
-    /// (the Gemini key), hard Sonnet 5.5 (used only while hard tasks are on).
+    /// The models while locked (and until one is picked when not): light GPT-6 Luna, medium GPT-6.2 Sol (fast and
+    /// right in testing, 21 Dec; Gemini 3.8 Flash is no longer offered for medium), hard Sonnet 5.5 (used only while
+    /// hard tasks are on).
     var defaultModel: ModelChoice {
         switch self {
         case .small: return ModelCatalog.gpt6Luna
-        case .medium: return ModelCatalog.gemini38Flash
+        case .medium: return ModelCatalog.gpt62Sol
         case .hard: return ModelCatalog.sonnet55
         }
     }
@@ -40,7 +47,7 @@ enum AgentSize: String, CaseIterable, Codable {
     var model: ModelChoice {
         if AgentSize.locked { return defaultModel }
         let id = UserDefaults.standard.string(forKey: modelKey)
-        return AgentSize.pickable.first { $0.id == id } ?? defaultModel
+        return choices.first { $0.id == id } ?? defaultModel
     }
 
     /// Settings → Developer → Hard tasks. Off (the default): Jev chooses light or medium, and a task it

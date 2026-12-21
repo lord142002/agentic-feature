@@ -823,12 +823,14 @@ enum AgentPlanner {
     /// (`AgentSize.geminiOnly`), always: with no Gemini key the call fails saying so, never OpenRouter.
     static func viaGemini(_ model: ModelChoice) -> Bool {
         model.provider == .openrouter && model.id.hasPrefix("google/")
-            && (AgentSize.geminiOnly || !(DeveloperKeychain.read(.google) ?? "").isEmpty || GoogleVertex.isOn)
+            && (ModelCatalog.vertexOnly.contains(model.id) || AgentSize.geminiOnly
+                || !(DeveloperKeychain.read(.google) ?? "").isEmpty || GoogleVertex.isOn)
     }
 
     /// A Google model while a Vertex key is saved: Google's own request format at Vertex AI, on that key.
+    /// Gemini 4 Neon and Hydrogen always (`ModelCatalog.vertexOnly`): with no Vertex key the call fails saying so.
     static func viaVertex(_ model: ModelChoice) -> Bool {
-        viaGemini(model) && GoogleVertex.isOn
+        viaGemini(model) && (GoogleVertex.isOn || ModelCatalog.vertexOnly.contains(model.id))
     }
 
     static func providerName(_ model: ModelChoice) -> String {
@@ -927,7 +929,8 @@ enum AgentPlanner {
     /// Models that can't turn thinking off (OpenRouter lists their reasoning as mandatory, "low" the least).
     static let mustThink: Set<String> = [ModelCatalog.gpt61Sol.id, ModelCatalog.gpt62Sol.id]
     /// Gemini 3 models can't be sure to turn thinking off: "low" is the least sent to them.
-    static let geminiThinks: Set<String> = [ModelCatalog.gemini38Flash.id, ModelCatalog.gemini35FlashLite.id]
+    static let geminiThinks: Set<String> = [ModelCatalog.gemini38Flash.id, ModelCatalog.gemini35FlashLite.id,
+                                            ModelCatalog.gemini4Neon.id, ModelCatalog.gemini4Hydrogen.id]
 
     /// The level sent for a model: "none" becomes "low" on a model that must think, and "medium" on
     /// GPT-6.1 Terra, GPT-6 Luna or Gemini 3.8 Flash when it is the medium-task model (Settings → Developer →

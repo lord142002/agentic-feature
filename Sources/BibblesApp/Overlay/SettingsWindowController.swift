@@ -2325,11 +2325,11 @@ private struct DeveloperPage: View {
                         .accessibilityLabel("Jev picks the agent model")
                 }
                 RowDivider()
-                agentModelRow(title: "Light tasks", detail: "One or two simple steps: open an app, a sum in Calculator, move files.",
+                agentModelRow(title: "Light tasks", size: .small, detail: "One or two simple steps: open an app, a sum in Calculator, move files.",
                               selection: AgentSize.locked ? .constant(AgentSize.small.model.id) : $agentLightModel,
                               enabled: agentSizing && !AgentSize.locked)
                 RowDivider()
-                agentModelRow(title: "Medium tasks", detail: "A few steps in one app, or reading something short and acting on it.",
+                agentModelRow(title: "Medium tasks", size: .medium, detail: "A few steps in one app, or reading something short and acting on it.",
                               selection: AgentSize.locked ? .constant(AgentSize.medium.model.id) : $agentMediumModel,
                               enabled: agentSizing && !AgentSize.locked)
                 RowDivider()
@@ -2341,12 +2341,13 @@ private struct DeveloperPage: View {
                         .accessibilityLabel("Hard tasks")
                 }
                 RowDivider()
-                agentModelRow(title: "Hard task model", detail: "Many steps, several apps or sites, research, tables and formulas.",
+                agentModelRow(title: "Hard task model", size: .hard, detail: "Many steps, several apps or sites, research, tables and formulas.",
                               selection: AgentSize.locked ? .constant(AgentSize.hard.model.id) : $agentHardModel,
                               enabled: agentSizing && agentHardTasks && !AgentSize.locked)
                 Text((AgentSize.locked ? "The three models are fixed for now (the Hard tasks switch still works). " : "")
-                     + "Gemini models use your Gemini key (Google straight, never OpenRouter while every pick is Gemini). GPT models use your OpenAI key when saved, else OpenRouter. "
-                     + "Haiku and Sonnet use your Anthropic key. Sol always thinks a little; Gemini 3.8 Flash, Terra and Luna think at medium on medium and hard tasks.")
+                     + "Gemini 4 Neon and Hydrogen use your Vertex key only (never OpenRouter or the Gemini key). Other Gemini models use the Vertex key when saved, else your Gemini key. "
+                     + "GPT models use your OpenAI key when saved, else OpenRouter. Haiku and Sonnet use your Anthropic key. "
+                     + "Sol and Gemini always think a little (low); Terra and Luna think at medium on medium and hard tasks. A stuck task thinks at medium.")
                     .font(.system(size: 12)).foregroundStyle(.white.opacity(0.45))
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 22)
@@ -2400,10 +2401,13 @@ private struct DeveloperPage: View {
 
     /// One feature's model picker, with its price per million tokens.
     /// One size's model for agent tasks (Settings → Developer → Models).
-    private func agentModelRow(title: String, detail: String, selection: Binding<String>, enabled: Bool) -> some View {
-        SettingRow(title: title, detail: detail) {
-            Picker("", selection: selection) {
-                ForEach(AgentSize.pickable, id: \.id) { model in
+    private func agentModelRow(title: String, size: AgentSize, detail: String, selection: Binding<String>, enabled: Bool) -> some View {
+        // A pick no longer offered for this size (Gemini 3.8 Flash on medium) shows the model actually used.
+        let shown = Binding(get: { size.choices.contains { $0.id == selection.wrappedValue } ? selection.wrappedValue : size.model.id },
+                            set: { selection.wrappedValue = $0 })
+        return SettingRow(title: title, detail: detail) {
+            Picker("", selection: shown) {
+                ForEach(size.choices, id: \.id) { model in
                     Text(model.name).tag(model.id)
                 }
             }
