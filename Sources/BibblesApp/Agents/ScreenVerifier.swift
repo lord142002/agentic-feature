@@ -282,17 +282,26 @@ enum ScreenVerifier {
     /// Starts the line the planner reads after a check that failed.
     static let fixPrefix = "CHECKED BY ANOTHER LOOK: "
 
-    static func fixLine(_ failed: [Item]) -> String {
+    /// The short line in "Already done" that says when the check came: the steps after it are the fix.
+    static func checkedLine(_ count: Int) -> String {
+        fixPrefix + "\(count) part\(count == 1 ? "" : "s") not right yet, listed under CHECKED BY ANOTHER LOOK below the screen"
+    }
+
+    /// What the planner reads on every look of a fix, word for word, after the screen. Not a line of
+    /// "Already done": those are cut at 160 characters. 22 Dec: the planner got only "…found: 1) add a title
+    /// that says "Bibbles Te…" (not what was wrong, nor how to fix it), clicked once and said done.
+    static func fixBlock(_ failed: [Item]) -> String {
         let parts = failed.prefix(6).enumerated().map { index, item in
             "\(index + 1)) \(item.ask)" + (item.missing.isEmpty ? "" : ": \(item.missing)")
                 + (item.fix.isEmpty ? "." : ". Fix: \(item.fix).")
         }
-        return fixPrefix + "the task is NOT finished. Another model compared this screen with the request and found: "
-            + parts.joined(separator: " ") + " Carry on from the screen as it is now: don't start again, and don't change "
-            + "the parts that are already right. When every part is right, answer done:true with no steps."
+        return fixPrefix + "THE TASK IS NOT FINISHED. Another model compared the screen with the request, and these parts "
+            + "are still not right:\n" + parts.joined(separator: "\n")
+            + "\nFix each of them now, on the screen as it is: don't start again, and don't change the parts that are "
+            + "already right. Check each one on the screenshot. Answer done:true only when the screenshot shows every one "
+            + "of them fixed."
     }
 
-    /// For the card: the part, and what is wrong with it.
     static func gapLine(_ item: Item) -> String {
         item.missing.isEmpty ? item.ask : "\(item.ask) (\(item.missing))"
     }

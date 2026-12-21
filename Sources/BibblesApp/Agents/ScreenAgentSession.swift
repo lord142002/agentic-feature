@@ -112,6 +112,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private var firstScreenText: String?
     /// Something was asked before it was done (a send, a payment…): no fix runs by itself after that.
     private var confirmsAsked = 0
+    /// What the last check found still wrong, sent in full on every look of the fix that follows.
+    private var checkerFindings: String?
     /// The answer to a question in the request, read from the screen ("Your favorites: …").
     @Published private(set) var answer: String?
     /// Told to the planner before Done: the screen must show every part of the task.
@@ -291,6 +293,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         firstLook = nil
         firstScreenText = nil
         confirmsAsked = 0
+        checkerFindings = nil
         answer = nil
         firstPlan = nil
         usedMemory = false
@@ -527,10 +530,11 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                             ? ScreenQuickPlan.protectedAppNote(app.localizedName ?? "The app in front") : "")
                     let history = self.history
                     let checklist = self.checklist
+                    let checked = self.checkerFindings
                     // The guides go in as a value: a local function can't read the session's own state.
                     func makeUserMessage(_ guides: Set<ScreenGuide>) -> String {
                         ScreenAgentPrompt.user(request: text, snapshot: screenText, history: history, checklist: checklist,
-                                               guides: guides)
+                                               guides: guides, checked: checked)
                     }
                     var userMessage = makeUserMessage(self.guides)
                     let system = ScreenAgentPrompt.system(replyLanguage: ToolGate.replyLanguageRule)
@@ -1318,7 +1322,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         }
         fixPasses += 1
         Diagnostics.log("verify", ["event": "verifyFix", "check": check, "fix": fixPasses, "fail": failed.count])
-        history.append(ScreenVerifier.fixLine(failed))
+        // In full on every look of the fix (a line of "Already done" is cut short); the history only says when.
+        checkerFindings = ScreenVerifier.fixBlock(failed)
+        history.append(ScreenVerifier.checkedLine(failed.count))
         planDone = false
         lookCarefully = true
         fixLooksLeft = ScreenVerifier.maxLooksPerFix

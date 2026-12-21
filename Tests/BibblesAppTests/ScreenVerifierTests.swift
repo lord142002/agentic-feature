@@ -98,10 +98,30 @@ final class ScreenVerifierTests: XCTestCase {
         XCTAssertFalse(ScreenVerifier.nothingFixed(before: [], now: [gap("button text centred")]))
         XCTAssertEqual(ScreenVerifier.maxFixPasses, 2)
         XCTAssertEqual(ScreenVerifier.maxChecks, 3)
-        let line = ScreenVerifier.fixLine([ScreenVerifier.Item(ask: "grey circle", status: .fail, missing: "ovals", fix: "make w = h")])
-        XCTAssertTrue(line.hasPrefix(ScreenVerifier.fixPrefix))
-        XCTAssertTrue(line.contains("grey circle: ovals. Fix: make w = h."))
-        XCTAssertTrue(line.contains("don't start again"))
+        let block = ScreenVerifier.fixBlock([ScreenVerifier.Item(ask: "grey circle", status: .fail, missing: "ovals", fix: "make w = h")])
+        XCTAssertTrue(block.hasPrefix(ScreenVerifier.fixPrefix))
+        XCTAssertTrue(block.contains("1) grey circle: ovals. Fix: make w = h."))
+        XCTAssertTrue(block.contains("don't start again"))
+    }
+
+    /// 22 Dec: the findings went in "Already done", cut at 160 characters, so the planner never read what to fix.
+    func testThePlannerReadsTheWholeFindingsOnEveryLookOfTheFix() {
+        let missing = "The title on the timeline reads TITLE TEXT HERE, not Bibbles Test; the lines above and below still hold the placeholder"
+        let fix = "Click the title in the viewer, select each placeholder line and delete it, so only Bibbles Test is left"
+        let block = ScreenVerifier.fixBlock([ScreenVerifier.Item(ask: "add a title that says Bibbles Test", status: .fail,
+                                                                 missing: missing, fix: fix)])
+        let checkedLine = ScreenVerifier.checkedLine(1)
+        let user = ScreenAgentPrompt.user(request: "r", snapshot: "S", history: ["Click “Titles”", checkedLine], checked: block)
+        XCTAssertTrue(user.contains(missing), "what is wrong, word for word")
+        XCTAssertTrue(user.contains(fix), "how to fix it, word for word")
+        XCTAssertTrue(user.contains("Answer done:true only when the screenshot shows every one of them fixed."))
+        let screenEnd = user.range(of: "</screen>")!.upperBound
+        let findings = user.range(of: block)!
+        XCTAssertTrue(findings.lowerBound > screenEnd, "after the screen, near the end where it's read best")
+        XCTAssertTrue(user.hasSuffix(ScreenAgentPrompt.onlyWhatWasAsked))
+        XCTAssertLessThan(checkedLine.count, 160, "the history's own line isn't cut")
+        XCTAssertTrue(user.contains(checkedLine))
+        XCTAssertFalse(ScreenAgentPrompt.user(request: "r", snapshot: "S").contains(ScreenVerifier.fixPrefix))
     }
 
     func testTheScreensTextGoesChangedFirstAndCutShort() {
