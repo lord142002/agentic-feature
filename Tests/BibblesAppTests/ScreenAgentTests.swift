@@ -941,6 +941,9 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(ScreenAgentSession.maxRounds, 25)
         // Only what the user asked for: no extra parts.
         XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("The plan holds only what the user asked for"))
+        // 22 Dec: a split asked at 12 s was made at 12.8 s because the timer read "00:12".
+        XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("EXACT NUMBERS: when the request gives an exact amount"))
+        XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("Never answer done on a rounded readout alone."))
     }
 
     // MARK: - Stall guard threshold

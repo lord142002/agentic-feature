@@ -114,6 +114,11 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private var confirmsAsked = 0
     /// What the last check found still wrong, sent in full on every look of the fix that follows.
     private var checkerFindings: ScreenVerifier.Findings?
+    /// Parts the last check couldn't see (can't see is not a pass: the card says so).
+    private var verifyUnseen: [ScreenVerifier.Item] = []
+    /// Rounds that only made unseen parts show, and whether this round is one (only steps that look run).
+    private var lookCloserPasses = 0
+    private var lookingCloser = false
     /// The answer to a question in the request, read from the screen ("Your favorites: …").
     @Published private(set) var answer: String?
     /// Told to the planner before Done: the screen must show every part of the task.
@@ -294,6 +299,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         firstScreenText = nil
         confirmsAsked = 0
         checkerFindings = nil
+        verifyUnseen = []
+        lookCloserPasses = 0
+        lookingCloser = false
         answer = nil
         firstPlan = nil
         usedMemory = false
@@ -559,7 +567,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     var answer: (AgentPlannerReply, ScreenParseResult)?
                     var askModels = models
                     // Streamed: the first steps run while the planner is still writing the next ones.
-                    if self.mayStream(screen: snapshot.describe(details: details)), let first = models.first {
+                    // Looking closer: the whole plan first, so a step that would change the work never runs.
+                    if !self.lookingCloser, self.mayStream(screen: snapshot.describe(details: details)), let first = models.first {
                         self.guideAddedInStream = false
                         switch try await self.planStreamed(model: first, system: system, user: userMessage, image: capture?.jpeg,
                                                            careful: careful, effort: effort,
@@ -676,6 +685,14 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 self.lastLook = (stepsNow, screenNow)
                 var preview = ScreenPlanValidator.preview(plan, snapshot: snapshot, request: text, details: details, dropped: dropped,
                                                           knownFiles: self.knownFiles)
+                if self.lookingCloser {
+                    let looked = ScreenVerifier.lookOnly(preview)
+                    if looked.dropped.count > preview.dropped.count {
+                        Diagnostics.log("verify", ["event": "lookOnlySkipped", "round": self.round,
+                                                   "count": looked.dropped.count - preview.dropped.count])
+                    }
+                    preview = looked
+                }
                 if isFirst, self.usedMemory { preview.notes.insert("Using the steps that worked last time (no AI needed)", at: 0) }
                 self.log.stepsPlanned += plan.steps.count + dropped.count
                 self.log.stepsDropped += preview.dropped.count
@@ -1244,6 +1261,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// Looks at the finished screen (sharp crops of where the work is, the whole screen small, its text) and asks the
     /// checkers about it; the deciding one's answer says Done, or what to fix.
     private func verifyTask(in app: NSRunningApplication) {
+        lookingCloser = false
         verifyChecks += 1
         let check = verifyChecks
         verifying = true
@@ -1292,14 +1310,35 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         if failed.isEmpty {
             verifyGaps = []
             let unseen = verdict.unseen
+            verifyUnseen = unseen
             verifyNote = unseen.isEmpty ? "checked: all \(verdict.items.count) parts right"
                 : "checked: \(verdict.passedCount) of \(verdict.items.count) parts right, couldn't see "
                     + unseen.prefix(3).map(\.ask).joined(separator: ", ")
-            Diagnostics.log("verify", ["event": "verifyEnd", "check": check, "end": "pass", "fixes": fixPasses,
-                                       "cantSee": unseen.count])
+            // Can't see is not a pass (asked for, 22 Dec): once, the planner makes those parts show, then another check.
+            let showable = unseen.filter { !$0.toSee.isEmpty }
+            if !showable.isEmpty, mayLookCloser {
+                lookCloserPasses += 1
+                Diagnostics.log("verify", ["event": "verifyLookCloser", "check": check, "cantSee": unseen.count,
+                                           "toSee": showable.count])
+                checkerFindings = ScreenVerifier.lookCloserFindings(showable)
+                history.append(ScreenVerifier.lookCloserLine(showable.count))
+                lookingCloser = true
+                planDone = false
+                lookCarefully = true
+                fixLooksLeft = ScreenVerifier.maxLooksToSee
+                round += 1
+                planRound()
+                return
+            }
+            // Every part it could see is right: done, even when the last look ran out before the planner said so.
+            planDone = true
+            let ending = unseen.isEmpty ? "pass" : "passUnseen"
+            Diagnostics.log("verify", ["event": "verifyEnd", "check": check, "end": ending, "fixes": fixPasses,
+                                       "cantSee": unseen.count, "lookedCloser": lookCloserPasses])
             finish()
             return
         }
+        verifyUnseen = []
         let before = verifyGaps
         verifyGaps = failed
         let end: String?
@@ -1330,6 +1369,13 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         fixLooksLeft = ScreenVerifier.maxLooksPerFix
         round += 1
         planRound()
+    }
+
+    /// A round that only makes unseen parts show: once a task, never where a step could send, pay or delete
+    /// (nor after one was asked), and only with time left.
+    private var mayLookCloser: Bool {
+        lookCloserPasses < ScreenVerifier.maxLookCloser && !ScreenVerifier.forbidsAutoFix(request.text) && confirmsAsked == 0
+            && Date().timeIntervalSince(startedAt) < Self.maxDuration - 60 && round < roundLimit
     }
 
     /// Words on a button that can open a code, CAPTCHA or sign-in step.
@@ -1577,7 +1623,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// A line of the history that says a step that ran (not a note to the planner: skipped, remembered, a check…).
     private static func isStepLine(_ line: String) -> Bool {
         let notes = ["Not done (skipped): ", "Remember: ", "The user did this themselves", "CHECK before finishing",
-                     ScreenVerifier.fixPrefix, ScreenStepRecovery.prefix]
+                     ScreenVerifier.fixPrefix, ScreenVerifier.lookPrefix, ScreenStepRecovery.prefix]
         return !notes.contains(where: line.hasPrefix) && !ScreenAgentPrompt.isData(line)
     }
 
@@ -1651,6 +1697,11 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             // The check found parts still wrong and no fix could put them right: said plainly, never "Done".
             headline = "Not all done: \(verifyGaps.count) part\(verifyGaps.count == 1 ? "" : "s") not right yet"
             detail = ["Still missing: " + verifyGaps.prefix(3).map(ScreenVerifier.gapLine).joined(separator: "; ")]
+        } else if status == .done, !verifyUnseen.isEmpty {
+            // Can't see is not a pass (asked for, 22 Dec): what was done comes second, never a plain "Done".
+            detail.insert(headline, at: 0)
+            headline = ScreenVerifier.unseenHeadline(verifyUnseen.count)
+            if let verifyNote { detail.append(verifyNote) }
         } else if status == .done, let verifyNote {
             detail.append(verifyNote)
         }

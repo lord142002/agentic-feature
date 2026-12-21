@@ -152,9 +152,14 @@ enum ScreenVerifier {
     /// Asked about the same pictures at the same time, for the log only: no thinking.
     static let compared = [Checker(model: ModelCatalog.gpt6Luna, thinking: "none")]
 
-    /// Fixes after a check that failed (asked for, 22 Dec: 2), so at most three checks a task.
+    /// Fixes after a check that failed (asked for, 22 Dec: 2).
     static let maxFixPasses = 2
-    static var maxChecks: Int { maxFixPasses + 1 }
+    /// Rounds that only make parts the checker couldn't see show (asked for, 22 Dec: "can't see" is not a pass).
+    static let maxLookCloser = 1
+    /// Looks such a round may take before the screen is checked again.
+    static let maxLooksToSee = 2
+    /// The first check, one after each fix and one after looking closer: at most four a task.
+    static var maxChecks: Int { maxFixPasses + maxLookCloser + 1 }
     /// Looks one fix may take before the screen is checked again.
     static let maxLooksPerFix = 4
 
@@ -169,6 +174,9 @@ enum ScreenVerifier {
         let status: Status
         let missing: String
         let fix: String
+        /// For a part the checker couldn't see: what would show it without changing anything ("select the middle
+        /// clip and read its length"). Empty: nothing on the Mac could show it.
+        var toSee: String = ""
     }
 
     struct Verdict: Equatable {
@@ -187,20 +195,21 @@ enum ScreenVerifier {
     Split the request into every separate thing it asks for: each object, text, colour, size, shape, position, name, count and setting. For each one decide:
     - "pass": you can see it is done as asked.
     - "fail": you can see it is missing or wrong. Say exactly what is wrong in "missing". In "fix", write the action that puts it right: start with the verb, name the thing on the screen, and give numbers when they matter ("delete the placeholder line that reads Title Text Here", "make the circle's width equal its height: 64"). Never a goal such as "make the title correct".
-    - "cant_see": it isn't shown in the pictures or the text (outside the crops, too small, or not on screen). Never pass something you can't see.
+    - "cant_see": it isn't shown in the pictures or the text (outside the crops, too small, or not on screen). Never pass something you can't see. In "to_see", say the one thing that would show it without changing the work: what to select, hover, open (an inspector, an info panel) or zoom into, and which number or label to read there ("select the middle clip on the timeline and read its length"). Leave "to_see" empty when nothing on the screen could show it (a sound, something sent away).
+    EXACT NUMBERS: for a part with an exact amount (a time, a length, a size, a position, a count), pass only when you read that exact amount, or work it out from exact numbers on the screen (after cuts at 6 and 12 seconds, the middle piece is 6.0s long). A rounded readout is not proof: a timer showing "00:12" can be anywhere from 12.0 to 12.99, so that part is "cant_see", or "fail" when a number on the screen shows it is off.
     Judge shapes, sizes, alignment and text on the crops, not on the small whole-screen picture. Read each thing as a person would expect it: a circle is round, not an oval; a button's label sits in its middle; text can be read; nothing overlaps or is cut off. Only what the user asked for counts: never fail a part they didn't ask for.
     Answer with ONE JSON object and nothing else:
-    {"items":[{"ask":"a grey circle at the top of each card","status":"fail","missing":"the circles are ovals, wider than tall","fix":"make each circle's width and height equal"}]}
-    "ask": the part in a few words, in the user's language. "missing" and "fix": empty for a pass.
+    {"items":[{"ask":"a grey circle at the top of each card","status":"fail","missing":"the circles are ovals, wider than tall","fix":"make each circle's width and height equal","to_see":""}]}
+    "ask": the part in a few words, in the user's language. "missing" and "fix": empty for a pass. "to_see": only for cant_see, empty otherwise.
     """
 
     /// The same format for OpenAI's strict mode.
     static var strictSchema: [String: Any] {
         let text: [String: Any] = ["type": "string"]
         let status: [String: Any] = ["type": "string", "enum": ["pass", "fail", "cant_see"]]
-        let properties: [String: Any] = ["ask": text, "status": status, "missing": text, "fix": text]
+        let properties: [String: Any] = ["ask": text, "status": status, "missing": text, "fix": text, "to_see": text]
         let item: [String: Any] = ["type": "object", "additionalProperties": false,
-                                   "required": ["ask", "fix", "missing", "status"], "properties": properties]
+                                   "required": ["ask", "fix", "missing", "status", "to_see"], "properties": properties]
         let items: [String: Any] = ["type": "array", "items": item]
         return ["type": "object", "additionalProperties": false, "required": ["items"], "properties": ["items": items]]
     }
@@ -218,7 +227,8 @@ enum ScreenVerifier {
             let ask = clean(entry["ask"] ?? entry["part"] ?? entry["requirement"], limit: 100)
             guard !ask.isEmpty, let state = status(entry["status"] ?? entry["result"]) else { return nil }
             return Item(ask: ask, status: state, missing: state == .pass ? "" : clean(entry["missing"], limit: 200),
-                        fix: state == .fail ? clean(entry["fix"], limit: 240) : "")
+                        fix: state == .fail ? clean(entry["fix"], limit: 240) : "",
+                        toSee: state == .cantSee ? clean(entry["to_see"] ?? entry["toSee"] ?? entry["how_to_see"], limit: 200) : "")
         }
         return items.isEmpty ? nil : Verdict(items: items)
     }
@@ -328,6 +338,88 @@ enum ScreenVerifier {
 
     static func gapLine(_ item: Item) -> String {
         item.missing.isEmpty ? item.ask : "\(item.ask) (\(item.missing))"
+    }
+
+    // MARK: Looking closer
+
+    /// "Can't see" is not a pass (asked for, 22 Dec): the checker only reads pictures, so the planner makes the part
+    /// show (selects it, opens its inspector, zooms in), changes nothing, and the screen is checked again. 22 Dec: a
+    /// split asked at 12 s was made at 12.8 s; the timer read "00:12" and the checker couldn't see the clip lengths.
+    static let lookPrefix = "CHECK NEEDS TO SEE: "
+
+    static func lookCloserLine(_ count: Int) -> String {
+        lookPrefix + "\(count) part\(count == 1 ? "" : "s") couldn't be seen; only making them show, as listed under "
+            + "CHECK NEEDS TO SEE below the screen"
+    }
+
+    static func lookCloserFindings(_ unseen: [Item]) -> Findings {
+        let count = unseen.count
+        let top = "LOOK ONLY, CHANGE NOTHING: another look couldn't see \(count) part\(count == 1 ? "" : "s") of the task. "
+            + "Make \(count == 1 ? "it" : "them") show as listed after the screen, under CHECK NEEDS TO SEE."
+        let parts = unseen.prefix(6).enumerated().map { "\($0.offset + 1)) Show: \($0.element.toSee) (Part of the request: \($0.element.ask))" }
+        let full = lookPrefix + "Another model compared the screen with the request and couldn't see these parts:\n"
+            + parts.joined(separator: "\n")
+            + "\nOnly make them show: select, hover, open an info panel or inspector, zoom in or scroll. Change nothing in "
+            + "the work: no typing, dragging, deleting, cutting or new items (such steps are skipped now). Even if the "
+            + "screen then shows a part is wrong, don't fix it: the check says what to fix next. Once they show, answer "
+            + "done:true with result_box around them."
+        return Findings(top: top, full: full)
+    }
+
+    /// The card when parts still couldn't be seen: never a plain "Done".
+    static func unseenHeadline(_ count: Int) -> String {
+        "Done, but \(count) part\(count == 1 ? "" : "s") couldn't be checked"
+    }
+
+    /// Words of a button or menu item that changes the work: never pressed while only looking.
+    static let changeWords: Set<String> = ["delete", "remove", "cut", "paste", "clear", "erase", "split", "trim", "crop",
+                                           "undo", "redo", "replace", "insert", "add", "new", "duplicate", "rename",
+                                           "apply", "save", "export", "share", "send", "close", "quit", "move", "reset",
+                                           "revert", "discard", "detach", "join", "merge", "reverse", "rotate", "flip",
+                                           "convert", "import", "trash", "empty"]
+    /// Keys that only zoom the view.
+    static let lookKeys: Set<String> = ["cmd+=", "cmd++", "cmd+plus", "cmd+shift+=", "cmd+-", "cmd+minus"]
+
+    static func changesWork(_ name: String) -> Bool {
+        ScreenSafety.blockedWord(in: name) != nil
+            || name.lowercased().split(whereSeparator: { !$0.isLetter }).contains { changeWords.contains(String($0)) }
+    }
+
+    /// Only the steps that look: a click, a press or a menu item that doesn't change the work, a scroll, a zoom.
+    static func isLookOnly(_ action: ScreenAction) -> Bool {
+        switch action {
+        case .click(_, let label, let final), .pressElement(_, let label, let final): return !final && !changesWork(label)
+        case .press(let name), .pressWhenShown(let name): return !changesWork(name)
+        case .menu(let path): return !path.contains(where: changesWork)
+        case .key(let keys, let final):
+            let folded = keys.lowercased().replacingOccurrences(of: " ", with: "")
+                .replacingOccurrences(of: "command", with: "cmd")
+            return !final && lookKeys.contains(folded)
+        case .scroll, .wait, .remember: return true
+        default: return false
+        }
+    }
+
+    /// The preview with every step that would change something skipped, and why (the planner reads it).
+    static func lookOnly(_ preview: ScreenPreview) -> ScreenPreview {
+        var kept = preview
+        kept.actions = []
+        kept.lines = []
+        for (index, action) in preview.actions.enumerated() {
+            let line = preview.lines.indices.contains(index) ? preview.lines[index] : nil
+            if isLookOnly(action) {
+                kept.actions.append(action)
+                if let line {
+                    kept.lines.append(.init(id: kept.lines.count, text: line.text, undoable: line.undoable,
+                                            asksFirst: line.asksFirst))
+                }
+            } else {
+                let name = line?.text ?? action.kindName
+                kept.dropped.append(AgentDroppedStep(index: index, reason: "“\(name)” not done: only looking now, nothing "
+                                                     + "may change until the check has seen the screen"))
+            }
+        }
+        return kept
     }
 
     // MARK: Where to look closely

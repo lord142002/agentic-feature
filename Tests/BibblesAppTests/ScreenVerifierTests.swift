@@ -97,11 +97,61 @@ final class ScreenVerifierTests: XCTestCase {
                        "the circle was fixed: another part is a new gap")
         XCTAssertFalse(ScreenVerifier.nothingFixed(before: [], now: [gap("button text centred")]))
         XCTAssertEqual(ScreenVerifier.maxFixPasses, 2)
-        XCTAssertEqual(ScreenVerifier.maxChecks, 3)
+        XCTAssertEqual(ScreenVerifier.maxChecks, 4, "the first, one after each fix, one after looking closer")
         let block = ScreenVerifier.fixBlock([ScreenVerifier.Item(ask: "grey circle", status: .fail, missing: "ovals", fix: "make w = h")])
         XCTAssertTrue(block.hasPrefix(ScreenVerifier.fixPrefix))
         XCTAssertTrue(block.contains("1) Fix: make w = h. Wrong now: ovals. (Part of the request: grey circle)"))
         XCTAssertTrue(block.contains("don't start again"))
+    }
+
+    /// 22 Dec: a split asked at 12 s was made at 12.8 s; the timer read "00:12", the checker couldn't see the clip
+    /// lengths, and the card said Done. Can't see is not a pass: the checker says what would show it.
+    func testAPartTheCheckerCantSeeSaysWhatWouldShowIt() throws {
+        let reply = """
+        {"items":[{"ask":"split at 12 s","status":"cant_see","missing":"the timer only shows 00:12","fix":"","to_see":"select the middle clip and read its length"},
+        {"ask":"last part first","status":"pass","missing":"","fix":"","to_see":"ignored"},
+        {"ask":"a fade in the sound","status":"cant_see","missing":"","fix":"","to_see":""}]}
+        """
+        let verdict = try XCTUnwrap(ScreenVerifier.verdict(from: reply))
+        XCTAssertEqual(verdict.unseen.map(\.toSee), ["select the middle clip and read its length", ""])
+        XCTAssertEqual(verdict.items[1].toSee, "", "only a part it can't see has one")
+        XCTAssertTrue(verdict.passes, "nothing wrong yet: the session looks closer before it says Done")
+        let schema = try XCTUnwrap(ScreenVerifier.strictSchema["properties"] as? [String: Any])
+        let item = try XCTUnwrap(((schema["items"] as? [String: Any])?["items"]) as? [String: Any])
+        XCTAssertEqual(item["required"] as? [String], ["ask", "fix", "missing", "status", "to_see"])
+        XCTAssertTrue(ScreenVerifier.instruction.contains("EXACT NUMBERS"))
+        XCTAssertTrue(ScreenVerifier.instruction.contains("a timer showing \"00:12\" can be anywhere from 12.0 to 12.99"))
+    }
+
+    func testLookingCloserOnlyMakesThePartsShow() {
+        let unseen = [ScreenVerifier.Item(ask: "split at 12 s", status: .cantSee, missing: "", fix: "",
+                                          toSee: "select the middle clip and read its length")]
+        let findings = ScreenVerifier.lookCloserFindings(unseen)
+        XCTAssertTrue(findings.top.hasPrefix("LOOK ONLY, CHANGE NOTHING"))
+        XCTAssertTrue(findings.full.hasPrefix(ScreenVerifier.lookPrefix))
+        XCTAssertTrue(findings.full.contains("1) Show: select the middle clip and read its length (Part of the request: split at 12 s)"))
+        XCTAssertTrue(findings.full.contains("don't fix it"))
+        XCTAssertLessThan(ScreenVerifier.lookCloserLine(2).count, 160, "a line of \"Already done\" is cut at 160")
+        XCTAssertEqual(ScreenVerifier.unseenHeadline(1), "Done, but 1 part couldn't be checked")
+        XCTAssertEqual(ScreenVerifier.maxLookCloser, 1)
+
+        let point = CGPoint(x: 10, y: 10)
+        let actions: [ScreenAction] = [.click(point, label: "middle clip", final: false), .click(point, label: "Delete", final: false),
+                                       .menu(["Window", "Show Inspector"]), .menu(["Edit", "Split Clip"]),
+                                       .key("cmd+=", final: false), .key("right", final: false), .type("12"),
+                                       .drag(from: point, to: point, label: "clip", final: false),
+                                       .scroll(at: nil, dx: 0, dy: 3), .press("Trim"), .press("Clip Info"),
+                                       .click(point, label: "Done", final: true)]
+        var preview = ScreenPreview()
+        preview.actions = actions
+        preview.lines = actions.indices.map { ScreenPreview.Line(id: $0, text: "step \($0)", undoable: false) }
+        let looked = ScreenVerifier.lookOnly(preview)
+        XCTAssertEqual(looked.lines.map(\.text), ["step 0", "step 2", "step 4", "step 8", "step 10"],
+                       "select, open the inspector, zoom, scroll, open info: nothing that changes the work")
+        XCTAssertEqual(looked.actions.count, looked.lines.count)
+        XCTAssertEqual(looked.lines.map(\.id), [0, 1, 2, 3, 4])
+        XCTAssertEqual(looked.dropped.count, 7)
+        XCTAssertTrue(looked.dropped.allSatisfy { $0.reason.contains("only looking now") })
     }
 
     /// The action comes first in each part, so it is the last thing to go if a line is ever cut.
