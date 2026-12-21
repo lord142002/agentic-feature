@@ -154,11 +154,13 @@ final class ScreenVerifierTests: XCTestCase {
         defer { DeveloperKeychain.testOverride = nil }
         let pictures = [ScreenVerifier.Picture(label: "Picture 1: a CROP", jpeg: Data([1])),
                         ScreenVerifier.Picture(label: "Picture 2: the WHOLE screen", jpeg: Data([2]))]
-        let claude = StubURLProtocol.json(of: try ScreenVerifier.urlRequest(ScreenVerifier.deciding, request: "Make a card",
+        // A checker on the Anthropic key (none is set now, but any can be): the instruction cached, word for word.
+        let anthropic = ScreenVerifier.Checker(model: ModelCatalog.haiku55, thinking: "none")
+        let claude = StubURLProtocol.json(of: try ScreenVerifier.urlRequest(anthropic, request: "Make a card",
                                                                            pictures: pictures, screenText: "Pricing"))
         let system = claude["system"] as? [[String: Any]]
         XCTAssertEqual(system?.first?["text"] as? String, ScreenVerifier.instruction, "word for word the same every time")
-        XCTAssertEqual((claude["thinking"] as? [String: Any])?["type"] as? String, "disabled", "the deciding checker doesn't think")
+        XCTAssertEqual((claude["thinking"] as? [String: Any])?["type"] as? String, "disabled", "no thinking when asked for none")
         let content = ((claude["messages"] as? [[String: Any]])?.first?["content"] as? [[String: Any]]) ?? []
         XCTAssertEqual(content.map { $0["type"] as? String ?? "" }, ["text", "text", "image", "text", "image", "text"])
         XCTAssertEqual(content[1]["text"] as? String, "Picture 1: a CROP", "each picture comes after its line")
@@ -169,11 +171,13 @@ final class ScreenVerifierTests: XCTestCase {
             XCTAssertNotNil(body["response_format"])
             return (body["reasoning"] as? [String: Any])?["effort"] as? String
         }
-        XCTAssertEqual(ScreenVerifier.compared.map(\.model.id), [ModelCatalog.gpt6Luna.id, ModelCatalog.gpt62Sol.id])
-        XCTAssertEqual(try effort(ScreenVerifier.compared[0]), "none", "the first compared checker doesn't think")
-        XCTAssertEqual(try effort(ScreenVerifier.compared[1]), "low", "the other can't stop thinking: its least")
-        XCTAssertTrue(AgentPlanner.mustThink.contains(ScreenVerifier.compared[1].model.id))
-        XCTAssertEqual(ScreenVerifier.deciding.model.id, ModelCatalog.haiku55.id)
+        // 22 Dec: the thinking checker decides; the no-thinking one that wrongly failed finished tasks is out.
+        XCTAssertEqual(ScreenVerifier.deciding.model.id, ModelCatalog.gpt62Sol.id)
+        XCTAssertEqual(try effort(ScreenVerifier.deciding), "low", "it can't stop thinking: its least")
+        XCTAssertTrue(AgentPlanner.mustThink.contains(ScreenVerifier.deciding.model.id))
+        XCTAssertEqual(ScreenVerifier.compared.map(\.model.id), [ModelCatalog.gpt6Luna.id], "for the log only")
+        XCTAssertEqual(try effort(ScreenVerifier.compared[0]), "none")
+        XCTAssertFalse(([ScreenVerifier.deciding] + ScreenVerifier.compared).contains { $0.model.id == ModelCatalog.haiku55.id })
     }
 
     func testACropSaysWhichPartOfTheScreenItIs() {

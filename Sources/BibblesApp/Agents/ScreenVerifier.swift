@@ -135,7 +135,7 @@ struct ScreenPixels: Equatable {
 enum ScreenVerifier {
     /// On by default; off with `defaults write <app> bibbles.dev.verifyTask -bool NO`.
     static var isOn: Bool { UserDefaults.standard.object(forKey: "bibbles.dev.verifyTask") as? Bool ?? true }
-    /// All three checkers on the same screen at once (asked for, 22 Dec), so the log shows how each one judged it.
+    /// The compared checker on the same screen at the same time (asked for, 22 Dec), so the log shows how it judged.
     /// Off with `defaults write <app> bibbles.dev.verifyCompare -bool NO`.
     static var comparesAll: Bool { UserDefaults.standard.object(forKey: "bibbles.dev.verifyCompare") as? Bool ?? true }
 
@@ -145,12 +145,12 @@ enum ScreenVerifier {
         let thinking: String
     }
 
-    /// The checker whose answer decides (Done, or a fix): no thinking.
-    static let deciding = Checker(model: ModelCatalog.haiku55, thinking: "none")
-    /// Asked about the same pictures at the same time, for the log only: one with no thinking, and one that can't
-    /// stop thinking, at its least.
-    static let compared = [Checker(model: ModelCatalog.gpt6Luna, thinking: "none"),
-                           Checker(model: ModelCatalog.gpt62Sol, thinking: "low")]
+    /// The checker whose answer decides (Done, or a fix): one that thinks a little ("low", the least it can).
+    /// 22 Dec, 5 checks over 3 tasks: it was right every time, while the no-thinking checker that decided before
+    /// called 2 finished tasks unfinished, so that one was taken out (asked for).
+    static let deciding = Checker(model: ModelCatalog.gpt62Sol, thinking: "low")
+    /// Asked about the same pictures at the same time, for the log only: no thinking.
+    static let compared = [Checker(model: ModelCatalog.gpt6Luna, thinking: "none")]
 
     /// Fixes after a check that failed (asked for, 22 Dec: 2), so at most three checks a task.
     static let maxFixPasses = 2
