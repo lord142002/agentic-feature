@@ -137,6 +137,12 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// The next look needs full thought: a new app or page, or the last part went wrong.
     /// Otherwise (same screen, all went fine) it is a routine look, planned with less thinking: faster.
     private var lookCarefully = true
+    /// The last look went wrong (a step failed, the same steps on an unchanged screen, the same click twice):
+    /// the next looks think at `AgentSize.stuckThinking` until a round goes through, then at
+    /// `AgentSize.afterStuckThinking` (low) for the rest of the task (asked for, 21 Dec). A new app alone
+    /// doesn't count: it isn't being stuck.
+    private var thinkHarder = false
+    private var wasStuck = false
     /// Told once per task how to let the browser read pages for Bibbles.
     /// The browser said no to reading pages by script: Accessibility only from now on.
     private static var browserScriptRefused = false
@@ -249,6 +255,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         usedMemory = false
         lastLook = nil
         repeatWarnings = 0
+        thinkHarder = false
+        wasStuck = false
         oneStep = false
         lastOneStep = nil
         heldClick = nil
@@ -447,6 +455,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                                                              history: self.history, checklist: self.checklist)
                     let system = ScreenAgentPrompt.system(replyLanguage: ToolGate.replyLanguageRule)
                         + ScreenAgentPrompt.connectedApps(ConnectedAppsStore.shared.connectedApps, request: text)
+                    // Stuck: medium thinking until a round goes through, then low; never stuck: the size's own.
+                    let effort = self.thinkHarder ? AgentSize.stuckThinking
+                        : self.wasStuck ? AgentSize.afterStuckThinking : sizing.map { $0.size.thinking }
+                    if self.thinkHarder { Diagnostics.log("screen_agent", ["event": "thinkHarder", "round": self.round]) }
                     func ask(_ message: String, models: [ModelChoice]) async throws -> (AgentPlannerReply, ScreenParseResult) {
                         try await AgentPlanner.planned(
                             system: system,
@@ -454,7 +466,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                             strictSchema: ScreenPlanParser.strictSchema,
                             maxTokens: 4_000, timeLimit: 45, image: capture?.jpeg,
                             careful: careful || message != userMessage,
-                            effort: sizing.map { $0.size.thinking },
+                            effort: effort,
                             session: .shared) { raw -> ScreenParseResult? in
                             let candidate = ScreenPlanParser.parse(raw)
                             return candidate.isValid ? candidate : nil
@@ -465,7 +477,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     // Streamed: the first steps run while the planner is still writing the next ones.
                     if self.mayStream(screen: snapshot.describe(details: details)), let first = models.first {
                         switch try await self.planStreamed(model: first, system: system, user: userMessage, image: capture?.jpeg,
-                                                           careful: careful, effort: sizing.map { $0.size.thinking },
+                                                           careful: careful, effort: effort,
                                                            app: app, snapshot: snapshot, details: details) {
                         case .reply(let streamedReply, let streamedParse):
                             answer = (streamedReply, streamedParse)
@@ -513,6 +525,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                             self.heldClick = thisPlan.steps.first
                             thisPlan = held
                             self.history.append(ScreenOneStep.repeatedClickLine)
+                            self.thinkHarder = true
                             Diagnostics.log("screen_agent", ["event": "heldRepeatedClick", "round": self.round])
                         }
                         // The step that runs last this look (a look may run two: type 50, then OK).
@@ -528,7 +541,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     dropped = parsed.dropped
                     self.log.planMilliseconds = (self.log.planMilliseconds ?? 0) + Int(Date().timeIntervalSince(started) * 1000)
                     self.log.plannerModel = reply.model.id + (reply.usedBackup ? " (backup)" : "")
-                    self.modelNote = sizing.map { AgentSizing.note(model: reply.model, size: $0.size, backup: reply.usedBackup) }
+                    self.modelNote = sizing.map { AgentSizing.note(model: reply.model, size: $0.size, backup: reply.usedBackup, effort: effort) }
                         ?? reply.model.name
                 }
                 // The same steps again on a screen that didn't change: the last ones did nothing.
@@ -547,6 +560,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                         return
                     }
                     self.repeatWarnings += 1
+                    self.thinkHarder = true
                     self.history.append(Self.repeatLine)
                     self.lookCarefully = true
                     self.round += 1
@@ -756,6 +770,14 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             Diagnostics.log("screen_agent", ["event": "stepRecovered", "round": round, "inARow": recoveries])
         } else if roundResult.firstError == nil {
             recoveries = 0
+        }
+        // Stuck → think harder on the next looks; a round that went through after that → low thinking.
+        let wentWrong = failedLine != nil || roundResult.failed > 0 || roundResult.firstError != nil
+        if wentWrong {
+            thinkHarder = true
+        } else if roundResult.done > 0, thinkHarder {
+            thinkHarder = false
+            wasStuck = true
         }
         // Clicks that worked, where they were: a way through menus can be replayed later.
         if oneStep, actions.count == roundSteps.count {

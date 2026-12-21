@@ -182,6 +182,22 @@ final class AgentSizingTests: XCTestCase {
                        "GPT-6.2 Sol · medium task · low thinking")
     }
 
+    func testAStuckAgentThinksAtMediumOnEveryModel() {
+        XCTAssertEqual(AgentSize.stuckThinking, "medium")
+        XCTAssertEqual(AgentSize.afterStuckThinking, "low", "once unstuck: low, not back to the size's own")
+        // Every model takes medium as sent, and the notch says so.
+        for model in [ModelCatalog.gpt6Luna, ModelCatalog.gemini38Flash, ModelCatalog.gpt62Sol, ModelCatalog.sonnet55] {
+            XCTAssertEqual(AgentPlanner.effort(AgentSize.stuckThinking, for: model), "medium", model.name)
+        }
+        XCTAssertEqual(AgentSizing.note(model: ModelCatalog.gemini38Flash, size: .medium, backup: false, effort: AgentSize.stuckThinking),
+                       "Gemini 3.8 Flash · medium task · medium thinking")
+        XCTAssertEqual(AgentSizing.note(model: ModelCatalog.gpt6Luna, size: .small, backup: false, effort: AgentSize.stuckThinking),
+                       "GPT-6 Luna · small task · medium thinking")
+        for model in [ModelCatalog.gpt6Luna, ModelCatalog.gemini38Flash, ModelCatalog.gpt62Sol, ModelCatalog.sonnet55] {
+            XCTAssertEqual(AgentPlanner.effort(AgentSize.afterStuckThinking, for: model), "low", model.name)
+        }
+    }
+
     func testMediumThinkingIsSentToEveryProvider() throws {
         let terra = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.gpt61Terra, system: "S", user: "U",
                                                                        effort: "medium"))

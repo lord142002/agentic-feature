@@ -72,6 +72,10 @@ enum AgentSize: String, CaseIterable, Codable {
     /// A routine look (same screen, the last step went fine). "low" is the least Gemini 3 models are sent
     /// (`AgentPlanner.geminiThinks`): they can't be sure to turn thinking off.
     static let geminiQuickThinking = "low"
+    /// Any size, any model, while the agent is stuck (a step failed, the same steps did nothing, the same click
+    /// twice): it thinks at this until a round goes through, then at `afterStuckThinking` (asked for, 21 Dec).
+    static let stuckThinking = "medium"
+    static let afterStuckThinking = "low"
 
     /// The size's model alone, with no backup (asked for, 20 Dec). While hard tasks are off, hard runs as medium.
     var models: [ModelChoice] {
@@ -150,8 +154,9 @@ struct AgentSizing: Equatable {
     }
 
     /// "Haiku 5.5 · small task", what the card and the notch show.
-    static func note(model: ModelChoice, size: AgentSize, backup: Bool) -> String {
-        model.name + " · \(size.rawValue) task · " + AgentPlanner.thinkingLabel(size.thinking, for: model) + (backup ? " (stepped up)" : "")
+    static func note(model: ModelChoice, size: AgentSize, backup: Bool, effort: String? = nil) -> String {
+        model.name + " · \(size.rawValue) task · " + AgentPlanner.thinkingLabel(effort ?? size.thinking, for: model)
+            + (backup ? " (stepped up)" : "")
     }
 }
 
