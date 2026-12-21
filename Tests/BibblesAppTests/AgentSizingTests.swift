@@ -41,6 +41,34 @@ final class AgentSizingTests: XCTestCase {
         }
     }
 
+    /// 22 Dec: unlocked with Hard tasks on. Old picks saved before the lock are cleared once, so the models
+    /// stay as tested until changed; what is changed afterwards stays.
+    func testUnlockingStartsFromTheTestedModelsWithHardTasksOn() throws {
+        try XCTSkipIf(AgentSize.locked, "the models are locked")
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "AgentSizingTests.unlock"))
+        defaults.removePersistentDomain(forName: "AgentSizingTests.unlock")
+        defer { defaults.removePersistentDomain(forName: "AgentSizingTests.unlock") }
+        defaults.set(ModelCatalog.gpt6Luna.id, forKey: AgentSize.small.modelKey)
+        defaults.set(false, forKey: AgentSize.hardKey)
+        defaults.set(false, forKey: AgentSize.enabledKey)
+        AgentSize.startUnlockedOnce(defaults)
+        XCTAssertNil(defaults.object(forKey: AgentSize.small.modelKey), "an old pick is cleared")
+        XCTAssertTrue(defaults.bool(forKey: AgentSize.hardKey))
+        XCTAssertTrue(defaults.bool(forKey: AgentSize.enabledKey))
+        defaults.set(false, forKey: AgentSize.hardKey)
+        AgentSize.startUnlockedOnce(defaults)
+        XCTAssertFalse(defaults.bool(forKey: AgentSize.hardKey), "only once: a later choice stays")
+        XCTAssertEqual(AgentSize.small.defaultModel.id, ModelCatalog.haiku55.id)
+        XCTAssertEqual(AgentSize.hard.defaultModel.id, ModelCatalog.sonnet55.id)
+        // With nothing saved, Hard tasks are on and every size has its tested model.
+        withPicks {
+            UserDefaults.standard.removeObject(forKey: AgentSize.hardKey)
+            XCTAssertTrue(AgentSize.hardIsOn)
+            XCTAssertEqual(AgentSize.planners.map(\.id), [ModelCatalog.haiku55.id, ModelCatalog.gemini4Hydrogen.id, ModelCatalog.sonnet55.id])
+            XCTAssertEqual(AgentSize.hard.models.map(\.id), [ModelCatalog.sonnet55.id])
+        }
+    }
+
     func testEachSizeTakesTheModelPickedForIt() throws {
         try XCTSkipIf(AgentSize.locked, "the models are locked")
         withPicks(light: ModelCatalog.haiku55, medium: ModelCatalog.gpt6Luna, hard: ModelCatalog.sonnet55) {
@@ -224,10 +252,10 @@ final class AgentSizingTests: XCTestCase {
         XCTAssertTrue(medium.contains(ModelCatalog.gemini4Neon.id))
         XCTAssertTrue(medium.contains(ModelCatalog.gemini4Hydrogen.id))
         XCTAssertTrue(AgentSize.small.choices.map(\.id).contains(ModelCatalog.gemini38Flash.id), "light and hard keep it")
-        XCTAssertEqual(AgentSize.medium.defaultModel.id, ModelCatalog.gpt62Sol.id)
+        XCTAssertEqual(AgentSize.medium.defaultModel.id, ModelCatalog.gemini4Hydrogen.id)
         // Gemini 3.8 Flash saved for medium before: medium runs on the default instead.
         withPicks(medium: ModelCatalog.gemini38Flash) {
-            XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt62Sol.id])
+            XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gemini4Hydrogen.id])
         }
         withPicks(medium: ModelCatalog.gemini4Hydrogen) {
             XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gemini4Hydrogen.id])

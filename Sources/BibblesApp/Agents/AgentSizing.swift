@@ -28,12 +28,12 @@ enum AgentSize: String, CaseIterable, Codable {
     /// Where this size's model is saved.
     var modelKey: String { "bibbles.dev.agentModel." + rawValue }
 
-    /// True (asked for, 21 Dec) fixes Settings → Developer → Models as tested: Jev on, light Haiku 5.5, medium
-    /// Gemini 4 Hydrogen, Hard tasks off. The switches and pickers show that and can't be changed. False: Jev, the
-    /// Hard tasks switch and the three pickers can be changed again.
-    static let locked = true
+    /// False (asked for, 22 Dec): Jev, the Hard tasks switch and the three pickers in Settings → Developer → Models
+    /// can be changed. True fixes them as tested on 21 Dec (Jev on, light Haiku 5.5, medium Gemini 4 Hydrogen, Hard
+    /// tasks off): the switches and pickers show that and can't be changed.
+    static let locked = false
 
-    /// The models while locked (and until one is picked when not): light Haiku 5.5, medium Gemini 4 Hydrogen (through
+    /// The models while locked, and until one is picked when not: light Haiku 5.5, medium Gemini 4 Hydrogen (through
     /// OpenRouter; fast and right in testing, 21 Dec), hard Sonnet 5.5 (used only while hard tasks are on).
     var defaultModel: ModelChoice {
         switch self {
@@ -50,10 +50,23 @@ enum AgentSize: String, CaseIterable, Codable {
         return choices.first { $0.id == id } ?? defaultModel
     }
 
-    /// Settings → Developer → Hard tasks. Off (the default, and always while locked): Jev chooses light or medium,
-    /// and a task it calls hard runs as medium. On: Jev chooses among all three, and hard tasks get their own model.
+    /// Settings → Developer → Hard tasks. On (the default since 22 Dec): Jev chooses among all three, and hard tasks
+    /// get their own model. Off (and always while locked): Jev chooses light or medium, and a task it calls hard runs
+    /// as medium.
     static let hardKey = "bibbles.dev.agentHardTasks"
-    static var hardIsOn: Bool { !locked && UserDefaults.standard.bool(forKey: hardKey) }
+    static var hardIsOn: Bool { !locked && ((UserDefaults.standard.object(forKey: hardKey) as? Bool) ?? true) }
+
+    /// Unlocked on 22 Dec with Hard tasks on. Once, on the first launch after that: model picks saved before the lock
+    /// are cleared, so nothing changes quietly (Haiku 5.5, Gemini 4 Hydrogen, Sonnet 5.5 for hard), and Jev and Hard
+    /// tasks start on. What is changed in Settings later stays.
+    static let unlockedKey = "bibbles.dev.agentModelsUnlocked"
+    static func startUnlockedOnce(_ defaults: UserDefaults = .standard) {
+        guard !locked, !defaults.bool(forKey: unlockedKey) else { return }
+        for size in allCases { defaults.removeObject(forKey: size.modelKey) }
+        defaults.set(true, forKey: enabledKey)
+        defaults.set(true, forKey: hardKey)
+        defaults.set(true, forKey: unlockedKey)
+    }
 
     /// The planners in use: light and medium, and hard while hard tasks are on.
     static var planners: [ModelChoice] { [small.model, medium.model] + (hardIsOn ? [hard.model] : []) }

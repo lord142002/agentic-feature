@@ -2153,7 +2153,7 @@ private struct DeveloperPage: View {
     @AppStorage(AgentSize.small.modelKey) private var agentLightModel = AgentSize.small.defaultModel.id
     @AppStorage(AgentSize.medium.modelKey) private var agentMediumModel = AgentSize.medium.defaultModel.id
     @AppStorage(AgentSize.hard.modelKey) private var agentHardModel = AgentSize.hard.defaultModel.id
-    @AppStorage(AgentSize.hardKey) private var agentHardTasks = false
+    @AppStorage(AgentSize.hardKey) private var agentHardTasks = true
     @AppStorage(AgentNarration.key) private var agentNarration = true
     @AppStorage(LiveVoiceModel.key) private var liveVoiceModel = LiveVoiceModel.gemini
 

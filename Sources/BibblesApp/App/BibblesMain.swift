@@ -308,6 +308,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         hotkeys.start()
         #if BIBBLES_DEVELOPER
         DeveloperKeychain.migrateLegacyRouterKey()
+        AgentSize.startUnlockedOnce()
         #endif
         let environment = ProcessInfo.processInfo.environment
         let isSelfTest = environment["BIBBLES_STT_SELF_TEST"] == "1"
