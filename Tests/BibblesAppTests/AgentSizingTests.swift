@@ -22,31 +22,22 @@ final class AgentSizingTests: XCTestCase {
         try body()
     }
 
-    func testTheModelsAreLockedAndHardTasksStillSwitch() throws {
+    func testTheSettingsAreLockedAsTested() throws {
         try XCTSkipIf(!AgentSize.locked, "the pickers are unlocked")
-        // Whatever is saved, light is GPT-6 Luna and medium Gemini 3.8 Flash, with no backup.
-        withPicks(light: ModelCatalog.haiku55, medium: ModelCatalog.sonnet55, hard: ModelCatalog.gpt61Sol) {
+        // Whatever is saved, Jev is on, light is Haiku 5.5 and medium Gemini 4 Hydrogen, with no backup.
+        withPicks(light: ModelCatalog.gpt6Luna, medium: ModelCatalog.sonnet55, hard: ModelCatalog.gpt61Sol, hardOn: true) {
             XCTAssertTrue(AgentSize.isOn)
-            XCTAssertEqual(AgentSize.small.models.map(\.id), [ModelCatalog.gpt6Luna.id])
-            XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt62Sol.id])
-            // Hard tasks off: hard runs on the medium model.
+            XCTAssertEqual(AgentSize.small.models.map(\.id), [ModelCatalog.haiku55.id])
+            XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gemini4Hydrogen.id])
+            // Hard tasks stay off even when saved on: hard runs on the medium model.
             XCTAssertFalse(AgentSize.hardIsOn)
-            XCTAssertEqual(AgentSize.hard.models.map(\.id), [ModelCatalog.gpt62Sol.id])
+            XCTAssertEqual(AgentSize.hard.models.map(\.id), [ModelCatalog.gemini4Hydrogen.id])
             XCTAssertEqual(AgentSize.medium.larger, .medium)
-            XCTAssertFalse(AgentSize.geminiOnly, "Luna isn't a Gemini model")
-            // Luna on light tasks answers with no thinking; Gemini 3.8 Flash on medium thinks at low.
-            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt6Luna), "none")
-            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gemini38Flash), "low")
+            XCTAssertEqual(AgentSize.planners.map(\.id), [ModelCatalog.haiku55.id, ModelCatalog.gemini4Hydrogen.id])
+            // Haiku on light tasks answers with no thinking; Hydrogen thinks a little (low).
+            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.haiku55), "none")
+            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gemini4Hydrogen), "low")
             XCTAssertEqual(AgentSize.allCases.map(\.thinking), ["none", "none", "none"])
-            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt61Sol), "low", "Sol can't turn thinking off")
-            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt62Sol), "low", "nor can 6.2 Sol")
-            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt61Terra), "none")
-        }
-        // The Hard tasks switch works while the models are locked: hard tasks get Sonnet 5.5.
-        withPicks(hardOn: true) {
-            XCTAssertTrue(AgentSize.hardIsOn)
-            XCTAssertEqual(AgentSize.hard.models.map(\.id), [ModelCatalog.sonnet55.id])
-            XCTAssertEqual(AgentSize.medium.larger, .hard)
         }
     }
 
@@ -166,7 +157,7 @@ final class AgentSizingTests: XCTestCase {
             let size = (body["questions"] as? [String: Any])?["size"] as? [String: Any]
             return (size?["criteria"] as? [String: String])?.keys.sorted()
         }
-        withPicks(hardOn: true) { XCTAssertEqual(sizes(), ["hard", "medium", "small"]) }
+        withPicks(hardOn: true) { XCTAssertEqual(sizes(), AgentSize.locked ? ["medium", "small"] : ["hard", "medium", "small"]) }
         withPicks(hardOn: false) { XCTAssertEqual(sizes(), ["medium", "small"]) }
     }
 

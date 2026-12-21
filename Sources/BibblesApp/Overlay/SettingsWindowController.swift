@@ -2334,17 +2334,18 @@ private struct DeveloperPage: View {
                               enabled: agentSizing && !AgentSize.locked)
                 RowDivider()
                 SettingRow(title: "Hard tasks",
-                           detail: agentHardTasks
+                           detail: AgentSize.hardIsOn
                                ? "On: Jev chooses among light, medium and hard. Hard tasks (many steps, several apps, tables in Excel…) use the model below."
                                : "Off: Jev chooses only light or medium; a task it calls hard runs on the medium model.") {
-                    Toggle("", isOn: $agentHardTasks).toggleStyle(.switch).labelsHidden()
+                    Toggle("", isOn: AgentSize.locked ? .constant(false) : $agentHardTasks).toggleStyle(.switch).labelsHidden()
+                        .disabled(AgentSize.locked)
                         .accessibilityLabel("Hard tasks")
                 }
                 RowDivider()
                 agentModelRow(title: "Hard task model", size: .hard, detail: "Many steps, several apps or sites, research, tables and formulas.",
                               selection: AgentSize.locked ? .constant(AgentSize.hard.model.id) : $agentHardModel,
                               enabled: agentSizing && agentHardTasks && !AgentSize.locked)
-                Text((AgentSize.locked ? "The three models are fixed for now (the Hard tasks switch still works). " : "")
+                Text((AgentSize.locked ? "These settings are locked: light Haiku 5.5, medium Gemini 4 Hydrogen, hard tasks off. " : "")
                      + "Gemini 4 Neon and Hydrogen use your OpenRouter key only (never Google straight). Other Gemini models use the Vertex key when saved, else your Gemini key. "
                      + "GPT models use your OpenAI key when saved, else OpenRouter. Haiku and Sonnet use your Anthropic key. "
                      + "Sol and Gemini always think a little (low); Terra and Luna think at medium on medium and hard tasks. A stuck task thinks at medium.")

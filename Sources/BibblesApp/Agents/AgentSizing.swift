@@ -28,17 +28,17 @@ enum AgentSize: String, CaseIterable, Codable {
     /// Where this size's model is saved.
     var modelKey: String { "bibbles.dev.agentModel." + rawValue }
 
-    /// True fixes the models at the defaults below and greys out the pickers in Settings → Developer (the Hard
-    /// tasks switch still works). False (asked for, 21 Dec): Jev and the three pickers can be changed again.
-    static let locked = false
+    /// True (asked for, 21 Dec) fixes Settings → Developer → Models as tested: Jev on, light Haiku 5.5, medium
+    /// Gemini 4 Hydrogen, Hard tasks off. The switches and pickers show that and can't be changed. False: Jev, the
+    /// Hard tasks switch and the three pickers can be changed again.
+    static let locked = true
 
-    /// The models while locked (and until one is picked when not): light GPT-6 Luna, medium GPT-6.2 Sol (fast and
-    /// right in testing, 21 Dec; Gemini 3.8 Flash is no longer offered for medium), hard Sonnet 5.5 (used only while
-    /// hard tasks are on).
+    /// The models while locked (and until one is picked when not): light Haiku 5.5, medium Gemini 4 Hydrogen (through
+    /// OpenRouter; fast and right in testing, 21 Dec), hard Sonnet 5.5 (used only while hard tasks are on).
     var defaultModel: ModelChoice {
         switch self {
-        case .small: return ModelCatalog.gpt6Luna
-        case .medium: return ModelCatalog.gpt62Sol
+        case .small: return ModelCatalog.haiku55
+        case .medium: return ModelCatalog.gemini4Hydrogen
         case .hard: return ModelCatalog.sonnet55
         }
     }
@@ -50,10 +50,10 @@ enum AgentSize: String, CaseIterable, Codable {
         return choices.first { $0.id == id } ?? defaultModel
     }
 
-    /// Settings → Developer → Hard tasks. Off (the default): Jev chooses light or medium, and a task it
-    /// calls hard runs as medium. On: Jev chooses among all three, and hard tasks get their own model.
+    /// Settings → Developer → Hard tasks. Off (the default, and always while locked): Jev chooses light or medium,
+    /// and a task it calls hard runs as medium. On: Jev chooses among all three, and hard tasks get their own model.
     static let hardKey = "bibbles.dev.agentHardTasks"
-    static var hardIsOn: Bool { UserDefaults.standard.bool(forKey: hardKey) }
+    static var hardIsOn: Bool { !locked && UserDefaults.standard.bool(forKey: hardKey) }
 
     /// The planners in use: light and medium, and hard while hard tasks are on.
     static var planners: [ModelChoice] { [small.model, medium.model] + (hardIsOn ? [hard.model] : []) }
