@@ -1991,6 +1991,8 @@ final class ScreenAgentTests: XCTestCase {
 
     func testAFailedStepIsTriedAnotherWay() {
         XCTAssertTrue(ScreenStepRecovery.recovers("couldn't choose “Classic”", stoppedByUser: false, inARow: 0))
+        // Figma, 21 Dec: a click that didn't go through is looked at again, in every round.
+        XCTAssertTrue(ScreenStepRecovery.recovers("The click target changed. Inspect the current screen.", stoppedByUser: false, inARow: 0))
         XCTAssertTrue(ScreenStepRecovery.recovers(ScreenOneStep.notThereLine("Highlight Cells Rules"), stoppedByUser: false, inARow: 1))
         // At most two in a row, never after Stop, a "no", a never-pressed button or a limit.
         XCTAssertFalse(ScreenStepRecovery.recovers("couldn't choose “Classic”", stoppedByUser: false, inARow: ScreenStepRecovery.maxInARow))

@@ -759,9 +759,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         if actions.contains(where: { if case .draw(let drawing) = $0 { return !drawing.clear } else { return false } }) {
             drewOnScreen = true
         }
-        // One step per look: a step that failed is looked at again (another way), rather than ending the task.
+        // A step that failed is looked at again (another way), rather than ending the task: one step per look, and
+        // since 21 Dec every round too (Figma: one click that didn't go through ended the whole task).
         var failedLine: String?
-        if oneStep, ScreenStepRecovery.recovers(roundResult.firstError, stoppedByUser: phase == .stopping
+        if ScreenStepRecovery.recovers(roundResult.firstError, stoppedByUser: phase == .stopping
                                                   || (executor?.stopRequested ?? false), inARow: recoveries),
            let problem = roundResult.firstError {
             recoveries += 1

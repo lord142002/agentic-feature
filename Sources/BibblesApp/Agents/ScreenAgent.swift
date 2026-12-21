@@ -2573,6 +2573,15 @@ enum ScreenAX {
         return Self.element(element, kAXParentAttribute).map { title($0) }
     }
 
+    /// Which app's window is at this point (Bibbles' own, its robot pointer included, counts as itself).
+    static func ownerAt(_ point: CGPoint) -> pid_t? {
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success,
+              let element = hit else { return nil }
+        var pid: pid_t = 0
+        return AXUIElementGetPid(element, &pid) == .success ? pid : nil
+    }
+
     /// macOS asks before overwriting; Bibbles leaves that choice to the user.
     static let replaceTitles = ["replace", "ersetzen", "reemplazar", "remplacer", "substituir", "sostituisci", "置き換える", "बदलें"]
 }
@@ -4449,8 +4458,27 @@ final class ScreenExecutor {
                 guard await confirm("Click “\(name)”", app) else { return "you stopped before “\(name)”" }
             }
             await AgentPointerController.shared.fly(to: target)
-            let delivered = await physicalClick(at: target) {
+            var delivered = await physicalClick(at: target) {
                 app.isActive && (ScreenAX.titleAt(target) ?? "") == underneath
+            }
+            if !delivered, !stopRequested, !Task.isCancelled {
+                let now = ScreenAX.titleAt(target) ?? ""
+                let owner = ScreenAX.ownerAt(target)
+                let sameApp = owner == app.processIdentifier || owner == getpid()
+                // Why, for the developer log: never the names themselves (they are screen text).
+                Diagnostics.log("screen_agent", ["event": "clickRefused", "appActive": app.isActive, "nameChanged": now != underneath,
+                                                 "nameBefore": underneath.count, "nameAfter": now.count, "sameApp": sameApp,
+                                                 "secureInput": LiveSecurity.secureInput(), "onDisplay": LiveSecurity.onDisplay(target)])
+                // What's under the pointer changed as it got there (a canvas names the layer it hovers, a toolbar
+                // shows its tip; Figma, 21 Dec): once, what is there now decides, while it is still this app and
+                // nothing Bibbles never presses or asks about first.
+                if app.isActive, now != underneath, sameApp,
+                   ScreenSafety.neverWord(in: now) == nil, ScreenSafety.blockedWord(in: now) == nil {
+                    delivered = await physicalClick(at: target) {
+                        app.isActive && (ScreenAX.titleAt(target) ?? "") == now
+                    }
+                    Diagnostics.log("screen_agent", ["event": "clickRetried", "delivered": delivered])
+                }
             }
             guard delivered else { return "The click target changed. Inspect the current screen." }
             try? await Task.sleep(nanoseconds: 450_000_000)
