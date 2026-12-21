@@ -119,6 +119,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// Rounds that only made unseen parts show, and whether this round is one (only steps that look run).
     private var lookCloserPasses = 0
     private var lookingCloser = false
+    /// Fixing in a task that sends, pays, posts or deletes: no step that could do it again (`ScreenVerifier.safeFix`).
+    private var fixingSafely = false
     /// The last round started an app: the next look waits until it has loaded (free, on this Mac).
     private var appJustLaunched = false
     /// The answer to a question in the request, read from the screen ("Your favorites: …").
@@ -301,6 +303,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         firstScreenText = nil
         confirmsAsked = 0
         checkerFindings = nil
+        fixingSafely = false
         verifyUnseen = []
         lookCloserPasses = 0
         lookingCloser = false
@@ -581,7 +584,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     var askModels = models
                     // Streamed: the first steps run while the planner is still writing the next ones.
                     // Looking closer: the whole plan first, so a step that would change the work never runs.
-                    if !self.lookingCloser, self.mayStream(screen: snapshot.describe(details: details)), let first = models.first {
+                    if !self.lookingCloser, !self.fixingSafely, self.mayStream(screen: snapshot.describe(details: details)), let first = models.first {
                         self.guideAddedInStream = false
                         switch try await self.planStreamed(model: first, system: system, user: userMessage, image: capture?.jpeg,
                                                            careful: careful, effort: effort,
@@ -705,6 +708,14 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                                                    "count": looked.dropped.count - preview.dropped.count])
                     }
                     preview = looked
+                }
+                if self.fixingSafely {
+                    let safe = ScreenVerifier.safeFix(preview)
+                    if safe.dropped.count > preview.dropped.count {
+                        Diagnostics.log("verify", ["event": "safeFixSkipped", "round": self.round,
+                                                   "count": safe.dropped.count - preview.dropped.count])
+                    }
+                    preview = safe
                 }
                 if isFirst, self.usedMemory { preview.notes.insert("Using the steps that worked last time (no AI needed)", at: 0) }
                 self.log.stepsPlanned += plan.steps.count + dropped.count
@@ -1393,7 +1404,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         let before = verifyGaps
         verifyGaps = failed
         let end: String?
-        if ScreenVerifier.forbidsAutoFix(request.text) || confirmsAsked > 0 {
+        let sendsOrDeletes = ScreenVerifier.forbidsAutoFix(request.text)
+        if confirmsAsked > 0 || (sendsOrDeletes && !ScreenVerifier.mayFixSafely(failed)) {
             end = "autofixOff"
         } else if fixPasses >= ScreenVerifier.maxFixPasses {
             end = "maxFixes"
@@ -1411,9 +1423,11 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             return
         }
         fixPasses += 1
-        Diagnostics.log("verify", ["event": "verifyFix", "check": check, "fix": fixPasses, "fail": failed.count])
+        fixingSafely = sendsOrDeletes
+        Diagnostics.log("verify", ["event": "verifyFix", "check": check, "fix": fixPasses, "fail": failed.count,
+                                   "safe": sendsOrDeletes])
         // In full on every look of the fix (a line of "Already done" is cut short); the history only says when.
-        checkerFindings = ScreenVerifier.findings(failed)
+        checkerFindings = ScreenVerifier.findings(failed, safe: sendsOrDeletes)
         history.append(ScreenVerifier.checkedLine(failed.count))
         planDone = false
         lookCarefully = true

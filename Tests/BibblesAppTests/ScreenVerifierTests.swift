@@ -90,6 +90,33 @@ final class ScreenVerifierTests: XCTestCase {
         }
     }
 
+    func testATaskThatDeletesStillFixesAPartThatDeletesNothing() {
+        func item(_ ask: String, _ fix: String) -> ScreenVerifier.Item {
+            ScreenVerifier.Item(ask: ask, status: .fail, missing: "", fix: fix)
+        }
+        // 22 Dec, DaVinci Resolve: "…delete the middle part…, then add a title": the title started late.
+        XCTAssertTrue(ScreenVerifier.mayFixSafely([item("add a text title saying Bibbles Demo for the first 5 seconds",
+                                                        "Start the title on the first frame of the clip")]))
+        XCTAssertFalse(ScreenVerifier.mayFixSafely([item("delete the middle part", "Select the middle clip and press Delete")]))
+        XCTAssertFalse(ScreenVerifier.mayFixSafely([item("send the email to Rahul", "Click Send")]))
+        XCTAssertFalse(ScreenVerifier.mayFixSafely([]))
+        let point = CGPoint(x: 10, y: 10)
+        var preview = ScreenPreview()
+        preview.actions = [.drag(from: point, to: point, label: "title clip", final: false), .key("delete", final: false),
+                           .click(point, label: "Send", final: false), .click(point, label: "Done", final: true),
+                           .key("cmd+shift+backspace", final: false), .type("Bibbles Demo"), .menu(["Edit", "Delete"]),
+                           .key("cmd+z", final: false)]
+        preview.lines = (0..<8).map { .init(id: $0, text: "step \($0)", undoable: true) }
+        let safe = ScreenVerifier.safeFix(preview)
+        XCTAssertEqual(safe.lines.map(\.text), ["step 0", "step 5", "step 7"])
+        XCTAssertEqual(safe.dropped.count, 5)
+        XCTAssertTrue(safe.dropped.allSatisfy { $0.reason.contains("deleted again") })
+        let findings = ScreenVerifier.findings([item("a title", "move it to the start")], safe: true)
+        XCTAssertTrue(findings.top.contains(ScreenVerifier.safeFixLine))
+        XCTAssertTrue(findings.full.hasSuffix(ScreenVerifier.safeFixLine))
+        XCTAssertFalse(ScreenVerifier.findings([item("a title", "move it")]).full.contains(ScreenVerifier.safeFixLine))
+    }
+
     func testTheSameGapComingBackEndsTheFixes() {
         func gap(_ ask: String) -> ScreenVerifier.Item { ScreenVerifier.Item(ask: ask, status: .fail, missing: "", fix: "") }
         XCTAssertTrue(ScreenVerifier.nothingFixed(before: [gap("grey circle at the top")], now: [gap("the grey circle at top of card")]))

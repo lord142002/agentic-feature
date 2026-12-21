@@ -275,6 +275,64 @@ enum ScreenVerifier {
             || sendingHindi.contains(where: text.contains)
     }
 
+    /// A task that sends, pays, posts or deletes still gets a part fixed by itself when no part to fix is the sending,
+    /// paying, posting or deleting (22 Dec, DaVinci Resolve: "cut at 30 s and 1 min, delete the middle part, add a
+    /// title": the title started late, and "delete" kept it from being fixed). Every step of such a fix that could do
+    /// any of it again is skipped (`safeFix`).
+    static func mayFixSafely(_ failed: [Item]) -> Bool {
+        !failed.isEmpty && !failed.contains { forbidsAutoFix([$0.ask, $0.missing, $0.fix].joined(separator: " ")) }
+    }
+
+    /// Keys that take something away.
+    static let removingKeys: Set<String> = ["delete", "backspace", "forwarddelete", "del", "cmd+x"]
+
+    static func isRemovingKey(_ keys: String) -> Bool {
+        let folded = keys.lowercased().replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "command", with: "cmd")
+        return removingKeys.contains(folded) || folded.hasSuffix("+delete") || folded.hasSuffix("+backspace")
+            || folded.hasSuffix("+forwarddelete")
+    }
+
+    /// A step that can't send, pay, post or delete: never a final step (Send, Pay, Post), never one whose name says
+    /// so, never a key that takes something away, never a Mac action or an email.
+    static func isSafeFixStep(_ action: ScreenAction) -> Bool {
+        func safe(_ name: String) -> Bool { !forbidsAutoFix(name) && ScreenSafety.blockedWord(in: name) == nil }
+        switch action {
+        case .click(_, let label, let final), .pressElement(_, let label, let final), .drag(_, _, let label, let final):
+            return !final && safe(label)
+        case .press(let name), .pressWhenShown(let name): return safe(name)
+        case .menu(let path): return path.allSatisfy(safe)
+        case .key(let keys, let final): return !final && !isRemovingKey(keys)
+        case .type, .fill, .toggle, .choose, .wait, .scroll, .remember, .switchApp, .lookUp: return true
+        default: return false
+        }
+    }
+
+    /// The fix's preview with every step that could send, pay, post or delete again skipped, and why.
+    static func safeFix(_ preview: ScreenPreview) -> ScreenPreview {
+        var kept = preview
+        kept.actions = []
+        kept.lines = []
+        for (index, action) in preview.actions.enumerated() {
+            let line = preview.lines.indices.contains(index) ? preview.lines[index] : nil
+            if isSafeFixStep(action) {
+                kept.actions.append(action)
+                if let line {
+                    kept.lines.append(.init(id: kept.lines.count, text: line.text, undoable: line.undoable,
+                                            asksFirst: line.asksFirst))
+                }
+            } else {
+                let name = line?.text ?? action.kindName
+                kept.dropped.append(AgentDroppedStep(index: index, reason: "“\(name)” not done: while fixing, nothing may "
+                                                     + "be sent, paid, posted or deleted again"))
+            }
+        }
+        return kept
+    }
+
+    /// Told on every look of such a fix.
+    static let safeFixLine = "WHILE FIXING, NOTHING MAY BE SENT, PAID, POSTED OR DELETED AGAIN: those parts of the request "
+        + "are done. Fix the parts listed without any such step (no Delete key, no Send, Pay or Post)."
+
     /// None of the parts that failed last time is right now (the same gap came back): another fix would only cost.
     static func nothingFixed(before: [Item], now: [Item]) -> Bool {
         guard !before.isEmpty else { return false }
@@ -308,8 +366,9 @@ enum ScreenVerifier {
         let full: String
     }
 
-    static func findings(_ failed: [Item]) -> Findings {
-        Findings(top: topLine(failed.count), full: fixBlock(failed))
+    static func findings(_ failed: [Item], safe: Bool = false) -> Findings {
+        safe ? Findings(top: topLine(failed.count) + " " + safeFixLine, full: fixBlock(failed) + "\n" + safeFixLine)
+            : Findings(top: topLine(failed.count), full: fixBlock(failed))
     }
 
     static func topLine(_ count: Int) -> String {
