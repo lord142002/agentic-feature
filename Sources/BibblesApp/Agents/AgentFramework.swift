@@ -584,9 +584,9 @@ enum AgentPlanner {
             let started = Date()
             var problem: String
             do {
-                func once() async throws -> AgentPlannerReply {
+                func once(_ note: String = "") async throws -> AgentPlannerReply {
                     try await withTimeout(timeLimit) {
-                        try await ask(model: model, system: system, user: user, backup: index > 0, session: session,
+                        try await ask(model: model, system: system, user: user + note, backup: index > 0, session: session,
                                       schema: schema, schemaName: schemaName, strictSchema: strictSchema,
                                       maxTokens: maxTokens, image: image, careful: careful, effort: effort)
                     }
@@ -598,9 +598,12 @@ enum AgentPlanner {
                     // The model's provider was busy or failed (429, 5xx, or an error inside the reply), or the model
                     // only thought and wrote no plan: once more, a second later. There's no backup model to fall
                     // back on (21 Dec: Gemini 4 Hydrogen).
-                    Diagnostics.log("planner", ["event": error.providerBusy ? "retryBusy" : "retryOnlyThought", "model": model.id])
+                    // A function call instead of a plan: asked again, told there are none.
+                    Diagnostics.log("planner", ["event": error.providerBusy ? "retryBusy"
+                                                    : error.calledAFunction ? "retryFunctionCall" : "retryOnlyThought",
+                                                "model": model.id])
                     try await Task.sleep(nanoseconds: 1_000_000_000)
-                    reply = try await once()
+                    reply = try await once(error.calledAFunction ? noFunctionsNote : "")
                 }
                 if let parsed = parse(reply.text) { return (reply, parsed) }
                 // Which kind of slip, for the developer log (never the reply itself: it may hold screen text).
@@ -627,6 +630,10 @@ enum AgentPlanner {
         }
         throw AgentError.planFailed(problems.isEmpty ? "no reply" : problems.joined(separator: "; "))
     }
+
+    /// Added to the request when the model called a function instead of answering (`LocalBackendError.calledAFunction`).
+    static let noFunctionsNote = "\n\nYour last answer tried to call a function. There are no functions to call: "
+        + "write your whole answer as the JSON object, as plain text."
 
     static func ask(model: ModelChoice, system: String, user: String, backup: Bool,
                     session: URLSession, schema: [String: Any] = AgentPlanParser.schema,
@@ -719,6 +726,9 @@ enum AgentPlanner {
         let native = (choice?["native_finish_reason"] as? String)?.lowercased() ?? ""
         if ["max_tokens", "length"].contains(native) {
             return .provider(name: provider, status: 200, problem: "ran out of room before answering (it spent it thinking)")
+        }
+        if ["malformed_function_call", "unexpected_tool_call"].contains(native) {
+            return .provider(name: provider, status: 200, problem: LocalBackendError.calledAFunction)
         }
         if ["safety", "prohibited_content", "blocklist", "spii", "recitation"].contains(native) {
             return .provider(name: provider, status: 200, problem: "declined to answer (\(native))")

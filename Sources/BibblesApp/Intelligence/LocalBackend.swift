@@ -56,10 +56,20 @@ enum LocalBackendError: LocalizedError, Equatable {
     /// The model thought, then wrote no answer (Gemini 4 now and then, 21 Dec).
     static let onlyThought = "only thought, and sent no plan"
 
-    /// Worth one more try: the provider was busy, or the model only thought (a fresh try usually answers).
+    /// The model answered with a call to a function (none are offered) instead of writing its plan: Gemini 4
+    /// Hydrogen in Figma, 21 Dec ("malformed_function_call"). Asked once more, told to write the plan as text.
+    static let calledAFunction = "tried to call a function instead of writing its plan"
+
+    var calledAFunction: Bool {
+        if case .provider(_, let status, let problem) = self { return status == 200 && problem == Self.calledAFunction }
+        return false
+    }
+
+    /// Worth one more try: the provider was busy, or the model only thought or called a function (a fresh try
+    /// usually answers).
     var worthOneMoreTry: Bool {
         if case .provider(_, let status, let problem) = self, status == 200, problem == Self.onlyThought { return true }
-        return providerBusy
+        return calledAFunction || providerBusy
     }
 
     static func from(provider name: String, slot: DeveloperKeySlot, status: Int, body: Data) -> LocalBackendError {

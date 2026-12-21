@@ -281,7 +281,15 @@ final class ScreenAgentTests: XCTestCase {
                        .provider(name: "OpenRouter", status: 200, problem: "only thought, and sent no plan"))
         let malformed = Data(#"{"choices":[{"finish_reason":"stop","native_finish_reason":"MALFORMED_FUNCTION_CALL","message":{"content":null}}]}"#.utf8)
         XCTAssertEqual(AgentPlanner.emptyReplyProblem(malformed, provider: "OpenRouter"),
-                       .provider(name: "OpenRouter", status: 200, problem: "stopped without a plan (malformed_function_call)"))
+                       .provider(name: "OpenRouter", status: 200, problem: LocalBackendError.calledAFunction))
+        // 21 Dec, Figma: finish "error" with Gemini's MALFORMED_FUNCTION_CALL. Tried once more, told there are no functions.
+        let figma = Data(#"{"choices":[{"finish_reason":"error","native_finish_reason":"MALFORMED_FUNCTION_CALL","message":{"content":""}}]}"#.utf8)
+        let called = AgentPlanner.emptyReplyProblem(figma, provider: "OpenRouter")
+        XCTAssertTrue(called.calledAFunction)
+        XCTAssertTrue(called.worthOneMoreTry)
+        XCTAssertFalse(called.providerBusy)
+        XCTAssertEqual(called.errorDescription, "OpenRouter: tried to call a function instead of writing its plan.")
+        XCTAssertTrue(AgentPlanner.noFunctionsNote.contains("There are no functions to call"))
         let maxTokens = Data(#"{"choices":[{"finish_reason":"stop","native_finish_reason":"MAX_TOKENS","message":{"content":null}}]}"#.utf8)
         XCTAssertEqual(AgentPlanner.emptyReplyProblem(maxTokens, provider: "OpenRouter"),
                        .provider(name: "OpenRouter", status: 200, problem: "ran out of room before answering (it spent it thinking)"))
