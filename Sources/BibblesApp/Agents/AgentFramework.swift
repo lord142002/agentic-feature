@@ -584,26 +584,31 @@ enum AgentPlanner {
             let started = Date()
             var problem: String
             do {
-                func once(_ note: String = "") async throws -> AgentPlannerReply {
-                    try await withTimeout(timeLimit) {
+                func once(_ note: String = "", thinking: String? = effort, limit: TimeInterval = timeLimit) async throws -> AgentPlannerReply {
+                    try await withTimeout(limit) {
                         try await ask(model: model, system: system, user: user + note, backup: index > 0, session: session,
                                       schema: schema, schemaName: schemaName, strictSchema: strictSchema,
-                                      maxTokens: maxTokens, image: image, careful: careful, effort: effort)
+                                      maxTokens: maxTokens, image: image, careful: careful, effort: thinking)
                     }
                 }
                 let reply: AgentPlannerReply
                 do {
                     reply = try await once()
                 } catch let error as LocalBackendError where error.worthOneMoreTry {
-                    // The model's provider was busy or failed (429, 5xx, or an error inside the reply), or the model
-                    // only thought and wrote no plan: once more, a second later. There's no backup model to fall
-                    // back on (21 Dec: Gemini 4 Hydrogen).
-                    // A function call instead of a plan: asked again, told there are none.
+                    // Once more, a second later (there's no backup model to fall back on). The provider was busy or
+                    // failed (429, 5xx, an error inside the reply): the same request. The model only thought, or called
+                    // a function, and wrote no plan (Gemini 4 Hydrogen, 21 Dec, in any app): as when stuck, it thinks
+                    // more this time, told what was missing.
                     Diagnostics.log("planner", ["event": error.providerBusy ? "retryBusy"
                                                     : error.calledAFunction ? "retryFunctionCall" : "retryOnlyThought",
                                                 "model": model.id])
                     try await Task.sleep(nanoseconds: 1_000_000_000)
-                    reply = try await once(error.calledAFunction ? noFunctionsNote : "")
+                    if error.providerBusy {
+                        reply = try await once()
+                    } else {
+                        reply = try await once(error.calledAFunction ? noFunctionsNote : noPlanNote,
+                                               thinking: AgentSize.stuckThinking, limit: max(timeLimit, 45))
+                    }
                 }
                 if let parsed = parse(reply.text) { return (reply, parsed) }
                 // Which kind of slip, for the developer log (never the reply itself: it may hold screen text).
@@ -630,6 +635,10 @@ enum AgentPlanner {
         }
         throw AgentError.planFailed(problems.isEmpty ? "no reply" : problems.joined(separator: "; "))
     }
+
+    /// Added to the request when the model only thought and wrote no answer (`LocalBackendError.onlyThought`).
+    static let noPlanNote = "\n\nYour last answer was only thinking, with no plan in it. Think it through, then write "
+        + "your whole answer as the JSON object."
 
     /// Added to the request when the model called a function instead of answering (`LocalBackendError.calledAFunction`).
     static let noFunctionsNote = "\n\nYour last answer tried to call a function. There are no functions to call: "

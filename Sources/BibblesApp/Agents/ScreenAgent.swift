@@ -4442,8 +4442,9 @@ final class ScreenExecutor {
                 }
             }
             // An open menu's item missed by a row or a column (Luna once clicked "Format as Table" for
-            // "Greater Than…", and the menu closed): the item itself, when exactly one has that name.
-            if clicksByPlace, ScreenClickSnap.missed(label: label, underneath: underneath),
+            // "Greater Than…", and the menu closed): the item itself, when exactly one has that name. In every
+            // app and every round, not only one step per look.
+            if ScreenClickSnap.missed(label: label, underneath: underneath),
                let snapped = ScreenClickSnap.target(label: label, point: point,
                                                     items: ScreenAX.openMenuItems(in: app, deadline: Date().addingTimeInterval(0.35))) {
                 Diagnostics.log("screen_agent", ["event": "click_snapped", "dx": Int(snapped.x - point.x), "dy": Int(snapped.y - point.y)])

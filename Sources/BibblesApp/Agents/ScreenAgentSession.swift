@@ -653,7 +653,14 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     self.phase = .failed(error.localizedDescription)
                     AgentLog.shared.record(self.log)
                 } else {
-                    self.result.firstError = self.result.firstError ?? error.localizedDescription
+                    // Earlier rounds did change things: the card mustn't say nothing was changed.
+                    let problem: String
+                    if case AgentError.planFailed(let detail) = error {
+                        problem = "Bibbles couldn't plan the next step (\(detail)). What it did before stays as it is."
+                    } else {
+                        problem = error.localizedDescription
+                    }
+                    self.result.firstError = self.result.firstError ?? problem
                     self.finish()
                 }
             }

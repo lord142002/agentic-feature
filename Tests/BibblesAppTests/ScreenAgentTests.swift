@@ -290,6 +290,9 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertFalse(called.providerBusy)
         XCTAssertEqual(called.errorDescription, "OpenRouter: tried to call a function instead of writing its plan.")
         XCTAssertTrue(AgentPlanner.noFunctionsNote.contains("There are no functions to call"))
+        // Only thought: the retry says so too (and thinks at the stuck level, like any stuck look, in any app).
+        XCTAssertTrue(AgentPlanner.noPlanNote.contains("only thinking, with no plan"))
+        XCTAssertEqual(AgentSize.stuckThinking, "medium")
         let maxTokens = Data(#"{"choices":[{"finish_reason":"stop","native_finish_reason":"MAX_TOKENS","message":{"content":null}}]}"#.utf8)
         XCTAssertEqual(AgentPlanner.emptyReplyProblem(maxTokens, provider: "OpenRouter"),
                        .provider(name: "OpenRouter", status: 200, problem: "ran out of room before answering (it spent it thinking)"))
