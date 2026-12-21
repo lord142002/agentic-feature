@@ -45,6 +45,16 @@ final class ScreenTableFillTests: XCTestCase {
         XCTAssertNil(written.fill)
         XCTAssertEqual(asText.rows, [["A", "B"], ["1", "2"]])
         XCTAssertEqual(asText.sources, ["x.com"])
+        // "Every country": all of them, never a number the planner picked (21 Dec: it picked 150 and the list
+        // stopped partway through the alphabet).
+        guard case .makeTable(let every)? = step(#"{"action":"make_table","title":"Countries","columns":["Country","Currency"],"rows_from":"known","count":"all"}"#),
+              let all = every.fill else {
+            return XCTFail("an every-row table")
+        }
+        XCTAssertTrue(all.all)
+        XCTAssertEqual(all.count, ScreenTable.maxRows)
+        XCTAssertTrue(ScreenTableFill.system(all, today: "Monday").contains("Write every row that matches"))
+        XCTAssertFalse(ScreenTableFill.system(all, today: "Monday").contains("Write 200 rows"), "no padding to 200")
         // Where the rows come from, but no columns: not a step.
         XCTAssertNil(step(#"{"action":"make_table","title":"T","rows_from":"web"}"#))
         XCTAssertNil(step(#"{"action":"make_table","title":"T"}"#))

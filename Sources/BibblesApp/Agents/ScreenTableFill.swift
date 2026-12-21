@@ -20,6 +20,9 @@ struct ScreenTableFill: Equatable {
     var columns: [String]
     /// How many rows were asked for (1 to ScreenTable.maxRows).
     var count: Int
+    /// "Every country": all the rows there are, up to `count` (21 Dec: asked for every country, the planner
+    /// picked 150 and the list stopped partway through the alphabet).
+    var all = false
 
     static let defaultCount = 20
     static let minTokens = 600
@@ -49,8 +52,10 @@ struct ScreenTableFill: Equatable {
             "Write ONLY the rows: one row per line, its cells separated by \" | \", in exactly this column order: "
                 + fill.columns.joined(separator: " | ") + ".",
             "No header row, no numbering, no Markdown, no code block, nothing before or after the rows.",
-            "Write \(fill.count) row\(fill.count == 1 ? "" : "s") (fewer only if fewer exist). One short value per cell; "
-                + "dates like 13 Dec 2026; numbers and prices as they are written (₹49,999). Never put \"|\" inside a cell."
+            (fill.all ? "Write every row that matches, all of them (at most \(fill.count)), each once; add none that don't match."
+                : "Write \(fill.count) row\(fill.count == 1 ? "" : "s") (fewer only if fewer exist).")
+                + " One short value per cell; dates like 13 Dec 2026; numbers and prices as they are written (₹49,999). "
+                + "Never put \"|\" inside a cell."
         ]
         switch fill.source {
         case .web:
@@ -194,7 +199,7 @@ extension ScreenTableFill {
     /// What the planner reads on the next look.
     static func note(_ filled: Filled, fill: ScreenTableFill, title: String, app: String) -> String {
         var line = "Made the table “\(title)” in \(app): \(filled.rows.count) row\(filled.rows.count == 1 ? "" : "s") "
-            + (fill.source == .web ? "found on the web" : "from what's known") + " (asked for \(fill.count))"
+            + (fill.source == .web ? "found on the web" : "from what's known") + (fill.all ? " (asked for all)" : " (asked for \(fill.count))")
         if filled.cut { line += "; the rest didn't fit in one answer" }
         if !filled.sources.isEmpty { line += "; sources: " + filled.sources.joined(separator: ", ") }
         return line + ". It's done: don't make it again."
