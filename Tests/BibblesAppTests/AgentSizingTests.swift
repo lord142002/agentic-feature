@@ -34,9 +34,9 @@ final class AgentSizingTests: XCTestCase {
             XCTAssertEqual(AgentSize.hard.models.map(\.id), [ModelCatalog.gemini38Flash.id])
             XCTAssertEqual(AgentSize.medium.larger, .medium)
             XCTAssertFalse(AgentSize.geminiOnly, "Luna isn't a Gemini model")
-            // Luna on light tasks answers with no thinking; Gemini 3.8 Flash on medium thinks at medium.
+            // Luna on light tasks answers with no thinking; Gemini 3.8 Flash on medium thinks at low.
             XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt6Luna), "none")
-            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gemini38Flash), "medium")
+            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gemini38Flash), "low")
             XCTAssertEqual(AgentSize.allCases.map(\.thinking), ["none", "none", "none"])
             XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt61Sol), "low", "Sol can't turn thinking off")
             XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt62Sol), "low", "nor can 6.2 Sol")
@@ -94,20 +94,20 @@ final class AgentSizingTests: XCTestCase {
         DeveloperKeychain.testOverride = [.google: "test-gemini-key"]
         defer { DeveloperKeychain.testOverride = savedKeys }
         try withPicks {
-            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gemini38Flash), "medium")
+            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gemini38Flash), "low")
             XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gemini35FlashLite), "low")
             // A routine look thinks less.
             XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gemini38Flash, careful: false), "low")
             let quick = StubURLProtocol.json(of: try AgentPlanner.geminiRequest(model: ModelCatalog.gemini38Flash, system: "S", user: "U",
                                                                                  maxTokens: 4_000, image: nil, effort: "low", stream: false))
             XCTAssertEqual(quick["reasoning_effort"] as? String, "low")
-            XCTAssertEqual(AgentPlanner.thinkingLabel("none", for: ModelCatalog.gemini38Flash), "medium thinking")
+            XCTAssertEqual(AgentPlanner.thinkingLabel("none", for: ModelCatalog.gemini38Flash), "low thinking")
             // Google's own door with the Gemini key: Google's model name, the thinking level, the screenshot.
             let body = StubURLProtocol.json(of: try AgentPlanner.geminiRequest(model: ModelCatalog.gemini38Flash, system: "S", user: "U",
                                                                                 maxTokens: 4_000, image: Data([1, 2]), effort: "none",
                                                                                 stream: false))
             XCTAssertEqual(body["model"] as? String, "gemini-3.8-flash")
-            XCTAssertEqual(body["reasoning_effort"] as? String, "medium")
+            XCTAssertEqual(body["reasoning_effort"] as? String, "low")
             XCTAssertNil(body["response_format"])
             let user = (body["messages"] as? [[String: Any]])?.last?["content"] as? [[String: Any]]
             XCTAssertEqual(user?.last?["type"] as? String, "image_url")

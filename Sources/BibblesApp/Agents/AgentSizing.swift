@@ -67,9 +67,10 @@ enum AgentSize: String, CaseIterable, Codable {
     static var mediumUsesTerra: Bool { plansBigTasks(ModelCatalog.gpt61Terra) }
     static let lunaThinking = "medium"
     static let terraThinking = "medium"
-    static let geminiThinking = "medium"
-    /// A routine look (same screen, the last step went fine) thinks less: medium thinking made a look take
-    /// 7–36 s (20 Dec run, 26 looks in 5 min), and about half the looks are routine.
+    /// Low, not medium (asked for, 21 Dec): medium thinking made a look take 7–36 s (20 Dec run, 26 looks in 5 min).
+    static let geminiThinking = "low"
+    /// A routine look (same screen, the last step went fine). "low" is the least Gemini 3 models are sent
+    /// (`AgentPlanner.geminiThinks`): they can't be sure to turn thinking off.
     static let geminiQuickThinking = "low"
 
     /// The size's model alone, with no backup (asked for, 20 Dec). While hard tasks are off, hard runs as medium.
