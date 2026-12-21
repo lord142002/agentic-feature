@@ -45,6 +45,12 @@ enum LocalBackendError: LocalizedError, Equatable {
     }
 
     /// The exact problem for a provider's HTTP error (same words as the key Test).
+    /// The provider was busy or failed on its side (429, 5xx): worth one more try.
+    var providerBusy: Bool {
+        if case .provider(_, let status, _) = self { return status == 429 || (500...599).contains(status) }
+        return false
+    }
+
     static func from(provider name: String, slot: DeveloperKeySlot, status: Int, body: Data) -> LocalBackendError {
         let problem = DeveloperKeyTester.classify(slot: slot, status: status, body: body)
         return .provider(name: name, status: status, problem: problem.isOK ? "http \(status)" : problem.text)

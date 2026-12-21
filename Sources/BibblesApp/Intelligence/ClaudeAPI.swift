@@ -171,9 +171,14 @@ enum ClaudeAPI {
             return text.isEmpty ? nil : text
         }
         if let choice = (object["choices"] as? [[String: Any]])?.first,
-           let message = choice["message"] as? [String: Any],
-           let text = message["content"] as? String {
-            return text
+           let message = choice["message"] as? [String: Any] {
+            if let text = message["content"] as? String { return text }
+            // Some providers send the answer as parts: [{"type": "text", "text": "…"}].
+            if let parts = message["content"] as? [[String: Any]] {
+                let text = parts.filter { ($0["type"] as? String).map { $0 == "text" || $0 == "output_text" } ?? true }
+                    .compactMap { $0["text"] as? String }.joined()
+                return text.isEmpty ? nil : text
+            }
         }
         return nil
     }

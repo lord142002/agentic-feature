@@ -268,6 +268,44 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(AgentPlanner.emptyReplyProblem(Data("{}".utf8), provider: "OpenRouter"), .invalidResponse("OpenRouter"))
     }
 
+    /// 21 Dec: Gemini 4 Hydrogen through OpenRouter, "unreadable reply". Whatever the reply held, the card says why.
+    func testOpenRouterRepliesWithoutAPlanSayWhy() {
+        let upstream = Data(#"{"choices":[{"finish_reason":"error","error":{"code":429,"message":"Resource exhausted.\nTry later."},"message":{"content":null}}]}"#.utf8)
+        XCTAssertEqual(AgentPlanner.emptyReplyProblem(upstream, provider: "OpenRouter"),
+                       .provider(name: "OpenRouter", status: 429, problem: "Resource exhausted. Try later."))
+        let topError = Data(#"{"error":{"code":502,"message":"Provider returned error"}}"#.utf8)
+        XCTAssertEqual(AgentPlanner.emptyReplyProblem(topError, provider: "OpenRouter"),
+                       .provider(name: "OpenRouter", status: 502, problem: "Provider returned error"))
+        let thoughtOnly = Data(#"{"choices":[{"finish_reason":"stop","native_finish_reason":"STOP","message":{"content":"","reasoning":"I should click…"}}]}"#.utf8)
+        XCTAssertEqual(AgentPlanner.emptyReplyProblem(thoughtOnly, provider: "OpenRouter"),
+                       .provider(name: "OpenRouter", status: 200, problem: "only thought, and sent no plan"))
+        let malformed = Data(#"{"choices":[{"finish_reason":"stop","native_finish_reason":"MALFORMED_FUNCTION_CALL","message":{"content":null}}]}"#.utf8)
+        XCTAssertEqual(AgentPlanner.emptyReplyProblem(malformed, provider: "OpenRouter"),
+                       .provider(name: "OpenRouter", status: 200, problem: "stopped without a plan (malformed_function_call)"))
+        let maxTokens = Data(#"{"choices":[{"finish_reason":"stop","native_finish_reason":"MAX_TOKENS","message":{"content":null}}]}"#.utf8)
+        XCTAssertEqual(AgentPlanner.emptyReplyProblem(maxTokens, provider: "OpenRouter"),
+                       .provider(name: "OpenRouter", status: 200, problem: "ran out of room before answering (it spent it thinking)"))
+        // The developer log gets the reply's shape, never its text.
+        let shape = AgentPlanner.replyShape(try? JSONSerialization.jsonObject(with: thoughtOnly) as? [String: Any], bytes: 99, provider: "OpenRouter")
+        XCTAssertEqual(shape["content"] as? String, "text(0)")
+        XCTAssertEqual(shape["reasoning"] as? String, "text(15)")
+        XCTAssertEqual(shape["native"] as? String, "STOP")
+        XCTAssertFalse(shape.values.contains { ($0 as? String)?.contains("click") ?? false }, "no reply text in the log")
+        // Busy or failed on the provider's side: tried once more. A missing key or a refusal: not.
+        XCTAssertTrue(LocalBackendError.provider(name: "OpenRouter", status: 429, problem: "x").providerBusy)
+        XCTAssertTrue(LocalBackendError.provider(name: "OpenRouter", status: 502, problem: "x").providerBusy)
+        XCTAssertFalse(LocalBackendError.provider(name: "OpenRouter", status: 402, problem: "x").providerBusy)
+        XCTAssertFalse(LocalBackendError.provider(name: "OpenRouter", status: 200, problem: "x").providerBusy)
+        XCTAssertFalse(LocalBackendError.invalidResponse("OpenRouter").providerBusy)
+    }
+
+    func testAnAnswerSentAsPartsIsRead() {
+        let parts = Data(#"{"choices":[{"message":{"content":[{"type":"text","text":"{\"steps\":"},{"type":"text","text":"[]}"}]}}]}"#.utf8)
+        XCTAssertEqual(ClaudeAPI.responseText(from: parts), #"{"steps":[]}"#)
+        XCTAssertEqual(ClaudeAPI.responseText(from: Data(#"{"choices":[{"message":{"content":"{}"}}]}"#.utf8)), "{}")
+        XCTAssertNil(ClaudeAPI.responseText(from: Data(#"{"choices":[{"message":{"content":null}}]}"#.utf8)))
+    }
+
     // MARK: Gmail reply fixes
 
     func testAMissingDetailLeavesOutOnlyThatPart() {

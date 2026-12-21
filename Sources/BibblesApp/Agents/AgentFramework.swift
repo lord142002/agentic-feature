@@ -584,10 +584,22 @@ enum AgentPlanner {
             let started = Date()
             var problem: String
             do {
-                let reply = try await withTimeout(timeLimit) {
-                    try await ask(model: model, system: system, user: user, backup: index > 0, session: session,
-                                  schema: schema, schemaName: schemaName, strictSchema: strictSchema,
-                                  maxTokens: maxTokens, image: image, careful: careful, effort: effort)
+                func once() async throws -> AgentPlannerReply {
+                    try await withTimeout(timeLimit) {
+                        try await ask(model: model, system: system, user: user, backup: index > 0, session: session,
+                                      schema: schema, schemaName: schemaName, strictSchema: strictSchema,
+                                      maxTokens: maxTokens, image: image, careful: careful, effort: effort)
+                    }
+                }
+                let reply: AgentPlannerReply
+                do {
+                    reply = try await once()
+                } catch let error as LocalBackendError where error.providerBusy {
+                    // The model's provider was busy or failed (429, 5xx, or an error inside the reply): once more,
+                    // a second later. There's no backup model to fall back on (21 Dec: Gemini 4 Hydrogen).
+                    Diagnostics.log("planner", ["event": "retryBusy", "model": model.id])
+                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                    reply = try await once()
                 }
                 if let parsed = parse(reply.text) { return (reply, parsed) }
                 // Which kind of slip, for the developer log (never the reply itself: it may hold screen text).
@@ -691,9 +703,32 @@ enum AgentPlanner {
     /// thinking), declined, or something else.
     static func emptyReplyProblem(_ data: Data, provider: String) -> LocalBackendError {
         let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let choice = (object?["choices"] as? [[String: Any]])?.first
+        Diagnostics.log("planner", replyShape(object, bytes: data.count, provider: provider))
+        // An error inside a 200 reply: OpenRouter's upstream provider (Google…) failed while answering (21 Dec:
+        // Gemini 4 Hydrogen, "unreadable reply"). Its own words go on the card.
+        if let error = (object?["error"] as? [String: Any]) ?? (choice?["error"] as? [String: Any]) {
+            let message = (error["message"] as? String).map(oneLine) ?? "the model's provider failed while answering"
+            let code = (error["code"] as? NSNumber)?.intValue ?? 200
+            return .provider(name: provider, status: code, problem: String(message.prefix(160)))
+        }
         let reason = (object?["stop_reason"] as? String)
-            ?? ((object?["choices"] as? [[String: Any]])?.first?["finish_reason"] as? String)
+            ?? (choice?["finish_reason"] as? String)
             ?? ((object?["candidates"] as? [[String: Any]])?.first?["finishReason"] as? String)?.lowercased() ?? ""
+        let native = (choice?["native_finish_reason"] as? String)?.lowercased() ?? ""
+        if ["max_tokens", "length"].contains(native) {
+            return .provider(name: provider, status: 200, problem: "ran out of room before answering (it spent it thinking)")
+        }
+        if ["safety", "prohibited_content", "blocklist", "spii", "recitation"].contains(native) {
+            return .provider(name: provider, status: 200, problem: "declined to answer (\(native))")
+        }
+        if reason == "error" || !native.isEmpty && native != "stop" {
+            return .provider(name: provider, status: 200, problem: "stopped without a plan (\(native.isEmpty ? reason : native))")
+        }
+        let message = choice?["message"] as? [String: Any]
+        if message != nil, (message?["content"] as? String)?.isEmpty ?? true, (message?["reasoning"] as? String)?.isEmpty == false {
+            return .provider(name: provider, status: 200, problem: "only thought, and sent no plan")
+        }
         switch reason {
         case "safety", "prohibited_content":
             return .provider(name: provider, status: 200, problem: "declined to answer")
@@ -704,6 +739,39 @@ enum AgentPlanner {
         default:
             return .invalidResponse(provider)
         }
+    }
+
+    /// What a reply that couldn't be read looked like, for the developer log: its fields, why it ended and how much
+    /// came back, never its text (it may hold screen text).
+    static func replyShape(_ object: [String: Any]?, bytes: Int, provider: String) -> [String: Any] {
+        guard let object else { return ["event": "unreadableReply", "provider": provider, "bytes": bytes, "json": false] }
+        let choice = (object["choices"] as? [[String: Any]])?.first
+        let message = choice?["message"] as? [String: Any]
+        func kind(_ value: Any?) -> String {
+            switch value {
+            case nil, is NSNull: return "none"
+            case let text as String: return "text(\(text.count))"
+            case let list as [Any]: return "list(\(list.count))"
+            default: return "other"
+            }
+        }
+        var fields: [String: Any] = [
+            "event": "unreadableReply", "provider": provider, "bytes": bytes,
+            "keys": object.keys.sorted().joined(separator: ","),
+            "choices": (object["choices"] as? [Any])?.count ?? 0,
+            "finish": choice?["finish_reason"] as? String ?? "none",
+            "native": choice?["native_finish_reason"] as? String ?? "none",
+            "content": kind(message?["content"]), "reasoning": kind(message?["reasoning"]),
+            "outTokens": ((object["usage"] as? [String: Any])?["completion_tokens"] as? NSNumber)?.intValue ?? -1
+        ]
+        if let error = (object["error"] as? [String: Any]) ?? (choice?["error"] as? [String: Any]) {
+            fields["error"] = (error["message"] as? String).map { String(oneLine($0).prefix(160)) } ?? "yes"
+        }
+        return fields
+    }
+
+    private static func oneLine(_ text: String) -> String {
+        text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
     }
 
     /// Anthropic models without adaptive thinking get a `{` prefill; the
