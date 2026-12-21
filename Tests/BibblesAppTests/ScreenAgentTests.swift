@@ -1636,6 +1636,60 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertFalse(AgentPlanner.routingSession.isEmpty)
     }
 
+    func testGeminiMarksItsLongInstructionsForTheCache() async throws {
+        DeveloperKeychain.testOverride = [.openrouter: "or"]
+        StubURLProtocol.reset()
+        AgentPlanner.explicitCacheRefused = []
+        defer {
+            DeveloperKeychain.testOverride = nil
+            StubURLProtocol.reset()
+            AgentPlanner.explicitCacheRefused = []
+        }
+        let long = String(repeating: "Rule. ", count: 4_000)
+        func system(_ model: ModelChoice, _ text: String) throws -> Any? {
+            let body = StubURLProtocol.json(of: try AgentPlanner.request(model: model, system: text, user: "U"))
+            return (body["messages"] as? [[String: Any]])?.first?["content"]
+        }
+        let marked = try system(ModelCatalog.gemini4Hydrogen, long) as? [[String: Any]]
+        XCTAssertEqual(marked?.first?["text"] as? String, long)
+        XCTAssertNotNil(marked?.first?["cache_control"], "the same instructions on every look: cached, at a fraction of the price")
+        XCTAssertEqual(try system(ModelCatalog.gemini4Hydrogen, "S") as? String, "S", "too short for Gemini's cache")
+        XCTAssertEqual(try system(ModelCatalog.gpt5Mini, long) as? String, long)
+        XCTAssertGreaterThan(ScreenAgentPrompt.system(replyLanguage: "").count, AgentPlanner.explicitCacheMinimum,
+                             "the screen agent's instructions are long enough to be marked")
+        // A provider that refuses the mark: asked once more without it, and unmarked from then on.
+        StubURLProtocol.reply = { request in
+            let content = (StubURLProtocol.json(of: request)["messages"] as? [[String: Any]])?.first?["content"]
+            return content is String
+                ? .init(body: Data(#"{"choices":[{"message":{"content":"{\"done\":true}"}}]}"#.utf8))
+                : .init(status: 400, body: Data(#"{"error":{"message":"cache_control is not supported"}}"#.utf8))
+        }
+        let reply = try await AgentPlanner.ask(model: ModelCatalog.gemini4Hydrogen, system: long, user: "U", backup: false,
+                                               session: StubURLProtocol.session())
+        XCTAssertEqual(reply.text, #"{"done":true}"#)
+        XCTAssertEqual(StubURLProtocol.requests.count, 2)
+        XCTAssertTrue(AgentPlanner.explicitCacheRefused.contains(ModelCatalog.gemini4Hydrogen.id))
+        XCTAssertEqual(try system(ModelCatalog.gemini4Hydrogen, long) as? String, long)
+        // A 400 that isn't about the mark: it fails without it too, and the mark stays.
+        AgentPlanner.explicitCacheRefused = []
+        StubURLProtocol.reply = { _ in .init(status: 400, body: Data(#"{"error":{"message":"bad image"}}"#.utf8)) }
+        do {
+            _ = try await AgentPlanner.ask(model: ModelCatalog.gemini4Hydrogen, system: long, user: "U", backup: false,
+                                           session: StubURLProtocol.session())
+            XCTFail("a 400 either way is thrown")
+        } catch {}
+        XCTAssertTrue(AgentPlanner.explicitCacheRefused.isEmpty)
+    }
+
+    func testOnlyWhatWasAskedIsBuilt() {
+        // 21 Dec: Gemini added a "Welcome back" title and rounded corners to a login screen nobody asked for.
+        let user = ScreenAgentPrompt.user(request: "make a login screen", snapshot: "S")
+        XCTAssertTrue(user.hasSuffix(ScreenAgentPrompt.onlyWhatWasAsked), "the reminder comes last, after the screen")
+        XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("never add a title, heading, welcome line"))
+        XCTAssertTrue(ScreenAgentSession.checkLine.contains("never add one now"))
+        XCTAssertFalse(ScreenAgentSession.checkLine.contains("heading, column"), "a heading isn't something the check asks for")
+    }
+
     func testKimiK3IsAScreenAgentChoiceWithItsRealCost() {
         XCTAssertTrue(ModelCatalog.choices(for: .screenAgent).contains(ModelCatalog.kimiK3))
         XCTAssertEqual(ModelCatalog.kimiK3.id, "moonshotai/kimi-k3")

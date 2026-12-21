@@ -654,7 +654,16 @@ enum AgentPlanner {
                                   strictSchema: strictSchema, maxTokens: maxTokens, image: image, careful: careful,
                                   effort: effort)
         let provider = providerName(model)
-        let data = try await LocalBackend.send(request, provider: provider, slot: keySlot(model), session: session)
+        let data: Data
+        do {
+            data = try await LocalBackend.send(request, provider: provider, slot: keySlot(model), session: session)
+        } catch {
+            return try await withoutCacheMarkOn400(model: model, system: system, error: error) {
+                try await ask(model: model, system: system, user: user, backup: backup, session: session, schema: schema,
+                              schemaName: schemaName, strictSchema: strictSchema, maxTokens: maxTokens, image: image,
+                              careful: careful, effort: effort)
+            }
+        }
         let vertex = viaVertex(model)
         guard var text = vertex ? GoogleVertex.text(in: data) : ClaudeAPI.responseText(from: data),
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -696,8 +705,17 @@ enum AgentPlanner {
                                   effort: effort, stream: true)
         let provider = providerName(model)
         let prefix = prefills(model) ? "{" : ""
-        let result = try await LocalBackend.stream(request, provider: provider, slot: keySlot(model), session: session) { text in
-            onText(prefix + text)
+        let result: ChatStreamResult
+        do {
+            result = try await LocalBackend.stream(request, provider: provider, slot: keySlot(model), session: session) { text in
+                onText(prefix + text)
+            }
+        } catch {
+            return try await withoutCacheMarkOn400(model: model, system: system, error: error) {
+                try await askStreamed(model: model, system: system, user: user, session: session, schema: schema,
+                                      schemaName: schemaName, strictSchema: strictSchema, maxTokens: maxTokens, image: image,
+                                      careful: careful, effort: effort, onText: onText)
+            }
         }
         guard !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             let problem = result.stopReason == "length" || result.stopReason == "max_tokens"
@@ -1062,8 +1080,41 @@ enum AgentPlanner {
     static let routingSession = UUID().uuidString
 
     static func cachedSystem(_ system: String, for model: ModelChoice) -> Any {
-        guard model.id.hasPrefix("anthropic/") else { return system }
+        guard marksCache(system, for: model) else { return system }
         return [["type": "text", "text": system, "cache_control": ["type": "ephemeral"]]] as [[String: Any]]
+    }
+
+    /// The instructions are the same on every look. Claude and Gemini (through OpenRouter) cache them when they are
+    /// marked: 21 Dec, Gemini 4 Hydrogen's own unmarked cache caught them on 7 looks of 16; the other 9 paid full
+    /// price. Gemini caches only long instructions (4,096 tokens or more), so short ones go unmarked.
+    static func marksCache(_ system: String, for model: ModelChoice) -> Bool {
+        if model.id.hasPrefix("anthropic/") { return true }
+        return model.id.hasPrefix("google/") && system.count >= explicitCacheMinimum
+            && !explicitCacheRefused.contains(model.id)
+    }
+
+    /// About 4,500 tokens: above Gemini's smallest cache.
+    static let explicitCacheMinimum = 18_000
+
+    /// Models whose provider refused the cache mark (http 400) and then answered without it: unmarked while the
+    /// app runs.
+    static var explicitCacheRefused: Set<String> = []
+
+    /// A 400 on a marked Gemini request may be the mark itself: tried once without it. When that works, the model
+    /// goes unmarked from then on; when it fails too, the mark wasn't the problem.
+    static func withoutCacheMarkOn400<T>(model: ModelChoice, system: String, error: Error,
+                                         again: () async throws -> T) async throws -> T {
+        guard case LocalBackendError.provider(name: _, status: 400, problem: _) = error,
+              model.id.hasPrefix("google/"), marksCache(system, for: model) else { throw error }
+        explicitCacheRefused.insert(model.id)
+        do {
+            let result = try await again()
+            Diagnostics.log("planner", ["event": "cacheMarkRefused", "model": model.id])
+            return result
+        } catch {
+            explicitCacheRefused.remove(model.id)
+            throw error
+        }
     }
 
     enum PlannerTimeout: Error { case timedOut }

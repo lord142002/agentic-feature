@@ -95,8 +95,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     static let checkLine = "CHECK before finishing: you said the task is done. Look at this screen and confirm that every item "
         + "of the task plan and of the request is really visible as done (the item in the list, the star filled, the right "
         + "page or result open, the text on the page). Everything the user named must be recognisable on screen as that "
-        + "thing: a field, button, heading, column or slide shows its label, placeholder or text (an Email box shows "
-        + "\"Email\", a Login button says \"Login\"); a plain shape or an empty box isn't it yet. "
+        + "thing: a field, button, column or slide shows its label, placeholder or text (an Email box shows "
+        + "\"Email\", a Login button says \"Login\"); a plain shape or an empty box isn't it yet. Only what the user "
+        + "named counts: a title, heading or styling they didn't ask for is not missing, so never add one now. "
         + "If anything is missing or wrong, give the steps to do it now. "
         + "If everything is right, answer done:true with NO steps, and the answer if the user asked something. "
         + "Work done through a connected app (\"Connected app …, … done\" in Already done) is not on this screen: "
@@ -608,6 +609,12 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 if !plan.summary.isEmpty { self.planSummary = plan.summary }
                 let wasCheck = self.checking
                 self.checking = false
+                // Why a task took the looks it took: what each look planned (kinds and counts only, never text).
+                Diagnostics.log("screen_agent", ["event": "look", "round": self.round, "planned": plan.steps.count,
+                                                 "kept": preview.actions.count, "dropped": preview.dropped.count,
+                                                 "done": plan.done, "looksAgain": preview.looksAgain, "newApp": lookAtNewApp,
+                                                 "check": wasCheck,
+                                                 "kinds": preview.actions.prefix(20).map(\.kindName).joined(separator: ",")])
                 if let answer = plan.answer { self.answer = answer }
                 self.checklist.update(with: plan)
                 if self.taskTitle == nil, let title = plan.title { self.taskTitle = title }
