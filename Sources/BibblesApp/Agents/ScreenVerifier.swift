@@ -186,7 +186,7 @@ enum ScreenVerifier {
     You get the user's request, one or two CROPS of the screen at full sharpness (a line before each says which part of the screen it is), the WHOLE screen made small (only for context), and text read from the screen.
     Split the request into every separate thing it asks for: each object, text, colour, size, shape, position, name, count and setting. For each one decide:
     - "pass": you can see it is done as asked.
-    - "fail": you can see it is missing or wrong. Say exactly what is wrong in "missing", and in "fix" how to put it right, with numbers when they matter ("the circle is 64 wide and 48 tall: make its width and height equal").
+    - "fail": you can see it is missing or wrong. Say exactly what is wrong in "missing". In "fix", write the action that puts it right: start with the verb, name the thing on the screen, and give numbers when they matter ("delete the placeholder line that reads Title Text Here", "make the circle's width equal its height: 64"). Never a goal such as "make the title correct".
     - "cant_see": it isn't shown in the pictures or the text (outside the crops, too small, or not on screen). Never pass something you can't see.
     Judge shapes, sizes, alignment and text on the crops, not on the small whole-screen picture. Read each thing as a person would expect it: a circle is round, not an oval; a button's label sits in its middle; text can be read; nothing overlaps or is cut off. Only what the user asked for counts: never fail a part they didn't ask for.
     Answer with ONE JSON object and nothing else:
@@ -287,19 +287,43 @@ enum ScreenVerifier {
         fixPrefix + "\(count) part\(count == 1 ? "" : "s") not right yet, listed under CHECKED BY ANOTHER LOOK below the screen"
     }
 
-    /// What the planner reads on every look of a fix, word for word, after the screen. Not a line of
-    /// "Already done": those are cut at 160 characters. 22 Dec: the planner got only "…found: 1) add a title
-    /// that says "Bibbles Te…" (not what was wrong, nor how to fix it), clicked once and said done.
+    /// What a fix sends the planner on every look: a line at the very top, and the whole list after the screen
+    /// (models follow best what they read first and last). Not lines of "Already done": those are cut at 160
+    /// characters. 22 Dec: the planner got only "…found: 1) add a title that says "Bibbles Te…" (not what was
+    /// wrong, nor how to fix it), clicked once and said done.
+    struct Findings: Equatable {
+        let top: String
+        let full: String
+    }
+
+    static func findings(_ failed: [Item]) -> Findings {
+        Findings(top: topLine(failed.count), full: fixBlock(failed))
+    }
+
+    static func topLine(_ count: Int) -> String {
+        "THE TASK IS NOT FINISHED: another look found \(count) part\(count == 1 ? "" : "s") still wrong. What to fix is "
+            + "listed after the screen, under CHECKED BY ANOTHER LOOK: do that first."
+    }
+
     static func fixBlock(_ failed: [Item]) -> String {
-        let parts = failed.prefix(6).enumerated().map { index, item in
-            "\(index + 1)) \(item.ask)" + (item.missing.isEmpty ? "" : ": \(item.missing)")
-                + (item.fix.isEmpty ? "." : ". Fix: \(item.fix).")
-        }
+        let parts = failed.prefix(6).enumerated().map { fixItem($0.offset + 1, $0.element) }
         return fixPrefix + "THE TASK IS NOT FINISHED. Another model compared the screen with the request, and these parts "
             + "are still not right:\n" + parts.joined(separator: "\n")
             + "\nFix each of them now, on the screen as it is: don't start again, and don't change the parts that are "
             + "already right. Check each one on the screenshot. Answer done:true only when the screenshot shows every one "
             + "of them fixed."
+    }
+
+    /// The action first, then what is wrong, then which part of the request: if anything is ever cut, the end goes.
+    static func fixItem(_ number: Int, _ item: Item) -> String {
+        func sentence(_ text: String) -> String {
+            let text = text.trimmingCharacters(in: .whitespaces)
+            return [".", "…", "!", "?"].contains(where: text.hasSuffix) ? text : text + "."
+        }
+        var parts = [item.fix.isEmpty ? "Make this right: " + sentence(item.ask) : "Fix: " + sentence(item.fix)]
+        if !item.missing.isEmpty { parts.append("Wrong now: " + sentence(item.missing)) }
+        if !item.fix.isEmpty { parts.append("(Part of the request: \(item.ask))") }
+        return "\(number)) " + parts.joined(separator: " ")
     }
 
     static func gapLine(_ item: Item) -> String {

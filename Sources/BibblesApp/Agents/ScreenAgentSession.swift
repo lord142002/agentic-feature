@@ -113,7 +113,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// Something was asked before it was done (a send, a payment…): no fix runs by itself after that.
     private var confirmsAsked = 0
     /// What the last check found still wrong, sent in full on every look of the fix that follows.
-    private var checkerFindings: String?
+    private var checkerFindings: ScreenVerifier.Findings?
     /// The answer to a question in the request, read from the screen ("Your favorites: …").
     @Published private(set) var answer: String?
     /// Told to the planner before Done: the screen must show every part of the task.
@@ -1323,7 +1323,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         fixPasses += 1
         Diagnostics.log("verify", ["event": "verifyFix", "check": check, "fix": fixPasses, "fail": failed.count])
         // In full on every look of the fix (a line of "Already done" is cut short); the history only says when.
-        checkerFindings = ScreenVerifier.fixBlock(failed)
+        checkerFindings = ScreenVerifier.findings(failed)
         history.append(ScreenVerifier.checkedLine(failed.count))
         planDone = false
         lookCarefully = true

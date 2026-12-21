@@ -100,18 +100,34 @@ final class ScreenVerifierTests: XCTestCase {
         XCTAssertEqual(ScreenVerifier.maxChecks, 3)
         let block = ScreenVerifier.fixBlock([ScreenVerifier.Item(ask: "grey circle", status: .fail, missing: "ovals", fix: "make w = h")])
         XCTAssertTrue(block.hasPrefix(ScreenVerifier.fixPrefix))
-        XCTAssertTrue(block.contains("1) grey circle: ovals. Fix: make w = h."))
+        XCTAssertTrue(block.contains("1) Fix: make w = h. Wrong now: ovals. (Part of the request: grey circle)"))
         XCTAssertTrue(block.contains("don't start again"))
+    }
+
+    /// The action comes first in each part, so it is the last thing to go if a line is ever cut.
+    func testEachPartStartsWithTheFix() {
+        let item = ScreenVerifier.Item(ask: "a title that says Bibbles Test", status: .fail,
+                                       missing: "the lines above and below still read Title Text Here.",
+                                       fix: "delete the two placeholder lines that read Title Text Here.")
+        XCTAssertEqual(ScreenVerifier.fixItem(1, item), "1) Fix: delete the two placeholder lines that read Title Text Here. "
+                       + "Wrong now: the lines above and below still read Title Text Here. (Part of the request: a title that says Bibbles Test)")
+        XCTAssertEqual(ScreenVerifier.fixItem(2, ScreenVerifier.Item(ask: "title at the start", status: .fail, missing: "it starts at 0.3 s", fix: "")),
+                       "2) Make this right: title at the start. Wrong now: it starts at 0.3 s.")
+        XCTAssertTrue(ScreenVerifier.instruction.contains("start with the verb"))
+        XCTAssertTrue(ScreenVerifier.instruction.contains("Never a goal"))
     }
 
     /// 22 Dec: the findings went in "Already done", cut at 160 characters, so the planner never read what to fix.
     func testThePlannerReadsTheWholeFindingsOnEveryLookOfTheFix() {
         let missing = "The title on the timeline reads TITLE TEXT HERE, not Bibbles Test; the lines above and below still hold the placeholder"
         let fix = "Click the title in the viewer, select each placeholder line and delete it, so only Bibbles Test is left"
-        let block = ScreenVerifier.fixBlock([ScreenVerifier.Item(ask: "add a title that says Bibbles Test", status: .fail,
+        let found = ScreenVerifier.findings([ScreenVerifier.Item(ask: "add a title that says Bibbles Test", status: .fail,
                                                                  missing: missing, fix: fix)])
+        let block = found.full
         let checkedLine = ScreenVerifier.checkedLine(1)
-        let user = ScreenAgentPrompt.user(request: "r", snapshot: "S", history: ["Click “Titles”", checkedLine], checked: block)
+        let user = ScreenAgentPrompt.user(request: "r", snapshot: "S", history: ["Click “Titles”", checkedLine], checked: found)
+        XCTAssertTrue(user.hasPrefix(found.top + "\n"), "a line at the very top")
+        XCTAssertTrue(found.top.contains("1 part still wrong"))
         XCTAssertTrue(user.contains(missing), "what is wrong, word for word")
         XCTAssertTrue(user.contains(fix), "how to fix it, word for word")
         XCTAssertTrue(user.contains("Answer done:true only when the screenshot shows every one of them fixed."))
