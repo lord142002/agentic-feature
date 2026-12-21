@@ -41,6 +41,18 @@ final class LiveSecurityTests: XCTestCase {
         XCTAssertNil(budget.reserve(1, now: now + .seconds(3)))
     }
 
+    func testARequestGetsFortyActionsSpreadOverTime() {
+        var budget = LiveSecurity.Budget()
+        let now = ContinuousClock.now
+        _ = budget.heard(at: now)
+        for second in 0..<4 {
+            XCTAssertNil(budget.reserve(10, now: now + .seconds(second * 2)), "a form or a table needs more than 12")
+        }
+        XCTAssertNotNil(budget.reserve(1, now: now + .seconds(10)), "the 41st action waits for the user")
+        XCTAssertTrue(budget.heard(at: now + .seconds(13)))
+        XCTAssertNil(budget.reserve(10, now: now + .seconds(13)), "the next spoken request starts fresh")
+    }
+
     @MainActor
     func testAudioIngressDropsOldFramesWhenConsumerIsBusy() async throws {
         let mic = MicrophoneCapture()

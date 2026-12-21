@@ -438,7 +438,8 @@ enum LiveEarlyApp {
 /// or 12 actions in one spoken task. Further actions are refused until the next task.
 struct LiveLoopGuard {
     static let quietLimit = 3
-    static let actionLimit = 12
+    /// Matches `LiveSecurity.Budget.intentLimit`: 12 stopped real tasks halfway (21 Dec).
+    static let actionLimit = 40
 
     private(set) var stopped: String?
     private var unchanged = 0

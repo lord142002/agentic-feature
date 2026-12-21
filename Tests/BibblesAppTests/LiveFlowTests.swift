@@ -309,8 +309,8 @@ final class LiveFlowTests: XCTestCase {
 
     func testLoopGuardCapsActionsPerTask() {
         var loop = LiveLoopGuard()
-        XCTAssertNil(loop.record(changedScreen: true, failed: false, steps: 8))
-        XCTAssertNil(loop.record(changedScreen: true, failed: false, steps: 3))
+        XCTAssertNil(loop.record(changedScreen: true, failed: false, steps: 30))
+        XCTAssertNil(loop.record(changedScreen: true, failed: false, steps: 9))
         XCTAssertNotNil(loop.record(changedScreen: true, failed: false))
     }
 

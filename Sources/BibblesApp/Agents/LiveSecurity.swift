@@ -78,9 +78,12 @@ enum LiveSecurity {
 
     /// Pre-dispatch budget independent of model completion events; a new transcript can
     /// start an intent, while the session quota can never be reset by the model.
+    ///
+    /// 40 a spoken request and 600 a session (asked for, 21 Dec): 12 and 120 stopped real tasks (a form, a table)
+    /// halfway. Loops are caught sooner by `LiveLoopGuard` (3 steps in a row that change nothing).
     struct Budget {
-        static let intentLimit = 12
-        static let sessionLimit = 120
+        static let intentLimit = 40
+        static let sessionLimit = 600
         static let actionsPerSecond = 12
         private var intentActions = 0
         private var sessionActions = 0
