@@ -654,7 +654,16 @@ enum AgentPlanner {
                                   strictSchema: strictSchema, maxTokens: maxTokens, image: image, careful: careful,
                                   effort: effort)
         let provider = providerName(model)
-        let data = try await LocalBackend.send(request, provider: provider, slot: keySlot(model), session: session)
+        let data: Data
+        do {
+            data = try await LocalBackend.send(request, provider: provider, slot: keySlot(model), session: session)
+        } catch {
+            return try await withoutCacheMarkOn400(model: model, system: system, error: error) {
+                try await ask(model: model, system: system, user: user, backup: backup, session: session, schema: schema,
+                              schemaName: schemaName, strictSchema: strictSchema, maxTokens: maxTokens, image: image,
+                              careful: careful, effort: effort)
+            }
+        }
         let vertex = viaVertex(model)
         guard var text = vertex ? GoogleVertex.text(in: data) : ClaudeAPI.responseText(from: data),
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -696,8 +705,17 @@ enum AgentPlanner {
                                   effort: effort, stream: true)
         let provider = providerName(model)
         let prefix = prefills(model) ? "{" : ""
-        let result = try await LocalBackend.stream(request, provider: provider, slot: keySlot(model), session: session) { text in
-            onText(prefix + text)
+        let result: ChatStreamResult
+        do {
+            result = try await LocalBackend.stream(request, provider: provider, slot: keySlot(model), session: session) { text in
+                onText(prefix + text)
+            }
+        } catch {
+            return try await withoutCacheMarkOn400(model: model, system: system, error: error) {
+                try await askStreamed(model: model, system: system, user: user, session: session, schema: schema,
+                                      schemaName: schemaName, strictSchema: strictSchema, maxTokens: maxTokens, image: image,
+                                      careful: careful, effort: effort, onText: onText)
+            }
         }
         guard !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             let problem = result.stopReason == "length" || result.stopReason == "max_tokens"
@@ -1056,8 +1074,7 @@ enum AgentPlanner {
         return sent == "none" ? "no thinking" : sent + " thinking"
     }
 
-    /// Claude models through OpenRouter keep the instructions cached between looks
-    /// (a tenth of the price after the first); other models cache them by themselves.
+    /// Every model through OpenRouter gets its instructions marked for the cache (`marksCache`).
     /// A random id, the same for every planner call while the app runs (no user data in it).
     static let routingSession = UUID().uuidString
 
@@ -1066,11 +1083,36 @@ enum AgentPlanner {
         return [["type": "text", "text": system, "cache_control": ["type": "ephemeral"]]] as [[String: Any]]
     }
 
-    /// The instructions are the same on every look: Claude caches them when they are marked. Gemini 4 isn't
-    /// marked: OpenRouter has no cache-write price for it, so it caches by itself only (21 Dec: marked, it cached
-    /// no more often).
+    /// The instructions are the same on every look, so they are marked for the cache on EVERY model, by default.
+    /// Models change over time and will be chosen on the server, so no list of models decides it here: a provider
+    /// that reads the mark caches them (Claude: a tenth of the price after the first); one that caches by itself
+    /// (Gemini 4) or not at all just ignores it. A provider that refuses the mark (http 400) is asked again without
+    /// it once, and that model then goes unmarked while the app runs.
     static func marksCache(_ system: String, for model: ModelChoice) -> Bool {
-        model.id.hasPrefix("anthropic/")
+        !explicitCacheRefused.contains(model.id)
+    }
+
+    /// Models whose provider refused the cache mark (http 400) and then answered without it: unmarked while the
+    /// app runs.
+    static var explicitCacheRefused: Set<String> = []
+
+    /// A 400 on a marked request may be the mark itself: tried once without it. When that works, the model goes
+    /// unmarked from then on; when it fails too, the mark wasn't the problem (and stays).
+    static func withoutCacheMarkOn400<T>(model: ModelChoice, system: String, error: Error,
+                                         again: () async throws -> T) async throws -> T {
+        // Only the OpenRouter request carries the mark (OpenAI's and Google's own doors have no such field).
+        guard case LocalBackendError.provider(name: _, status: 400, problem: _) = error,
+              model.provider == .openrouter, !viaOpenAI(model), !viaGemini(model),
+              marksCache(system, for: model) else { throw error }
+        explicitCacheRefused.insert(model.id)
+        do {
+            let result = try await again()
+            Diagnostics.log("planner", ["event": "cacheMarkRefused", "model": model.id])
+            return result
+        } catch {
+            explicitCacheRefused.remove(model.id)
+            throw error
+        }
     }
 
     enum PlannerTimeout: Error { case timedOut }

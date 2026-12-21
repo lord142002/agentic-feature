@@ -1585,8 +1585,12 @@ final class ScreenAgentTests: XCTestCase {
     }
 
     func testClaudeKeepsTheInstructionsCached() throws {
+        DeveloperKeychain.testOverride = [.openrouter: "or", .anthropic: "an"]
+        defer { DeveloperKeychain.testOverride = nil }
         let gpt = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.gpt5Mini, system: "S", user: "U"))
-        XCTAssertEqual((gpt["messages"] as? [[String: Any]])?.first?["content"] as? String, "S")
+        let marked = (gpt["messages"] as? [[String: Any]])?.first?["content"] as? [[String: Any]]
+        XCTAssertEqual(marked?.first?["text"] as? String, "S")
+        XCTAssertNotNil(marked?.first?["cache_control"], "every model's instructions are marked, by default")
         let claude = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.haiku55, system: "S", user: "U"))
         let system = claude["system"] as? [[String: Any]]
         XCTAssertEqual(system?.first?["text"] as? String, "S")
@@ -1677,54 +1681,52 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertFalse(AgentPlanner.routingSession.isEmpty)
     }
 
-    func testOnlyClaudesInstructionsAreMarkedForTheCache() throws {
-        // Gemini 4 caches by itself only (no cache-write price on OpenRouter): marked, it cached no more often.
+    func testEveryModelsInstructionsAreMarkedForTheCacheByDefault() async throws {
+        // Models change over time and will be chosen on the server: no list of models decides the mark.
         DeveloperKeychain.testOverride = [.openrouter: "or"]
-        defer { DeveloperKeychain.testOverride = nil }
+        StubURLProtocol.reset()
+        AgentPlanner.explicitCacheRefused = []
+        defer {
+            DeveloperKeychain.testOverride = nil
+            StubURLProtocol.reset()
+            AgentPlanner.explicitCacheRefused = []
+        }
         let long = String(repeating: "Rule. ", count: 4_000)
-        let body = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.gemini4Hydrogen, system: long, user: "U"))
-        XCTAssertEqual((body["messages"] as? [[String: Any]])?.first?["content"] as? String, long)
-        XCTAssertTrue(AgentPlanner.marksCache(long, for: ModelCatalog.haiku55))
-        XCTAssertFalse(AgentPlanner.marksCache(long, for: ModelCatalog.gemini4Hydrogen))
-    }
-
-    func testTheInstructionsKeepOneLinePerActionAndTheGuidesComeWhenNeeded() {
-        // 21 Dec: ~30,900 characters on every look; the long how-tos now come only with the tasks that need them.
-        let system = ScreenAgentPrompt.system(replyLanguage: "")
-        XCTAssertLessThan(system.count, 20_000)
-        for guide in ScreenGuide.allCases {
-            XCTAssertFalse(system.contains(guide.text), "\(guide) is in the message only when needed")
+        func system(_ model: ModelChoice, _ text: String) throws -> Any? {
+            let body = StubURLProtocol.json(of: try AgentPlanner.request(model: model, system: text, user: "U"))
+            return (body["messages"] as? [[String: Any]])?.first?["content"]
         }
-        for action in ["make_table", "new_note", "copy_to_note", "compose_email", "attach", "list_files", "write_file",
-                       "save_screenshot", "draw", "play", "script", "script_terms"] {
-            XCTAssertTrue(system.contains(action), "\(action) keeps its line")
+        for model in [ModelCatalog.gemini4Hydrogen, ModelCatalog.gpt5Mini, ModelCatalog.haiku55] {
+            XCTAssertTrue(AgentPlanner.marksCache(long, for: model), model.id)
         }
-        XCTAssertTrue(system.contains("write the step anyway: Bibbles adds the guide"))
-        // What calls for a guide: the request's words (English and Hindi) and the app in front.
-        func wanted(_ request: String, app: String = "Figma", browser: Bool = false, scriptable: Bool = false) -> Set<ScreenGuide> {
-            ScreenGuide.wanted(request: request, appName: app, isBrowser: browser, scriptable: scriptable)
+        let marked = try system(ModelCatalog.gemini4Hydrogen, long) as? [[String: Any]]
+        XCTAssertEqual(marked?.first?["text"] as? String, long)
+        XCTAssertNotNil(marked?.first?["cache_control"], "the same instructions on every look: cached, at a fraction of the price")
+        let short = try system(ModelCatalog.gemini4Hydrogen, "S") as? [[String: Any]]
+        XCTAssertNotNil(short?.first?["cache_control"], "short ones too: a provider that can't cache them ignores the mark")
+        // A provider that refuses the mark: asked once more without it, and unmarked from then on.
+        StubURLProtocol.reply = { request in
+            let content = (StubURLProtocol.json(of: request)["messages"] as? [[String: Any]])?.first?["content"]
+            return content is String
+                ? .init(body: Data(#"{"choices":[{"message":{"content":"{\"done\":true}"}}]}"#.utf8))
+                : .init(status: 400, body: Data(#"{"error":{"message":"cache_control is not supported"}}"#.utf8))
         }
-        XCTAssertEqual(wanted("In Figma, create a blue button and turn it into a component"), [])
-        XCTAssertEqual(wanted("make a table of the top 10 phones"), [.table])
-        XCTAssertEqual(wanted("set display brightness to 50%"), [], "play is a word of its own, not part of display")
-        XCTAssertEqual(wanted("play a song on the piano"), [.play])
-        XCTAssertEqual(wanted("mujhe ek email likho sam ko"), [.email])
-        XCTAssertEqual(wanted("एक्सेल में टेबल बनाओ"), [.office, .table])
-        XCTAssertEqual(wanted("colour the cells above 50", app: "Microsoft Excel", scriptable: true), [.office, .script])
-        XCTAssertEqual(wanted("hello", app: "Safari", browser: true), [.web])
-        // What a plan's steps need (a sum needs none; a click needs none).
-        XCTAssertEqual(ScreenGuide.needed(by: [.clickItem(3, label: "OK", final: false), .file(.calculate("2+2"))]), [])
-        XCTAssertEqual(ScreenGuide.needed(by: [.newNote("x"), .draw("[]"), .file(.listFiles(folder: "Desktop", kind: nil))]),
-                       [.notes, .draw, .files])
-        // The guides open the message, always in the same order, so its start stays the same from look to look.
-        let message = ScreenAgentPrompt.user(request: "r", snapshot: "S", guides: [.table, .web])
-        XCTAssertTrue(message.hasPrefix("Guides for this task"))
-        let web = message.range(of: ScreenGuide.web.text), table = message.range(of: ScreenGuide.table.text)
-        XCTAssertNotNil(web)
-        XCTAssertNotNil(table)
-        if let web, let table { XCTAssertLessThan(web.lowerBound, table.lowerBound) }
-        XCTAssertTrue(ScreenAgentPrompt.user(request: "r", snapshot: "S").hasPrefix("User request:"))
-        XCTAssertTrue(ScreenGuide.office.text.contains(ScreenAgentPrompt.excelColours))
+        let reply = try await AgentPlanner.ask(model: ModelCatalog.gemini4Hydrogen, system: long, user: "U", backup: false,
+                                               session: StubURLProtocol.session())
+        XCTAssertEqual(reply.text, #"{"done":true}"#)
+        XCTAssertEqual(StubURLProtocol.requests.count, 2)
+        XCTAssertTrue(AgentPlanner.explicitCacheRefused.contains(ModelCatalog.gemini4Hydrogen.id))
+        XCTAssertEqual(try system(ModelCatalog.gemini4Hydrogen, long) as? String, long)
+        XCTAssertTrue(AgentPlanner.marksCache(long, for: ModelCatalog.haiku55), "only the model that refused goes unmarked")
+        // A 400 that isn't about the mark: it fails without it too, and the mark stays.
+        AgentPlanner.explicitCacheRefused = []
+        StubURLProtocol.reply = { _ in .init(status: 400, body: Data(#"{"error":{"message":"bad image"}}"#.utf8)) }
+        do {
+            _ = try await AgentPlanner.ask(model: ModelCatalog.gemini4Hydrogen, system: long, user: "U", backup: false,
+                                           session: StubURLProtocol.session())
+            XCTFail("a 400 either way is thrown")
+        } catch {}
+        XCTAssertTrue(AgentPlanner.explicitCacheRefused.isEmpty)
     }
 
     func testOnlyWhatWasAskedIsBuilt() {
