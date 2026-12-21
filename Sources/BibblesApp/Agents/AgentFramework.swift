@@ -822,15 +822,15 @@ enum AgentPlanner {
     /// Settings → Developer, when there is one, instead of through OpenRouter. While tasks are Gemini only
     /// (`AgentSize.geminiOnly`), always: with no Gemini key the call fails saying so, never OpenRouter.
     static func viaGemini(_ model: ModelChoice) -> Bool {
-        model.provider == .openrouter && model.id.hasPrefix("google/")
-            && (ModelCatalog.vertexOnly.contains(model.id) || AgentSize.geminiOnly
+        model.provider == .openrouter && model.id.hasPrefix("google/") && !ModelCatalog.openRouterOnly.contains(model.id)
+            && (AgentSize.geminiOnly
                 || !(DeveloperKeychain.read(.google) ?? "").isEmpty || GoogleVertex.isOn)
     }
 
     /// A Google model while a Vertex key is saved: Google's own request format at Vertex AI, on that key.
-    /// Gemini 4 Neon and Hydrogen always (`ModelCatalog.vertexOnly`): with no Vertex key the call fails saying so.
+    /// Never Gemini 4 Neon and Hydrogen: they go through OpenRouter (`ModelCatalog.openRouterOnly`).
     static func viaVertex(_ model: ModelChoice) -> Bool {
-        viaGemini(model) && (GoogleVertex.isOn || ModelCatalog.vertexOnly.contains(model.id))
+        viaGemini(model) && GoogleVertex.isOn
     }
 
     static func providerName(_ model: ModelChoice) -> String {
