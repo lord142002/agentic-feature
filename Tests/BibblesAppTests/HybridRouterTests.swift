@@ -358,4 +358,74 @@ final class HybridRouterTests: XCTestCase {
         }
     }
     #endif
+
+    #if BIBBLES_DEVELOPER
+    // MARK: Jev decides every request
+
+    /// Jev's Decisions API: fails with `statuses` first (one per call), then answers `choice`.
+    private final class JevTransport: RouterTransport, @unchecked Sendable {
+        var statuses: [Int]
+        let choice: String
+        var calls = 0
+        init(choice: String, failing statuses: [Int] = []) {
+            self.choice = choice
+            self.statuses = statuses
+        }
+        func send(_ request: URLRequest) async throws -> (Data, Int) {
+            calls += 1
+            if !statuses.isEmpty { return (Data("{}".utf8), statuses.removeFirst()) }
+            let body = #"{"answers":{"route":{"choice":"\#(choice)","probabilities":{"\#(choice)":0.91}}}}"#
+            return (Data(body.utf8), 200)
+        }
+    }
+
+    private func jev(_ transport: JevTransport) -> RouterClient {
+        var client = RouterClient(key: "or", transport: transport)
+        client.openRouterModel = ModelCatalog.jev.id
+        return client
+    }
+
+    func testJevDecidesEveryRequestEvenOnesKeywordsAreSureOf() async {
+        // 22 Dec: a Figma task went to a chat answer without Jev being asked.
+        AgentSettings.screenTestOverride = true
+        defer { AgentSettings.screenTestOverride = nil }
+        let figma = JevTransport(choice: "agent_screen")
+        let task = await HybridRouter.decide(text: "In Figma, make a pricing section with three cards", flags: RouterFlags(),
+                                             client: jev(figma), timeout: 1)
+        XCTAssertEqual(task.source, .router)
+        XCTAssertEqual(task.override, .agentScreen)
+        XCTAssertEqual(figma.calls, 1)
+        // Even the time and a greeting go to Jev (the time is still answered on the Mac).
+        for text in ["what time is it", "hi"] {
+            let transport = JevTransport(choice: "simple")
+            let decision = await HybridRouter.decide(text: text, flags: RouterFlags(), client: jev(transport), timeout: 1)
+            XCTAssertEqual(transport.calls, 1, text)
+            XCTAssertEqual(decision.source, .router, text)
+        }
+        // Another router (Haiku, the server) keeps keywords first, as before: the time is answered without it.
+        let server = JevTransport(choice: "simple")
+        let kept = await HybridRouter.decide(text: "what time is it", flags: RouterFlags(),
+                                             client: RouterClient(serverToken: "t", transport: server), timeout: 1)
+        XCTAssertEqual(server.calls, 0)
+        XCTAssertEqual(kept.source, .keyword)
+    }
+
+    func testJevIsAskedTwiceAndNeverReplacedByKeywords() async {
+        // Not reached the first time: asked again, and its answer is used.
+        let once = JevTransport(choice: "agent_screen", failing: [503])
+        AgentSettings.screenTestOverride = true
+        defer { AgentSettings.screenTestOverride = nil }
+        let second = await HybridRouter.decide(text: "make a blue button in Figma", flags: RouterFlags(), client: jev(once), timeout: 1)
+        XCTAssertEqual(once.calls, 2)
+        XCTAssertEqual(second.override, .agentScreen)
+        XCTAssertNil(second.routerFailed)
+        // Not reached twice: nothing runs in its place (no silent chat answer), and why is kept.
+        let down = JevTransport(choice: "simple", failing: [502, 502])
+        let failed = await HybridRouter.decide(text: "make a blue button in Figma", flags: RouterFlags(), client: jev(down), timeout: 1)
+        XCTAssertEqual(down.calls, 2)
+        XCTAssertNil(failed.override)
+        XCTAssertEqual(failed.routerFailed, "http 502")
+        XCTAssertTrue(BibblesApplicationDelegate.jevFailedMessage("http 502").contains("nothing ran"))
+    }
+    #endif
 }

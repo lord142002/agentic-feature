@@ -1077,6 +1077,11 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         }
     }
 
+    /// Jev couldn't decide a request (asked twice): said plainly, with why, and nothing ran.
+    nonisolated static func jevFailedMessage(_ why: String) -> String {
+        "Jev couldn't decide this request (\(why)), so nothing ran. Please try again."
+    }
+
     /// Runs the routed task with the user's original text. Returns what ran
     /// (for the developer log).
     private func runRouted(_ decision: RoutingDecision, intent: BibblesIntent,
@@ -1092,6 +1097,12 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             }
             handle(intent, transcript: transcript)
             return ("today:" + todayLabel(intent, transcript: transcript), "today")
+        }
+        // Jev decides every request: when it couldn't, nothing runs in its place (no silent chat answer).
+        if let why = decision.routerFailed {
+            interaction.transition(to: .failed(Self.jevFailedMessage(why)))
+            overlay.showNearCursor()
+            return ("jev failed: " + why, "none")
         }
         guard let route = decision.override, route != .unclear else { return fallBack() }
         pendingVisualQuestion = nil
@@ -1376,7 +1387,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             chatStore.send(question, documents: documents, useWebSearch: true)
             return true
         }
-        if documents.isEmpty, LocalQuickAnswer.answer(for: question) != nil {
+        // The time, the date: answered on the Mac at once. With Jev as the router it decides these too
+        // (the answer still comes from the Mac).
+        if documents.isEmpty, !HybridRouter.jevDecidesEverything, LocalQuickAnswer.answer(for: question) != nil {
             chatStore.send(question)
             return true
         }
@@ -1411,6 +1424,10 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     /// Runs a chat-window request the router decided. Text answers stay in the
     /// chat; agent tasks, Mac actions and screen questions start as they would by voice.
     private func runRoutedFromChat(_ decision: RoutingDecision, question: String) -> (route: String, tier: String) {
+        if let why = decision.routerFailed {
+            chatStore.statusMessage = Self.jevFailedMessage(why)
+            return ("jev failed: " + why, "none")
+        }
         let deepAllowed = ToolGate.mode(for: .deep, preference: ClaudeAPI.preference,
                                         deepTasksLeft: ToolGate.deepTasksLeft) == .deep
         switch decision.override {

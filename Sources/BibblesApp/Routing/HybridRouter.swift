@@ -112,6 +112,9 @@ struct RoutingDecision: Equatable {
     /// Developer-only reason, never the user's words.
     var reason: String
     var decisionMilliseconds = 0
+    /// Jev had to decide (it decides every request) and couldn't, even when asked twice: why ("timeout",
+    /// "http 402"…). Nothing runs then: no other way picks a route in its place.
+    var routerFailed: String?
 }
 
 // MARK: - Hybrid router
@@ -138,6 +141,9 @@ enum HybridRouter {
     static let agentsTimeout: TimeInterval = 2.5
     /// Router through OpenRouter (Jev Router, Local mode only).
     static let openRouterTimeout: TimeInterval = 8
+    /// Jev decides every request: each try may take this long (21 Dec: the 160 answers that came took 0.4 to
+    /// 1.9 s, against a 2.5 s limit, 1 s with agents off; a slower one was cut off without a trace).
+    static let jevTimeout: TimeInterval = 5
     static let openRouterURL = URL(string: "https://openrouter.ai/api/v1/chat/completions")!
 
     static let decisionsURL = URL(string: "https://openrouter.ai/api/alpha/decisions")!
@@ -242,6 +248,16 @@ enum HybridRouter {
 
     /// Whether requests take the hybrid path at all (either developer toggle on).
     static var pathActive: Bool { ToolGate.isEnabled && (isEnabled || keywordImprovementsEnabled) }
+
+    /// Jev is the router (Local mode, Jev or Jev Router picked, with an OpenRouter key): it classifies every
+    /// request, and keywords never decide in its place. Always false in customer builds.
+    static var jevDecidesEverything: Bool {
+        #if BIBBLES_DEVELOPER
+        return RouterClient.developer()?.openRouterModel != nil
+        #else
+        return false
+        #endif
+    }
 
     // MARK: Keyword pass
 
@@ -431,8 +447,16 @@ enum HybridRouter {
             }
         }
         #endif
+        // Jev classifies every request (Local mode): keywords never decide in its place (22 Dec: a Figma task
+        // went to a chat answer, and Jev's call didn't show in the cost log).
+        var jev: RouterClient?
+        #if BIBBLES_DEVELOPER
+        if useRouter, let resolved = await RouterClient.resolve(client), resolved.openRouterModel != nil { jev = resolved }
+        #endif
+        let verdict: KeywordVerdict = jev != nil ? .unclear("Jev decides every request")
+            : keywordVerdict(for: text, flags: flags, intentRouter: intentRouter, improvements: improvements)
         var decision: RoutingDecision
-        switch keywordVerdict(for: text, flags: flags, intentRouter: intentRouter, improvements: improvements) {
+        switch verdict {
         case .keep(let kept):
             decision = RoutingDecision(source: .keyword, override: nil, keywordStrength: kept, reason: "keywords confident")
         case .clause(let route):
@@ -443,16 +467,25 @@ enum HybridRouter {
             decision = RoutingDecision(source: .fallback, override: nil, keywordStrength: strength, reason: why)
             if !useRouter {
                 decision.reason = "router off"
-            } else if let client = await RouterClient.resolve(client) {
+            } else if let client = await RouterClient.resolve(jev ?? client) {
                 let base = client.viaServer ? max(timeout, serverTimeout) : timeout
                 #if BIBBLES_DEVELOPER
-                // Jev Router passes the request on to the model it picks: give it longer.
-                // (Jev itself decides directly and keeps the normal limit.)
-                let limit = client.openRouterModel != nil && !client.usesDecisionsAPI ? max(base, openRouterTimeout) : base
+                // Jev Router passes the request on to the model it picks: give it longer. Jev itself decides
+                // directly: `jevTimeout` a try.
+                let limit = client.openRouterModel == nil ? base
+                    : client.usesDecisionsAPI ? max(base, jevTimeout) : max(base, openRouterTimeout)
                 #else
                 let limit = base
                 #endif
-                let outcome = await client.classify(text: text, flags: flags, timeout: limit)
+                var outcome = await client.classify(text: text, flags: flags, timeout: limit)
+                var tries = 1
+                // Jev not reached, cut off or unreadable: asked once more before giving up (offline can't help).
+                if jev != nil, outcome.result == nil, outcome.failure != "offline", outcome.failure != "request" {
+                    let first = outcome.milliseconds
+                    outcome = await client.classify(text: text, flags: flags, timeout: limit)
+                    outcome.milliseconds += first
+                    tries = 2
+                }
                 decision.routerMilliseconds = outcome.milliseconds
                 decision.jsonParsed = outcome.jsonParsed
                 decision.routerRoute = outcome.result?.route
@@ -464,7 +497,18 @@ enum HybridRouter {
                     decision.reason = "router"
                 } else {
                     decision.reason = outcome.failure ?? "router unsure"
+                    // No answer from Jev at all: nothing else picks a route in its place.
+                    if jev != nil, outcome.result == nil { decision.routerFailed = outcome.failure ?? "no answer" }
                 }
+                #if BIBBLES_DEVELOPER
+                // Every decision, so a request that went the wrong way can be traced (never the user's words).
+                Diagnostics.log("router", ["event": "route", "source": decision.source.rawValue, "reason": decision.reason,
+                                           "route": decision.override?.rawValue ?? "keywords",
+                                           "jevRoute": decision.routerRoute?.rawValue ?? "-",
+                                           "confidence": decision.routerConfidence.map { String(format: "%.2f", $0) } ?? "-",
+                                           "ms": outcome.milliseconds, "tries": tries,
+                                           "failed": decision.routerFailed ?? "-"])
+                #endif
             } else {
                 decision.reason = "no router key"
             }
