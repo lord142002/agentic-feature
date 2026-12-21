@@ -297,6 +297,16 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertFalse(LocalBackendError.provider(name: "OpenRouter", status: 402, problem: "x").providerBusy)
         XCTAssertFalse(LocalBackendError.provider(name: "OpenRouter", status: 200, problem: "x").providerBusy)
         XCTAssertFalse(LocalBackendError.invalidResponse("OpenRouter").providerBusy)
+        // Only thought, no plan: tried once more too. The card doesn't say "refused" for a 200 reply.
+        let onlyThought = LocalBackendError.provider(name: "OpenRouter", status: 200, problem: LocalBackendError.onlyThought)
+        XCTAssertTrue(onlyThought.worthOneMoreTry)
+        XCTAssertFalse(onlyThought.providerBusy)
+        XCTAssertTrue(LocalBackendError.provider(name: "OpenRouter", status: 502, problem: "x").worthOneMoreTry)
+        XCTAssertFalse(LocalBackendError.provider(name: "OpenRouter", status: 200, problem: "declined to answer").worthOneMoreTry)
+        XCTAssertFalse(LocalBackendError.provider(name: "OpenRouter", status: 402, problem: "x").worthOneMoreTry)
+        XCTAssertEqual(onlyThought.errorDescription, "OpenRouter: only thought, and sent no plan.")
+        XCTAssertEqual(LocalBackendError.provider(name: "OpenRouter", status: 402, problem: "out of credit").errorDescription,
+                       "OpenRouter refused the request (out of credit, http 402).")
     }
 
     func testAnAnswerSentAsPartsIsRead() {

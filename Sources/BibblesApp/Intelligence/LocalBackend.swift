@@ -34,6 +34,8 @@ enum LocalBackendError: LocalizedError, Equatable {
             let name = slot.title.replacingOccurrences(of: " (optional)", with: "")
             return "Add your \(name) key in Settings → Developer."
         case .provider(let name, let status, let problem):
+            // A 200 reply without an answer wasn't refused: just what went wrong.
+            if status == 200 { return "\(name): \(problem)." }
             return "\(name) refused the request (\(problem), http \(status))."
         case .serverOff:
             return "Local mode is on, so Bibbles doesn't contact its server. Turn Local mode off in Settings → Developer to do this."
@@ -49,6 +51,15 @@ enum LocalBackendError: LocalizedError, Equatable {
     var providerBusy: Bool {
         if case .provider(_, let status, _) = self { return status == 429 || (500...599).contains(status) }
         return false
+    }
+
+    /// The model thought, then wrote no answer (Gemini 4 now and then, 21 Dec).
+    static let onlyThought = "only thought, and sent no plan"
+
+    /// Worth one more try: the provider was busy, or the model only thought (a fresh try usually answers).
+    var worthOneMoreTry: Bool {
+        if case .provider(_, let status, let problem) = self, status == 200, problem == Self.onlyThought { return true }
+        return providerBusy
     }
 
     static func from(provider name: String, slot: DeveloperKeySlot, status: Int, body: Data) -> LocalBackendError {

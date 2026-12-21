@@ -260,7 +260,9 @@ final class AgentSizingTests: XCTestCase {
         let body = StubURLProtocol.json(of: request)
         XCTAssertEqual(body["model"] as? String, "google/gemini-4-hydrogen")
         XCTAssertEqual((body["reasoning"] as? [String: Any])?["effort"] as? String, "low", "Gemini thinks at low at the least")
-        XCTAssertNil(body["response_format"], "Gemini gets plain JSON instructions")
+        XCTAssertEqual((body["response_format"] as? [String: Any])?["type"] as? String, "json_object",
+                       "Gemini 4 is asked for a plain JSON object, so it writes its plan out (no schema)")
+        XCTAssertNil((body["response_format"] as? [String: Any])?["json_schema"])
     }
 
 }

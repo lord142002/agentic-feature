@@ -594,10 +594,11 @@ enum AgentPlanner {
                 let reply: AgentPlannerReply
                 do {
                     reply = try await once()
-                } catch let error as LocalBackendError where error.providerBusy {
-                    // The model's provider was busy or failed (429, 5xx, or an error inside the reply): once more,
-                    // a second later. There's no backup model to fall back on (21 Dec: Gemini 4 Hydrogen).
-                    Diagnostics.log("planner", ["event": "retryBusy", "model": model.id])
+                } catch let error as LocalBackendError where error.worthOneMoreTry {
+                    // The model's provider was busy or failed (429, 5xx, or an error inside the reply), or the model
+                    // only thought and wrote no plan: once more, a second later. There's no backup model to fall
+                    // back on (21 Dec: Gemini 4 Hydrogen).
+                    Diagnostics.log("planner", ["event": error.providerBusy ? "retryBusy" : "retryOnlyThought", "model": model.id])
                     try await Task.sleep(nanoseconds: 1_000_000_000)
                     reply = try await once()
                 }
@@ -727,7 +728,7 @@ enum AgentPlanner {
         }
         let message = choice?["message"] as? [String: Any]
         if message != nil, (message?["content"] as? String)?.isEmpty ?? true, (message?["reasoning"] as? String)?.isEmpty == false {
-            return .provider(name: provider, status: 200, problem: "only thought, and sent no plan")
+            return .provider(name: provider, status: 200, problem: LocalBackendError.onlyThought)
         }
         switch reason {
         case "safety", "prohibited_content":
@@ -828,6 +829,11 @@ enum AgentPlanner {
                 // OpenAI's strict mode: the reply must match the format exactly.
                 body["response_format"] = ["type": "json_schema",
                                            "json_schema": ["name": schemaName, "strict": true, "schema": strictSchema]]
+            } else if ModelCatalog.openRouterOnly.contains(model.id) {
+                // Gemini 4 now and then thought and wrote no answer at all (21 Dec: "only thought, and sent no
+                // plan"). Asked for JSON it has to write its answer out. A plain JSON object, no schema: Gemini
+                // rejects loosely defined schemas.
+                body["response_format"] = ["type": "json_object"]
             } else if !model.id.hasPrefix("google/") {
                 // Gemini rejects loosely defined formats, so it gets plain JSON instructions only.
                 body["response_format"] = ["type": "json_schema",
