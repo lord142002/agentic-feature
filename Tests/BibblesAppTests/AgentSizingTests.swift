@@ -22,8 +22,8 @@ final class AgentSizingTests: XCTestCase {
         try body()
     }
 
-    func testTheModelsAreLockedAndHardTasksStillSwitch() {
-        XCTAssertTrue(AgentSize.locked)
+    func testTheModelsAreLockedAndHardTasksStillSwitch() throws {
+        try XCTSkipIf(!AgentSize.locked, "the pickers are unlocked")
         // Whatever is saved, light is GPT-6 Luna and medium Gemini 3.8 Flash, with no backup.
         withPicks(light: ModelCatalog.haiku55, medium: ModelCatalog.sonnet55, hard: ModelCatalog.gpt61Sol) {
             XCTAssertTrue(AgentSize.isOn)

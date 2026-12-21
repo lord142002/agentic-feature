@@ -22,9 +22,9 @@ enum AgentSize: String, CaseIterable, Codable {
     /// Where this size's model is saved.
     var modelKey: String { "bibbles.dev.agentModel." + rawValue }
 
-    /// Fixed (asked for, 20 Dec): light GPT-6 Luna, medium Gemini 3.8 Flash, hard Sonnet 5.5. Settings → Developer
-    /// shows them but can't change them; the Hard tasks switch still works, on and off. False: the pickers work again.
-    static let locked = true
+    /// True fixes the models at the defaults below and greys out the pickers in Settings → Developer (the Hard
+    /// tasks switch still works). False (asked for, 21 Dec): Jev and the three pickers can be changed again.
+    static let locked = false
 
     /// The models while locked (and until one is picked when not): light GPT-6 Luna, medium Gemini 3.8 Flash
     /// (the Gemini key), hard Sonnet 5.5 (used only while hard tasks are on).
