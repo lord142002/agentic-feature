@@ -452,7 +452,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                                                              snapshot: snapshot.describe(details: details)
                                                                 + (apiOnly ? ScreenAgentPrompt.apiOnlyNote : "")
                                                                 + (self.oneStep ? ScreenOneStep.note + ScreenOneStep.knownClicks(self.knownClicks) : "")
-                                                                + (LiveDrawingOverlay.shared.isEmpty ? "" : ScreenQuickPlan.drawingNote),
+                                                                + (LiveDrawingOverlay.shared.isEmpty ? "" : ScreenQuickPlan.drawingNote)
+                                                                + (LiveSecurity.restricted(bundleID: app.bundleIdentifier, name: app.localizedName ?? "")
+                                                                    ? ScreenQuickPlan.protectedAppNote(app.localizedName ?? "The app in front") : ""),
                                                              history: self.history, checklist: self.checklist)
                     let system = ScreenAgentPrompt.system(replyLanguage: ToolGate.replyLanguageRule)
                         + ScreenAgentPrompt.connectedApps(ConnectedAppsStore.shared.connectedApps, request: text)
@@ -1301,8 +1303,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         if let forced { status = forced }
         else if handedOver { status = .handedOver }
         else if wentWell { status = .done }
-        else if result.firstError != nil, result.done > 0 || !result.stopped { status = .failed }
-        else if result.stopped, result.done == 0 { status = .cancelled }
+        else if result.firstError != nil { status = .failed }
+        // Only the user's own stop before any step is "Cancelled"; Bibbles stopping itself shows why (21 Dec).
+        else if result.stopped, result.done == 0, stopReason == nil { status = .cancelled }
         else { status = .stopped }
 
         var appName = app?.localizedName

@@ -1682,6 +1682,13 @@ enum ScreenQuickPlan {
     static let drawingNote = "\n\nBibbles' own drawing is on the screen now (the screenshot doesn't show it). "
         + "If the user wants it gone, use clear_drawing {} with \"done\": true."
 
+    /// Told to the planner while the app in front is one Bibbles may not click or type in (Terminal, a password
+    /// manager…, `LiveSecurity.restricted`): start by opening the website or app the task needs.
+    static func protectedAppNote(_ name: String) -> String {
+        "\n\n\(name) is protected: Bibbles can't click, type or press keys in it. Don't plan steps in \(name): "
+            + "first open the website (mac open_website) or the app (mac open_app / switch_app) the task needs."
+    }
+
     /// Starts with "open …" and says nothing about what's on screen: the
     /// first plan needs no screenshot (the next rounds still look).
     static func isOpenRequest(_ text: String) -> Bool {
@@ -2584,6 +2591,16 @@ enum ScreenAction {
     var isOffScreen: Bool {
         switch self {
         case .file, .lookUp, .remember, .findAppAction, .appAction, .script: return true
+        default: return false
+        }
+    }
+
+    /// Opens or switches apps, pages and files through macOS, or draws Bibbles' own overlay: no click or key goes to
+    /// the app in front, so a protected app there (Terminal, a password manager…) doesn't stop it (21 Dec: a task
+    /// started over Terminal couldn't even open the website it needed, and every model "failed").
+    var sendsNoInput: Bool {
+        switch self {
+        case .mac, .switchApp, .openFile, .mailto, .draw: return true
         default: return false
         }
     }
@@ -4006,9 +4023,8 @@ final class ScreenExecutor {
                 inFront = true
             }
             guard mayRun(action) else { break }
-            if !action.isOffScreen, case .draw = action {
-                // Rendering an overlay does not send input.
-            } else if !action.isOffScreen, let problem = LiveSecurity.inputProblem(in: app) {
+            // Opening a website or an app, or drawing, sends no input to the app in front: never blocked by it.
+            if !action.isOffScreen, !action.sendsNoInput, let problem = LiveSecurity.inputProblem(in: app) {
                 result.firstError = problem
                 result.stopped = true
                 break

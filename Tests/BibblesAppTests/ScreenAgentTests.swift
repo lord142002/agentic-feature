@@ -192,6 +192,21 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertFalse(ScreenAction.lookUp("weather").takesControl)
     }
 
+    func testOpeningAnAppOrWebsiteIsNeverBlockedByAProtectedAppInFront() {
+        // A task started over Terminal (protected: no clicks or keys there) can still open what it needs.
+        XCTAssertTrue(LiveSecurity.restricted(bundleID: "com.apple.Terminal", name: "Terminal"))
+        XCTAssertTrue(ScreenAction.mac(AgentToolCall(name: "open_website", input: ["url": .string("https://example.com")])).sendsNoInput)
+        XCTAssertTrue(ScreenAction.mac(AgentToolCall(name: "open_app", input: ["name": .string("Microsoft Excel")])).sendsNoInput)
+        XCTAssertTrue(ScreenAction.mailto(URL(string: "mailto:a@example.com")!).sendsNoInput)
+        XCTAssertTrue(ScreenAction.draw(ScreenDrawing()).sendsNoInput)
+        // Clicks, typing and keys still go to the app in front: still blocked there.
+        XCTAssertFalse(ScreenAction.click(.zero, label: "OK", final: false).sendsNoInput)
+        XCTAssertFalse(ScreenAction.type("hello").sendsNoInput)
+        XCTAssertFalse(ScreenAction.key("return", final: false).sendsNoInput)
+        // The planner is told to start somewhere else.
+        XCTAssertTrue(ScreenQuickPlan.protectedAppNote("Terminal").contains("open_website"))
+    }
+
     @MainActor
     func testClearingTheDrawingNeedsNoAI() async {
         for text in ["clear the drawing", "erase the drawing please", "Remove the drawings", "hatao drawing", "bibbles wipe the sketch"] {
