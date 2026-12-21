@@ -905,6 +905,25 @@ enum ChatStreamParser {
         return ((usage["cost"] as? NSNumber)?.doubleValue, cachedTokens(inUsage: usage))
     }
 
+    /// Every number the usage gives about a cache, by its own name ("cached_tokens", "cache_write_tokens",
+    /// "cache_discount"…): for the developer log, to see whether a cache was written or read.
+    static func cacheFields(inUsage usage: [String: Any]) -> [String: Double] {
+        var fields: [String: Double] = [:]
+        let details = usage["prompt_tokens_details"] as? [String: Any] ?? [:]
+        for (key, value) in usage.merging(details, uniquingKeysWith: { _, inner in inner })
+        where key.lowercased().contains("cache") {
+            if let number = value as? NSNumber { fields[key] = number.doubleValue }
+        }
+        return fields
+    }
+
+    static func cacheFields(from payload: String) -> [String: Double] {
+        guard payload.contains("usage"), let data = payload.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let usage = object["usage"] as? [String: Any] else { return [:] }
+        return cacheFields(inUsage: usage)
+    }
+
     static func cachedTokens(inUsage usage: [String: Any]) -> Int? {
         ((usage["prompt_tokens_details"] as? [String: Any])?["cached_tokens"] as? NSNumber)?.intValue
             ?? (usage["cache_read_input_tokens"] as? NSNumber)?.intValue

@@ -95,6 +95,8 @@ enum WorkerAPI {
     static var lastCachedTokens: Int?
     /// The host OpenRouter sent the latest stream to (the cost log's Model column).
     static var lastProvider: String?
+    /// Every cache number the latest stream's usage gave (developer log only).
+    static var lastCacheFields: [String: Double] = [:]
     enum VisionTier: String { case light, deep }
 
     static func mode(for model: String, search: Bool = false) -> Mode {
@@ -202,6 +204,7 @@ enum WorkerAPI {
         lastCost = nil
         lastCachedTokens = nil
         lastProvider = nil
+        lastCacheFields = [:]
         for try await line in lines {
             try Task.checkCancellation()
             guard line.hasPrefix("data:") else { continue }
@@ -217,6 +220,7 @@ enum WorkerAPI {
                 let billing = ChatStreamParser.billing(from: payload)
                 lastCost = billing.cost ?? lastCost
                 lastCachedTokens = billing.cached ?? lastCachedTokens
+                lastCacheFields.merge(ChatStreamParser.cacheFields(from: payload), uniquingKeysWith: { _, new in new })
             }
             if try collector.consume(payload) { await onUpdate(collector.text) }
             if collector.sawDone { break }

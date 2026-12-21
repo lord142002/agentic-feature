@@ -1702,6 +1702,14 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(LocalCostLog.providerNote(nil), "")
         XCTAssertEqual(LocalCostLog.provider(in: Data(#"{"provider":"Google Vertex","choices":[]}"#.utf8)), "Google Vertex")
         XCTAssertNil(LocalCostLog.provider(in: Data(#"{"choices":[]}"#.utf8)))
+        // 22 Dec: 0 of 7 looks read the cache on one host: every cache number OpenRouter gives goes to the log.
+        let usage: [String: Any] = ["prompt_tokens": 13000, "cache_discount": 0.004,
+                                    "prompt_tokens_details": ["cached_tokens": 5777, "cache_write_tokens": 0]]
+        XCTAssertEqual(ChatStreamParser.cacheFields(inUsage: usage),
+                       ["cache_discount": 0.004, "cached_tokens": 5777, "cache_write_tokens": 0])
+        XCTAssertEqual(WorkerAPI.lastCacheFields["cached_tokens"], 9800)
+        XCTAssertEqual(AgentPlanner.stableHash("same instructions"), AgentPlanner.stableHash("same instructions"))
+        XCTAssertNotEqual(AgentPlanner.stableHash("same instructions"), AgentPlanner.stableHash("same instructions."))
         XCTAssertEqual(LocalCostLog.cachedNote(9800), " (9800 cached)")
         XCTAssertEqual(LocalCostLog.cachedNote(0), "")
         XCTAssertEqual(LocalCostLog.cachedNote(nil), "")

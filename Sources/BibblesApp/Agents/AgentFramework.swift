@@ -681,6 +681,11 @@ enum AgentPlanner {
                                                       model: loggedModel(model) + LocalCostLog.providerNote(vertex ? nil : LocalCostLog.provider(in: data)),
                                                       inputTokens: usage.input, outputTokens: usage.output,
                                                       cost: reply.estimatedCost, milliseconds: reply.milliseconds))
+        if !vertex {
+            let usageObject = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["usage"] as? [String: Any]
+            logCache(model: model, system: system, host: LocalCostLog.provider(in: data),
+                     fields: usageObject.map(ChatStreamParser.cacheFields(inUsage:)) ?? [:], streamed: false)
+        }
         return reply
     }
 
@@ -738,6 +743,7 @@ enum AgentPlanner {
                                                       model: loggedModel(model) + LocalCostLog.providerNote(WorkerAPI.lastProvider),
                                                       inputTokens: usage?.input, outputTokens: usage?.output,
                                                       cost: reply.estimatedCost, milliseconds: reply.milliseconds))
+        logCache(model: model, system: system, host: WorkerAPI.lastProvider, fields: WorkerAPI.lastCacheFields, streamed: true)
         return reply
     }
     #endif
@@ -1097,6 +1103,34 @@ enum AgentPlanner {
     /// Models whose provider refused the cache mark (http 400) and then answered without it: unmarked while the
     /// app runs.
     static var explicitCacheRefused: Set<String> = []
+
+    /// Why the instructions are or aren't read from the cache (22 Dec: 0 of 7 Gemini looks read them, every look on
+    /// the same host): whether the mark went out, which host answered, whether the instructions were the same as
+    /// the last look's, and every cache number the provider gave. Never the text itself: a short hash of it.
+    static func logCache(model: ModelChoice, system: String, host: String?, fields: [String: Double], streamed: Bool) {
+        guard model.provider == .openrouter, !viaOpenAI(model), !viaGemini(model), !viaVertex(model) else { return }
+        let hash = stableHash(system)
+        var entry: [String: Any] = ["event": "cache", "model": model.id, "marked": marksCache(system, for: model),
+                                    "refused": explicitCacheRefused.contains(model.id),
+                                    "host": (host ?? "?").replacingOccurrences(of: " ", with: "_"),
+                                    "system": hash, "sameSystem": lastSystemHash[model.id] == hash,
+                                    "systemChars": system.count, "streamed": streamed]
+        for (key, value) in fields {
+            if value == value.rounded(), abs(value) < 1e12 { entry[key] = Int(value) } else { entry[key] = value }
+        }
+        lastSystemHash[model.id] = hash
+        Diagnostics.log("planner", entry)
+    }
+
+    /// The last instructions sent to each model (as a hash): a change between looks empties any cache.
+    static var lastSystemHash: [String: String] = [:]
+
+    /// FNV-1a: the same text gives the same short hash on every run.
+    static func stableHash(_ text: String) -> String {
+        var hash: UInt32 = 2_166_136_261
+        for byte in text.utf8 { hash = (hash ^ UInt32(byte)) &* 16_777_619 }
+        return String(hash, radix: 16)
+    }
 
     /// A 400 on a marked request may be the mark itself: tried once without it. When that works, the model goes
     /// unmarked from then on; when it fails too, the mark wasn't the problem (and stays).
