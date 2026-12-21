@@ -2345,7 +2345,7 @@ private struct DeveloperPage: View {
                               selection: AgentSize.locked ? .constant(AgentSize.hard.model.id) : $agentHardModel,
                               enabled: agentSizing && agentHardTasks && !AgentSize.locked)
                 Text((AgentSize.locked ? "The three models are fixed for now (the Hard tasks switch still works). " : "")
-                     + "Gemini 4 Neon and Hydrogen use your Vertex key only (never OpenRouter or the Gemini key). Other Gemini models use the Vertex key when saved, else your Gemini key. "
+                     + "Gemini 4 Neon and Hydrogen use your Gemini (AI Studio) key only (never OpenRouter or Vertex). Other Gemini models use the Vertex key when saved, else your Gemini key. "
                      + "GPT models use your OpenAI key when saved, else OpenRouter. Haiku and Sonnet use your Anthropic key. "
                      + "Sol and Gemini always think a little (low); Terra and Luna think at medium on medium and hard tasks. A stuck task thinks at medium.")
                     .font(.system(size: 12)).foregroundStyle(.white.opacity(0.45))
