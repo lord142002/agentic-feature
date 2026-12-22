@@ -724,8 +724,10 @@ enum ScreenVerifier {
                 try await send(checker, request: request, pictures: pictures, screenText: screenText, session: session)
             }
             let usage = LocalCostLog.usage(in: data)
-            let reported = model.provider == .openrouter && !AgentPlanner.viaOpenAI(model)
-                ? AgentPlannerReply.reportedCost(in: data) : nil
+            let reported = AgentPlanner.viaOpenAI(model)
+                ? AgentPlanner.openAICost(model, input: usage.input, output: usage.output,
+                                          fields: ChatStreamParser.cacheFields(inReply: data))
+                : model.provider == .openrouter ? AgentPlannerReply.reportedCost(in: data) : nil
             LocalCostLog.shared.record(LocalCostLog.Entry(
                 date: Date(), feature: "verify (\(checker.thinking == "none" ? "no thinking" : checker.thinking + " thinking"))"
                     + LocalCostLog.cachedNote(LocalCostLog.cachedTokens(in: data)),

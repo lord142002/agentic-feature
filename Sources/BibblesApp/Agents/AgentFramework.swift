@@ -677,7 +677,10 @@ enum AgentPlanner {
         let usage = vertex ? GoogleVertex.usage(in: data) : LocalCostLog.usage(in: data)
         let reply = AgentPlannerReply(text: text, model: model, milliseconds: Int(Date().timeIntervalSince(started) * 1000),
                                       inputTokens: usage.input, outputTokens: usage.output, usedBackup: backup,
-                                      reportedCost: model.provider == .openrouter && !viaOpenAI(model) && !viaGemini(model)
+                                      reportedCost: viaOpenAI(model)
+                                          ? openAICost(model, input: usage.input, output: usage.output,
+                                                       fields: ChatStreamParser.cacheFields(inReply: data))
+                                          : model.provider == .openrouter && !viaGemini(model)
                                           ? AgentPlannerReply.reportedCost(in: data) : nil)
         LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: schemaName.replacingOccurrences(of: "_", with: " ") + (careful ? "" : " (quick)")
                                                           + (backup ? " (backup)" : "")
@@ -738,7 +741,10 @@ enum AgentPlanner {
         // showed full-price estimates for every streamed look before.
         let reply = AgentPlannerReply(text: text, model: model, milliseconds: Int(Date().timeIntervalSince(started) * 1000),
                                       inputTokens: usage?.input, outputTokens: usage?.output, usedBackup: false,
-                                      reportedCost: model.provider == .openrouter && !viaOpenAI(model) && !viaGemini(model)
+                                      reportedCost: viaOpenAI(model)
+                                          ? openAICost(model, input: usage?.input, output: usage?.output,
+                                                       fields: WorkerAPI.lastCacheFields)
+                                          : model.provider == .openrouter && !viaGemini(model)
                                           ? WorkerAPI.lastCost : nil)
         LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: schemaName.replacingOccurrences(of: "_", with: " ")
                                                           + (careful ? "" : " (quick)") + " (streamed)"
@@ -751,6 +757,13 @@ enum AgentPlanner {
         return reply
     }
     #endif
+
+    /// OpenAI's own door reports no price: worked out with its cache prices, from the cache numbers in the usage.
+    static func openAICost(_ model: ModelChoice, input: Int?, output: Int?, fields: [String: Double]) -> Double? {
+        ModelCatalog.estimatedOpenAICost(model: model.id, inputTokens: input, outputTokens: output,
+                                         cachedTokens: fields["cached_tokens"] ?? 0,
+                                         writtenTokens: fields["cache_write_tokens"] ?? 0)
+    }
 
     /// Why a reply had no text: the model ran out of room (often while
     /// thinking), declined, or something else.
@@ -1506,7 +1519,7 @@ enum OpenAICacheProbe {
             LocalCostLog.shared.record(LocalCostLog.Entry(
                 date: Date(), feature: "cache test \(way) \(number)", model: AgentPlanner.loggedModel(model),
                 inputTokens: usage.input, outputTokens: usage.output,
-                cost: ModelCatalog.estimatedCost(model: model.id, inputTokens: usage.input, outputTokens: usage.output),
+                cost: AgentPlanner.openAICost(model, input: usage.input, output: usage.output, fields: fields),
                 milliseconds: Int(Date().timeIntervalSince(started) * 1000)))
             let found = Call(way: way, number: number, read: Int(fields["cached_tokens"] ?? 0),
                              wrote: Int(fields["cache_write_tokens"] ?? 0), problem: nil)

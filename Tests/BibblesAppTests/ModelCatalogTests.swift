@@ -113,5 +113,22 @@ final class ModelCatalogTests: XCTestCase {
         XCTAssertFalse(ModelCatalog.speechToText.contains("latest"))
         XCTAssertFalse(ModelCatalog.textToSpeech.contains("latest"))
     }
+
+    /// 22 Dec: a task OpenAI billed about $0.09 showed $0.183, every cached token priced in full.
+    func testOpenAICostsPriceTheCacheAsOpenAIDoes() throws {
+        // GPT-6.2 Sol, a look: 12,076 in (5,810 read from the cache at 0.05×), 71 out.
+        let look = try XCTUnwrap(ModelCatalog.estimatedOpenAICost(model: "openai/gpt-6.2-sol", inputTokens: 12_076,
+                                                                    outputTokens: 71, cachedTokens: 5_810, writtenTokens: 0))
+        XCTAssertEqual(look, (6_266 * 2.0 + 5_810 * 0.1 + 71 * 10.0) / 1_000_000, accuracy: 1e-9)
+        XCTAssertLessThan(look, ModelCatalog.estimatedCost(model: "openai/gpt-6.2-sol", inputTokens: 12_076, outputTokens: 71) ?? 0)
+        // A write costs 1.25×; GPT-6 Luna reads at 0.1×.
+        XCTAssertEqual(ModelCatalog.estimatedOpenAICost(model: "openai/gpt-6.1-terra", inputTokens: 1_000, outputTokens: 0,
+                                                        cachedTokens: 0, writtenTokens: 1_000) ?? 0, 1_250.0 / 1_000_000, accuracy: 1e-12)
+        XCTAssertEqual(ModelCatalog.openAICacheReadShare("openai/gpt-6-luna"), 0.1)
+        XCTAssertEqual(ModelCatalog.openAICacheReadShare("openai/gpt-6.1-terra"), 0.05)
+        // Never more cached than came in.
+        XCTAssertEqual(ModelCatalog.estimatedOpenAICost(model: "openai/gpt-6.2-sol", inputTokens: 100, outputTokens: 0,
+                                                        cachedTokens: 500, writtenTokens: 500) ?? 0, 100 * 0.1 / 1_000_000, accuracy: 1e-12)
+    }
 }
 #endif

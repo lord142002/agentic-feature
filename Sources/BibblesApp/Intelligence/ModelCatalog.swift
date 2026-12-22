@@ -173,6 +173,27 @@ enum ModelCatalog {
             / 1_000_000
     }
 
+    /// OpenAI's cache prices (its pricing page, 22 Dec): a token read from the cache costs 0.05× the input price on
+    /// GPT-6.1 and 6.2, 0.1× on the other GPT-6 models; a token written to it (kept 30 minutes) 1.25×.
+    static func openAICacheReadShare(_ model: String) -> Double {
+        model.hasPrefix("openai/gpt-6.1") || model.hasPrefix("openai/gpt-6.2") ? 0.05 : 0.1
+    }
+
+    static let openAICacheWriteShare = 1.25
+
+    /// A call on OpenAI's own door, which reports no price: `inputTokens` counts every input token, the ones read from
+    /// and written to the cache too (22 Dec: priced all in full, the cost table showed $0.183 for a task OpenAI billed
+    /// about $0.09).
+    static func estimatedOpenAICost(model: String, inputTokens: Int?, outputTokens: Int?,
+                                    cachedTokens: Double, writtenTokens: Double) -> Double? {
+        guard let choice = choice(id: model) else { return nil }
+        let all = Double(inputTokens ?? 0)
+        let read = min(max(cachedTokens, 0), all)
+        let written = min(max(writtenTokens, 0), all - read)
+        let input = (all - read - written) + read * openAICacheReadShare(model) + written * openAICacheWriteShare
+        return (input * choice.inputPerMillion + Double(outputTokens ?? 0) * choice.outputPerMillion) / 1_000_000
+    }
+
     static func formatted(_ cost: Double?) -> String {
         guard let cost else { return "—" }
         return cost < 0.01 ? String(format: "$%.5f", cost) : String(format: "$%.3f", cost)
