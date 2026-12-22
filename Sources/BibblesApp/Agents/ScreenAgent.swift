@@ -4017,7 +4017,7 @@ enum ScreenAgentPrompt {
         Always give click steps a "label" with the button's or field's visible name ("Reply", "Send", "Message body"): Bibbles presses it by that name when it can, which is exact.
         - key {"keys":"return"}: one key or shortcut: return, tab, escape, space, delete, arrows, pageup, pagedown, letters, digits, with cmd/shift/option/ctrl (e.g. "cmd+l", "cmd+n" for a new note or document). "keys" is always ONE text like "cmd+shift+n", never a list and never inside "notes" ("notes" is only for play).
         - wait {"ms":1500}: wait for a page or window to load.
-        - drag {"x":200,"y":500,"to_x":600,"to_y":500,"label":"Volume slider"}: press, move, release. Only when a click can't do it (sliders, moving an item, drawing).
+        - drag {"x":200,"y":500,"to_x":600,"to_y":500,"label":"Volume slider"}: where to press and where to let go; Bibbles drags slowly, like a person. Only when a click, a menu item or a shortcut can't do it (sliders, scroll bars, drawing; moving an item only as PUTTING AN ITEM IN PLACE says).
         - scroll {"direction":"down","amount":3,"x":500,"y":600}: scrolls the page or list under the point (x/y optional: the window's middle). amount 1 (a little) to 10 (a lot). Use it when what you need is below or above what's visible (items without "@ x,y" in the description are off screen), then set "done": false so Bibbles looks again.
         - switch_app {"app":"Mail"}: brings another app to the front (opens it if needed). Use it for tasks across apps ("take the total from this PDF and email it to Sam"). Make it the LAST step and set "done": false: Bibbles looks at that app next.
         - look_up {"query":"Real Madrid last 5 matches results"}: when the task needs facts that aren't on screen and change (scores, results, news, prices, weather, schedules), Bibbles searches the web and gives you what it found in "Already done" on the next look. Make it the LAST step of your answer with "done": false. Never make such facts up, and never open a browser to search when look_up can. For a table of such facts, make_table with "rows_from": "web" searches by itself: no look_up first.
@@ -4048,6 +4048,7 @@ enum ScreenAgentPrompt {
         PANEL BUTTONS: a button that opens a panel, a library or a sidebar usually closes it when pressed again. After one press, work in what it opened (look for it on the screenshot: it may open in a corner, or replace what was there). Don't press it again to make sure; when it seems to have opened nothing, reach it from the menu bar instead.
         NUMBER BOXES: in video, audio, 3D and design apps a number box (a speed, a position, a volume in dB, a size) often changes when dragged, and one click doesn't let you type in it: typing goes nowhere. Set it in ONE answer: double-click the box ("double": true), select all (cmd+a), type the number, press return. Then read the box on the next screenshot. Never drag a slider or fader to reach an exact number when a box next to it takes one.
         FILE WINDOWS: the Mac's own window for choosing a file (from Open, Import, Choose, Upload or a paperclip, in any app or website: a sidebar with Recents, Desktop, Documents, Downloads, and Cancel and Open buttons) is never clicked in: rows are small and a click picks the file next to it. Choose the file with attach {"name":"words of its name","folder":"Desktop"}, in the same answer as the button that opens the window: Bibbles finds the exact file on the Mac, goes to it with Cmd+Shift+G and presses Open. Never write a path. An app's own file browser drawn inside its window is not this window: there, click.
+        PUTTING AN ITEM IN PLACE (a clip onto a timeline, a file into a folder, a photo into an album, a song into a playlist, a slide or layer to another spot): first look in the listed menus for a command that does it to the selected item ("Append to End of Timeline", "Insert", "Add to Timeline", "Add to Album", "Move to…"). Click the item to select it, then menu (or its listed shortcut), in the same answer. Drag only when no menu has such a command, or it is greyed out after the item is selected.
         READ BACK: a line "Read back from the app: …" in Already done is a box's value as the app itself reported it after Return: that setting is done. Don't go back to show it or check it again before done; the check at the end gets these values too.
         Each thing the user named, in any app (a field, button, column, slide, card, event), gets the words that say what it is: its label, placeholder or text (an Email box shows "Email", a Login button says "Login"), unless the user asked for it empty. A plain shape or an empty box is not that thing yet. Nothing more than that: never add a title, heading, welcome line, extra text, colour, rounded corners or other part the user didn't name, however good it would look.
         Work like a careful person who knows the keyboard: prefer exact shortcuts to hunting on screen (cmd+l then type a web address, cmd+f to find words on a page, tab to the next field, return to run a search, cmd+a and cmd+c to copy), and copy text instead of retyping what you read. new_note, copy_to_note, compose_email, save and open_file are checked by Bibbles itself; after anything else whose result you couldn't see for sure (a click on a small or unclear target, a form that may show an error), set "done": false so Bibbles looks once more before you finish.
@@ -5006,20 +5007,22 @@ final class ScreenExecutor {
             let savedPointer = ScreenAX.userPointer
             ScreenAX.letThrough(at: from)
             ScreenAX.letThrough(at: to)
+            // Slowly, as a person drags (`ScreenDragPath`): the model said where from and where to, the code moves.
+            let startedDrag = Date()
             ScreenAX.mouse(at: from, down: true)
-            for step in 1...12 {
+            try? await Task.sleep(nanoseconds: ScreenDragPath.holdNanoseconds)
+            for (point, pause) in ScreenDragPath.points(from: from, to: to) {
                 guard !stopRequested, !Task.isCancelled, LiveSecurity.contextProblem(in: app) == nil else {
                     ScreenAX.mouse(at: ScreenAX.userPointer ?? from, down: false)
                     ScreenAX.restoreUserPointer(savedPointer)
                     return "Drag interrupted."
                 }
-                let fraction = CGFloat(step) / 12
-                let point = CGPoint(x: from.x + (to.x - from.x) * fraction, y: from.y + (to.y - from.y) * fraction)
                 ScreenAX.mouseDrag(to: point)
                 AgentPointerController.shared.move(to: point)
-                try? await Task.sleep(nanoseconds: 30_000_000)
+                try? await Task.sleep(nanoseconds: pause)
             }
             ScreenAX.mouse(at: to, down: false)
+            Diagnostics.log("screen_agent", ["event": "drag", "ms": Int(Date().timeIntervalSince(startedDrag) * 1000)])
             ScreenAX.restoreUserPointer(savedPointer)
             try? await Task.sleep(nanoseconds: 300_000_000)
         case .wait(let ms):

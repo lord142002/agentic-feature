@@ -160,5 +160,25 @@ final class ScreenScriptTests: XCTestCase {
         XCTAssertTrue(ScreenVerifier.instruction.contains("READ BACK: values listed under"))
     }
 
+
+    /// 22 Dec, DaVinci Resolve: a quick drag didn't land a clip on the timeline. Now: hold, a small first move,
+    /// a pause, the way across, a pause over the target, ending exactly where the model said.
+    func testADragMovesLikeAPerson() {
+        let from = CGPoint(x: 100, y: 500), to = CGPoint(x: 700, y: 500)
+        let path = ScreenDragPath.points(from: from, to: to)
+        XCTAssertEqual(path.last?.point, to)
+        XCTAssertLessThanOrEqual(path[2].point.x - from.x, 8)
+        XCTAssertGreaterThanOrEqual(path[2].pause, 150_000_000)
+        XCTAssertGreaterThanOrEqual(path[path.count - 1].pause, 200_000_000)
+        let total = path.reduce(UInt64(0)) { $0 + $1.pause } + ScreenDragPath.holdNanoseconds
+        XCTAssertGreaterThan(total, 1_000_000_000)
+        XCTAssertLessThan(total, 2_500_000_000)
+        XCTAssertTrue(zip(path, path.dropFirst()).allSatisfy { abs($1.point.x - $0.point.x) <= 13 })
+        XCTAssertEqual(ScreenDragPath.points(from: from, to: from).map(\.point), [from])
+        let prompt = ScreenAgentPrompt.system(replyLanguage: "")
+        XCTAssertTrue(prompt.contains("PUTTING AN ITEM IN PLACE (a clip onto a timeline"))
+        XCTAssertTrue(prompt.contains("Bibbles drags slowly, like a person"))
+    }
+
 }
 #endif

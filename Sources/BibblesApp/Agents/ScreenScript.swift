@@ -306,6 +306,38 @@ enum ScreenScriptOutcome {
 }
 /// After typing into a box: does the box show what was typed? (A dialog's old "0" left in front of
 /// "50", or nothing at all.) Only short values are checked; text added to a longer text is fine.
+/// A drag as a person does it, for apps that ignore a quick one (22 Dec, DaVinci Resolve: a clip dragged from the
+/// Media Pool in 0.4 s didn't land on the timeline). Press, hold a moment, a small first move (the app starts its
+/// drag), a pause, the way across, a pause over the target with a small move (so it knows something is over it),
+/// then let go. The model only says from where to where.
+enum ScreenDragPath {
+    /// The hold after pressing, before the first move.
+    static let holdNanoseconds: UInt64 = 200_000_000
+
+    /// Each point to move to, and how long to wait there.
+    static func points(from: CGPoint, to: CGPoint) -> [(point: CGPoint, pause: UInt64)] {
+        let dx = to.x - from.x, dy = to.y - from.y
+        let distance = (dx * dx + dy * dy).squareRoot()
+        guard distance >= 1 else { return [(to, 250_000_000)] }
+        func along(_ length: CGFloat) -> CGPoint {
+            CGPoint(x: from.x + dx * length / distance, y: from.y + dy * length / distance)
+        }
+        var path: [(point: CGPoint, pause: UInt64)] = []
+        // The first move: past the few points apps wait for before a press becomes a drag, in three small steps.
+        let lift = min(8, distance / 3)
+        for step in 1...3 { path.append((along(lift * CGFloat(step) / 3), step == 3 ? 150_000_000 : 40_000_000)) }
+        // The way across: about 12 points a step, 16 ms each (at most a second).
+        let steps = max(8, min(60, Int((distance - lift) / 12)))
+        for step in 1...steps {
+            path.append((along(lift + (distance - lift) * CGFloat(step) / CGFloat(steps)), step == steps ? 200_000_000 : 16_000_000))
+        }
+        // Over the target: a small move and back, then let go.
+        path.append((CGPoint(x: to.x + 2, y: to.y), 60_000_000))
+        path.append((to, 250_000_000))
+        return path
+    }
+}
+
 /// A box Bibbles typed into and pressed Return in, read back afterwards: the app's own word that the value is set.
 /// 22 Dec, DaVinci Resolve: with nothing to show for it, the planner went back three looks to show a zoom it had set,
 /// and the check at the end couldn't see two values in panels no longer open (it passed them unseen).
