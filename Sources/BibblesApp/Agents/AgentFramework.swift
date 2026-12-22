@@ -1058,7 +1058,8 @@ enum AgentPlanner {
     static let mustThink: Set<String> = [ModelCatalog.gpt61Sol.id, ModelCatalog.gpt62Sol.id]
     /// Gemini 3 models can't be sure to turn thinking off: "low" is the least sent to them.
     static let geminiThinks: Set<String> = [ModelCatalog.gemini38Flash.id, ModelCatalog.gemini35FlashLite.id,
-                                            ModelCatalog.gemini4Neon.id, ModelCatalog.gemini4Hydrogen.id]
+                                            ModelCatalog.gemini4Neon.id, ModelCatalog.gemini4Hydrogen.id,
+                                            ModelCatalog.geminiHelium.id]
 
     /// The level sent for a model: "none" becomes "low" on a model that must think, and "medium" on
     /// GPT-6.1 Terra, GPT-6 Luna or Gemini 3.8 Flash when it is the medium-task model (Settings → Developer →

@@ -105,9 +105,13 @@ enum ModelCatalog {
                                          name: "Gemini 4 Neon", inputPerMillion: 3.00, outputPerMillion: 15.00)
     static let gemini4Hydrogen = ModelChoice(id: "google/gemini-4-hydrogen", provider: .openrouter,
                                              name: "Gemini 4 Hydrogen", inputPerMillion: 1.50, outputPerMillion: 7.50)
+    /// Gemini Helium (asked for, 22 Dec): Hydrogen's successor (out 18 Dec), sees screenshots. OpenRouter's list price
+    /// (22 Dec), cache reads $0.075 / M; through OpenRouter only, like Gemini 4.
+    static let geminiHelium = ModelChoice(id: "google/gemini-helium", provider: .openrouter,
+                                          name: "Gemini Helium", inputPerMillion: 1.50, outputPerMillion: 7.50)
     /// Google models that go through OpenRouter on the OpenRouter key only, never Google straight (asked for, 21 Dec:
     /// on Vertex, Neon needs a paid billing account (403) and Hydrogen had no quota (429); the AI Studio credits ran out).
-    static let openRouterOnly: Set<String> = [gemini4Neon.id, gemini4Hydrogen.id]
+    static let openRouterOnly: Set<String> = [gemini4Neon.id, gemini4Hydrogen.id, geminiHelium.id]
 
     /// Speech (OpenRouter), and Deepgram as the speech-to-text backup.
     static let speechToText = "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b"
@@ -122,7 +126,7 @@ enum ModelCatalog {
     /// The price is an estimate: check it against Google's price list.
     static let gemini35FlashLite = ModelChoice(id: "google/gemini-3.5-flash-lite", provider: .openrouter,
                                                name: "Gemini 3.5 Flash Lite", inputPerMillion: 0.10, outputPerMillion: 0.40)
-    static let all: [ModelChoice] = [deepSeekFlash, haiku45, haiku55, sonnet55, gpt5Mini, gemini38Flash, gemini4Neon, gemini4Hydrogen, gemini35FlashLite, jev, gpt61Sol, gpt62Sol, gpt61Terra, gpt6Luna, kimiK3]
+    static let all: [ModelChoice] = [deepSeekFlash, haiku45, haiku55, sonnet55, gpt5Mini, gemini38Flash, gemini4Neon, gemini4Hydrogen, geminiHelium, gemini35FlashLite, jev, gpt61Sol, gpt62Sol, gpt61Terra, gpt6Luna, kimiK3]
 
     // MARK: Choices
 

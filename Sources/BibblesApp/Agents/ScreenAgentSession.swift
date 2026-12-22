@@ -121,6 +121,12 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private var lookingCloser = false
     /// Fixing in a task that sends, pays, posts or deletes: no step that could do it again (`ScreenVerifier.safeFix`).
     private var fixingSafely = false
+    /// Every look's screen and what its steps pressed, to find a button that opens and closes the same thing.
+    private var pressLooks: [ScreenToggles.Look] = []
+    /// Buttons found to be on/off: never pressed again in this task.
+    private var toggles: [ScreenToggles.Press] = []
+    /// This look's screen, until its steps are known.
+    private var lookPixels: ScreenPixels?
     /// The last round started an app: the next look waits until it has loaded (free, on this Mac).
     private var appJustLaunched = false
     /// The answer to a question in the request, read from the screen ("Your favorites: …").
@@ -304,6 +310,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         confirmsAsked = 0
         checkerFindings = nil
         fixingSafely = false
+        pressLooks = []
+        toggles = []
+        lookPixels = nil
         verifyUnseen = []
         lookCloserPasses = 0
         lookingCloser = false
@@ -509,6 +518,15 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     }
                     let careful = isFirst || self.lookCarefully
                     snapshot.screenFrame = capture?.frame
+                    self.lookPixels = capture?.pixels
+                    // Pressed a second time, a button put the screen back as before its first press: on/off.
+                    if let found = ScreenToggles.toggle(looks: self.pressLooks, now: capture?.pixels),
+                       !self.toggles.contains(where: { ScreenToggles.same($0, found) }) {
+                        self.toggles.append(found)
+                        self.history.append(ScreenToggles.line(found))
+                        Diagnostics.log("screen_agent", ["event": "toggleFound", "round": self.round,
+                                                         "byPlace": found.point != nil])
+                    }
                     // The screen before any step ran: the check finds what the task changed by comparing with it.
                     if isFirst, self.firstLook == nil, let pixels = capture?.pixels {
                         self.firstLook = (pixels, app.bundleIdentifier)
@@ -547,6 +565,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                         + (apiOnly ? ScreenAgentPrompt.apiOnlyNote : "")
                         + (self.oneStep ? ScreenOneStep.note + ScreenOneStep.knownClicks(self.knownClicks) : "")
                         + (LiveDrawingOverlay.shared.isEmpty ? "" : ScreenQuickPlan.drawingNote)
+                        + ScreenToggles.screenNote(self.toggles)
                         + (LiveSecurity.restricted(bundleID: app.bundleIdentifier, name: app.localizedName ?? "")
                             ? ScreenQuickPlan.protectedAppNote(app.localizedName ?? "The app in front") : "")
                     let history = self.history
@@ -584,7 +603,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     var askModels = models
                     // Streamed: the first steps run while the planner is still writing the next ones.
                     // Looking closer: the whole plan first, so a step that would change the work never runs.
-                    if !self.lookingCloser, !self.fixingSafely, self.mayStream(screen: snapshot.describe(details: details)), let first = models.first {
+                    if !self.lookingCloser, !self.fixingSafely, self.toggles.isEmpty, self.mayStream(screen: snapshot.describe(details: details)), let first = models.first {
                         self.guideAddedInStream = false
                         switch try await self.planStreamed(model: first, system: system, user: userMessage, image: capture?.jpeg,
                                                            careful: careful, effort: effort,
@@ -709,6 +728,18 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     }
                     preview = looked
                 }
+                if !self.toggles.isEmpty {
+                    let kept = ScreenToggles.withoutToggles(preview, toggles: self.toggles)
+                    if kept.dropped.count > preview.dropped.count {
+                        Diagnostics.log("screen_agent", ["event": "toggleSkipped", "round": self.round,
+                                                         "count": kept.dropped.count - preview.dropped.count])
+                    }
+                    preview = kept
+                }
+                // This look's screen and what it presses (once the steps are known).
+                self.pressLooks.append(ScreenToggles.Look(pixels: self.lookPixels,
+                                                          presses: ScreenToggles.presses(in: preview.actions)))
+                self.lookPixels = nil
                 if self.fixingSafely {
                     let safe = ScreenVerifier.safeFix(preview)
                     if safe.dropped.count > preview.dropped.count {
@@ -1404,8 +1435,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         let before = verifyGaps
         verifyGaps = failed
         let end: String?
-        let sendsOrDeletes = ScreenVerifier.forbidsAutoFix(request.text)
-        if confirmsAsked > 0 || (sendsOrDeletes && !ScreenVerifier.mayFixSafely(failed)) {
+        // A confirm was asked (Ripple Delete, Send): such a step ran or was refused, so the fix runs as in a task
+        // that deletes (asked for, 22 Dec: stop only when the step to fix itself deletes, sends or pays).
+        let sendsOrDeletes = ScreenVerifier.forbidsAutoFix(request.text) || confirmsAsked > 0
+        if sendsOrDeletes && !ScreenVerifier.mayFixSafely(failed) {
             end = "autofixOff"
         } else if fixPasses >= ScreenVerifier.maxFixPasses {
             end = "maxFixes"
@@ -1688,7 +1721,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// A line of the history that says a step that ran (not a note to the planner: skipped, remembered, a check…).
     private static func isStepLine(_ line: String) -> Bool {
         let notes = ["Not done (skipped): ", "Remember: ", "The user did this themselves", "CHECK before finishing",
-                     ScreenVerifier.fixPrefix, ScreenVerifier.lookPrefix, ScreenStepRecovery.prefix]
+                     ScreenVerifier.fixPrefix, ScreenVerifier.lookPrefix, ScreenStepRecovery.prefix, ScreenToggles.prefix]
         return !notes.contains(where: line.hasPrefix) && !ScreenAgentPrompt.isData(line)
     }
 

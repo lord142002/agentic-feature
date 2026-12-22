@@ -831,4 +831,106 @@ enum ScreenVerifier {
         }
     }
 }
+
+/// A button pressed twice that put the screen back as it was before the first press opens and closes the same thing
+/// (asked for, 22 Dec: in DaVinci Resolve the Titles button was pressed again and again, each press closing what the
+/// last one opened, and the task ran out of looks). It isn't pressed a third time: the planner is told to reach what
+/// it needs from the menu bar or another way. Any app: the screens before and after are compared, nothing else.
+enum ScreenToggles {
+    struct Press: Equatable {
+        let name: String
+        /// Where it was clicked (screen points), when it was clicked by place.
+        let point: CGPoint?
+    }
+
+    /// One look: the screen before its steps ran, and what its steps pressed.
+    struct Look {
+        let pixels: ScreenPixels?
+        let presses: [Press]
+    }
+
+    static func presses(in actions: [ScreenAction]) -> [Press] {
+        actions.compactMap { action in
+            switch action {
+            case .click(let point, let label, _): return Press(name: label, point: point)
+            case .pressElement(_, let label, _): return Press(name: label, point: nil)
+            case .press(let name), .pressWhenShown(let name): return Press(name: name, point: nil)
+            default: return nil
+            }
+        }
+    }
+
+    /// Clicked within this many points of each other: the same button.
+    static let samePlace: CGFloat = 20
+
+    static func same(_ first: Press, _ second: Press) -> Bool {
+        if let one = first.point, let other = second.point {
+            return hypot(one.x - other.x, one.y - other.y) <= samePlace
+        }
+        let left = folded(first.name), right = folded(second.name)
+        return !left.isEmpty && left == right
+    }
+
+    static func folded(_ name: String) -> String {
+        name.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).joined(separator: " ")
+    }
+
+    /// The button the last look pressed a second time when the screen now is as it was before its first press, and
+    /// that first press had changed the screen.
+    static func toggle(looks: [Look], now: ScreenPixels?) -> Press? {
+        guard let now, looks.count >= 2, let last = looks.last else { return nil }
+        for second in last.presses {
+            for index in stride(from: looks.count - 2, through: 0, by: -1)
+            where looks[index].presses.contains(where: { same($0, second) }) {
+                guard let before = looks[index].pixels, let afterFirst = looks[index + 1].pixels else { break }
+                if ScreenPixels.changedBox(before: before, after: afterFirst) != nil,
+                   ScreenPixels.changedBox(before: before, after: now) == nil {
+                    return second
+                }
+                break
+            }
+        }
+        return nil
+    }
+
+    static let prefix = "ON/OFF BUTTON: "
+
+    /// The history's note, when found (short: history lines are cut at 160 characters).
+    static func line(_ press: Press) -> String {
+        prefix + "“\(String(press.name.prefix(40)))” pressed twice put the screen back as it was"
+    }
+
+    /// On every look after: the rule, with the screen (history lines get folded into counts on long tasks).
+    static func screenNote(_ toggles: [Press]) -> String {
+        guard !toggles.isEmpty else { return "" }
+        let names = toggles.map { "“\(String($0.name.prefix(40)))”" }.joined(separator: ", ")
+        return "\n\nON/OFF BUTTONS: " + names + " opened something on the first press and closed it on the second (the "
+            + "screen went back to how it was). Don't press \(toggles.count == 1 ? "it" : "them") again: reach what you need "
+            + "from the app's menu bar (View, Window, Workspace…) or another way."
+    }
+
+    /// The preview without any press of a button found to be on/off, and why.
+    static func withoutToggles(_ preview: ScreenPreview, toggles: [Press]) -> ScreenPreview {
+        guard !toggles.isEmpty else { return preview }
+        var kept = preview
+        kept.actions = []
+        kept.lines = []
+        for (index, action) in preview.actions.enumerated() {
+            let line = preview.lines.indices.contains(index) ? preview.lines[index] : nil
+            let press = presses(in: [action]).first
+            if let press, let toggle = toggles.first(where: { same($0, press) }) {
+                kept.dropped.append(AgentDroppedStep(index: index, reason: "“\(press.name)” not pressed: “\(toggle.name)” "
+                                                     + "opens and closes the same thing (pressed twice, the screen went "
+                                                     + "back as it was). Use the menu bar or another way"))
+            } else {
+                kept.actions.append(action)
+                if let line {
+                    kept.lines.append(.init(id: kept.lines.count, text: line.text, undoable: line.undoable,
+                                            asksFirst: line.asksFirst))
+                }
+            }
+        }
+        return kept
+    }
+}
 #endif

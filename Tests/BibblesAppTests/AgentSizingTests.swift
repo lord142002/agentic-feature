@@ -251,6 +251,9 @@ final class AgentSizingTests: XCTestCase {
         XCTAssertFalse(medium.contains(ModelCatalog.gemini38Flash.id))
         XCTAssertTrue(medium.contains(ModelCatalog.gemini4Neon.id))
         XCTAssertTrue(medium.contains(ModelCatalog.gemini4Hydrogen.id))
+        for size in AgentSize.allCases { XCTAssertTrue(size.choices.map(\.id).contains(ModelCatalog.geminiHelium.id), "\(size)") }
+        XCTAssertTrue(ModelCatalog.all.contains { $0.id == "google/gemini-helium" })
+        XCTAssertTrue(AgentPlanner.geminiThinks.contains(ModelCatalog.geminiHelium.id))
         XCTAssertTrue(AgentSize.small.choices.map(\.id).contains(ModelCatalog.gemini38Flash.id), "light and hard keep it")
         XCTAssertEqual(AgentSize.medium.defaultModel.id, ModelCatalog.gemini4Hydrogen.id)
         // Gemini 3.8 Flash saved for medium before: medium runs on the default instead.
@@ -267,7 +270,7 @@ final class AgentSizingTests: XCTestCase {
         defer { DeveloperKeychain.testOverride = savedKeys }
         // Every Google key saved too: Gemini 4 still goes through OpenRouter; other Gemini models go to Google.
         DeveloperKeychain.testOverride = [.openrouter: "test-openrouter-key", .google: "test-gemini-key", .vertex: "test-vertex-key"]
-        for model in [ModelCatalog.gemini4Neon, ModelCatalog.gemini4Hydrogen] {
+        for model in [ModelCatalog.gemini4Neon, ModelCatalog.gemini4Hydrogen, ModelCatalog.geminiHelium] {
             XCTAssertFalse(AgentPlanner.viaGemini(model), model.name)
             XCTAssertFalse(AgentPlanner.viaVertex(model), model.name)
             XCTAssertEqual(AgentPlanner.keySlot(model), .openrouter, model.name)

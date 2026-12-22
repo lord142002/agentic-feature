@@ -117,6 +117,33 @@ final class ScreenVerifierTests: XCTestCase {
         XCTAssertFalse(ScreenVerifier.findings([item("a title", "move it")]).full.contains(ScreenVerifier.safeFixLine))
     }
 
+    func testAButtonThatPutTheScreenBackIsNotPressedAThirdTime() {
+        let plain = ScreenPixels(columns: 20, rows: 10, values: [UInt8](repeating: 40, count: 200), sourceWidth: 1_512)
+        var opened = [UInt8](repeating: 40, count: 200)
+        for row in 0..<6 { for column in 0..<6 { opened[row * 20 + column] = 200 } }
+        let panel = ScreenPixels(columns: 20, rows: 10, values: opened, sourceWidth: 1_512)
+        // 22 Dec, DaVinci Resolve: the Titles button, pressed again and again.
+        let titles = ScreenToggles.Press(name: "Titles", point: CGPoint(x: 120, y: 40))
+        let again = ScreenToggles.Press(name: "Titles panel button", point: CGPoint(x: 126, y: 44))
+        XCTAssertTrue(ScreenToggles.same(titles, again))
+        XCTAssertFalse(ScreenToggles.same(titles, ScreenToggles.Press(name: "Effects", point: CGPoint(x: 300, y: 40))))
+        let looks = [ScreenToggles.Look(pixels: plain, presses: [titles]), ScreenToggles.Look(pixels: panel, presses: [again])]
+        XCTAssertEqual(ScreenToggles.toggle(looks: looks, now: plain), again)
+        XCTAssertNil(ScreenToggles.toggle(looks: looks, now: panel), "still open: not on/off")
+        XCTAssertNil(ScreenToggles.toggle(looks: [ScreenToggles.Look(pixels: plain, presses: [titles]),
+                                                  ScreenToggles.Look(pixels: plain, presses: [again])], now: plain),
+                     "the first press changed nothing")
+        var preview = ScreenPreview()
+        preview.actions = [.click(CGPoint(x: 118, y: 41), label: "Titles", final: false), .menu(["Workspace", "Effects"])]
+        preview.lines = (0..<2).map { .init(id: $0, text: "step \($0)", undoable: true) }
+        let kept = ScreenToggles.withoutToggles(preview, toggles: [again])
+        XCTAssertEqual(kept.lines.map(\.text), ["step 1"])
+        XCTAssertTrue(kept.dropped.first?.reason.contains("menu bar") == true)
+        XCTAssertLessThan(ScreenToggles.line(again).count, 160)
+        XCTAssertTrue(ScreenToggles.screenNote([again]).contains("Don't press it again"))
+        XCTAssertEqual(ScreenToggles.screenNote([]), "")
+    }
+
     func testTheSameGapComingBackEndsTheFixes() {
         func gap(_ ask: String) -> ScreenVerifier.Item { ScreenVerifier.Item(ask: ask, status: .fail, missing: "", fix: "") }
         XCTAssertTrue(ScreenVerifier.nothingFixed(before: [gap("grey circle at the top")], now: [gap("the grey circle at top of card")]))

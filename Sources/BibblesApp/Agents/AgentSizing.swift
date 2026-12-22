@@ -16,7 +16,7 @@ enum AgentSize: String, CaseIterable, Codable {
 
     /// The models a size can be given in Settings → Developer: all see screenshots and answer in JSON.
     static let pickable: [ModelChoice] = [ModelCatalog.gemini35FlashLite, ModelCatalog.gemini38Flash, ModelCatalog.gemini4Hydrogen,
-                                          ModelCatalog.gemini4Neon, ModelCatalog.haiku55,
+                                          ModelCatalog.geminiHelium, ModelCatalog.gemini4Neon, ModelCatalog.haiku55,
                                           ModelCatalog.gpt6Luna, ModelCatalog.gpt61Terra, ModelCatalog.kimiK3,
                                           ModelCatalog.gpt62Sol, ModelCatalog.gpt61Sol, ModelCatalog.sonnet55]
 

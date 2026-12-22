@@ -949,6 +949,7 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertFalse(ScreenAgentPrompt.user(request: "Make a project", snapshot: "Resolve").contains("AFTER DONE"))
         // 22 Dec: a split asked at 12 s was made at 12.8 s because the timer read "00:12".
         XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("EXACT NUMBERS: when the request gives an exact amount"))
+        XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("PANEL BUTTONS: a button that opens a panel"))
         XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("Never answer done on a rounded readout alone."))
     }
 
