@@ -175,6 +175,13 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private var lastLook: (steps: [ScreenStep], screen: String)?
     /// Repeats already told to the planner since the last progress.
     private var repeatWarnings = 0
+    /// Every look since a part of the task plan was last ticked: its steps, the screen they were planned on and its
+    /// round, to spot a loop the check against the last look misses (a dialog, the window, the same dialog again).
+    private var seenLooks: [(steps: [ScreenStep], screen: String, round: Int)] = []
+    /// Loops told to the planner since a part was last ticked: a second one stops the task.
+    private var loopWarnings = 0
+    /// Looks kept in `seenLooks` (a part rarely takes more; each is one screen's text).
+    nonisolated static let seenLooksKept = 16
     /// This look works one step at a time, checking the screenshot after each (like a person). Decided on every
     /// look for the app in front (`ScreenOneStep.applies`), not once for the task.
     private(set) var oneStep = false
@@ -220,6 +227,22 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     static let repeatLine = "REPEATING: you planned exactly the same steps as last time, and the screen hasn't changed since, "
         + "so they didn't work. Don't plan them again. Do it a different way (keys instead of clicks, a direct web address, "
         + "a menu, another action), or answer done:true if it is already done, or set needs_user if only the user can do it."
+
+    /// Told to the planner when it plans the same steps on a screen it was on a few looks ago (with others between).
+    nonisolated static func loopLine(looksAgo: Int, steps: [String]) -> String {
+        "LOOP: \(looksAgo) looks ago you were on this same screen and planned exactly these steps ("
+            + steps.joined(separator: ", ") + "), and the looks after them came back here, so they don't get it done. "
+            + "Don't plan them again. Do it another way: press return after typing into a box (in a dialog it often presses "
+            + "the main button too), keys instead of clicks, a menu or a shortcut, the value in a side panel or an inspector, "
+            + "a direct web address; or answer done:true if it is already done, or set needs_user if only the user can do it."
+    }
+
+    /// The round of a look since the last ticked part with exactly these steps on exactly this screen, if any.
+    nonisolated static func loopStart(steps: [ScreenStep], screen: String,
+                                      seen: [(steps: [ScreenStep], screen: String, round: Int)]) -> Int? {
+        seen.last { $0.screen == screen && ScreenStep.same($0.steps, steps) }?.round
+    }
+
     /// The next look needs full thought: a new app or page, or the last part went wrong.
     /// Otherwise (same screen, all went fine) it is a routine look, planned with less thinking: faster.
     private var lookCarefully = true
@@ -366,6 +389,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         usedMemory = false
         lastLook = nil
         repeatWarnings = 0
+        seenLooks = []
+        loopWarnings = 0
         thinkHarder = false
         wasStuck = false
         oneStep = false
@@ -809,8 +834,46 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     self.planRound()
                     return
                 }
+                // The same steps on a screen seen a few looks ago, with other screens between (a dialog, the window, the
+                // same dialog again): a loop the check above misses. 22 Dec, DaVinci Resolve: the same 2 steps on the
+                // window and 4 in its dialog, three times over, until the 28-look limit. Told once, with harder thinking
+                // and the steps not run again; another loop before a part of the task plan is ticked stops the task.
+                // (A plan that moves on to a later part of the task plan is progress, never a loop.)
+                let movesOn = !self.checklist.isEmpty && (plan.workingOn ?? 0) - 1 > self.checklist.current
+                if !stepsNow.isEmpty, !movesOn,
+                   let loopedFrom = Self.loopStart(steps: stepsNow, screen: screenNow, seen: self.seenLooks) {
+                    Diagnostics.log("screen_agent", ["event": "loop", "looksAgo": self.round - loopedFrom, "round": self.round,
+                                                     "warned": self.loopWarnings])
+                    if self.loopWarnings >= 1 {
+                        let count = stepsNow.count
+                        self.result.stopped = true
+                        self.stopReason = "went round in a loop: the same \(count) step\(count == 1 ? "" : "s") on the screen of round "
+                            + "\(loopedFrom), after being told once (round \(self.round)); first step: "
+                            + (stepsNow.first.map(Self.stepName) ?? "")
+                        self.log.stepsPlanned += plan.steps.count
+                        self.finish()
+                        return
+                    }
+                    self.loopWarnings += 1
+                    self.thinkHarder = true
+                    self.history.append(Self.loopLine(looksAgo: self.round - loopedFrom, steps: stepsNow.prefix(4).map(Self.stepName)))
+                    self.lookCarefully = true
+                    self.round += 1
+                    if self.round > self.roundLimit {
+                        self.result.stopped = true
+                        self.stopReason = "reached the \(self.roundLimit)-round limit in a loop (round \(self.roundLimit))"
+                        self.finish()
+                        return
+                    }
+                    self.planRound()
+                    return
+                }
                 if let last = self.lastLook, !ScreenStep.same(last.steps, stepsNow) || last.screen != screenNow { self.repeatWarnings = 0 }
                 self.lastLook = (stepsNow, screenNow)
+                if !stepsNow.isEmpty {
+                    self.seenLooks.append((stepsNow, screenNow, self.round))
+                    if self.seenLooks.count > Self.seenLooksKept { self.seenLooks.removeFirst() }
+                }
                 var preview = ScreenPlanValidator.preview(plan, snapshot: snapshot, request: text, details: details, dropped: dropped,
                                                           knownFiles: self.knownFiles)
                 if self.lookingCloser {
@@ -873,7 +936,12 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 if plan.done, let box = plan.resultBox { self.resultBox = box }
                 let doneBefore = self.checklist.doneCount
                 self.checklist.update(with: plan)
-                if self.checklist.doneCount > doneBefore { self.lastTickRound = self.round }
+                if self.checklist.doneCount > doneBefore {
+                    self.lastTickRound = self.round
+                    // A part done: what came before it is no loop.
+                    self.seenLooks = []
+                    self.loopWarnings = 0
+                }
                 self.countPartLook(done: plan.done)
                 if self.taskTitle == nil, let title = plan.title { self.taskTitle = title }
                 self.preview = preview
@@ -1209,6 +1277,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private func mayStream(screen: String) -> Bool {
         guard Self.streamsRounds, !apiOnly, !oneStep, !AgentSettings.askBeforeStart else { return false }
         if let last = lastLook, last.screen == screen { return false }
+        // A screen seen before since the last ticked part: the loop check needs the whole plan too.
+        if seenLooks.contains(where: { $0.screen == screen }) { return false }
         return true
     }
 

@@ -567,6 +567,12 @@ enum ScreenTypedCheck {
             .replacingOccurrences(of: "₹", with: "").trimmingCharacters(in: .whitespaces)
         return Double(cleaned)
     }
+
+    /// A value a one-line box takes (a name, a number, a timecode), not a message or a letter.
+    static func isOneLineValue(_ text: String) -> Bool {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !text.isEmpty && text.count <= 60 && !text.contains("\n")
+    }
 }
 
 /// Runs a checked script with osascript (or reads a dictionary with sdef), off the main thread,

@@ -128,17 +128,23 @@ extension ScreenStep {
         ToolGateText.fold(label.replacingOccurrences(of: "…", with: "").replacingOccurrences(of: "...", with: ""))
     }
 
-    /// Return or Enter, or a click on OK, Apply or Done: what finishes typing in a box or a dialog.
+    /// Return, Enter or Tab, or a dialog's button that takes what was typed (OK, Apply, Done, Change, Save…): what
+    /// finishes typing in a box or a dialog. 22 Dec, DaVinci Resolve: “Change” after a typed duration waited a look.
     var finishesTyping: Bool {
         switch self {
         case let .key(name, _):
-            return ["return", "enter"].contains(name.lowercased().trimmingCharacters(in: .whitespaces))
+            return ["return", "enter", "tab"].contains(name.lowercased().trimmingCharacters(in: .whitespaces))
         case .click(_, _, let label, _), .clickItem(_, let label, _), .press(let label):
-            return ["ok", "apply", "done"].contains(Self.target(label).trimmingCharacters(in: .whitespacesAndNewlines))
+            return Self.confirmWords.contains(Self.target(label).trimmingCharacters(in: .whitespacesAndNewlines))
         default:
             return false
         }
     }
+
+    /// The buttons of a dialog that take what was typed into its box.
+    static let confirmWords: Set<String> = ["ok", "apply", "done", "change", "set", "save", "create", "rename", "add",
+                                            "insert", "update", "confirm", "submit", "go", "search", "find", "continue",
+                                            "next", "enter"]
 
     /// Cmd+A: selects what a box holds, so the typing after it replaces it.
     var selectsAll: Bool {
@@ -217,7 +223,7 @@ struct ScreenPlan: Equatable {
 struct ScreenChecklist: Equatable {
     enum State: Equatable { case done, now, waiting, failed }
 
-    static let maxItems = 8
+    static let maxItems = 10
     static let maxLength = 80
 
     private(set) var items: [String] = []
@@ -760,8 +766,21 @@ enum ScreenPlanParser {
         "coordinates", "position", "note", "notes", "body", "subject", "recipients", "hold", "select_all", "step", "kind",
         "type", "done", "summary", "answer", "result_box", "working_on", "checklist", "needs_user", "script", "code",
         "mode", "level", "content", "message", "description", "reason", "thought", "menu", "item", "items", "to",
-        "from", "number", "index", "id", "role", "steps", "wait", "duration"
+        "from", "number", "index", "id", "role", "steps", "wait", "duration", "reasoning", "thinking", "comment",
+        "explanation", "observation", "status", "check", "verify", "expected", "goal", "plan", "purpose", "intent", "why",
+        "result", "look", "args", "arguments", "params", "parameters", "options", "data", "details", "selector", "command",
+        "operation", "op", "do", "act", "action_type", "step_type", "event", "delay", "times", "repeat", "hotkey",
+        "keypress", "key_press", "modifiers", "start", "end", "from_x", "from_y", "dx", "dy", "format", "location",
+        "destination", "source", "filename", "file_name", "width", "height"
     ]
+
+    /// A short fixed code for a field name not on Bibbles' lists (FNV-1a, 4 hex digits): the developer log tells such
+    /// names apart, and a guess can be checked against it, without holding the name itself.
+    static func nameCode(_ name: String) -> String {
+        var hash: UInt32 = 2_166_136_261
+        for byte in name.utf8 { hash = (hash ^ UInt32(byte)) &* 16_777_619 }
+        return String(format: "%04x", hash & 0xffff)
+    }
 
     /// Why a step couldn't be read, as a short code for the developer log (never the step's own words): "sentence",
     /// "noAction", "unknownAction", "missing:attach"… 22 Dec: plans that couldn't be used cost a paid call each, and the
@@ -770,12 +789,13 @@ enum ScreenPlanParser {
         if reason.hasPrefix("the planner wrote a sentence") { return "sentence" }
         if reason.hasPrefix("the planner's step was empty") { return "empty" }
         if reason.hasPrefix("a step without an action") {
-            // The fields it had instead (what it meant), named only from Bibbles' own list: any other is "other".
+            // The fields it had instead (what it meant), named only from Bibbles' own lists (its fields and its action
+            // names, written as a field): any other is "other#" and a code of its name.
             guard let open = reason.range(of: "(it had: "), let close = reason.range(of: ")", options: .backwards),
                   open.upperBound <= close.lowerBound else { return "noAction" }
             let names = reason[open.upperBound..<close.lowerBound].components(separatedBy: ", ")
                 .filter { !$0.isEmpty && $0 != "nothing" }
-                .map { fieldNames.contains($0) ? $0 : "other" }
+                .map { fieldNames.contains($0) || actions.contains($0) ? $0 : "other#" + nameCode($0) }
             return names.isEmpty ? "noAction" : "noAction:" + names.joined(separator: "+")
         }
         if reason.hasSuffix("isn't something Bibbles can do") { return "unknownAction" }
@@ -2771,7 +2791,23 @@ enum ScreenAX {
     /// The text box of this app under a screen point, if what is there is one. Some apps never report which box the
     /// keyboard is in (Qt ones, such as DaVinci Resolve): 22 Dec, a click into the project name box, then "the cursor
     /// isn't in a text box" twice, three more paid looks, and only a fill got the name in.
-    static func textBox(at point: CGPoint, pid: pid_t, retried: Bool = false) -> AXUIElement? {
+    static func textBox(at point: CGPoint, pid: pid_t) -> AXUIElement? {
+        element(at: point, pid: pid).flatMap { isTextBox($0) ? $0 : nil }
+    }
+
+    /// The button of this app under a screen point (a click on its text or icon lands on it), if one is there.
+    static func button(at point: CGPoint, pid: pid_t) -> AXUIElement? {
+        var item = element(at: point, pid: pid)
+        for _ in 0..<3 {
+            guard let current = item else { return nil }
+            if string(current, kAXRoleAttribute) == "AXButton" { return current }
+            item = element(current, kAXParentAttribute)
+        }
+        return nil
+    }
+
+    /// What this app has under a screen point (Bibbles' robot pointer looked through), or nil when it's another app's.
+    static func element(at point: CGPoint, pid: pid_t, retried: Bool = false) -> AXUIElement? {
         var hit: AXUIElement?
         guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success,
               let item = hit else { return nil }
@@ -2782,11 +2818,13 @@ enum ScreenAX {
             let covering = bibblesWindows(at: point)
             covering.forEach { $0.orderOut(nil) }
             defer { covering.forEach { $0.orderFrontRegardless() } }
-            return textBox(at: point, pid: pid, retried: true)
+            return element(at: point, pid: pid, retried: true)
         }
-        guard owner == pid else { return nil }
-        return isTextBox(item) ? item : nil
+        return owner == pid ? item : nil
     }
+
+    /// Boxes that hold one line (a name, a number, a timecode): left with Tab, never a text area.
+    nonisolated static let oneLineRoles: Set<String> = ["AXTextField", "AXComboBox"]
 
     /// The title of the button or link under a screen point (to catch a "Buy" the plan called something else).
     /// `parent: false`: the element's own name only, "" for a nameless icon (not its group's name).
@@ -4171,7 +4209,7 @@ enum ScreenAgentPrompt {
         {"summary":"one short sentence","title":"Flights Mumbai → Pune","checklist":["Open MakeMyTrip in Safari","Search Mumbai to Pune on 28 Dec","Read the first 5 flights","Make the Excel table"],"working_on":1,"done":false,"steps":[...]}
         "done": false when more steps will be needed after these (a new page or window must load first); Bibbles then looks again and asks you for the next steps. true when these steps finish the task. done:true with NO steps means you have compared this screen with every part of the request and the task plan, and each one is visible as done: it is the final check, so be sure.
         "result_box": with "done": true, the box on the SCREENSHOT around everything this task made or changed: {"x":120,"y":200,"to_x":420,"to_y":520} (top-left and bottom-right, 0 to 1000), whole but tight; another model checks what is in it. null otherwise.
-        "checklist": the task plan. On your FIRST answer for a task that needs more than one look (several pages, apps or parts), write the whole task as 2 to 8 short big steps in the user's language, in order, and the user sees them ticked off. The plan holds only what the user asked for: never add parts they didn't ask for (a title, colours, rounded corners, extra fields, centring, a nicer layout), however good they would look. Each later answer shows it as "Task plan" with [done], [now] and [to do]: don't write it again (null), unless the plan must change (a way didn't work, or something new turned up); then write the whole new list. For a task done in one answer, leave it null.
+        "checklist": the task plan. On your FIRST answer for a task that needs more than one look (several pages, apps or parts), write the whole task as 2 to 10 short steps in the user's language, in order, and the user sees them ticked off: one for each thing the user named (each value to set, each thing to add, make or send), never several in one, so each is ticked as soon as it is done. The plan holds only what the user asked for: never add parts they didn't ask for (a title, colours, rounded corners, extra fields, centring, a nicer layout), however good they would look. Each later answer shows it as "Task plan" with [done], [now] and [to do]: don't write it again (null), unless the plan must change (a way didn't work, or something new turned up); then write the whole new list. For a task done in one answer, leave it null.
         "title": on your FIRST answer only, a short name for the whole task, 2 to 6 words, in the user's language, like a file name a person would give it ("Chelsea – last 5 matches table", "Leave letter in Word", "Flights Mumbai → Pune"). null on later answers.
         "needs_user": when the screen needs something ONLY the user has or may give — a one-time / verification code (email, SMS, authenticator), a CAPTCHA or "I'm not a robot", their password, approving a sign-in on their phone, a link in their email — never guess, invent or look for it: give {"kind":"code|captcha|password|approve|email_link|other","ask":"what the user must do, short, with where it was sent if the page says (\"Enter the 6-digit code sent to you@mail.com\")","then":"what you'll do after (\"Click Verify\")"}, "done": false and NO steps; the user is told, and you look again once they've done it. Never use it for work Bibbles can do itself: uploading or sending a file from the Mac, finding a link, opening a site, anything an action or a step can do. A page that asks for any of these ("Verify your email", "We sent a code", code boxes) means the task is NOT done: never answer done:true with needs_user null there. Otherwise null.
         "answer": when the request asks something about the screen ("tell me", "which", "what", "how many", "show me … and say"), put the answer, read from the screen right now, in the user's language, on your answer with "done": true ("Your favorites: hello and Meeting Notes."). Start with exactly what was asked, quoted word for word when it is text someone wrote, with who wrote it ("Latest comment, from rahul_22: \"Great shot!\""); add at most one short sentence of context after it; under 300 characters. It is shown highlighted and read aloud. Never a plan or a summary of what you did; null when nothing was asked.
@@ -4440,10 +4478,13 @@ final class ScreenExecutor {
     /// Where text was last typed (refocused after a confirmation question).
     private var lastTextElement: AXUIElement?
     /// The text box the step just before clicked into: typing right after it goes there when the app doesn't say
-    /// which box has the keyboard. Every other step forgets it.
+    /// which box has the keyboard. Every other step forgets it, but a select all (cmd+a) keeps it for the typing after.
     private var clickedTextBox: AXUIElement?
     /// The one-line box the step just before typed into: read back after a Return (or Tab) right after it.
     private var typedBox: (text: String, element: AXUIElement)?
+    /// What the step just before typed, and into which one-line box (nil: the app didn't say where the keyboard
+    /// was, and the keys went to whatever had it): a button pressed right after leaves the box first (`leaveTypedBox`).
+    private var typedLast: (text: String, element: AXUIElement?)?
     /// Consecutive failures on the same kind of action (stall guard).
     private var consecutiveFailures = 0
     private var lastFailedActionKind: String?
@@ -4475,6 +4516,47 @@ final class ScreenExecutor {
     static func logAsk(plannerFinal: Bool, nameWord: String?, labelWord: String?) {
         let why = plannerFinal ? "plannerFinal" : nameWord != nil ? "name" : "label"
         Diagnostics.log("screen_agent", ["event": "asksFirst", "why": why, "word": nameWord ?? labelWord ?? ""])
+    }
+
+    /// The step just before typed into a one-line box, and this one presses a button: the box is left first, as a
+    /// person's click on the button leaves it, so the app takes the value. An Accessibility press moves no keyboard
+    /// focus, a click doesn't move it in every app, and some apps (Qt ones, custom number and timecode boxes, web pages
+    /// listening for "change") take what was typed only once the box loses the keyboard. 22 Dec, DaVinci Resolve:
+    /// “00:00:03:00” typed into Change Clip Duration and “Change” pressed, three times: the dialog closed each time and
+    /// the title kept its 5 seconds. The button takes the keyboard where the app lets it; otherwise Tab leaves the box.
+    /// Returns why nothing may be pressed now (the input context changed), or nil.
+    private func leaveTypedBox(_ typed: (text: String, element: AXUIElement?)?, before control: AXUIElement,
+                               in app: NSRunningApplication) async -> String? {
+        guard let typed, ScreenAX.string(control, kAXRoleAttribute) == "AXButton",
+              ScreenSafety.neverWord(in: ScreenAX.title(control)) == nil else { return nil }
+        if let box = typed.element {
+            guard !CFEqual(box, control) else { return nil }
+            // The keyboard is in another box already (the app moved on by itself): nothing to leave.
+            if let focused = ScreenAX.focusedEditable(in: app), !CFEqual(focused, box) { return nil }
+        }
+        guard !stopRequested, !Task.isCancelled, LiveSecurity.inputProblem(in: app) == nil else {
+            return "Input context changed before pressing."
+        }
+        let focusTaken = AXUIElementSetAttributeValue(control, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        var way = focusTaken ? "focus" : "none"
+        guard let box = typed.element else {
+            // Typed where the app didn't say: the button taking the keyboard is all that is safe (a Tab could land
+            // in a message as a tab).
+            Diagnostics.log("screen_agent", ["event": "leftBox", "way": way, "kept": "blind"])
+            return nil
+        }
+        if let focused = ScreenAX.focusedEditable(in: app), CFEqual(focused, box) {
+            guard LiveSecurity.inputProblem(in: app) == nil else { return "Input context changed before pressing." }
+            ScreenAX.postKey(48)
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            way = "tab"
+        }
+        // Whether the box kept the value once left: for the developer log only, never the text itself.
+        let shown = (ScreenAX.string(box, kAXValueAttribute) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let kept = shown.isEmpty ? "unread" : ScreenReadBack.kept(typed: typed.text, shown: shown) ? "yes" : "no"
+        Diagnostics.log("screen_agent", ["event": "leftBox", "way": way, "kept": kept])
+        return nil
     }
 
     /// nil when it may go ahead; otherwise why it stopped.
@@ -4809,6 +4891,8 @@ final class ScreenExecutor {
         clickedTextBox = nil
         let justTyped = typedBox
         typedBox = nil
+        let typedBefore = typedLast
+        typedLast = nil
         switch action {
         case .fill, .type, .composeEmail, .save:
             guard await bringToFront(app) else { return "couldn't bring \(app.localizedName ?? "the app") to the front to type" }
@@ -4834,6 +4918,8 @@ final class ScreenExecutor {
             try? await Task.sleep(nanoseconds: 700_000_000)
         case .press(let title):
             guard let found = await ScreenAX.findControl(title, in: app) else { return "couldn't find “\(title)”" }
+            // A box typed into just before is left first, so the app takes its value (before a question takes the focus).
+            if let problem = await leaveTypedBox(typedBefore, before: found.element, in: app) { return problem }
             // The screen may have changed since the preview.
             if let problem = await askFirstIfFinal(found.control.title, verb: "Press", in: app) { return problem }
             // Pressing Save in a sheet: remember the name to find the file afterwards.
@@ -4961,8 +5047,13 @@ final class ScreenExecutor {
             case .suspectedNoop: result.unverified += 1
             case .unverifiable: break
             }
-            if await pickSuggestion(for: text, box: field.element, before: shownBefore) == .notPicked { result.looksAgain = true }
+            let suggestion = await pickSuggestion(for: text, box: field.element, before: shownBefore)
+            if suggestion == .notPicked { result.looksAgain = true }
+            if suggestion == .noList, ScreenAX.oneLineRoles.contains(ScreenAX.string(field.element, kAXRoleAttribute) ?? "") {
+                typedLast = (text, field.element)
+            }
         case .pressElement(let element, let label, let isFinalStep):
+            if let problem = await leaveTypedBox(typedBefore, before: element, in: app) { return problem }
             return await activateControl(element, label: label, final: isFinalStep, in: app)
         case .doubleClick(let point, let label):
             clicksThisRun += 1
@@ -4988,6 +5079,7 @@ final class ScreenExecutor {
                let found = await ScreenAX.findControl(label, roles: ScreenAX.controlRoles.union(ScreenAX.textRoles), in: app,
                                                       timeout: 1.5, near: point) {
                 let name = found.control.title
+                if let problem = await leaveTypedBox(typedBefore, before: found.element, in: app) { return problem }
                 if let error = await activateControl(found.element, label: name, final: isFinalStep, in: app) {
                     return error
                 }
@@ -5039,6 +5131,9 @@ final class ScreenExecutor {
             if ScreenSafety.neverWord(in: underneath) != nil || ScreenSafety.neverWord(in: label) != nil {
                 return "“\(underneath.isEmpty ? label : underneath)” is never pressed by Bibbles"
             }
+            // A box typed into just before is left first: a click on a button doesn't take the keyboard in every app.
+            if typedBefore != nil, let button = ScreenAX.button(at: target, pid: app.processIdentifier),
+               let problem = await leaveTypedBox(typedBefore, before: button, in: app) { return problem }
             // The real name under the point decides when the thing there has one of its own; the planner's label
             // (its guess at a name) counts only for a nameless icon, such as a send arrow. 22 Dec: Bibbles asked
             // "Click “done”?" before a harmless checkmark that finishes an edit.
@@ -5117,6 +5212,8 @@ final class ScreenExecutor {
                     result.foundOnWeb.append(note)
                     Diagnostics.log("screen", ["typedNumberBlind": true, "app": app.bundleIdentifier ?? "?"])
                 }
+                // A short value typed where the app didn't say: a button pressed next takes the keyboard first.
+                if !pastes, ScreenTypedCheck.isOneLineValue(text) { typedLast = (text, nil) }
                 break
             }
             lastTextElement = target
@@ -5141,10 +5238,16 @@ final class ScreenExecutor {
                 result.foundOnWeb.append(problem)
                 result.looksAgain = true
             } else if !isSearchBox, ScreenReadBack.applies(typed: text),
-                      ["AXTextField", "AXComboBox"].contains(ScreenAX.string(target, kAXRoleAttribute) ?? "") {
+                      ScreenAX.oneLineRoles.contains(ScreenAX.string(target, kAXRoleAttribute) ?? "") {
                 typedBox = (text, target)
             }
-            if isSearchBox, await pickSuggestion(for: text, box: target, before: before) == .notPicked { result.looksAgain = true }
+            var suggestion = SuggestionOutcome.noList
+            if isSearchBox { suggestion = await pickSuggestion(for: text, box: target, before: before) }
+            if suggestion == .notPicked { result.looksAgain = true }
+            // A one-line box with no list picked from: a button pressed next leaves it first (`leaveTypedBox`).
+            if suggestion == .noList, ScreenAX.oneLineRoles.contains(ScreenAX.string(target, kAXRoleAttribute) ?? "") {
+                typedLast = (text, target)
+            }
         case .key(let keys, let isFinalStep):
             guard let parsed = ScreenKeys.parse(keys) else { return "Bibbles doesn't press \(keys)" }
             if isFinalStep {
@@ -5159,6 +5262,9 @@ final class ScreenExecutor {
             guard !stopRequested, !Task.isCancelled, LiveSecurity.inputProblem(in: app) == nil else { return "Input context changed before pressing the shortcut." }
             ScreenAX.postKey(parsed.code, flags: parsed.flags)
             try? await Task.sleep(nanoseconds: 250_000_000)
+            // Select all in the box clicked just before (click, cmd+a, type): the typing after it still goes there,
+            // also in apps that never say which box has the keyboard.
+            if ScreenKeys.normalizedParts(keys) == ["cmd", "a"] { clickedTextBox = clickedBox }
             // Return (or Tab) right after typing into a box: read it back, as a person glances at it. Kept: the history
             // says so (the planner needn't come back to show it; the check at the end gets it). Not kept: look again.
             if let justTyped, [36, 76, 48].contains(parsed.code), parsed.flags.isEmpty {

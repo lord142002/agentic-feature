@@ -1713,8 +1713,16 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(ScreenPlanParser.reasonKind(ScreenPlanParser.problem(with: ["target": "Save"])), "noAction:target")
         XCTAssertEqual(ScreenPlanParser.reasonKind(ScreenPlanParser.problem(with: ["x": 500, "y": 200, "label": "Volume"] as [String: Any])),
                        "noAction:label+x+y")
+        // Any other name: a short code of it, never the name (22 Dec: "noAction:other" said nothing).
         XCTAssertEqual(ScreenPlanParser.reasonKind(ScreenPlanParser.problem(with: ["my secret words": 1, "keys": "cmd+a"] as [String: Any])),
-                       "noAction:keys+other")
+                       "noAction:keys+other#59b8")
+        XCTAssertEqual(ScreenPlanParser.nameCode("my secret words"), "59b8")
+        XCTAssertEqual(ScreenPlanParser.nameCode("x"), "5087")
+        // An action written as a field, and the new names.
+        XCTAssertEqual(ScreenPlanParser.reasonKind(ScreenPlanParser.problem(with: ["drag": ["from": 1] as [String: Any]] as [String: Any])),
+                       "noAction:drag")
+        XCTAssertEqual(ScreenPlanParser.reasonKind(ScreenPlanParser.problem(with: ["reasoning": "r", "selector": "s"])),
+                       "noAction:reasoning+selector")
         XCTAssertEqual(ScreenPlanParser.reasonKind(ScreenPlanParser.problem(with: [String: Any]())), "noAction")
     }
 
@@ -2370,6 +2378,12 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(ScreenOneStep.first(of: ScreenPlan(summary: "", steps: zoom)).steps, zoom)
         XCTAssertTrue(ScreenStep.press("Done").finishesTyping)
         XCTAssertFalse(ScreenStep.press("Format").finishesTyping)
+        // A dialog's own button for what was typed (22 Dec: “Change” after a duration waited a look of its own).
+        let duration: [ScreenStep] = [.click(x: 0.52, y: 0.48, label: "Duration", final: false), .key("cmd+a", final: false),
+                                      .type("00:00:03:00"), .press("Change")]
+        XCTAssertEqual(ScreenOneStep.first(of: ScreenPlan(summary: "", steps: duration)).steps, duration)
+        XCTAssertTrue(["Change", "Save", "Create", "Rename", "Next", "Search"].allSatisfy { ScreenStep.press($0).finishesTyping })
+        XCTAssertTrue(ScreenStep.key("tab", final: false).finishesTyping)
         XCTAssertFalse(ScreenStep.key("cmd+shift+a", final: false).selectsAll)
         // A click that sends isn't a box: it stays a step of its own.
         let send: [ScreenStep] = [.click(x: 0.5, y: 0.4, label: "Send", final: true), .key("cmd+a", final: false), .type("x")]
@@ -2393,7 +2407,7 @@ final class ScreenAgentTests: XCTestCase {
         let valueThenOK: [ScreenStep] = [.click(x: 0.5, y: 0.4, label: "value", final: false), .type("50000"),
                                          .click(x: 0.6, y: 0.5, label: "OK…", final: false), .click(x: 0.1, y: 0.1, label: "Home", final: false)]
         XCTAssertEqual(ScreenOneStep.first(of: ScreenPlan(summary: "", steps: valueThenOK)).steps, Array(valueThenOK.prefix(3)))
-        // Only Return or OK joins: a click on something else after typing waits for the next look.
+        // Only a key or a dialog button that takes the value joins: a click on something else waits for the next look.
         let typeThenFormat: [ScreenStep] = [.click(x: 0.5, y: 0.4, label: "value", final: false), .type("50000"),
                                             .click(x: 0.4, y: 0.5, label: "Format with", final: false)]
         XCTAssertEqual(ScreenOneStep.first(of: ScreenPlan(summary: "", steps: typeThenFormat)).steps.count, 2)
@@ -2520,6 +2534,52 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(mixed.steps, [.click(x: 1, y: 2, label: "Home", final: false)])
         XCTAssertFalse(mixed.done)
         XCTAssertEqual(ScreenOneStep.first(of: ScreenPlan(summary: "", steps: [script])).steps, [.wait(300)])
+    }
+
+    /// 22 Dec, DaVinci Resolve: the window and its Change Clip Duration dialog in turn, the same steps on each, three
+    /// times over (rounds 23 to 28) until the look limit. The check against the last look alone never saw it.
+    func testALoopOverTwoScreensIsCaught() {
+        let window = "DaVinci Resolve – Edit; timeline: Text (5 s) selected"
+        let dialog = "Change Clip Duration – Duration 00:00:05:00 – Change, Cancel"
+        let open: [ScreenStep] = [.click(x: 0.30, y: 0.62, label: "Text", final: false), .key("cmd+d", final: false)]
+        let set: [ScreenStep] = [.click(x: 0.52, y: 0.48, label: "Duration", final: false), .key("cmd+a", final: false),
+                                 .type("00:00:03:00"), .press("Change")]
+        var seen: [(steps: [ScreenStep], screen: String, round: Int)] = []
+        XCTAssertNil(ScreenAgentSession.loopStart(steps: open, screen: window, seen: seen))
+        seen.append((open, window, 23))
+        XCTAssertNil(ScreenAgentSession.loopStart(steps: set, screen: dialog, seen: seen))
+        seen.append((set, dialog, 24))
+        // Back on the window, the same steps: a loop from round 23 (a click a hair off is the same click).
+        XCTAssertEqual(ScreenAgentSession.loopStart(steps: open, screen: window, seen: seen), 23)
+        let nudged: [ScreenStep] = [.click(x: 0.304, y: 0.617, label: "Text", final: false), .key("cmd+d", final: false)]
+        XCTAssertEqual(ScreenAgentSession.loopStart(steps: nudged, screen: window, seen: seen), 23)
+        // The latest such look counts.
+        seen.append((open, window, 25))
+        XCTAssertEqual(ScreenAgentSession.loopStart(steps: open, screen: window, seen: seen), 25)
+        // The screen changed (the title is 3 s now), or other steps on it: no loop.
+        XCTAssertNil(ScreenAgentSession.loopStart(steps: open, screen: window.replacingOccurrences(of: "5 s", with: "3 s"), seen: seen))
+        let returnInstead: [ScreenStep] = [.click(x: 0.52, y: 0.48, label: "Duration", final: false), .key("cmd+a", final: false),
+                                           .type("00:00:03:00"), .key("return", final: false)]
+        XCTAssertNil(ScreenAgentSession.loopStart(steps: returnInstead, screen: dialog, seen: seen))
+        let line = ScreenAgentSession.loopLine(looksAgo: 2, steps: ["click “Text”", "press cmd+d"])
+        XCTAssertTrue(line.hasPrefix("LOOP: 2 looks ago you were on this same screen"))
+        XCTAssertTrue(line.contains("(click “Text”, press cmd+d)"))
+        XCTAssertTrue(line.contains("press return after typing into a box"))
+        XCTAssertEqual(ScreenAgentSession.seenLooksKept, 16)
+    }
+
+    /// A value typed where the app said nothing about the keyboard: left before a button only when it is one line.
+    func testAOneLineValueIsLeftBeforeAButton() {
+        XCTAssertTrue(ScreenTypedCheck.isOneLineValue("00:00:03:00"))
+        XCTAssertTrue(ScreenTypedCheck.isOneLineValue(" Bibbles Test 2026 "))
+        XCTAssertFalse(ScreenTypedCheck.isOneLineValue("Hi Rahul,\nSee you at 5."))
+        XCTAssertFalse(ScreenTypedCheck.isOneLineValue("   "))
+        XCTAssertFalse(ScreenTypedCheck.isOneLineValue(String(repeating: "a", count: 61)))
+        XCTAssertEqual(ScreenAX.oneLineRoles, ["AXTextField", "AXComboBox"])
+        // The task plan: one part for each thing named, up to 10.
+        XCTAssertEqual(ScreenChecklist.maxItems, 10)
+        XCTAssertEqual(ScreenChecklist.cleaned((1...12).map { "Part \($0)" }).count, 10)
+        XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("one for each thing the user named"))
     }
 
     func testAMenuWayThatWorkedRunsAgainInOneLook() {
