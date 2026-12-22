@@ -854,7 +854,8 @@ enum AgentPlanner {
                                      effort: effort ?? reasoningEffort(for: model, careful: careful), stream: stream)
         }
         if viaOpenAI(model) {
-            return try openAIRequest(model: model, system: system, user: user, schema: schema, schemaName: schemaName,
+            return try openAIRequest(model: model, system: system, user: user, stable: split.stable, changing: split.changing,
+                                     schema: schema, schemaName: schemaName,
                                      strictSchema: strictSchema, maxTokens: maxTokens, image: image,
                                      effort: effort ?? reasoningEffort(for: model, careful: careful), stream: stream)
         }
@@ -1058,20 +1059,42 @@ enum AgentPlanner {
 
     /// The same request in OpenAI's own Chat Completions form: the model without "openai/",
     /// `max_completion_tokens`, `reasoning_effort`, and the usage in the last streamed chunk.
-    static func openAIRequest(model: ModelChoice, system: String, user: String, schema: [String: Any], schemaName: String,
+    static func openAIRequest(model: ModelChoice, system: String, user: String, stable: String? = nil, changing: String = "",
+                              schema: [String: Any], schemaName: String,
                               strictSchema: [String: Any]?, maxTokens: Int, image: Data?, effort: String,
                               stream: Bool) throws -> URLRequest {
+        let explicit = explicitOpenAICache(model) && marksCache(system, for: model)
+        let screenshot: [String: Any]? = image.map {
+            ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + $0.base64EncodedString(), "detail": "high"]]
+        }
+        let breakpoint: [String: Any] = ["mode": "explicit"]
         let userContent: Any
-        if let image {
-            userContent = [["type": "text", "text": user],
-                           ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + image.base64EncodedString(),
-                                                               "detail": "high"]]] as [[String: Any]]
+        let systemContent: Any
+        if explicit {
+            // 22 Dec: on its own, OpenAI wrote the whole prompt (screenshot and all) at 1.25x on every look and read
+            // nothing back: a write is only reused when everything up to it is the same. Marked by hand: the
+            // instructions (the same on every look of every task), then the request (the same on every look of a
+            // task); what changes after the last mark is plain input, never written.
+            systemContent = [["type": "text", "text": system, "prompt_cache_breakpoint": breakpoint]] as [[String: Any]]
+            var parts: [[String: Any]]
+            if let stable {
+                parts = [["type": "text", "text": stable, "prompt_cache_breakpoint": breakpoint], ["type": "text", "text": changing]]
+            } else {
+                parts = [["type": "text", "text": user]]
+            }
+            if let screenshot { parts.append(screenshot) }
+            userContent = parts
         } else {
-            userContent = user
+            systemContent = system
+            if let screenshot {
+                userContent = [["type": "text", "text": user], screenshot] as [[String: Any]]
+            } else {
+                userContent = user
+            }
         }
         var body: [String: Any] = [
             "model": openAIModelID(model),
-            "messages": [["role": "system", "content": system], ["role": "user", "content": userContent]],
+            "messages": [["role": "system", "content": systemContent], ["role": "user", "content": userContent]],
             "max_completion_tokens": maxTokens,
             "reasoning_effort": Self.effort(effort, for: model),
             // OpenAI caches the same start of a prompt by itself (no mark); the key sends the looks to where it is.
@@ -1080,6 +1103,7 @@ enum AgentPlanner {
                                 "json_schema": strictSchema.map { ["name": schemaName, "strict": true, "schema": $0] as [String: Any] }
                                     ?? ["name": schemaName, "strict": false, "schema": schema]]
         ]
+        if explicit { body["prompt_cache_options"] = explicitCacheOptions }
         if stream {
             body["stream"] = true
             body["stream_options"] = ["include_usage": true]
@@ -1163,9 +1187,22 @@ enum AgentPlanner {
     /// machine that already holds that start of the prompt.
     static func openAICacheKey(_ system: String) -> String { "bibbles-" + stableHash(system) }
 
+    /// GPT-6 models on OpenAI's own door: caching by hand ("explicit"). Left alone they write the whole prompt at 1.25x
+    /// the input price, and it's never read back when its end changes (OpenAI's prompt caching guide). By hand, only
+    /// the marked start is written, what follows is plain input, never written. Older models: no such mode.
+    static func explicitOpenAICache(_ model: ModelChoice) -> Bool {
+        viaOpenAI(model) && model.id.hasPrefix("openai/gpt-6")
+    }
+
+    static let explicitCacheOptions: [String: Any] = ["mode": "explicit"]
+
     /// Where the cache mark went, for the log.
     static func markPlace(_ model: ModelChoice, system: String, user: String) -> String {
         let request = splitAtChangingPart(user).stable != nil
+        if explicitOpenAICache(model) {
+            guard marksCache(system, for: model) else { return "auto+key" }
+            return request ? "explicit:system+request" : "explicit:system"
+        }
         if viaOpenAI(model) { return "auto+key" }
         if model.provider == .anthropic { return request ? "system+request" : "system" }
         guard marksCache(system, for: model) else { return "none" }
@@ -1187,7 +1224,8 @@ enum AgentPlanner {
         // Google's own door reports its cache in another shape (and caches by itself).
         guard !viaGemini(model), !viaVertex(model) else { return }
         let hash = stableHash(system)
-        let marked = viaOpenAI(model) ? false : model.provider == .anthropic || marksCache(system, for: model)
+        let marked = viaOpenAI(model) ? explicitOpenAICache(model) && marksCache(system, for: model)
+            : model.provider == .anthropic || marksCache(system, for: model)
         let read = fields["cached_tokens"] ?? fields["cache_read_input_tokens"] ?? 0
         let wrote = fields["cache_write_tokens"] ?? fields["cache_creation_input_tokens"] ?? 0
         let use = read > 0 && wrote > 0 ? "readAndWrote" : read > 0 ? "read" : wrote > 0 ? "wrote" : "none"
@@ -1221,9 +1259,10 @@ enum AgentPlanner {
     /// unmarked from then on; when it fails too, the mark wasn't the problem (and stays).
     static func withoutCacheMarkOn400<T>(model: ModelChoice, system: String, error: Error,
                                          again: () async throws -> T) async throws -> T {
-        // Only the OpenRouter request carries the mark (OpenAI's and Google's own doors have no such field).
-        guard case LocalBackendError.provider(name: _, status: 400, problem: _) = error,
-              model.provider == .openrouter, !viaOpenAI(model), !viaGemini(model),
+        // The OpenRouter request carries the mark, and OpenAI's own door for GPT-6 (caching by hand); Google's own door
+        // has no such field.
+        let carriesMark = viaOpenAI(model) ? explicitOpenAICache(model) : model.provider == .openrouter && !viaGemini(model)
+        guard case LocalBackendError.provider(name: _, status: 400, problem: _) = error, carriesMark,
               marksCache(system, for: model) else { throw error }
         explicitCacheRefused.insert(model.id)
         do {

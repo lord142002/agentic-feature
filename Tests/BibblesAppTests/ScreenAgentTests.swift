@@ -1722,14 +1722,40 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(AgentPlanner.markPlace(ModelCatalog.gpt5Mini, system: "S", user: user), "system+request")
         XCTAssertEqual(AgentPlanner.markPlace(ModelCatalog.haiku55, system: "S", user: "U"), "system")
 
-        // OpenAI's own door: no mark (it caches the same start by itself), the same key for the same instructions.
+        // OpenAI's own door, GPT-6: caching by hand (22 Dec: left alone, the whole prompt was written at 1.25x on every
+        // look and never read). The instructions marked, the request marked, what changes after, the screenshot last.
         DeveloperKeychain.testOverride = [.openai: "oa"]
         let sol = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.gpt62Sol, system: "S", user: user, image: image))
+        XCTAssertEqual((sol["prompt_cache_options"] as? [String: Any])?["mode"] as? String, "explicit")
         XCTAssertEqual(sol["prompt_cache_key"] as? String, AgentPlanner.openAICacheKey("S"))
         XCTAssertNotEqual(AgentPlanner.openAICacheKey("S"), AgentPlanner.openAICacheKey("S2"))
         XCTAssertFalse(AgentPlanner.openAICacheKey("S").contains("S"), "a hash, never the text")
-        XCTAssertEqual(types(parts(sol)), ["text", "image_url"], "the text first, the screenshot last")
-        XCTAssertEqual(parts(sol).first?["text"] as? String, split.whole)
+        let solSystem = parts(sol, last: false)
+        XCTAssertEqual(solSystem.first?["text"] as? String, "S")
+        XCTAssertEqual((solSystem.first?["prompt_cache_breakpoint"] as? [String: Any])?["mode"] as? String, "explicit")
+        XCTAssertEqual(types(parts(sol)), ["text", "text", "image_url"], "the screenshot last")
+        XCTAssertEqual(parts(sol)[0]["text"] as? String, split.stable)
+        XCTAssertNotNil(parts(sol)[0]["prompt_cache_breakpoint"])
+        XCTAssertEqual(parts(sol)[1]["text"] as? String, split.changing)
+        XCTAssertNil(parts(sol)[1]["prompt_cache_breakpoint"], "what changes is never written")
+        XCTAssertEqual(AgentPlanner.markPlace(ModelCatalog.gpt62Sol, system: "S", user: user), "explicit:system+request")
+        // Another agent's message (no split): the instructions marked.
+        let plainSol = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.gpt61Terra, system: "S", user: "U"))
+        XCTAssertNotNil(parts(plainSol, last: false).first?["prompt_cache_breakpoint"])
+        XCTAssertEqual(types(parts(plainSol)), ["text"])
+        // An older OpenAI model has no such mode: as before.
+        let mini = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.gpt5Mini, system: "S", user: user, image: image))
+        XCTAssertNil(mini["prompt_cache_options"])
+        XCTAssertEqual((mini["messages"] as? [[String: Any]])?.first?["content"] as? String, "S")
+        XCTAssertEqual(types(parts(mini)), ["text", "image_url"])
+        XCTAssertEqual(parts(mini).first?["text"] as? String, split.whole)
+        // OpenAI refused the fields once (http 400): asked again without them, and left alone from then on.
+        AgentPlanner.explicitCacheRefused = [ModelCatalog.gpt62Sol.id]
+        let refused = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.gpt62Sol, system: "S", user: user,
+                                                                      image: image))
+        XCTAssertNil(refused["prompt_cache_options"])
+        XCTAssertEqual(types(parts(refused)), ["text", "image_url"])
+        XCTAssertEqual(parts(refused).first?["text"] as? String, split.whole)
         XCTAssertEqual(AgentPlanner.markPlace(ModelCatalog.gpt62Sol, system: "S", user: user), "auto+key")
     }
 

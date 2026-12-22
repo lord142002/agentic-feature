@@ -794,10 +794,15 @@ enum ScreenVerifier {
                 ["role": "system", "content": instruction],
                 ["role": "user", "content": content(request: request, pictures: pictures, screenText: screenText, claude: false)]
             ]
-            let body: [String: Any] = ["model": AgentPlanner.openAIModelID(model), "messages": messages,
+            var body: [String: Any] = ["model": AgentPlanner.openAIModelID(model), "messages": messages,
                                        "max_completion_tokens": maxTokens, "reasoning_effort": checker.thinking,
                                        "prompt_cache_key": AgentPlanner.openAICacheKey(instruction),
                                        "response_format": responseFormat]
+            // The checker's instructions are shorter than the least OpenAI caches (1,024 tokens): nothing worth writing.
+            // Caching by hand with no mark: no 1.25x write of the whole prompt (22 Dec: 4,623 written per check, 0 read).
+            if AgentPlanner.explicitOpenAICache(model), AgentPlanner.marksCache(instruction, for: model) {
+                body["prompt_cache_options"] = AgentPlanner.explicitCacheOptions
+            }
             var built = URLRequest(url: AgentPlanner.openAIChatURL)
             built.httpMethod = "POST"
             built.timeoutInterval = LocalBackend.timeout
