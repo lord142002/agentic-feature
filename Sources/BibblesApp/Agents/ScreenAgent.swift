@@ -4683,7 +4683,7 @@ final class ScreenExecutor {
                         return "couldn't create the folder \(folder.lastPathComponent)"
                     }
                 }
-                await goToFolder(folder)
+                await goToFolder(folder, in: app)
             }
             let current = ScreenAX.saveSheet(in: app) ?? sheet
             let field = ScreenAX.nameField(in: current)
@@ -5357,16 +5357,68 @@ final class ScreenExecutor {
         ScreenAX.restoreUserPointer(savedPointer)
     }
 
-    /// ⌘⇧G, the folder path, Return: macOS's own "Go to folder" in save sheets.
-    private func goToFolder(_ folder: URL) async {
+    /// ⌘⇧G, the path, Return: macOS's own "Go to folder" box, in open and save windows. Like a person, step by step:
+    /// the box is waited for (22 Dec, DaVinci Resolve's Import window: it came after the path had been sent, so the
+    /// path went nowhere and an old one stayed in it), the path is written into it and read back, and after Return the
+    /// box must close. false when it didn't (a box left open is closed again). Only words in the log, never the path.
+    @discardableResult
+    private func goToFolder(_ path: URL, in app: NSRunningApplication? = nil) async -> Bool {
+        guard let target = app ?? NSWorkspace.shared.frontmostApplication else { return false }
+        let appElement = AXUIElementCreateApplication(target.processIdentifier)
+        func focused() -> AXUIElement? { ScreenAX.element(appElement, kAXFocusedUIElementAttribute) }
+        func isPathBox(_ item: AXUIElement) -> Bool {
+            ["AXTextField", "AXComboBox"].contains(ScreenAX.string(item, kAXRoleAttribute) ?? "")
+                && ScreenAX.string(item, kAXSubroleAttribute) != "AXSearchField"
+        }
+        let started = Date()
+        func log(_ stage: String) {
+            Diagnostics.log("screen_agent", ["event": "goToPath", "stage": stage,
+                                             "ms": Int(Date().timeIntervalSince(started) * 1000)])
+        }
+        let before = focused()
         ScreenAX.postKey(5, flags: [.maskCommand, .maskShift])
-        try? await Task.sleep(nanoseconds: 700_000_000)
-        inserter.pressSelectAll()
-        try? await Task.sleep(nanoseconds: 120_000_000)
-        try? inserter.paste(folder.path, restoringClipboard: true)
-        try? await Task.sleep(nanoseconds: 450_000_000)
+        var box: AXUIElement?
+        for _ in 0..<15 {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            if let now = focused(), isPathBox(now), !(before.map { CFEqual($0, now) } ?? false) { box = now; break }
+        }
+        let wanted = path.path
+        if let box {
+            // Written straight into the box; typed key by key when the app doesn't take that.
+            AXUIElementSetAttributeValue(box, kAXValueAttribute as CFString, wanted as CFString)
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            if ScreenAX.string(box, kAXValueAttribute) != wanted {
+                inserter.pressSelectAll()
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                await ScreenAX.typeKeys(wanted)
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
+            guard ScreenAX.string(box, kAXValueAttribute) == wanted else {
+                ScreenAX.postKey(53)
+                log("notWritten")
+                return false
+            }
+        } else {
+            // The app doesn't say where its focus is: after waiting, typed into the box as a person would.
+            inserter.pressSelectAll()
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            await ScreenAX.typeKeys(wanted)
+            try? await Task.sleep(nanoseconds: 300_000_000)
+        }
         ScreenAX.postKey(36)
-        try? await Task.sleep(nanoseconds: 900_000_000)
+        guard let box else {
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            log("boxNotSeen")
+            return true
+        }
+        for _ in 0..<15 {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard let now = focused(), CFEqual(now, box) else { log("went"); return true }
+        }
+        // Still open: the path wasn't found. Closed again, so the window is as it was.
+        ScreenAX.postKey(53)
+        log("boxStayed")
+        return false
     }
 
     /// In an open file window (from Attach or a paperclip button): go to the
@@ -5375,15 +5427,33 @@ final class ScreenExecutor {
     private func attach(_ url: URL, in app: NSRunningApplication) async -> String? {
         guard FileManager.default.fileExists(atPath: url.path) else { return "“\(url.lastPathComponent)” isn't there any more" }
         if await ScreenAX.waitForOpenPanel(in: app, timeout: 3) != nil {
-            await goToFolder(url)
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            let name = url.lastPathComponent
+            func log(_ end: String) { Diagnostics.log("screen_agent", ["event": "attachInWindow", "end": end]) }
+            let went = await goToFolder(url, in: app)
             // Going to a file's path may choose it right away: then the window is gone.
-            guard let panel = ScreenAX.openPanel(in: app) else { return nil }
-            guard let button = ScreenAX.openButton(in: panel), ScreenAX.press(button) else {
-                return "couldn't press Open: choose “\(url.lastPathComponent)” yourself"
+            for _ in 0..<3 {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                if ScreenAX.openPanel(in: app) == nil { log("chosen"); return nil }
             }
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
-            return nil
+            guard went else { log("pathNotTaken"); return "couldn't go to “\(name)” in the file window" }
+            // Open works only once the file is chosen (22 Dec: a press on a greyed Open counted as done).
+            var openButton: AXUIElement?
+            for _ in 0..<10 {
+                if let panel = ScreenAX.openPanel(in: app), let button = ScreenAX.openButton(in: panel),
+                   (ScreenAX.value(button, kAXEnabledAttribute) as? Bool) ?? true {
+                    openButton = button
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+            guard let openButton else { log("notChosen"); return "“\(name)” wasn't chosen in the file window" }
+            if !ScreenAX.press(openButton) { ScreenAX.postKey(36) }
+            for _ in 0..<15 {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                if ScreenAX.openPanel(in: app) == nil { log("chosen"); return nil }
+            }
+            log("stayedOpen")
+            return "the file window stayed open after Open for “\(name)”"
         }
         guard let target = ScreenAX.focusedEditable(in: app) ?? lastTextElement else {
             return "open the attach window first (Attach or the paperclip), or click into the message"
