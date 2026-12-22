@@ -133,8 +133,9 @@ struct ScreenPixels: Equatable {
 /// they see wrong goes back to the planner as one more instruction, from the screen as it is now; after at most two
 /// such fixes the user is told plainly what is done and what isn't. Agent tasks only (not the assistant, not Live).
 enum ScreenVerifier {
-    /// On by default; off with `defaults write <app> bibbles.dev.verifyTask -bool NO`.
-    static var isOn: Bool { UserDefaults.standard.object(forKey: "bibbles.dev.verifyTask") as? Bool ?? true }
+    /// On by default; Settings → Developer → "Check the result at the end" turns it off (22 Dec, asked for).
+    static let key = "bibbles.dev.verifyTask"
+    static var isOn: Bool { UserDefaults.standard.object(forKey: key) as? Bool ?? true }
     /// The compared checker on the same screen at the same time (asked for, 22 Dec), so the log shows how it judged.
     /// Off with `defaults write <app> bibbles.dev.verifyCompare -bool NO`.
     static var comparesAll: Bool { UserDefaults.standard.object(forKey: "bibbles.dev.verifyCompare") as? Bool ?? true }

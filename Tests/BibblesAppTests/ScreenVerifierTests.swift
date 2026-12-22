@@ -8,6 +8,17 @@ final class ScreenVerifierTests: XCTestCase {
         ScreenPixels(columns: columns, rows: rows, values: values, sourceWidth: 1_512)
     }
 
+    /// The Settings switch and the old `defaults write … bibbles.dev.verifyTask` use the same key; on by default.
+    func testTheCheckIsOnUnlessTurnedOffInSettings() {
+        XCTAssertEqual(ScreenVerifier.key, "bibbles.dev.verifyTask")
+        let saved = UserDefaults.standard.object(forKey: ScreenVerifier.key)
+        defer { UserDefaults.standard.set(saved, forKey: ScreenVerifier.key) }
+        UserDefaults.standard.removeObject(forKey: ScreenVerifier.key)
+        XCTAssertTrue(ScreenVerifier.isOn)
+        UserDefaults.standard.set(false, forKey: ScreenVerifier.key)
+        XCTAssertFalse(ScreenVerifier.isOn)
+    }
+
     func testWhatTheTaskChangedIsFoundByComparingTheScreenBeforeAndAfter() {
         let columns = 96, rows = 62
         let before = [UInt8](repeating: 200, count: columns * rows)

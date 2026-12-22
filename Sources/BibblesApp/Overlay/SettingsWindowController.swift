@@ -2155,6 +2155,7 @@ private struct DeveloperPage: View {
     @AppStorage(AgentSize.hard.modelKey) private var agentHardModel = AgentSize.hard.defaultModel.id
     @AppStorage(AgentSize.hardKey) private var agentHardTasks = true
     @AppStorage(AgentNarration.key) private var agentNarration = true
+    @AppStorage(ScreenVerifier.key) private var checkTaskAtEnd = true
     @AppStorage(LiveVoiceModel.key) private var liveVoiceModel = LiveVoiceModel.gemini
 
     var body: some View {
@@ -2359,6 +2360,15 @@ private struct DeveloperPage: View {
                                + "Uses Bibbles' voice: your Gemini key first, then OpenRouter, then your OpenAI key (a fraction of a cent a line). Off: the notch still shows each step.") {
                     Toggle("", isOn: $agentNarration).toggleStyle(.switch).labelsHidden()
                         .accessibilityLabel("Say each step out loud")
+                }
+                RowDivider()
+                SettingRow(title: "Check the result at the end",
+                           detail: "On: when an agent task says it's done, another model compares the screen with your request before Done "
+                               + "(GPT-6.2 Sol decides; GPT-6 Luna judges too, for the log only). A part it sees wrong is fixed, and "
+                               + "a part it can't see gets one look closer. About 1 to 3 cents a task. Off: no check, the task ends "
+                               + "when the agent says it's done, which is cheaper and quicker but nothing confirms the result.") {
+                    Toggle("", isOn: $checkTaskAtEnd).toggleStyle(.switch).labelsHidden()
+                        .accessibilityLabel("Check the result at the end")
                 }
                 RowDivider()
                 ForEach(Array(ModelFeature.allCases.enumerated()), id: \.element) { index, feature in
