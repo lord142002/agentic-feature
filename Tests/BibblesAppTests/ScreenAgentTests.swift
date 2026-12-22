@@ -953,6 +953,9 @@ final class ScreenAgentTests: XCTestCase {
         // 22 Dec, DaVinci Resolve: 19 looks typing "200" into a speed box that needed a double-click.
         XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("NUMBER BOXES: in video, audio, 3D and design apps"))
         XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains(#""double":true"#))
+        // 22 Dec, DaVinci Resolve's Import window: a click two rows off imported a screenshot instead of the video.
+        XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("FILE WINDOWS: the Mac's own window for choosing a file"))
+        XCTAssertTrue(ScreenAX.openTitles.contains("import"), "an Import window's button chooses the file too")
         XCTAssertEqual(ScreenAgentSession.maxLooksPerPart, 6)
         let stuck = ScreenAgentSession.stuckLine(String(repeating: "change the speed ", count: 10))
         XCTAssertTrue(stuck.hasPrefix(ScreenAgentSession.stuckPrefix))
