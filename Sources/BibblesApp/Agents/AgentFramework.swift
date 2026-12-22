@@ -1097,6 +1097,17 @@ enum AgentPlanner {
                 userContent = user
             }
         }
+        // Worked out apart: in the body's literal, the choice was too much for the type checker (22 Dec).
+        let responseFormat: [String: Any]
+        if openAIPlainJSON(model, system: system, user: user) {
+            responseFormat = ["type": "json_object"]
+        } else if let strictSchema {
+            let format: [String: Any] = ["name": schemaName, "strict": true, "schema": strictSchema]
+            responseFormat = ["type": "json_schema", "json_schema": format]
+        } else {
+            let format: [String: Any] = ["name": schemaName, "strict": false, "schema": schema]
+            responseFormat = ["type": "json_schema", "json_schema": format]
+        }
         var body: [String: Any] = [
             "model": openAIModelID(model),
             "messages": [["role": "system", "content": systemContent], ["role": "user", "content": userContent]],
@@ -1104,10 +1115,7 @@ enum AgentPlanner {
             "reasoning_effort": Self.effort(effort, for: model),
             // OpenAI caches the same start of a prompt by itself (no mark); the key sends the looks to where it is.
             "prompt_cache_key": openAICacheKey(system),
-            "response_format": openAIPlainJSON(model, system: system, user: user) ? ["type": "json_object"]
-                : ["type": "json_schema",
-                   "json_schema": strictSchema.map { ["name": schemaName, "strict": true, "schema": $0] as [String: Any] }
-                       ?? ["name": schemaName, "strict": false, "schema": schema]]
+            "response_format": responseFormat
         ]
         if explicit { body["prompt_cache_options"] = explicitCacheOptions }
         if stream {
