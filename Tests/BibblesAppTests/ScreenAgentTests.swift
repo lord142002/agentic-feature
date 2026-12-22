@@ -1723,10 +1723,10 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(AgentPlanner.markPlace(ModelCatalog.haiku55, system: "S", user: "U"), "system")
 
         // OpenAI's own door, GPT-6: caching by hand (22 Dec: left alone, the whole prompt was written at 1.25x on every
-        // look and never read). With the marks off (22 Dec: marked, 6.6k written per look, none read): no mark, so
-        // nothing is written; plain input.
+        // look and never read). With the marks off: no mark, so nothing is written; plain input.
         DeveloperKeychain.testOverride = [.openai: "oa"]
-        XCTAssertFalse(AgentPlanner.openAIMarks)
+        XCTAssertTrue(AgentPlanner.openAIMarks, "on: with plain JSON, OpenAI reads the marked start back")
+        AgentPlanner.openAIMarks = false
         let unmarkedSol = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.gpt62Sol, system: "S", user: user,
                                                                           image: image))
         XCTAssertEqual((unmarkedSol["prompt_cache_options"] as? [String: Any])?["mode"] as? String, "explicit")
@@ -1736,9 +1736,10 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertFalse(String(data: try JSONSerialization.data(withJSONObject: unmarkedSol), encoding: .utf8)!
             .contains("prompt_cache_breakpoint"))
         XCTAssertEqual(AgentPlanner.markPlace(ModelCatalog.gpt62Sol, system: "S", user: user), "explicit:none")
+        XCTAssertEqual((unmarkedSol["response_format"] as? [String: Any])?["type"] as? String, "json_schema",
+                       "no mark: the schema stays")
         // Marks on: the instructions marked, the request marked, what changes after, the screenshot last.
         AgentPlanner.openAIMarks = true
-        defer { AgentPlanner.openAIMarks = false }
         let sol = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.gpt62Sol, system: "S", user: user, image: image))
         XCTAssertEqual((sol["prompt_cache_options"] as? [String: Any])?["mode"] as? String, "explicit")
         XCTAssertEqual(sol["prompt_cache_key"] as? String, AgentPlanner.openAICacheKey("S"))
@@ -1753,6 +1754,16 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(parts(sol)[1]["text"] as? String, split.changing)
         XCTAssertNil(parts(sol)[1]["prompt_cache_breakpoint"], "what changes is never written")
         XCTAssertEqual(AgentPlanner.markPlace(ModelCatalog.gpt62Sol, system: "S", user: user), "explicit:system+request")
+        // 22 Dec, the cache test: with a JSON schema OpenAI never read its cache; with plain JSON it read the marked start.
+        XCTAssertEqual((sol["response_format"] as? [String: Any])?["type"] as? String, "json_object")
+        let screenPlan = StubURLProtocol.json(of: try AgentPlanner.request(
+            model: ModelCatalog.gpt61Terra, system: ScreenAgentPrompt.system(replyLanguage: ""), user: user,
+            schema: ScreenPlanParser.schema, schemaName: "screen_plan", strictSchema: ScreenPlanParser.strictSchema, image: image))
+        XCTAssertEqual((screenPlan["response_format"] as? [String: Any])?["type"] as? String, "json_object",
+                       "the screen agent's instructions describe the JSON")
+        // OpenAI's JSON mode needs the word JSON in the messages: without it, the schema stays.
+        XCTAssertFalse(AgentPlanner.openAIPlainJSON(ModelCatalog.gpt62Sol, system: "Plan the steps.", user: "U"))
+        XCTAssertTrue(AgentPlanner.openAIPlainJSON(ModelCatalog.gpt62Sol, system: "Answer in JSON.", user: "U"))
         // Another agent's message (no split): the instructions marked.
         let plainSol = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.gpt61Terra, system: "S", user: "U"))
         XCTAssertNotNil(parts(plainSol, last: false).first?["prompt_cache_breakpoint"])

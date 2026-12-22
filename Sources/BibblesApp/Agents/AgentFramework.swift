@@ -1104,9 +1104,10 @@ enum AgentPlanner {
             "reasoning_effort": Self.effort(effort, for: model),
             // OpenAI caches the same start of a prompt by itself (no mark); the key sends the looks to where it is.
             "prompt_cache_key": openAICacheKey(system),
-            "response_format": ["type": "json_schema",
-                                "json_schema": strictSchema.map { ["name": schemaName, "strict": true, "schema": $0] as [String: Any] }
-                                    ?? ["name": schemaName, "strict": false, "schema": schema]]
+            "response_format": openAIPlainJSON(model, system: system, user: user) ? ["type": "json_object"]
+                : ["type": "json_schema",
+                   "json_schema": strictSchema.map { ["name": schemaName, "strict": true, "schema": $0] as [String: Any] }
+                       ?? ["name": schemaName, "strict": false, "schema": schema]]
         ]
         if explicit { body["prompt_cache_options"] = explicitCacheOptions }
         if stream {
@@ -1201,10 +1202,19 @@ enum AgentPlanner {
 
     static let explicitCacheOptions: [String: Any] = ["mode": "explicit"]
 
-    /// Marks on GPT-6 (the instructions, the request). Off: 22 Dec, 23 GPT-6.1 Terra looks with them each wrote the
-    /// same 6.6k tokens at 1.25x and read none back. Caching by hand with no mark writes nothing: plain input, the
-    /// cheapest until a cache read is seen (Settings → Developer → Test OpenAI cache tells whether reads work).
-    static var openAIMarks = false
+    /// Marks on GPT-6 (the instructions, the request). 22 Dec: 23 GPT-6.1 Terra looks with them each wrote the same
+    /// 6.6k tokens at 1.25x and read none back; the cache test then showed why: with any JSON schema (strict or not)
+    /// OpenAI never reads its cache, not even a whole repeat; with plain JSON it reads the marked start. So marked
+    /// requests ask for plain JSON (`openAIPlainJSON`). Off: no mark, nothing written, plain input.
+    static var openAIMarks = true
+
+    /// GPT-6, marked: plain JSON instead of the schema, so the cache is read back. The instructions describe the format
+    /// (as for Gemini, which has no schema either), and a plan that can't be used is asked for again. OpenAI's JSON mode
+    /// needs the word JSON in the messages: without it, the schema stays.
+    static func openAIPlainJSON(_ model: ModelChoice, system: String, user: String) -> Bool {
+        explicitOpenAICache(model) && marksCache(system, for: model) && openAIMarks
+            && (system.range(of: "json", options: .caseInsensitive) != nil || user.range(of: "json", options: .caseInsensitive) != nil)
+    }
 
     /// Where the cache mark went, for the log.
     static func markPlace(_ model: ModelChoice, system: String, user: String) -> String {
@@ -1232,6 +1242,7 @@ enum AgentPlanner {
     /// that saves from one that quietly costs more. `cacheUse` sums it up per look.
     static func logCache(model: ModelChoice, system: String, user: String = "", host: String?, fields: [String: Double],
                          streamed: Bool, category: String = "planner") {
+        var fields = fields
         // Google's own door reports its cache in another shape (and caches by itself).
         guard !viaGemini(model), !viaVertex(model) else { return }
         let hash = stableHash(system)
@@ -1241,6 +1252,10 @@ enum AgentPlanner {
         let wrote = fields["cache_write_tokens"] ?? fields["cache_creation_input_tokens"] ?? 0
         let use = read > 0 && wrote > 0 ? "readAndWrote" : read > 0 ? "read" : wrote > 0 ? "wrote" : "none"
         let door = viaOpenAI(model) ? "openai" : model.provider == .anthropic ? "anthropic" : "openrouter"
+        if viaOpenAI(model), category == "planner" {
+            // A JSON schema stops OpenAI reading its cache (22 Dec, the cache test): which one this look sent.
+            fields["plainJSON"] = openAIPlainJSON(model, system: system, user: user) ? 1 : 0
+        }
         var entry: [String: Any] = ["event": "cache", "model": model.id, "marked": marked, "door": door,
                                     "markIn": markPlace(model, system: system, user: user), "cacheUse": use,
                                     "refused": explicitCacheRefused.contains(model.id),

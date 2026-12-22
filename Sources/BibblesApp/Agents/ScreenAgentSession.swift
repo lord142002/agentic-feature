@@ -657,6 +657,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     if parsed.plan?.steps.isEmpty ?? true, !parsed.dropped.isEmpty {
                         self.dropStreamed()
                         let reasons = parsed.dropped.prefix(4).map(\.reason).joined(separator: "; ")
+                        // How often a plan can't be used (22 Dec: GPT-6 went from a strict format to plain JSON).
+                        Diagnostics.log("screen_agent", ["event": "planUnusable", "round": self.round, "model": reply.model.id,
+                                                         "dropped": parsed.dropped.count])
                         let retry = userMessage + "\n\nYour previous answer couldn't be used: \(reasons). "
                             + "Answer again with every step as an object with an \"action\" field, exactly in the format described."
                         (reply, parsed) = try await ask(retry, models: models)
