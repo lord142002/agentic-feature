@@ -261,3 +261,16 @@ enum ClaudeAPI {
         return nil
     }
 }
+
+/// The user's request as a model sees it: whole, up to one limit for every feature and agent (22 Dec: the screen
+/// agent cut a 2,900-character DaVinci Resolve task at 600 characters, and the planner had to ask for the rest).
+/// A short request is sent whole either way, so it costs the same as before; the agents send it in the cached
+/// start of their message, so a long one is paid in full on the first look only.
+enum RequestText {
+    static let limit = 8_000
+
+    static func clipped(_ text: String, limit: Int = limit) -> String {
+        guard text.count > limit else { return text }
+        return String(text.prefix(limit)) + " […the request goes on: \(text.count - limit) more characters were left out]"
+    }
+}

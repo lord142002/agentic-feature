@@ -291,7 +291,7 @@ enum ClaudeFormPlanner {
         }
         let listData = try JSONSerialization.data(withJSONObject: list)
         let listJSON = String(data: listData, encoding: .utf8) ?? "[]"
-        let content = "App: \(appName)\nVisible text boxes:\n\(listJSON)\n\nUser request: \(String(userRequest.prefix(2_000)))"
+        let content = "App: \(appName)\nVisible text boxes:\n\(listJSON)\n\nUser request: \(RequestText.clipped(userRequest))"
 
         var request = ClaudeAPI.request(apiKey: apiKey, timeout: 60)
         let body: [String: Any] = [

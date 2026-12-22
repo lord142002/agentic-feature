@@ -193,7 +193,7 @@ enum ClaudeFixer {
         let scope = source.scope == .selection ? "the text the user selected" : "the whole text in the user's editor"
         let content = """
             App: \(appName ?? "unknown")
-            User request: \(String(request.prefix(1_000)))
+            User request: \(RequestText.clipped(request))
             Text to fix (\(scope)), with line numbers added for reference only:
             <text>
             \(numbered(source.text))

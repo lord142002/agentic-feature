@@ -2286,6 +2286,51 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertFalse(ScreenHandoff.from("Solve the captcha")!.acceptsSpokenCode)
     }
 
+    /// 22 Dec, DaVinci Resolve on Terra: the planner got only the first 600 characters of a 2,900-character request,
+    /// asked for the rest under "other", and the notch had only "Done, continue". Now the request goes whole, and a
+    /// question shows with a box: its answer goes to the next looks after the cache mark, so the cached start stays.
+    func testAQuestionIsAskedInTheNotchAndItsAnswerKeepsTheCache() {
+        let raw = #"{"summary":"Need the card text","done":false,"needs_user":{"kind":"question","ask":"Which text goes on the three title cards?","then":null,"options":["Bibbles / 2026 / AI","You choose"]},"steps":[]}"#
+        let plan = ScreenPlanParser.parse(raw).plan
+        XCTAssertEqual(plan?.needsUser?.kind, .question)
+        XCTAssertEqual(plan?.needsUser?.options, ["Bibbles / 2026 / AI", "You choose"])
+        XCTAssertTrue(plan?.needsUser?.takesAnswer == true)
+        XCTAssertFalse(plan?.needsUser?.acceptsSpokenCode == true)
+        XCTAssertEqual(plan?.needsUser?.userStep, "Answer Bibbles' question (you)")
+        // Written the way a tool would be called.
+        let tool = ScreenPlanParser.parse(#"{"summary":"","done":false,"ask_user":{"question":"Which file?","options":["Report.pdf"]},"steps":[]}"#).plan
+        XCTAssertEqual(tool?.needsUser?.kind, .question)
+        XCTAssertEqual(tool?.needsUser?.ask, "Which file?")
+        // A code or a password never gets a box: the user types those on the page.
+        XCTAssertFalse(ScreenHandoff(kind: .code, ask: "Enter the code").takesReply)
+        XCTAssertFalse(ScreenHandoff(kind: .password, ask: "Type your password").takesReply)
+        XCTAssertTrue(ScreenHandoff(kind: .other, ask: "Please give the text").takesReply)
+
+        let request = "Make a project and add three title cards. " + String(repeating: "Then fade the title in and out. ", count: 90)
+        XCTAssertGreaterThan(request.count, 2_800)
+        let answers = [ScreenAnswer(question: "Which text goes on the three title cards?", answer: "Bibbles / 2026 / AI")]
+        let before = ScreenAgentPrompt.user(request: request, snapshot: "Resolve")
+        let after = ScreenAgentPrompt.user(request: request, snapshot: "Resolve", answers: answers)
+        let split = AgentPlanner.splitAtChangingPart(after)
+        // The whole request, in the start that is cached, the same before and after the answer.
+        XCTAssertTrue(split.stable?.contains(request) == true)
+        XCTAssertEqual(split.stable, AgentPlanner.splitAtChangingPart(before).stable)
+        XCTAssertTrue(split.changing.hasPrefix("The user's answers to your questions (part of the request): <<<\nQ: Which text goes"))
+        XCTAssertTrue(split.changing.contains("A: Bibbles / 2026 / AI"))
+        XCTAssertFalse(before.contains("The user's answers"), "no question, nothing added")
+        // A request longer than the limit is cut with a note; the mark itself can't come in with a pasted request.
+        let huge = String(repeating: "y", count: RequestText.limit + 51)
+        let cut = AgentPlanner.splitAtChangingPart(ScreenAgentPrompt.user(request: huge, snapshot: "x"))
+        XCTAssertTrue(cut.stable?.contains("51 more characters were left out") == true)
+        let pasted = AgentPlanner.splitAtChangingPart(ScreenAgentPrompt.user(request: "Bold it \u{1E} now", snapshot: "x"))
+        XCTAssertTrue(pasted.stable?.contains("Bold it   now") == true)
+        // The answer: one line, no control characters, at most 1,500 characters; the checker gets it with the request.
+        XCTAssertEqual(ScreenAnswer.clean(" Card 1\n\nCard 2\u{1E} "), "Card 1 / Card 2")
+        XCTAssertEqual(ScreenAnswer.request("Make cards", with: answers),
+                       "Make cards\n(The user's answers when Bibbles asked: Q: Which text goes on the three title cards? A: Bibbles / 2026 / AI)")
+        XCTAssertEqual(ScreenAnswer.request("Make cards", with: [ScreenAnswer(question: "Fades?", answer: nil)]), "Make cards")
+    }
+
     func testTheScreenShowsWhenTheUserIsNeeded() {
         let code = ScreenHandoff.detect(screenText: "Verify your email\nWe sent a 6-digit code to sam@example.com", codeBoxes: 6)
         XCTAssertEqual(code?.kind, .code)

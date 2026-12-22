@@ -150,6 +150,22 @@ final class AgentIslandController {
         guard session != nil || appsSession != nil || filesSession != nil else { return }
         hideWork?.cancel()
         show()
+        takeKeysIfAsked(focus: true)
+    }
+
+    /// Bibbles asked the user something: the island takes the keys for its answer box, without bringing Bibbles
+    /// to the front (like the task box), and a question puts the cursor in the box at once. Once it's answered the
+    /// task looks again, so the island tucks away and the keys are back in the user's app before anything is typed.
+    private func takeKeysIfAsked(focus: Bool = false) {
+        guard !askingForTask else { return }
+        guard let session, session.phase == .needsYou, let handoff = session.handoff, handoff.takesReply,
+              !session.handoffAnswered else {
+            panel.allowsKeyboard = false
+            return
+        }
+        panel.allowsKeyboard = true
+        // Paused (5 minutes, the chat shows Resume): only Resume takes the keys again.
+        if handoff.takesAnswer, focus || !session.handoffPaused, panel.isVisible { panel.makeKey() }
     }
 
     /// A new Apps & windows task: the island shows it from now on.
@@ -279,6 +295,7 @@ final class AgentIslandController {
                 show()
             }
         }
+        takeKeysIfAsked()
     }
 
     /// While Bibbles looks, plans and clicks, the island stays out of the way: it hung over the
@@ -718,8 +735,10 @@ private struct AgentIslandView: View {
 
     /// "Almost done": what the user does (enter the code…), the plan with their step
     /// in amber, then "I've entered it, continue" / "Stop here" (or say the code).
+    /// A question: the question, its likely answers, a box for the answer and Send under it.
     @ViewBuilder private var handoffView: some View {
         if let handoff = session.handoff {
+            let sent = session.handoffAnswered
             VStack(alignment: .leading, spacing: 11) {
                 HStack(alignment: .center, spacing: 11) {
                     Image(systemName: Self.icon(for: handoff.kind))
@@ -728,19 +747,28 @@ private struct AgentIslandView: View {
                         .frame(width: 36, height: 36)
                         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Self.amber.opacity(0.16)))
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Almost done")
+                        Text(handoff.takesAnswer ? "Bibbles has a question" : "Almost done")
                             .font(.system(size: 14.5, weight: .bold))
                             .foregroundStyle(.white)
                         Text(handoff.ask)
-                            .font(.system(size: 12))
-                            .foregroundStyle(.white.opacity(0.72))
-                            .lineLimit(3)
+                            .font(.system(size: handoff.takesAnswer ? 12.5 : 12))
+                            .foregroundStyle(.white.opacity(handoff.takesAnswer ? 0.85 : 0.72))
+                            .lineLimit(handoff.takesAnswer ? 6 : 3)
                             .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
                     }
                 }
                 progress(done: 0, total: 0)
                 handoffSteps
-                if let seconds = session.handoffCountdown {
+                if handoff.takesReply {
+                    // The id: a new question gets a fresh, empty box.
+                    let id = session.handoffID
+                    IslandAnswerBox(options: handoff.options, needsAnswer: handoff.takesAnswer, sent: sent,
+                                    onSend: { session.answerQuestion($0, id: id) },
+                                    onContinue: { session.continueAfterHandoff() },
+                                    onStop: { session.stopAtHandoff() })
+                        .id(id)
+                } else if let seconds = session.handoffCountdown {
                     HStack(spacing: 9) {
                         ProgressView().controlSize(.small).tint(Self.green)
                         Text("Got it, verifying in \(seconds) s…")
@@ -766,16 +794,19 @@ private struct AgentIslandView: View {
                                 .foregroundStyle(.white.opacity(0.85))
                         }
                     }
+                    // Pressed once: the buttons close, so the task hears it once.
                     HStack(spacing: 8) {
                         pill("Stop here", primary: false) { session.stopAtHandoff() }
                         if handoff.acceptsSpokenCode, !session.listeningForCode {
                             pill("🎙 Say the code", primary: false) { session.listenForCode() }
                         }
-                        pill(handoff.kind == .code ? "I've entered it, continue" : "Done, continue", primary: true) {
+                        pill(sent ? "Carrying on…" : handoff.kind == .code ? "I've entered it, continue" : "Done, continue", primary: true) {
                             session.continueAfterHandoff()
                         }
                         Spacer(minLength: 0)
                     }
+                    .disabled(sent)
+                    .opacity(sent ? 0.55 : 1)
                     Text(handoff.acceptsSpokenCode
                          ? "Type it on the page, or say it and Bibbles types it · say “stop” to end"
                          : "or say “continue” when it's done · “stop” to end")
@@ -819,6 +850,7 @@ private struct AgentIslandView: View {
         case .approve: return "iphone"
         case .emailLink: return "envelope.fill"
         case .other: return "hand.raised.fill"
+        case .question: return "questionmark.bubble.fill"
         }
     }
 
@@ -1023,6 +1055,155 @@ private struct TaskBoxIslandView: View {
         guard !task.isEmpty else { return }
         text = ""
         entry.onTask(task)
+    }
+}
+
+/// Bibbles' question in the notch: its likely answers as one-tap pills, a box for the answer with Send under it
+/// (Return sends too), and Stop here. It sends once: the moment one is pressed, the box and every button close,
+/// so the task gets one answer (the session takes only the first one too). The task waits with no looks meanwhile.
+/// Under "other" (something to do on the page), a reply is one tap away ("Reply"), for a turn that was really a
+/// question; a code or a password never gets a box: those are typed on the page.
+private struct IslandAnswerBox: View {
+    let options: [String]
+    /// A question: Send needs an answer, and there's no "Done, continue".
+    let needsAnswer: Bool
+    /// The task has it (an answer, Continue or Stop): nothing more goes.
+    let sent: Bool
+    /// false: the task didn't take it (already answered), so nothing was sent.
+    let onSend: (String) -> Bool
+    let onContinue: () -> Void
+    let onStop: () -> Void
+    @State private var text = ""
+    @State private var pressed = false
+    @State private var replying = false
+    @FocusState private var focused: Bool
+
+    private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var closed: Bool { sent || pressed }
+    private var showsBox: Bool { needsAnswer || replying }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            if needsAnswer, !options.isEmpty {
+                IslandFlow {
+                    ForEach(options, id: \.self) { option in
+                        Button { send(option) } label: {
+                            Text(option)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .background(Capsule().fill(Color.white.opacity(0.1)))
+                                .overlay(Capsule().strokeBorder(AgentIslandView.amber.opacity(0.45)))
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Answer: \(option)")
+                    }
+                }
+            }
+            if showsBox {
+                TextField("", text: $text, prompt: Text(needsAnswer ? "Type your answer…" : "Reply to Bibbles…")
+                    .foregroundColor(.white.opacity(0.35)))
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(.white)
+                    .focused($focused)
+                    .onSubmit { send(text) }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.08)))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(focused ? AgentIslandView.amber.opacity(0.6) : Color.white.opacity(0.14)))
+                    .accessibilityLabel(needsAnswer ? "Your answer" : "Your reply")
+            }
+            HStack(spacing: 8) {
+                IslandPill(title: "Stop here", primary: false) { press(onStop) }
+                if !needsAnswer, !replying, !closed {
+                    IslandPill(title: "Reply", primary: false) { replying = true }
+                }
+                Spacer(minLength: 0)
+                if closed {
+                    ProgressView().controlSize(.small).tint(AgentIslandView.green)
+                    Text("Sent · carrying on…")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.75))
+                } else if showsBox, needsAnswer || !trimmed.isEmpty {
+                    IslandPill(title: "Send", primary: true) { send(text) }
+                        .disabled(trimmed.isEmpty)
+                        .opacity(trimmed.isEmpty ? 0.45 : 1)
+                } else {
+                    IslandPill(title: "Done, continue", primary: true) { press(onContinue) }
+                }
+            }
+            Text(needsAnswer ? "Type it, tap one, or say it · “stop” to end" : "or say “continue” when it's done · “stop” to end")
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.45))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .disabled(closed)
+        .onAppear { if needsAnswer { focusSoon() } }
+        .onChange(of: replying) { if $0 { focusSoon() } }
+    }
+
+    /// Again a moment later: the island becomes the key window just after the box appears.
+    private func focusSoon() {
+        focused = true
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            focused = true
+        }
+    }
+
+    private func send(_ answer: String) {
+        guard !closed, !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        pressed = true
+        if !onSend(answer) { pressed = false }
+    }
+
+    private func press(_ action: () -> Void) {
+        guard !closed else { return }
+        pressed = true
+        action()
+    }
+}
+
+/// Pills left to right, wrapping onto new lines; a pill wider than the line wraps its own text.
+private struct IslandFlow: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 400
+        var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0
+        for view in subviews {
+            let size = view.sizeThatFits(ProposedViewSize(width: width, height: nil))
+            if x > 0, x + size.width > width {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        return CGSize(width: width, height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX, y = bounds.minY, rowHeight: CGFloat = 0
+        for view in subviews {
+            let size = view.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+            if x > bounds.minX, x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            view.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
     }
 }
 

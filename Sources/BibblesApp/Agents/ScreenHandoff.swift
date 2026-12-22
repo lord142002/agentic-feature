@@ -7,18 +7,34 @@ import Foundation
 /// an approval on their phone, a link in their email. Bibbles never guesses these:
 /// it says what's needed ("Almost done"), waits, and carries on (Verify, Continue…)
 /// once the user has done it, typed the code, or said the code.
+/// Or a question only the user can answer (the words to write, which file): the notch shows it with a
+/// box and Send, the task waits there (no looks), and the answer goes to the next looks.
 struct ScreenHandoff: Equatable {
     enum Kind: String, Equatable {
         case code, captcha, password, approve
         case emailLink = "email_link"
         case other
+        case question
     }
 
     var kind: Kind
-    /// What the user does, in their words ("Enter the 6-digit code sent to your email").
+    /// What the user does, in their words ("Enter the 6-digit code sent to your email"); for a question, the question.
     var ask: String
     /// What Bibbles does after ("Click Verify").
     var then: String?
+    /// A question's likely answers, each a one-tap pill in the notch ("Yes", "Desktop").
+    var options: [String] = []
+
+    static let askLimit = 140
+    static let questionLimit = 300
+    static let maxOptions = 4
+    static let optionLimit = 60
+
+    /// The notch shows a box for the user's answer: a question needs one; with "other" it's for a reply
+    /// the planner may have wanted (22 Dec: Terra asked for missing text under "other", with only "Done, continue").
+    /// Codes and passwords never: those are typed on the page itself.
+    var takesAnswer: Bool { kind == .question }
+    var takesReply: Bool { kind == .question || kind == .other }
 
     /// The step added to the task plan, marked as the user's.
     var userStep: String {
@@ -29,6 +45,7 @@ struct ScreenHandoff: Equatable {
         case .approve: return "Approve it on your phone (you)"
         case .emailLink: return "Open the link in your email (you)"
         case .other: return String(ask.prefix(50)) + " (you)"
+        case .question: return "Answer Bibbles' question (you)"
         }
     }
 
@@ -43,25 +60,57 @@ struct ScreenHandoff: Equatable {
 
     /// For the next look: what the user did, and what's left.
     var doneByUser: String {
-        "The user did this themselves: \(ask). Now finish the task: if the button that sends it (Verify, Continue, Next, Submit) "
+        if kind == .question {
+            return "Asked the user: “\(ask.prefix(120))”. What they said is in “The user's answers”: carry on with it, and don't ask it again."
+        }
+        return "The user did this themselves: \(ask). Now finish the task: if the button that sends it (Verify, Continue, Next, Submit) "
             + "is still there, press it, then do whatever is left. Don't ask for the code again unless the page says it was wrong."
     }
 
     // MARK: From the planner
 
     /// "needs_user": {"kind":"code","ask":"Enter the 6-digit code sent to your email","then":"Click Verify"}
+    /// or {"kind":"question","ask":"Which text goes on the three title cards?","options":null}
     static func from(_ value: Any?) -> ScreenHandoff? {
         if let text = value as? String {
             let ask = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            return ask.isEmpty ? nil : ScreenHandoff(kind: kind(for: ask), ask: String(ask.prefix(140)))
+            return ask.isEmpty ? nil : ScreenHandoff(kind: kind(for: ask), ask: String(ask.prefix(askLimit)))
         }
         guard let object = value as? [String: Any] else { return nil }
-        let ask = ((object["ask"] ?? object["what"] ?? object["message"]) as? String ?? "")
+        let ask = ((object["ask"] ?? object["question"] ?? object["what"] ?? object["message"]) as? String ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !ask.isEmpty else { return nil }
         let kind = (object["kind"] as? String).flatMap { Kind(rawValue: $0.lowercased()) } ?? kind(for: ask)
         let then = (object["then"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return ScreenHandoff(kind: kind, ask: String(ask.prefix(140)), then: then?.isEmpty == false ? String(then!.prefix(80)) : nil)
+        var handoff = ScreenHandoff(kind: kind, ask: String(ask.prefix(kind == .question ? questionLimit : askLimit)),
+                                    then: then?.isEmpty == false ? String(then!.prefix(80)) : nil)
+        if handoff.takesReply { handoff.options = options(from: object["options"] ?? object["choices"]) }
+        return handoff
+    }
+
+    /// "ask_user": "Which file?" or {"question":"Which file?","options":["Report.pdf","Notes.pdf"]}: the same as a
+    /// "question" needs_user, for a model that writes the field the way a tool would be called.
+    static func question(from value: Any?) -> ScreenHandoff? {
+        if let text = value as? String {
+            let ask = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return ask.isEmpty ? nil : ScreenHandoff(kind: .question, ask: String(ask.prefix(questionLimit)))
+        }
+        guard var object = value as? [String: Any] else { return nil }
+        object["kind"] = Kind.question.rawValue
+        return from(object)
+    }
+
+    /// Up to 4 short, different answers; nothing for anything else.
+    static func options(from value: Any?) -> [String] {
+        var seen = Set<String>()
+        var options: [String] = []
+        for item in value as? [Any] ?? [] {
+            let text = (item as? String ?? (item as? NSNumber)?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, text.count <= optionLimit, seen.insert(text.lowercased()).inserted else { continue }
+            options.append(text)
+            if options.count == maxOptions { break }
+        }
+        return options
     }
 
     static func kind(for text: String) -> Kind {
@@ -250,6 +299,47 @@ struct ScreenCodeBoxes {
         }
         try? await Task.sleep(nanoseconds: 300_000_000)
         return true
+    }
+}
+
+/// What the user said to Bibbles' question: typed in the notch, a tapped option, or said by voice.
+/// The next looks get it right AFTER the request's cache mark, never inside the cached start: a changed start
+/// is written again (at 1.25× on OpenAI; on Gemini, where only the last mark counts, the whole cache), while
+/// after the mark it is plain input: only its own few tokens on each look, and the cache stays as it was.
+struct ScreenAnswer: Equatable {
+    var question: String
+    /// nil: the user went on without answering ("continue"); the planner decides itself.
+    var answer: String?
+
+    static let limit = 1_500
+    /// One task asks at most this many questions; one more ends it as the user's turn (a planner asking again and again).
+    static let maxQuestions = 3
+
+    /// The answer as the planner gets it: trimmed, on one line, at most `limit` characters.
+    static func clean(_ text: String) -> String {
+        // No control characters: one (the mark between the cached start and the rest) would split the message.
+        let printable = String(String.UnicodeScalarView(text.unicodeScalars.filter {
+            $0 == "\n" || !CharacterSet.controlCharacters.contains($0)
+        }))
+        let line = printable.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " / ")
+        return line.count > limit ? String(line.prefix(limit)) + "…" : line
+    }
+
+    /// For the planner, first after the cache mark (nothing when no question was asked).
+    static func block(_ answers: [ScreenAnswer]) -> String {
+        guard !answers.isEmpty else { return "" }
+        let lines = answers.map { "Q: \($0.question)\nA: \($0.answer ?? "(no answer: choose what fits the request yourself)")" }
+        return "The user's answers to your questions (part of the request): <<<\n" + lines.joined(separator: "\n") + "\n>>>\n"
+    }
+
+    /// For the checker: the request with what the user answered, which belongs to it.
+    static func request(_ request: String, with answers: [ScreenAnswer]) -> String {
+        let given = answers.compactMap { item in item.answer.map { "Q: \(item.question) A: \($0)" } }
+        guard !given.isEmpty else { return request }
+        return request + "\n(The user's answers when Bibbles asked: " + given.joined(separator: "; ") + ")"
     }
 }
 #endif

@@ -85,6 +85,13 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     @Published private(set) var handoffPaused = false
     /// A short line under the ask ("Typing the code…").
     @Published private(set) var handoffNote: String?
+    /// Counts each turn shown, so a press meant for an earlier question answers nothing.
+    @Published private(set) var handoffID = 0
+    /// Sent (an answer, Continue or Stop): the notch's box and buttons close at once, so one press, two quick
+    /// presses, or a press and a spoken answer together reach the task once.
+    @Published private(set) var handoffAnswered = false
+    /// What the user answered to Bibbles' questions in this task: for the next looks and the check.
+    private(set) var answers: [ScreenAnswer] = []
     private var handoffStarted: Date?
     private var handoffWatch: Task<Void, Never>?
     /// The user chose "Stop here": they finish it themselves.
@@ -365,6 +372,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         modelNote = nil
         handoff = nil
         handoffPaused = false
+        handoffAnswered = false
+        answers = []
         handedOver = false
         handoffsDone = 0
         checks = 0
@@ -477,6 +486,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         }
         phase = .looking
         let text = request.text
+        // What a step's typed values, file names and options may come from: the request and the user's answers
+        // to Bibbles' questions (a name given in an answer is the user's, as if the request said it).
+        let allowed = ScreenAnswer.request(text, with: answers)
         let isFirst = round == 1
         work = Task { [weak self] in
             guard let self else { return }
@@ -494,7 +506,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     self.log.plannerModel = "on this Mac (no AI)"
                     self.modelNote = "Made on this Mac (no AI)"
                     self.planSummary = quick.summary
-                    self.preview = ScreenPlanValidator.preview(quick, snapshot: snapshot, request: text, details: MyDetails())
+                    self.preview = ScreenPlanValidator.preview(quick, snapshot: snapshot, request: allowed, details: MyDetails())
                     self.planDone = true
                     self.log.stepsPlanned += quick.steps.count
                     self.log.stepsValid += self.preview.actions.count
@@ -601,7 +613,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 var remembered: ScreenPlan?
                 if isFirst, !apiOnly, !ScreenAgentDetector.isDetailsFill(text),
                    let saved = ScreenPlanMemory.recall(app: app.bundleIdentifier, request: text) {
-                    let check = ScreenPlanValidator.preview(saved, snapshot: snapshot, request: text, details: details)
+                    let check = ScreenPlanValidator.preview(saved, snapshot: snapshot, request: allowed, details: details)
                     if !check.isEmpty, check.dropped.isEmpty, !check.looksAgain { remembered = saved }
                 }
                 if let remembered {
@@ -701,13 +713,14 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     let history = self.history
                     let checklist = self.checklist
                     let checked = self.checkerFindings
+                    let answers = self.answers
                     // Done is checked by another model (the same test as `shouldVerify`): no look only to confirm.
                     let checkedAfter = ScreenVerifier.isOn && !apiOnly && !self.lookingCloser
                         && (sizing.map { $0.size != .small } ?? true) && (checklist.items.count >= 2 || self.round > 1)
                     // The guides go in as a value: a local function can't read the session's own state.
                     func makeUserMessage(_ guides: Set<ScreenGuide>) -> String {
                         ScreenAgentPrompt.user(request: text, snapshot: screenText, history: history, checklist: checklist,
-                                               guides: guides, checked: checked, checkedAfter: checkedAfter)
+                                               guides: guides, checked: checked, checkedAfter: checkedAfter, answers: answers)
                     }
                     var userMessage = makeUserMessage(self.guides)
                     // Where a look's tokens go (lengths and counts only, never the text).
@@ -909,7 +922,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     self.seenLooks.append((stepsNow, screenNow, self.round))
                     if self.seenLooks.count > Self.seenLooksKept { self.seenLooks.removeFirst() }
                 }
-                var preview = ScreenPlanValidator.preview(plan, snapshot: snapshot, request: text, details: details, dropped: dropped,
+                var preview = ScreenPlanValidator.preview(plan, snapshot: snapshot, request: allowed, details: details, dropped: dropped,
                                                           knownFiles: self.knownFiles)
                 if self.lookingCloser {
                     let looked = ScreenVerifier.lookOnly(preview)
@@ -1401,7 +1414,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// once, in order, on the same executor. The reply is read whole at the end as today.
     private func planStreamed(model: ModelChoice, system: String, user: String, image: Data?, careful: Bool, effort: String?,
                               app: NSRunningApplication, snapshot: ScreenSnapshot, details: MyDetails) async throws -> StreamedOutcome {
-        let request = self.request.text
+        let request = ScreenAnswer.request(self.request.text, with: answers)
         let knownFiles = self.knownFiles
         let live = StreamedScreenRound()
         let guides = self.guides
@@ -1664,7 +1677,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         let check = verifyChecks
         verifying = true
         phase = .looking
-        let text = request.text
+        let text = ScreenAnswer.request(RequestText.clipped(request.text), with: answers)
         let plannerBox = resultBox
         let before = firstLook?.bundleID == app.bundleIdentifier ? firstLook?.pixels : nil
         let beforeText = firstScreenText
@@ -1828,6 +1841,20 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     }
 
     private func enterHandoff(_ handoff: ScreenHandoff) {
+        // A planner asking again and again: after the last question, the task stops as the user's turn (no more looks).
+        if handoff.takesAnswer, answers.count >= ScreenAnswer.maxQuestions {
+            Diagnostics.log("screen_agent", ["event": "askUser", "round": round, "tooMany": true, "asked": answers.count])
+            self.handoff = handoff
+            handedOver = true
+            finish()
+            return
+        }
+        if handoff.takesAnswer {
+            Diagnostics.log("screen_agent", ["event": "askUser", "round": round, "asked": answers.count + 1,
+                                             "askLength": handoff.ask.count, "options": handoff.options.count])
+        }
+        handoffID += 1
+        handoffAnswered = false
         self.handoff = handoff
         handoffPaused = false
         handoffCountdown = nil
@@ -1888,13 +1915,21 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// Continue (button, "continue", Resume, or the code boxes filled): Bibbles looks
     /// again and finishes (Verify, Continue…). Waiting time doesn't count as work time.
     func continueAfterHandoff() {
-        guard phase == .needsYou, let handoff else { return }
+        continueAfterHandoff(answered: false)
+    }
+
+    private func continueAfterHandoff(answered: Bool) {
+        guard phase == .needsYou, let handoff, !handoffAnswered else { return }
+        handoffAnswered = true
         handoffWatch?.cancel()
         handoffCountdown = nil
         handoffNote = nil
         if let handoffStarted { startedAt = startedAt.addingTimeInterval(Date().timeIntervalSince(handoffStarted)) }
+        // "continue" to a question: the planner chooses itself and doesn't ask it again.
+        if handoff.takesAnswer, !answered { answers.append(ScreenAnswer(question: handoff.ask, answer: nil)) }
         history.append(handoff.doneByUser)
-        handoffsDone += 1
+        // A question isn't a page the user got past: the finished page is still checked for a code after it.
+        if !handoff.takesAnswer { handoffsDone += 1 }
         checklist.finishUserStep()
         self.handoff = nil
         handoffPaused = false
@@ -1927,12 +1962,31 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         return true
     }
 
+    /// The user's answer to Bibbles' question (typed in the notch, a tapped option, or said), or a reply typed
+    /// under "other": kept for the next looks and the check, then Bibbles looks again. Only the first counts:
+    /// a second press, or a press and a spoken answer at once, does nothing (`id`: the turn the press was for).
+    @discardableResult
+    func answerQuestion(_ text: String, id: Int? = nil, byVoice: Bool = false) -> Bool {
+        guard phase == .needsYou, let handoff, handoff.takesReply, !handoffAnswered, id.map({ $0 == handoffID }) ?? true else { return false }
+        let answer = ScreenAnswer.clean(text)
+        guard !answer.isEmpty else { return false }
+        answers.append(ScreenAnswer(question: handoff.ask, answer: answer))
+        // Lengths and kinds only: the answer itself is never logged.
+        Diagnostics.log("screen_agent", ["event": "askUser", "round": round, "answered": true, "kind": handoff.kind.rawValue,
+                                         "length": answer.count, "option": handoff.options.contains(answer), "byVoice": byVoice])
+        continueAfterHandoff(answered: true)
+        return true
+    }
+
     /// "Stop here": the user finishes it themselves. Shown as "Your turn", not as a failure.
     func stopAtHandoff() {
-        guard phase == .needsYou else { return }
+        guard phase == .needsYou, !handoffAnswered else { return }
+        handoffAnswered = true
         handoffWatch?.cancel()
         handoffCountdown = nil
         handedOver = true
+        // The notch's answer box had the keys: they go back to the app the user finishes the task in.
+        if handoff?.takesReply == true { app?.activate(options: [.activateIgnoringOtherApps]) }
         finish()
     }
 
@@ -2110,6 +2164,11 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             headline = ask.isEmpty ? "Almost done: your turn" : "Almost done: " + ask.prefix(1).lowercased() + ask.dropFirst()
             detail = [status == .waiting ? "Paused, waiting for you · say “continue” or press Resume"
                                           : "Bibbles stopped here so you can finish it"]
+            // A question: Resume shows it again in the notch, with the box for the answer.
+            if handoff?.takesAnswer == true {
+                headline = "Bibbles asked: " + ask
+                if status == .waiting { detail = ["Paused, waiting for your answer · press Resume to answer it in the notch"] }
+            }
         case .cancelled:
             headline = "Cancelled before it started"
             detail = ["Nothing was changed"]

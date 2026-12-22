@@ -722,11 +722,13 @@ private struct ScreenAgentCardView: View {
                 Label("Almost done: " + (session.handoff?.ask ?? "your turn"), systemImage: "hand.raised.fill")
                     .font(.system(size: 14, weight: .medium)).foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
+                // Pressed once, the buttons close: the task hears it once.
                 HStack {
                     Spacer()
                     agentCardButton("Stop here", prominent: false) { session.stopAtHandoff() }
                     agentCardButton("Continue", prominent: true) { session.continueAfterHandoff() }
                 }
+                .disabled(session.handoffAnswered)
             }
         case .undone:
             VStack(alignment: .leading, spacing: 14) {

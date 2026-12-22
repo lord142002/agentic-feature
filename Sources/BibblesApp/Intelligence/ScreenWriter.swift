@@ -27,7 +27,7 @@ enum ScreenWriter {
         }
         let content: [[String: Any]] = [
             ["type": "image", "source": ["type": "base64", "media_type": "image/jpeg", "data": jpeg.base64EncodedString()]],
-            ["type": "text", "text": "App in front: \(appName ?? "unknown")\nUser request: \(String(request.prefix(2_000)))"]
+            ["type": "text", "text": "App in front: \(appName ?? "unknown")\nUser request: \(RequestText.clipped(request))"]
         ]
         let body: [String: Any] = [
             "max_tokens": 4_096,

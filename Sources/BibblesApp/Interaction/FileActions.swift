@@ -187,7 +187,7 @@ enum ClaudeFileActionPlanner {
             "model": ClaudeAPI.model,
             "max_tokens": 300,
             "system": systemPrompt,
-            "messages": [["role": "user", "content": String(userRequest.prefix(1_000))]]
+            "messages": [["role": "user", "content": RequestText.clipped(userRequest)]]
         ]
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, response) = try await ClaudeAPI.data(for: request)

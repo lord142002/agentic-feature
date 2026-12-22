@@ -992,6 +992,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     /// on: then keywords decide first, and Claude Haiku labels only the
     /// requests they can't decide. The user's words are never changed.
     private func dispatch(_ intent: BibblesIntent, transcript: String) {
+        #if BIBBLES_DEVELOPER
+        if intent != .dictate, answerWaitingQuestion(transcript) { return }
+        #endif
         // "can u do this again": the last task's own words, so it goes where that task went.
         if intent != .dictate, let request = followUpRequest(for: transcript) {
             dispatchRequest(intentRouter.route(transcript: request, mode: .command), transcript: request)
@@ -2767,7 +2770,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         session.onWaiting = { [weak self, weak session] in
             guard speak, let self, let session else { return }
             if session.phase == .needsYou, let handoff = session.handoff {
-                self.voiceReply.speak(handoff.acceptsSpokenCode
+                self.voiceReply.speak(handoff.takesAnswer
+                    ? "Bibbles has a question. \(handoff.ask) Type the answer in the notch, or say it."
+                    : handoff.acceptsSpokenCode
                     ? "Almost done. Bibbles needs the code. Type it, or say it and Bibbles will type it."
                     : "Almost done. \(handoff.ask). Say continue when it's done.")
             } else if let ask = session.pendingConfirmation {
@@ -2881,13 +2886,28 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         if let session = activeScreenSession, session.phase == .needsYou {
             chatPanel.hide()
             agentIsland.reshow()
-            session.continueAfterHandoff()
+            // A question waits for its answer in the notch (the box is shown again, with the cursor in it).
+            if session.handoff?.takesAnswer != true { session.continueAfterHandoff() }
             return
         }
         guard let messageID, var card = chatStore.agentCard(of: messageID), card.status == .waiting else { return }
         card.status = .stopped
         card.detail = "This task has ended. Ask again to start it over."
         chatStore.replaceReply(messageID, text: card.headline + " · " + card.detail, card: card)
+    }
+
+    /// Bibbles asked a question and shows it in the notch: what the user says next is the answer, not a new task
+    /// (nor a "do it again"). "stop" still stops, "continue" goes on without one; once paused (the chat shows
+    /// Resume), a new request is a new task.
+    private func answerWaitingQuestion(_ transcript: String) -> Bool {
+        guard let session = activeScreenSession, session.phase == .needsYou, session.handoff?.takesAnswer == true,
+              !session.handoffPaused, AgentVoiceCommand.parse(transcript) == nil,
+              session.answerQuestion(transcript, byVoice: true) else { return false }
+        shouldSpeakNextAnswer = false
+        voiceReply.stop()
+        dismissTask?.cancel()
+        overlay.hide()
+        return true
     }
 
     /// "stop" / "continue" said while an agent task is open. Anything else is a new request.

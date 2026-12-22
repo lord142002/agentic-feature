@@ -729,7 +729,9 @@ final class GeminiLiveAdapter {
             if let text = event["text"] as? String, !text.isEmpty {
                 if spokenAt.map({ $0.duration(to: .now) > .seconds(7) }) ?? true { spokenRequest = "" }
                 transcriptFinished = false
-                spokenRequest = String((spokenRequest + text).prefix(601))
+                // A long spoken task goes to the desktop agent whole (it was cut at 600 characters); one past the
+                // limit tells the click below it is too long to be one command.
+                spokenRequest = String((spokenRequest + text).prefix(RequestText.limit + 1))
                 spokenAt = .now
                 // Live doing the task itself: open the app the request names before the user finishes.
                 if actsItself, let actions, actions.openEarly(fromTranscript: spokenRequest) {
@@ -1180,6 +1182,7 @@ final class GeminiLiveAdapter {
         transcriptFinished = false
         let timestamp = spokenAt
         spokenAt = nil
+        // One spoken click is a short command: anything longer is asked again.
         guard let timestamp, timestamp.duration(to: .now) < .seconds(7), request.count <= 600 else {
             result(click.id, ["error": "Repeat the spoken request."])
             return
