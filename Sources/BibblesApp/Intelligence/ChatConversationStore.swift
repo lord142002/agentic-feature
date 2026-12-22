@@ -907,21 +907,49 @@ enum ChatStreamParser {
 
     /// Every number the usage gives about a cache, by its own name ("cached_tokens", "cache_write_tokens",
     /// "cache_discount"…): for the developer log, to see whether a cache was written or read.
+    /// Nested ones too, by a dotted name ("cache_write_tokens_details.ttl_30m_tokens", Claude's
+    /// "cache_creation.ephemeral_5m_input_tokens"); `prompt_tokens_details` / `input_tokens_details` flattened.
     static func cacheFields(inUsage usage: [String: Any]) -> [String: Double] {
         var fields: [String: Double] = [:]
-        let details = usage["prompt_tokens_details"] as? [String: Any] ?? [:]
-        for (key, value) in usage.merging(details, uniquingKeysWith: { _, inner in inner })
-        where key.lowercased().contains("cache") {
-            if let number = value as? NSNumber { fields[key] = number.doubleValue }
+        func add(_ object: [String: Any], prefix: String, inCache: Bool) {
+            for (key, value) in object {
+                let lower = key.lowercased()
+                if let number = value as? NSNumber, inCache || lower.contains("cache") {
+                    fields[prefix + key] = number.doubleValue
+                } else if let inner = value as? [String: Any] {
+                    if lower == "prompt_tokens_details" || lower == "input_tokens_details" {
+                        add(inner, prefix: "", inCache: false)
+                    } else if lower.contains("cache") {
+                        add(inner, prefix: prefix + key + ".", inCache: true)
+                    }
+                }
+            }
+        }
+        add(usage, prefix: "", inCache: false)
+        return fields
+    }
+
+    /// The usage's cache numbers, and OpenRouter's `cache_discount` wherever the reply puts it (what the cache saved:
+    /// below zero when writing cost more than it saved).
+    static func cacheFields(inResponse object: [String: Any]) -> [String: Double] {
+        let usage = (object["usage"] as? [String: Any])
+            ?? ((object["message"] as? [String: Any])?["usage"] as? [String: Any]) ?? [:]
+        var fields = cacheFields(inUsage: usage)
+        if fields["cache_discount"] == nil, let discount = object["cache_discount"] as? NSNumber {
+            fields["cache_discount"] = discount.doubleValue
         }
         return fields
     }
 
+    static func cacheFields(inReply data: Data) -> [String: Double] {
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return [:] }
+        return cacheFields(inResponse: object)
+    }
+
     static func cacheFields(from payload: String) -> [String: Double] {
-        guard payload.contains("usage"), let data = payload.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let usage = object["usage"] as? [String: Any] else { return [:] }
-        return cacheFields(inUsage: usage)
+        guard payload.contains("cache"), let data = payload.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        return cacheFields(inResponse: object)
     }
 
     static func cachedTokens(inUsage usage: [String: Any]) -> Int? {

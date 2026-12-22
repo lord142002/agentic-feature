@@ -233,7 +233,9 @@ final class ScreenVerifierTests: XCTestCase {
         let block = found.full
         let checkedLine = ScreenVerifier.checkedLine(1)
         let user = ScreenAgentPrompt.user(request: "r", snapshot: "S", history: ["Click “Titles”", checkedLine], checked: found)
-        XCTAssertTrue(user.hasPrefix(found.top + "\n"), "a line at the very top")
+        // Right after the request and the date, which stay before the cache mark (the same on every look of a task).
+        XCTAssertTrue(user.hasPrefix("User request: "))
+        XCTAssertTrue(user.contains("\n" + AgentPlanner.changingPartStarts + found.top + "\n"), "first after the request")
         XCTAssertTrue(found.top.contains("1 part still wrong"))
         XCTAssertTrue(user.contains(missing), "what is wrong, word for word")
         XCTAssertTrue(user.contains(fix), "how to fix it, word for word")

@@ -1666,6 +1666,93 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual((unmarked["messages"] as? [[String: Any]])?.first?["content"] as? String, "S")
     }
 
+    func testTheMarkGoesAfterTheRequestAndTheScreenshotLast() throws {
+        defer { DeveloperKeychain.testOverride = nil; AgentPlanner.explicitCacheRefused = [] }
+        // Before the mark, nothing may change between looks: the instructions, then the request and the date.
+        let user = ScreenAgentPrompt.user(request: "Set the speed to 150%", snapshot: "Resolve", history: ["Click “Speed”"])
+        let split = AgentPlanner.splitAtChangingPart(user)
+        XCTAssertTrue(split.stable?.hasPrefix("User request: <<<Set the speed to 150%>>>") == true)
+        XCTAssertTrue(split.stable?.contains("Today: ") == true)
+        XCTAssertFalse(split.stable?.contains("Already done") == true, "the steps change on every look: after the mark")
+        XCTAssertTrue(split.changing.hasPrefix("Task plan:"))
+        XCTAssertFalse(split.whole.contains(AgentPlanner.changingPartStarts))
+        let later = ScreenAgentPrompt.user(request: "Set the speed to 150%", snapshot: "Resolve 2",
+                                           history: ["Click “Speed”", "Type “150”"])
+        XCTAssertEqual(AgentPlanner.splitAtChangingPart(later).stable, split.stable, "a later look: the same up to the mark")
+        XCTAssertNil(AgentPlanner.splitAtChangingPart("U").stable)
+        let image = Data([1, 2, 3])
+        func parts(_ body: [String: Any], last: Bool = true) -> [[String: Any]] {
+            let messages = body["messages"] as? [[String: Any]] ?? []
+            return (last ? messages.last : messages.first)?["content"] as? [[String: Any]] ?? []
+        }
+        func types(_ parts: [[String: Any]]) -> [String] { parts.map { $0["type"] as? String ?? "" } }
+
+        DeveloperKeychain.testOverride = [.openrouter: "or", .anthropic: "an"]
+        for model in [ModelCatalog.gpt5Mini, ModelCatalog.haiku55, ModelCatalog.geminiHelium] {
+            let raw = String(data: try AgentPlanner.request(model: model, system: "S", user: user, image: image).httpBody ?? Data(),
+                             encoding: .utf8) ?? ""
+            XCTAssertFalse(raw.contains("\\u001e") || raw.contains(AgentPlanner.changingPartStarts), model.id + ": the split isn't sent")
+        }
+        // Claude's own door: marked instructions, then the request (marked), what changes, the screenshot last.
+        let claude = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.haiku55, system: "S", user: user,
+                                                                     image: image))
+        let claudeParts = parts(claude)
+        XCTAssertEqual(types(claudeParts), ["text", "text", "image"])
+        XCTAssertEqual(claudeParts.first?["text"] as? String, split.stable)
+        XCTAssertNotNil(claudeParts.first?["cache_control"])
+        XCTAssertNil(claudeParts[1]["cache_control"], "what changes is never before a mark")
+        XCTAssertNotNil((claude["system"] as? [[String: Any]])?.first?["cache_control"])
+        // Through OpenRouter: the same, the instructions a marked system message.
+        let gpt = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.gpt5Mini, system: "S", user: user, image: image))
+        XCTAssertNotNil(parts(gpt, last: false).first?["cache_control"])
+        XCTAssertEqual(types(parts(gpt)), ["text", "text", "image_url"])
+        XCTAssertNotNil(parts(gpt).first?["cache_control"])
+        XCTAssertNil(parts(gpt)[1]["cache_control"])
+        // Gemini (only its last mark counts): the instructions, the request with the mark, what changes, the screenshot.
+        let gemini = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.geminiHelium, system: "S", user: user,
+                                                                     image: image))
+        let geminiParts = parts(gemini)
+        XCTAssertEqual(types(geminiParts), ["text", "text", "text", "image_url"])
+        XCTAssertEqual(geminiParts.first?["text"] as? String, "S")
+        XCTAssertNil(geminiParts.first?["cache_control"])
+        XCTAssertEqual(geminiParts[1]["text"] as? String, split.stable)
+        XCTAssertNotNil(geminiParts[1]["cache_control"])
+        XCTAssertEqual(geminiParts[2]["text"] as? String, split.changing)
+        XCTAssertEqual(AgentPlanner.markPlace(ModelCatalog.geminiHelium, system: "S", user: user), "request")
+        XCTAssertEqual(AgentPlanner.markPlace(ModelCatalog.gpt5Mini, system: "S", user: user), "system+request")
+        XCTAssertEqual(AgentPlanner.markPlace(ModelCatalog.haiku55, system: "S", user: "U"), "system")
+
+        // OpenAI's own door: no mark (it caches the same start by itself), the same key for the same instructions.
+        DeveloperKeychain.testOverride = [.openai: "oa"]
+        let sol = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.gpt62Sol, system: "S", user: user, image: image))
+        XCTAssertEqual(sol["prompt_cache_key"] as? String, AgentPlanner.openAICacheKey("S"))
+        XCTAssertNotEqual(AgentPlanner.openAICacheKey("S"), AgentPlanner.openAICacheKey("S2"))
+        XCTAssertFalse(AgentPlanner.openAICacheKey("S").contains("S"), "a hash, never the text")
+        XCTAssertEqual(types(parts(sol)), ["text", "image_url"], "the text first, the screenshot last")
+        XCTAssertEqual(parts(sol).first?["text"] as? String, split.whole)
+        XCTAssertEqual(AgentPlanner.markPlace(ModelCatalog.gpt62Sol, system: "S", user: user), "auto+key")
+    }
+
+    func testTheCacheLogHasWritesAsWellAsReads() {
+        // A write can cost more than the input it saves: both go to the log, nested ones by a dotted name.
+        let openAI: [String: Any] = ["prompt_tokens": 9000,
+                                     "prompt_tokens_details": ["cached_tokens": 0, "cache_write_tokens": 6000,
+                                                               "cache_write_tokens_details": ["ttl_30m_tokens": 6000]]]
+        XCTAssertEqual(ChatStreamParser.cacheFields(inUsage: openAI),
+                       ["cached_tokens": 0, "cache_write_tokens": 6000, "cache_write_tokens_details.ttl_30m_tokens": 6000])
+        let claude: [String: Any] = ["input_tokens": 50, "cache_read_input_tokens": 5000, "cache_creation_input_tokens": 120,
+                                     "cache_creation": ["ephemeral_5m_input_tokens": 120]]
+        XCTAssertEqual(ChatStreamParser.cacheFields(inUsage: claude),
+                       ["cache_read_input_tokens": 5000, "cache_creation_input_tokens": 120,
+                        "cache_creation.ephemeral_5m_input_tokens": 120])
+        let reply = Data(#"{"cache_discount":-0.002,"usage":{"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":6000}}}"#.utf8)
+        XCTAssertEqual(ChatStreamParser.cacheFields(inReply: reply)["cache_discount"], -0.002, "below zero: the write cost more")
+        XCTAssertEqual(ChatStreamParser.cacheFields(inReply: reply)["cache_write_tokens"], 6000)
+        // Claude's stream gives its usage inside "message".
+        let start = #"{"type":"message_start","message":{"usage":{"cache_read_input_tokens":5000}}}"#
+        XCTAssertEqual(ChatStreamParser.cacheFields(from: start)["cache_read_input_tokens"], 5000)
+    }
+
     func testRoutineLooksThinkLess() throws {
         func effort(_ model: ModelChoice, careful: Bool) throws -> String? {
             let body = StubURLProtocol.json(of: try AgentPlanner.request(model: model, system: "S", user: "U", careful: careful))

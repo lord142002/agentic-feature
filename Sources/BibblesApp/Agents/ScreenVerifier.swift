@@ -732,6 +732,8 @@ enum ScreenVerifier {
                 model: AgentPlanner.loggedModel(model), inputTokens: usage.input, outputTokens: usage.output,
                 cost: reported ?? ModelCatalog.estimatedCost(model: model.id, inputTokens: usage.input, outputTokens: usage.output),
                 milliseconds: milliseconds()))
+            AgentPlanner.logCache(model: model, system: instruction, host: LocalCostLog.provider(in: data),
+                                  fields: ChatStreamParser.cacheFields(inReply: data), streamed: false, category: "verify")
             guard let text = ClaudeAPI.responseText(from: data), let found = verdict(from: text) else {
                 return Outcome(checker: checker, verdict: nil, problem: "its answer wasn't the JSON asked for", milliseconds: milliseconds())
             }
@@ -794,6 +796,7 @@ enum ScreenVerifier {
             ]
             let body: [String: Any] = ["model": AgentPlanner.openAIModelID(model), "messages": messages,
                                        "max_completion_tokens": maxTokens, "reasoning_effort": checker.thinking,
+                                       "prompt_cache_key": AgentPlanner.openAICacheKey(instruction),
                                        "response_format": responseFormat]
             var built = URLRequest(url: AgentPlanner.openAIChatURL)
             built.httpMethod = "POST"

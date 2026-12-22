@@ -682,9 +682,8 @@ enum AgentPlanner {
                                                       inputTokens: usage.input, outputTokens: usage.output,
                                                       cost: reply.estimatedCost, milliseconds: reply.milliseconds))
         if !vertex {
-            let usageObject = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["usage"] as? [String: Any]
-            logCache(model: model, system: system, host: LocalCostLog.provider(in: data),
-                     fields: usageObject.map(ChatStreamParser.cacheFields(inUsage:)) ?? [:], streamed: false)
+            logCache(model: model, system: system, user: user, host: LocalCostLog.provider(in: data),
+                     fields: ChatStreamParser.cacheFields(inReply: data), streamed: false)
         }
         return reply
     }
@@ -743,7 +742,8 @@ enum AgentPlanner {
                                                       model: loggedModel(model) + LocalCostLog.providerNote(WorkerAPI.lastProvider),
                                                       inputTokens: usage?.input, outputTokens: usage?.output,
                                                       cost: reply.estimatedCost, milliseconds: reply.milliseconds))
-        logCache(model: model, system: system, host: WorkerAPI.lastProvider, fields: WorkerAPI.lastCacheFields, streamed: true)
+        logCache(model: model, system: system, user: user, host: WorkerAPI.lastProvider, fields: WorkerAPI.lastCacheFields,
+                 streamed: true)
         return reply
     }
     #endif
@@ -837,6 +837,9 @@ enum AgentPlanner {
                         strictSchema: [String: Any]? = nil,
                         maxTokens: Int = maxOutputTokens, image: Data? = nil, careful: Bool = true,
                         effort: String? = nil, stream: Bool = false) throws -> URLRequest {
+        // The part of the message that is the same on every look of a task (the request), and what changes after it.
+        let split = Self.splitAtChangingPart(user)
+        let user = split.whole
         // Thinking counts toward the limit: a set level gets room for it.
         let effort = effort.map { Self.effort($0, for: model, careful: careful) }
         let maxTokens = effort == nil || effort == "none" ? maxTokens : maxTokens + 3_000
@@ -869,15 +872,27 @@ enum AgentPlanner {
                 userContent = user
             }
             let messages: [[String: Any]]
+            let screenshot = (userContent as? [[String: Any]])?.last.flatMap { $0["type"] as? String == "image_url" ? $0 : nil }
+            let mark: [String: Any] = ["type": "ephemeral"]
             if marksInUserMessage(model), marksCache(system, for: model) {
-                // Gemini through OpenRouter: the instructions (the same on every look) first, the mark right after them,
-                // then what changes (the request, the steps so far, the screen), the screenshot last.
-                var parts: [[String: Any]] = [["type": "text", "text": system, "cache_control": ["type": "ephemeral"]],
-                                              ["type": "text", "text": user]]
-                if let image = (userContent as? [[String: Any]])?.last, image["type"] as? String == "image_url" {
-                    parts.append(image)
+                // Gemini through OpenRouter (only its last mark counts): the instructions (the same on every look) first,
+                // then the request (the same on every look of a task), the mark right after them, then what changes
+                // (the steps so far, the screen), the screenshot last.
+                var parts: [[String: Any]]
+                if let stable = split.stable {
+                    parts = [["type": "text", "text": system], ["type": "text", "text": stable, "cache_control": mark],
+                             ["type": "text", "text": split.changing]]
+                } else {
+                    parts = [["type": "text", "text": system, "cache_control": mark], ["type": "text", "text": user]]
                 }
+                if let screenshot { parts.append(screenshot) }
                 messages = [["role": "user", "content": parts]]
+            } else if let stable = split.stable, marksCache(system, for: model) {
+                // Marked instructions, then the request marked too: only the steps, the screen and the screenshot are new.
+                var parts: [[String: Any]] = [["type": "text", "text": stable, "cache_control": mark],
+                                              ["type": "text", "text": split.changing]]
+                if let screenshot { parts.append(screenshot) }
+                messages = [["role": "system", "content": cachedSystem(system, for: model)], ["role": "user", "content": parts]]
             } else {
                 messages = [["role": "system", "content": cachedSystem(system, for: model)], ["role": "user", "content": userContent]]
             }
@@ -913,9 +928,18 @@ enum AgentPlanner {
             return request
         case .anthropic:
             let userContent: Any
-            if let image {
-                userContent = [["type": "image", "source": ["type": "base64", "media_type": "image/jpeg", "data": image.base64EncodedString()]],
-                               ["type": "text", "text": user]] as [[String: Any]]
+            let picture: [String: Any]? = image.map {
+                ["type": "image", "source": ["type": "base64", "media_type": "image/jpeg", "data": $0.base64EncodedString()]]
+            }
+            if let stable = split.stable {
+                // The request (the same on every look of a task) marked after the instructions, then what changes, the
+                // screenshot last: before the mark, nothing may change between looks.
+                var parts: [[String: Any]] = [["type": "text", "text": stable, "cache_control": ["type": "ephemeral"]],
+                                              ["type": "text", "text": split.changing]]
+                if let picture { parts.append(picture) }
+                userContent = parts
+            } else if let picture {
+                userContent = [picture, ["type": "text", "text": user]] as [[String: Any]]
             } else {
                 userContent = user
             }
@@ -1050,6 +1074,8 @@ enum AgentPlanner {
             "messages": [["role": "system", "content": system], ["role": "user", "content": userContent]],
             "max_completion_tokens": maxTokens,
             "reasoning_effort": Self.effort(effort, for: model),
+            // OpenAI caches the same start of a prompt by itself (no mark); the key sends the looks to where it is.
+            "prompt_cache_key": openAICacheKey(system),
             "response_format": ["type": "json_schema",
                                 "json_schema": strictSchema.map { ["name": schemaName, "strict": true, "schema": $0] as [String: Any] }
                                     ?? ["name": schemaName, "strict": false, "schema": schema]]
@@ -1121,6 +1147,32 @@ enum AgentPlanner {
         model.provider == .openrouter && ModelCatalog.openRouterOnly.contains(model.id)
     }
 
+    /// In a user message, between what is the same on every look of a task (the request, the date) and what changes
+    /// (the steps so far, the screen): the cache mark goes there. Never sent: `request` takes it out.
+    static let changingPartStarts = "\u{1E}"
+
+    static func splitAtChangingPart(_ user: String) -> (stable: String?, changing: String, whole: String) {
+        guard let range = user.range(of: changingPartStarts) else { return (nil, user, user) }
+        let stable = String(user[..<range.lowerBound])
+        let changing = String(user[range.upperBound...]).replacingOccurrences(of: changingPartStarts, with: "")
+        return stable.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (nil, changing, changing) : (stable, changing, stable + changing)
+    }
+
+    /// The same key for the same instructions (a hash, never their text): OpenAI sends requests with one key to the
+    /// machine that already holds that start of the prompt.
+    static func openAICacheKey(_ system: String) -> String { "bibbles-" + stableHash(system) }
+
+    /// Where the cache mark went, for the log.
+    static func markPlace(_ model: ModelChoice, system: String, user: String) -> String {
+        let request = splitAtChangingPart(user).stable != nil
+        if viaOpenAI(model) { return "auto+key" }
+        if model.provider == .anthropic { return request ? "system+request" : "system" }
+        guard marksCache(system, for: model) else { return "none" }
+        if marksInUserMessage(model) { return request ? "request" : "user" }
+        return request ? "system+request" : "system"
+    }
+
     /// Models whose provider refused the cache mark (http 400) and then answered without it: unmarked while the
     /// app runs.
     static var explicitCacheRefused: Set<String> = []
@@ -1128,21 +1180,31 @@ enum AgentPlanner {
     /// Why the instructions are or aren't read from the cache (22 Dec: 0 of 7 Gemini looks read them, every look on
     /// the same host): whether the mark went out, which host answered, whether the instructions were the same as
     /// the last look's, and every cache number the provider gave. Never the text itself: a short hash of it.
-    static func logCache(model: ModelChoice, system: String, host: String?, fields: [String: Double], streamed: Bool) {
-        guard model.provider == .openrouter, !viaOpenAI(model), !viaGemini(model), !viaVertex(model) else { return }
+    /// Writes are logged with reads: a write can cost more than the input (1.25x), so reads alone can't tell a cache
+    /// that saves from one that quietly costs more. `cacheUse` sums it up per look.
+    static func logCache(model: ModelChoice, system: String, user: String = "", host: String?, fields: [String: Double],
+                         streamed: Bool, category: String = "planner") {
+        // Google's own door reports its cache in another shape (and caches by itself).
+        guard !viaGemini(model), !viaVertex(model) else { return }
         let hash = stableHash(system)
-        let marked = marksCache(system, for: model)
-        var entry: [String: Any] = ["event": "cache", "model": model.id, "marked": marked,
-                                    "markIn": !marked ? "none" : marksInUserMessage(model) ? "user" : "system",
+        let marked = viaOpenAI(model) ? false : model.provider == .anthropic || marksCache(system, for: model)
+        let read = fields["cached_tokens"] ?? fields["cache_read_input_tokens"] ?? 0
+        let wrote = fields["cache_write_tokens"] ?? fields["cache_creation_input_tokens"] ?? 0
+        let use = read > 0 && wrote > 0 ? "readAndWrote" : read > 0 ? "read" : wrote > 0 ? "wrote" : "none"
+        let door = viaOpenAI(model) ? "openai" : model.provider == .anthropic ? "anthropic" : "openrouter"
+        var entry: [String: Any] = ["event": "cache", "model": model.id, "marked": marked, "door": door,
+                                    "markIn": markPlace(model, system: system, user: user), "cacheUse": use,
                                     "refused": explicitCacheRefused.contains(model.id),
                                     "host": (host ?? "?").replacingOccurrences(of: " ", with: "_"),
-                                    "system": hash, "sameSystem": lastSystemHash[model.id] == hash,
+                                    "system": hash,
                                     "systemChars": system.count, "streamed": streamed]
         for (key, value) in fields {
             if value == value.rounded(), abs(value) < 1e12 { entry[key] = Int(value) } else { entry[key] = value }
         }
-        lastSystemHash[model.id] = hash
-        Diagnostics.log("planner", entry)
+        let key = category + " " + model.id
+        entry["sameSystem"] = lastSystemHash[key] == hash
+        lastSystemHash[key] = hash
+        Diagnostics.log(category, entry)
     }
 
     /// The last instructions sent to each model (as a hash): a change between looks empties any cache.
