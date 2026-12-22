@@ -950,6 +950,13 @@ final class ScreenAgentTests: XCTestCase {
         // 22 Dec: a split asked at 12 s was made at 12.8 s because the timer read "00:12".
         XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("EXACT NUMBERS: when the request gives an exact amount"))
         XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("PANEL BUTTONS: a button that opens a panel"))
+        // 22 Dec, DaVinci Resolve: 19 looks typing "200" into a speed box that needed a double-click.
+        XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("NUMBER BOXES: in video, audio, 3D and design apps"))
+        XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains(#""double":true"#))
+        XCTAssertEqual(ScreenAgentSession.maxLooksPerPart, 6)
+        let stuck = ScreenAgentSession.stuckLine(String(repeating: "change the speed ", count: 10))
+        XCTAssertTrue(stuck.hasPrefix(ScreenAgentSession.stuckPrefix))
+        XCTAssertLessThan(stuck.count, 160, "history lines are cut at 160")
         XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("Never answer done on a rounded readout alone."))
     }
 
@@ -1627,6 +1634,36 @@ final class ScreenAgentTests: XCTestCase {
         let system = claude["system"] as? [[String: Any]]
         XCTAssertEqual(system?.first?["text"] as? String, "S")
         XCTAssertNotNil(system?.first?["cache_control"])
+    }
+
+    func testGeminiGetsTheInstructionsFirstTheMarkThenWhatChangesTheScreenshotLast() throws {
+        DeveloperKeychain.testOverride = [.openrouter: "or"]
+        defer { DeveloperKeychain.testOverride = nil; AgentPlanner.explicitCacheRefused = [] }
+        // 22 Dec: 0 of 40 Gemini Helium looks read the cache with the mark on a system message.
+        for model in [ModelCatalog.geminiHelium, ModelCatalog.gemini4Hydrogen] {
+            let body = StubURLProtocol.json(of: try AgentPlanner.request(model: model, system: "S", user: "U look 7",
+                                                                       image: Data([1, 2, 3])))
+            let messages = body["messages"] as? [[String: Any]]
+            XCTAssertEqual(messages?.count, 1, model.id)
+            XCTAssertEqual(messages?.first?["role"] as? String, "user")
+            let parts = messages?.first?["content"] as? [[String: Any]]
+            XCTAssertEqual(parts?.count, 3)
+            XCTAssertEqual(parts?[0]["text"] as? String, "S", "the same on every look: first")
+            XCTAssertNotNil(parts?[0]["cache_control"], "the mark right after it")
+            XCTAssertEqual(parts?[1]["text"] as? String, "U look 7")
+            XCTAssertNil(parts?[1]["cache_control"], "what changes is never before the mark")
+            XCTAssertEqual(parts?[2]["type"] as? String, "image_url", "the screenshot last")
+        }
+        // No screenshot: the instructions, then the text.
+        let plain = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.geminiHelium, system: "S", user: "U"))
+        XCTAssertEqual(((plain["messages"] as? [[String: Any]])?.first?["content"] as? [[String: Any]])?.count, 2)
+        // Other models keep the instructions as a system message.
+        let gpt = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.gpt5Mini, system: "S", user: "U"))
+        XCTAssertEqual((gpt["messages"] as? [[String: Any]])?.first?["role"] as? String, "system")
+        // Refused once (http 400): the system message again, unmarked.
+        AgentPlanner.explicitCacheRefused = [ModelCatalog.geminiHelium.id]
+        let unmarked = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.geminiHelium, system: "S", user: "U"))
+        XCTAssertEqual((unmarked["messages"] as? [[String: Any]])?.first?["content"] as? String, "S")
     }
 
     func testRoutineLooksThinkLess() throws {

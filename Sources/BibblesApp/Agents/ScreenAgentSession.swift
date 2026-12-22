@@ -127,6 +127,13 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private var toggles: [ScreenToggles.Press] = []
     /// This look's screen, until its steps are known.
     private var lookPixels: ScreenPixels?
+    /// The checklist part the looks are on, and how many looks it has had.
+    private var partNow = -1
+    private var partLooks = 0
+    /// Parts that already had the hard model's look: once a part.
+    private var helpedParts: Set<Int> = []
+    /// The next look is planned by the hard model (one look).
+    private var stuckHelpNext = false
     /// The last round started an app: the next look waits until it has loaded (free, on this Mac).
     private var appJustLaunched = false
     /// The answer to a question in the request, read from the screen ("Your favorites: …").
@@ -313,6 +320,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         pressLooks = []
         toggles = []
         lookPixels = nil
+        partNow = -1
+        partLooks = 0
+        helpedParts = []
+        stuckHelpNext = false
         verifyUnseen = []
         lookCloserPasses = 0
         lookingCloser = false
@@ -550,7 +561,15 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                         try Task.checkCancellation()
                     }
                     let sizing = self.sizing
-                    let models = sizing?.size.models ?? [ModelCatalog.selected(.screenAgent), ModelCatalog.selected(.agentBackup)]
+                    var models = sizing?.size.models ?? [ModelCatalog.selected(.screenAgent), ModelCatalog.selected(.agentBackup)]
+                    // One part took too many looks: this one look, the hard-task model plans it (once a part).
+                    if self.stuckHelpNext {
+                        self.stuckHelpNext = false
+                        let hard = AgentSize.hard.model
+                        if AgentSize.hardIsOn, hard.id != models.first?.id { models = [hard] }
+                        Diagnostics.log("screen_agent", ["event": "stuckHelp", "round": self.round,
+                                                         "model": models.first?.id ?? "?", "looks": self.partLooks])
+                    }
                     // The guides this request and the app in front call for (kept for the rest of the task).
                     let wanted = ScreenGuide.wanted(request: text, appName: snapshot.appName, isBrowser: snapshot.isBrowser,
                                                     scriptable: snapshot.scriptable)
@@ -779,6 +798,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 if let answer = plan.answer { self.answer = answer }
                 if plan.done, let box = plan.resultBox { self.resultBox = box }
                 self.checklist.update(with: plan)
+                self.countPartLook(done: plan.done)
                 if self.taskTitle == nil, let title = plan.title { self.taskTitle = title }
                 self.preview = preview
                 if let live = self.streamed {
@@ -1718,10 +1738,32 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         onFinished?(resultSummary)
     }
 
+    /// 22 Dec, DaVinci Resolve: 19 looks on one part ("speed to 200%"), trying the same thing. After this many looks on
+    /// one part of the checklist, the next look is planned by the hard-task model, told to try another way.
+    nonisolated static let maxLooksPerPart = 6
+    nonisolated static let stuckPrefix = "STUCK: "
+
+    nonisolated static func stuckLine(_ part: String) -> String {
+        stuckPrefix + "\(maxLooksPerPart) looks on “\(String(part.prefix(50)))” and it isn't done: do it another way (menu, dialog, "
+            + "shortcut), not again"
+    }
+
+    private func countPartLook(done: Bool) {
+        guard !checklist.isEmpty, !done else { return }
+        let part = checklist.current
+        if part == partNow { partLooks += 1 } else { partNow = part; partLooks = 1 }
+        guard partLooks > Self.maxLooksPerPart, !helpedParts.contains(part), checklist.items.indices.contains(part) else { return }
+        helpedParts.insert(part)
+        stuckHelpNext = true
+        thinkHarder = true
+        history.append(Self.stuckLine(checklist.items[part]))
+    }
+
     /// A line of the history that says a step that ran (not a note to the planner: skipped, remembered, a check…).
     private static func isStepLine(_ line: String) -> Bool {
         let notes = ["Not done (skipped): ", "Remember: ", "The user did this themselves", "CHECK before finishing",
-                     ScreenVerifier.fixPrefix, ScreenVerifier.lookPrefix, ScreenStepRecovery.prefix, ScreenToggles.prefix]
+                     ScreenVerifier.fixPrefix, ScreenVerifier.lookPrefix, ScreenStepRecovery.prefix, ScreenToggles.prefix,
+                     Self.stuckPrefix]
         return !notes.contains(where: line.hasPrefix) && !ScreenAgentPrompt.isData(line)
     }
 

@@ -122,6 +122,22 @@ final class ScreenScriptTests: XCTestCase {
         XCTAssertNil(ScreenTypedCheck.problem(typed: "Hello Sam", shown: "Hi there. Hello Sam"))
         XCTAssertNotNil(ScreenTypedCheck.problem(typed: "Budget 2027", shown: "Budget 20"))
         XCTAssertNil(ScreenTypedCheck.problem(typed: "line one\nline two", shown: ""))
+        // 22 Dec, DaVinci Resolve: "200" after one click on a number box went nowhere, 19 looks.
+        XCTAssertTrue(ScreenTypedCheck.problem(typed: "200", shown: "100.00")?.contains("double-click") == true)
+        XCTAssertFalse(ScreenTypedCheck.problem(typed: "Budget 2027", shown: "Budget 20")?.contains("double-click") == true)
+        XCTAssertTrue(ScreenTypedCheck.blindNote(typed: "200")?.contains("\"double\": true") == true)
+        XCTAssertNotNil(ScreenTypedCheck.blindNote(typed: "-6"))
+        XCTAssertNotNil(ScreenTypedCheck.blindNote(typed: "200%"))
+        XCTAssertNil(ScreenTypedCheck.blindNote(typed: "Hello"))
+        XCTAssertEqual(ScreenPlanParser.step(from: ScreenPlanParser.normalized(
+            ["action": "click", "x": 500, "y": 300, "label": "Speed", "double": true])),
+                       .doubleClick(x: 0.5, y: 0.3, label: "Speed"))
+        XCTAssertEqual(ScreenPlanParser.step(from: ScreenPlanParser.normalized(
+            ["action": "double_click", "x": 500, "y": 300, "label": "Speed"])),
+                       .doubleClick(x: 0.5, y: 0.3, label: "Speed"))
+        XCTAssertEqual(ScreenPlanParser.step(from: ScreenPlanParser.normalized(
+            ["action": "click", "x": 500, "y": 300, "label": "Speed"])),
+                       .click(x: 0.5, y: 0.3, label: "Speed", final: false))
     }
 }
 #endif

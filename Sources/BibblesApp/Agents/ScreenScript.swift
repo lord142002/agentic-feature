@@ -319,7 +319,26 @@ enum ScreenTypedCheck {
         }
         guard !ok else { return nil }
         let seen = shown.isEmpty ? "nothing" : "“" + (shown.count > 40 ? String(shown.prefix(40)) + "…" : shown) + "”"
+        if number(typed) != nil {
+            return "After typing “\(typed)”, the box shows \(seen): " + numberBoxHow(typed)
+        }
         return "After typing “\(typed)”, the box shows \(seen): select all in it (cmd+a) and type “\(typed)” again before going on."
+    }
+
+    /// 22 Dec, DaVinci Resolve: "200" typed after one click on a number box that changes when dragged went nowhere,
+    /// again and again (19 looks). Such a box takes typing only after a double-click.
+    static func numberBoxHow(_ typed: String) -> String {
+        "a number box that changes when dragged (the pointer shows ↔ over it) takes typing only after a double-click: "
+            + "double-click the box (click with \"double\": true), select all (cmd+a), type “\(typed)” and press return, "
+            + "in one answer."
+    }
+
+    /// Typed where no text box said it had the keyboard: a number (a speed, a position, a level) may have gone nowhere.
+    static func blindNote(typed: String) -> String? {
+        let typed = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.isEmpty, typed.count <= 20, number(typed.replacingOccurrences(of: "%", with: "")) != nil else { return nil }
+        return "Typed “\(typed)” where no text box reported the keyboard: if the box still shows its old number on this "
+            + "screenshot, it didn't take: " + numberBoxHow(typed)
     }
 
     private static func number(_ text: String) -> Double? {

@@ -868,9 +868,22 @@ enum AgentPlanner {
             } else {
                 userContent = user
             }
+            let messages: [[String: Any]]
+            if marksInUserMessage(model), marksCache(system, for: model) {
+                // Gemini through OpenRouter: the instructions (the same on every look) first, the mark right after them,
+                // then what changes (the request, the steps so far, the screen), the screenshot last.
+                var parts: [[String: Any]] = [["type": "text", "text": system, "cache_control": ["type": "ephemeral"]],
+                                              ["type": "text", "text": user]]
+                if let image = (userContent as? [[String: Any]])?.last, image["type"] as? String == "image_url" {
+                    parts.append(image)
+                }
+                messages = [["role": "user", "content": parts]]
+            } else {
+                messages = [["role": "system", "content": cachedSystem(system, for: model)], ["role": "user", "content": userContent]]
+            }
             var body: [String: Any] = [
                 "model": model.id,
-                "messages": [["role": "system", "content": cachedSystem(system, for: model)], ["role": "user", "content": userContent]],
+                "messages": messages,
                 "max_tokens": maxTokens,
                 "provider": LocalBackend.privacy,
                 "reasoning": ["effort": effort ?? reasoningEffort(for: model, careful: careful)],
@@ -1101,6 +1114,13 @@ enum AgentPlanner {
         !explicitCacheRefused.contains(model.id)
     }
 
+    /// Gemini through OpenRouter: never a cache read or write with the mark on the instructions as a system message
+    /// (22 Dec: 0 of 40 Gemini Helium looks, every one marked, the same instructions, one host). OpenRouter caches Gemini
+    /// from marks in message content: there the instructions go first in the user message, marked.
+    static func marksInUserMessage(_ model: ModelChoice) -> Bool {
+        model.provider == .openrouter && ModelCatalog.openRouterOnly.contains(model.id)
+    }
+
     /// Models whose provider refused the cache mark (http 400) and then answered without it: unmarked while the
     /// app runs.
     static var explicitCacheRefused: Set<String> = []
@@ -1111,7 +1131,9 @@ enum AgentPlanner {
     static func logCache(model: ModelChoice, system: String, host: String?, fields: [String: Double], streamed: Bool) {
         guard model.provider == .openrouter, !viaOpenAI(model), !viaGemini(model), !viaVertex(model) else { return }
         let hash = stableHash(system)
-        var entry: [String: Any] = ["event": "cache", "model": model.id, "marked": marksCache(system, for: model),
+        let marked = marksCache(system, for: model)
+        var entry: [String: Any] = ["event": "cache", "model": model.id, "marked": marked,
+                                    "markIn": !marked ? "none" : marksInUserMessage(model) ? "user" : "system",
                                     "refused": explicitCacheRefused.contains(model.id),
                                     "host": (host ?? "?").replacingOccurrences(of: " ", with: "_"),
                                     "system": hash, "sameSystem": lastSystemHash[model.id] == hash,

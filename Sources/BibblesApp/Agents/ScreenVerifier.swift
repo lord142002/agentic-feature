@@ -300,6 +300,7 @@ enum ScreenVerifier {
         case .click(_, let label, let final), .pressElement(_, let label, let final), .drag(_, _, let label, let final):
             return !final && safe(label)
         case .press(let name), .pressWhenShown(let name): return safe(name)
+        case .doubleClick(_, let label): return safe(label)
         case .menu(let path): return path.allSatisfy(safe)
         case .key(let keys, let final): return !final && !isRemovingKey(keys)
         case .type, .fill, .toggle, .choose, .wait, .scroll, .remember, .switchApp, .lookUp: return true
