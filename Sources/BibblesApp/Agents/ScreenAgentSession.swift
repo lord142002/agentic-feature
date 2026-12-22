@@ -27,11 +27,12 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// Looks a task may take (each is a paid call): 25 since 21 Dec, so a task built in an app (a screen in a design
     /// app, a document, a form) can finish; the 10-minute limit and the stall guard still stop one that goes nowhere.
     nonisolated static let maxRounds = 25
-    /// Looks a task may take while it keeps getting somewhere: a part of its task plan was ticked in the last
-    /// `progressLooks` looks (22 Dec: in DaVinci Resolve Sol took 24 and Terra 23 of the 25 looks for six parts; one
-    /// part more would have stopped halfway). The 10-minute and step limits still apply.
+    /// Looks a task may take while it keeps getting somewhere: each ticked part of its task plan gives the next one
+    /// `lookLimitPerPart` looks from there (22 Dec: in DaVinci Resolve Sol took 24 and Terra 23 of the 25 looks for six
+    /// parts; one part more would have stopped halfway). The 10-minute and step limits still apply.
     nonisolated static let progressingRounds = 40
-    nonisolated static let progressLooks = 8
+    /// Looks the part after a ticked one may take (the stuck help comes after `maxLooksPerPart`).
+    nonisolated static let lookLimitPerPart = 12
     /// One step per look (Office and apps whose buttons can't be read): more, smaller rounds.
     nonisolated static let oneStepRounds = 40
     static let maxDuration: TimeInterval = 10 * 60
@@ -144,6 +145,11 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private var stuckHelpNext = false
     /// The last round started an app: the next look waits until it has loaded (free, on this Mac).
     private var appJustLaunched = false
+    /// The last look's steps ended with a wait that ran (a render, an export, a download, a page): the next look first
+    /// watches the screen, free, until it stops changing. True when that look planned nothing but the wait.
+    private var jobWaitNext: Bool?
+    /// The screen changed while Bibbles watched it before this look: something was under way.
+    private var lastWaitChanged = false
     /// The answer to a question in the request, read from the screen ("Your favorites: …").
     @Published private(set) var answer: String?
     /// Told to the planner before Done: the screen must show every part of the task.
@@ -201,20 +207,23 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// Failed steps looked at again in a row, instead of ending the task (one step per look).
     private var recoveries = 0
     private var roundLimit: Int {
-        Self.lookLimit(progressing: Self.progressing(checklistEmpty: checklist.isEmpty, round: round, lastTickRound: lastTickRound),
-                        oneStepLooks: oneStepLooks)
+        Self.lookLimit(lastTickRound: checklist.isEmpty ? nil : lastTickRound, oneStepLooks: oneStepLooks,
+                       waitLooks: jobWaitLooks)
     }
+    /// Looks that only waited for a job the screen showed running (a render, an export, a download).
+    private var jobWaitLooks = 0
+    /// Each look that only waits for a running job adds one look, up to this many (the 10-minute limit still applies).
+    nonisolated static let maxWaitLooks = 10
 
-    nonisolated static func progressing(checklistEmpty: Bool, round: Int, lastTickRound: Int?) -> Bool {
-        guard !checklistEmpty, let lastTickRound else { return false }
-        return round - lastTickRound <= progressLooks
-    }
-
-    /// 25 looks, 40 while a part of the task plan was ticked lately. A look worked one step at a time does less, so
-    /// each adds one, up to `oneStepRounds` (a task worked that way throughout gets 40, as before; one look of it
-    /// in Terminal before the app opened adds one, not fifteen).
-    nonisolated static func lookLimit(progressing: Bool, oneStepLooks: Int) -> Int {
-        max(progressing ? progressingRounds : maxRounds, min(oneStepRounds, maxRounds + max(0, oneStepLooks)))
+    /// 25 looks; a look worked one step at a time does less, so each adds one, up to `oneStepRounds` (a task worked
+    /// that way throughout gets 40; one look of it in Terminal before the app opened adds one, not fifteen). Once a
+    /// part of the task plan is ticked, the next part may take `lookLimitPerPart` looks from there, up to 40 in all.
+    /// The limit never falls below a part's own looks: 22 Dec, 9 of 10 parts were done by round 22, and when the
+    /// export's render ran past 8 more looks the limit fell from 40 to 29 at round 31: stopped with the file rendering.
+    nonisolated static func lookLimit(lastTickRound: Int?, oneStepLooks: Int, waitLooks: Int = 0) -> Int {
+        let base = min(oneStepRounds, maxRounds + max(0, oneStepLooks))
+        let parts = lastTickRound.map { max(base, min(progressingRounds, $0 + lookLimitPerPart)) } ?? base
+        return parts + min(max(0, waitLooks), maxWaitLooks)
     }
     /// The look in which a part of the task plan was last ticked.
     private var lastTickRound: Int?
@@ -384,6 +393,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         lookCloserPasses = 0
         lookingCloser = false
         appJustLaunched = false
+        jobWaitNext = nil
+        lastWaitChanged = false
+        jobWaitLooks = 0
         answer = nil
         firstPlan = nil
         usedMemory = false
@@ -506,9 +518,26 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 // An app that just started shows a splash and loads: waited for here, free, not with a paid look.
                 if self.appJustLaunched {
                     self.appJustLaunched = false
+                    self.jobWaitNext = nil
                     let waited = await Self.waitUntilStill(app)
                     Diagnostics.log("screen_agent", ["event": "appSettled", "still": waited.still, "ms": waited.ms,
                                                      "splash": waited.splash])
+                    try Task.checkCancellation()
+                }
+                // The last steps ended with a wait (a render, an export, a download, a page loading): the screen is
+                // watched here, free, until it stops changing, rather than with a paid look every few seconds.
+                if let waitOnly = self.jobWaitNext {
+                    self.jobWaitNext = nil
+                    let timeLeft = Self.maxDuration - 60 - Date().timeIntervalSince(self.startedAt)
+                    let waited = await Self.waitUntilSettled(app, waitOnly: waitOnly,
+                                                             limit: min(waitOnly ? Self.jobWaitLimit : Self.pageWaitLimit, timeLeft))
+                    self.lastWaitChanged = waited.changed
+                    Diagnostics.log("screen_agent", ["event": "jobWait", "round": self.round, "waitOnly": waitOnly,
+                                                     "changed": waited.changed, "settled": waited.settled, "ms": waited.ms])
+                    if let line = Self.waitedLine(ms: waited.ms, changed: waited.changed, settled: waited.settled,
+                                                  waitOnly: waitOnly) {
+                        self.history.append(line)
+                    }
                     try Task.checkCancellation()
                 }
                 let shotCenter = Self.windowCenter(of: app) ?? NSEvent.mouseLocation
@@ -809,7 +838,13 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 // Once, the planner is told and tries another way; a second time, Bibbles stops (each look costs).
                 let screenNow = snapshot.describe(details: details)
                 let stepsNow = plan.steps
-                if !stepsNow.isEmpty, let last = self.lastLook, ScreenStep.same(last.steps, stepsNow), last.screen == screenNow {
+                // Only a wait, after the screen changed while Bibbles watched it: a job under way (a render, an export, a
+                // download) waited for, never a repeat or a loop. 22 Dec, DaVinci Resolve: the render's second "wait" was
+                // taken for a repeat, and the task stopped while the file rendered.
+                let waitsForJob = ScreenStep.onlyWaits(stepsNow) && self.lastWaitChanged
+                if waitsForJob { self.jobWaitLooks += 1 }
+                if !stepsNow.isEmpty, !waitsForJob, let last = self.lastLook, ScreenStep.same(last.steps, stepsNow),
+                   last.screen == screenNow {
                     if self.repeatWarnings >= 1 {
                         let count = stepsNow.count
                         let first = plan.steps.first.map(Self.stepName) ?? ""
@@ -827,7 +862,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     self.round += 1
                     if self.round > self.roundLimit {
                         self.result.stopped = true
-                        self.stopReason = "reached the \(self.roundLimit)-round limit while repeating (round \(self.roundLimit))"
+                        self.stopReason = "reached the \(self.roundLimit)-round limit while repeating (round \(self.round - 1))"
                         self.finish()
                         return
                     }
@@ -840,7 +875,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 // and the steps not run again; another loop before a part of the task plan is ticked stops the task.
                 // (A plan that moves on to a later part of the task plan is progress, never a loop.)
                 let movesOn = !self.checklist.isEmpty && (plan.workingOn ?? 0) - 1 > self.checklist.current
-                if !stepsNow.isEmpty, !movesOn,
+                if !stepsNow.isEmpty, !movesOn, !waitsForJob,
                    let loopedFrom = Self.loopStart(steps: stepsNow, screen: screenNow, seen: self.seenLooks) {
                     Diagnostics.log("screen_agent", ["event": "loop", "looksAgo": self.round - loopedFrom, "round": self.round,
                                                      "warned": self.loopWarnings])
@@ -861,7 +896,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     self.round += 1
                     if self.round > self.roundLimit {
                         self.result.stopped = true
-                        self.stopReason = "reached the \(self.roundLimit)-round limit in a loop (round \(self.roundLimit))"
+                        self.stopReason = "reached the \(self.roundLimit)-round limit in a loop (round \(self.round - 1))"
                         self.finish()
                         return
                     }
@@ -942,7 +977,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     self.seenLooks = []
                     self.loopWarnings = 0
                 }
-                self.countPartLook(done: plan.done)
+                // A look that only waits (for a render, an export) isn't a try at the part: no hard-model look for it.
+                if !ScreenStep.onlyWaits(plan.steps) { self.countPartLook(done: plan.done) }
                 if self.taskTitle == nil, let title = plan.title { self.taskTitle = title }
                 self.preview = preview
                 if let live = self.streamed {
@@ -1061,6 +1097,70 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             }
         }
         return (false, Int(Date().timeIntervalSince(started) * 1000), splash)
+    }
+
+    /// A wait at the end of a look's steps is watched, free: until the screen has stopped changing (a render, an export,
+    /// a download or a page that finished), at most `jobWaitLimit` when the look only waited (for a job it saw running)
+    /// and `pageWaitLimit` after other steps. When the look only waited, the screen must be still for `jobQuiet` (a slow
+    /// progress bar moves less often than a page loads), and a screen that doesn't change at all is watched at least
+    /// `jobWaitAtLeast`. 22 Dec, DaVinci Resolve: the render was waited for with a paid look every 3 seconds, the second
+    /// taken for a repeat, and the task stopped mid-render.
+    nonisolated static let jobWaitLimit: TimeInterval = 60
+    nonisolated static let pageWaitLimit: TimeInterval = 20
+    nonisolated static let jobWaitAtLeast: TimeInterval = 6
+    nonisolated static let jobQuiet: TimeInterval = 4
+    nonisolated static let pageQuiet: TimeInterval = 1.6
+    /// The menu bar (its clock) is left out of what counts as a change.
+    nonisolated static let watchedArea = CGRect(x: 0, y: 0.04, width: 1, height: 0.96)
+
+    private static func waitUntilSettled(_ app: NSRunningApplication, waitOnly: Bool,
+                                         limit: TimeInterval) async -> (changed: Bool, settled: Bool, ms: Int) {
+        let started = Date()
+        func elapsed() -> TimeInterval { Date().timeIntervalSince(started) }
+        // Compared with the screen as it was at the last change (not just the look before), so a bar that moves a
+        // little at a time still counts once it has moved enough; a blinking caret never does (one block is noise).
+        var reference: ScreenPixels?
+        var changedAt: TimeInterval = 0
+        var changed = false
+        while elapsed() < limit, !Task.isCancelled, !app.isTerminated {
+            let center = windowCenter(of: app) ?? NSEvent.mouseLocation
+            guard let pixels = await Task.detached(priority: .utility, operation: { await stillPixels(center: center) }).value
+            else { break }
+            if let before = reference, ScreenPixels.changedBox(before: before, after: pixels, within: watchedArea) != nil {
+                changed = true
+                changedAt = elapsed()
+                reference = pixels
+            }
+            if reference == nil { reference = pixels }
+            if settled(sinceChange: elapsed() - changedAt, changed: changed, elapsed: elapsed(), waitOnly: waitOnly) {
+                return (changed, true, Int(elapsed() * 1000))
+            }
+            try? await Task.sleep(nanoseconds: 800_000_000)
+        }
+        return (changed, false, Int(elapsed() * 1000))
+    }
+
+    /// Settled: still long enough since the last change; a screen that never changed, once the least time has passed.
+    nonisolated static func settled(sinceChange: TimeInterval, changed: Bool, elapsed: TimeInterval, waitOnly: Bool) -> Bool {
+        guard sinceChange >= (waitOnly ? jobQuiet : pageQuiet) else { return false }
+        return changed || !waitOnly || elapsed >= jobWaitAtLeast
+    }
+
+    /// nil unless every step ran and the last one was a wait; true when they all were waits.
+    nonisolated static func endsWithWait(_ actions: [ScreenAction], done: Int, wentWrong: Bool) -> Bool? {
+        guard !wentWrong, let last = actions.last, done >= actions.count, case .wait = last else { return nil }
+        return actions.allSatisfy { if case .wait = $0 { return true } else { return false } }
+    }
+
+    nonisolated static let waitedPrefix = "Waited "
+
+    /// What the planner is told after a watched wait (no screen text): only when the look only waited, or a job ran.
+    nonisolated static func waitedLine(ms: Int, changed: Bool, settled: Bool, waitOnly: Bool) -> String? {
+        guard waitOnly || (changed && ms >= 5_000) else { return nil }
+        let seconds = max(1, Int((Double(ms) / 1_000).rounded()))
+        if !changed { return waitedPrefix + "\(seconds) s and the screen didn't change" }
+        return waitedPrefix + "\(seconds) s" + (settled ? " while the screen changed, until it stopped changing"
+            : " and the screen was still changing (it may still be working: wait again if it shows progress)")
     }
 
     /// The app's front window is one a person works in, not a splash: it has a close button, or a button, a box or
@@ -1215,6 +1315,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         self.merge(roundResult)
         if let switched = roundResult.switchedApp { self.app = switched }
         if roundResult.launchedApp { self.appJustLaunched = true }
+        // Steps that ended with a wait that ran (a render, an export, a download, a page): the next look first watches
+        // the screen, free, until it stops changing.
+        self.lastWaitChanged = false
+        self.jobWaitNext = Self.endsWithWait(actions, done: roundResult.done, wentWrong: wentWrong || roundResult.stopped)
         // Pauses are not steps: left out of the count and of what the next look reads.
         let ran = failedLine == nil ? roundResult.done : roundResult.done - 1
         self.history += lines.prefix(max(0, ran)).filter { !$0.hasPrefix("Wait ") }
@@ -1945,7 +2049,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private static func isStepLine(_ line: String) -> Bool {
         let notes = ["Not done (skipped): ", "Remember: ", "The user did this themselves", "CHECK before finishing",
                      ScreenVerifier.fixPrefix, ScreenVerifier.lookPrefix, ScreenStepRecovery.prefix, ScreenToggles.prefix,
-                     Self.stuckPrefix]
+                     Self.stuckPrefix, Self.waitedPrefix, "REPEATING: ", "LOOP: "]
         return !notes.contains(where: line.hasPrefix) && !ScreenAgentPrompt.isData(line)
     }
 

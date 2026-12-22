@@ -2360,14 +2360,22 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(looks, ["Terminal 0: on changed otherApp", "Resolve 15: off changed", "Resolve 4: on changed otherApp",
                                "Resolve 15: on", "Resolve 95: off changed", "Resolve 8: off", "Resolve 5: on changed",
                                "Resolve 95: off changed"])
-        // Each look worked one step at a time adds one to the 25-look limit, up to 40 (40 while ticking parts off).
-        XCTAssertEqual(ScreenAgentSession.lookLimit(progressing: false, oneStepLooks: 0), 25)
-        XCTAssertEqual(ScreenAgentSession.lookLimit(progressing: false, oneStepLooks: 1), 26)
-        XCTAssertEqual(ScreenAgentSession.lookLimit(progressing: false, oneStepLooks: 30), 40)
-        XCTAssertEqual(ScreenAgentSession.lookLimit(progressing: true, oneStepLooks: 0), 40)
-        XCTAssertTrue(ScreenAgentSession.progressing(checklistEmpty: false, round: 17, lastTickRound: 9))
-        XCTAssertFalse(ScreenAgentSession.progressing(checklistEmpty: false, round: 18, lastTickRound: 9))
-        XCTAssertFalse(ScreenAgentSession.progressing(checklistEmpty: true, round: 10, lastTickRound: 9))
+        // Each look worked one step at a time adds one to the 25-look limit, up to 40. Once a part is ticked, the next
+        // part gets 12 looks from there (up to 40), and each look that only waits for a running job adds one (up to 10).
+        XCTAssertEqual(ScreenAgentSession.lookLimit(lastTickRound: nil, oneStepLooks: 0), 25)
+        XCTAssertEqual(ScreenAgentSession.lookLimit(lastTickRound: nil, oneStepLooks: 1), 26)
+        XCTAssertEqual(ScreenAgentSession.lookLimit(lastTickRound: nil, oneStepLooks: 30), 40)
+        XCTAssertEqual(ScreenAgentSession.lookLimit(lastTickRound: 5, oneStepLooks: 0), 25, "an early tick doesn't lower it")
+        XCTAssertEqual(ScreenAgentSession.lookLimit(lastTickRound: 22, oneStepLooks: 4), 34, "22 Dec: it fell to 29 at round 31")
+        XCTAssertEqual(ScreenAgentSession.lookLimit(lastTickRound: 35, oneStepLooks: 0), 40)
+        XCTAssertEqual(ScreenAgentSession.lookLimit(lastTickRound: 22, oneStepLooks: 4, waitLooks: 3), 37)
+        XCTAssertEqual(ScreenAgentSession.lookLimit(lastTickRound: 35, oneStepLooks: 0, waitLooks: 30), 50)
+        // Never lower than the rule before (40 within 8 looks of a tick) while that let a task go on.
+        for tick in 1...39 {
+            for round in tick...min(39, tick + 8) {
+                XCTAssertGreaterThan(ScreenAgentSession.lookLimit(lastTickRound: tick, oneStepLooks: 0), round)
+            }
+        }
         // A number box is one move even one step per look: double-click, select all, type, Return (or OK).
         let speed: [ScreenStep] = [.doubleClick(x: 0.5, y: 0.4, label: "Speed"), .key("cmd+a", final: false), .type("150"),
                                    .key("return", final: false), .click(x: 0.1, y: 0.1, label: "Home", final: false)]
@@ -2566,6 +2574,49 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertTrue(line.contains("(click “Text”, press cmd+d)"))
         XCTAssertTrue(line.contains("press return after typing into a box"))
         XCTAssertEqual(ScreenAgentSession.seenLooksKept, 16)
+    }
+
+    /// A look that only waits while a job runs (a render, an export, a download) is watched for free, and never a repeat.
+    func testAJobUnderWayIsWatchedNotTakenForARepeat() {
+        // 22 Dec, DaVinci Resolve: 9 of 10 parts done and the render running; its second "wait" look was taken for a
+        // repeat and the limit fell from 40 to 29, so the task stopped while the file rendered.
+        XCTAssertTrue(ScreenStep.onlyWaits([.wait(3_000)]))
+        XCTAssertTrue(ScreenStep.onlyWaits([.wait(1_000), .wait(2_000)]))
+        XCTAssertFalse(ScreenStep.onlyWaits([]))
+        XCTAssertFalse(ScreenStep.onlyWaits([.press("Render All"), .wait(3_000)]))
+        // The next look first watches the screen only when every step ran and the last one was a wait.
+        XCTAssertEqual(ScreenAgentSession.endsWithWait([.wait(3_000)], done: 1, wentWrong: false), true)
+        XCTAssertEqual(ScreenAgentSession.endsWithWait([.press("Render All"), .wait(3_000)], done: 2, wentWrong: false), false)
+        XCTAssertNil(ScreenAgentSession.endsWithWait([.press("Render All"), .wait(3_000)], done: 1, wentWrong: false))
+        XCTAssertNil(ScreenAgentSession.endsWithWait([.wait(3_000)], done: 1, wentWrong: true))
+        XCTAssertNil(ScreenAgentSession.endsWithWait([.wait(3_000), .press("OK")], done: 2, wentWrong: false))
+        XCTAssertNil(ScreenAgentSession.endsWithWait([], done: 0, wentWrong: false))
+        // Settled: still long enough since the last change (4 s while a job runs, 1.6 s after other steps); a screen
+        // that never changed while a job runs, once 6 s have passed.
+        XCTAssertTrue(ScreenAgentSession.settled(sinceChange: 4.2, changed: true, elapsed: 20, waitOnly: true))
+        XCTAssertFalse(ScreenAgentSession.settled(sinceChange: 3.4, changed: true, elapsed: 30, waitOnly: true))
+        XCTAssertFalse(ScreenAgentSession.settled(sinceChange: 5.1, changed: false, elapsed: 5.1, waitOnly: true))
+        XCTAssertTrue(ScreenAgentSession.settled(sinceChange: 6.8, changed: false, elapsed: 6.8, waitOnly: true))
+        XCTAssertTrue(ScreenAgentSession.settled(sinceChange: 1.7, changed: false, elapsed: 1.7, waitOnly: false))
+        XCTAssertTrue(ScreenAgentSession.settled(sinceChange: 1.7, changed: true, elapsed: 3.4, waitOnly: false))
+        XCTAssertFalse(ScreenAgentSession.settled(sinceChange: 0.9, changed: true, elapsed: 3.4, waitOnly: false))
+        XCTAssertEqual(ScreenAgentSession.jobWaitLimit, 60)
+        XCTAssertLessThan(ScreenAgentSession.pageWaitLimit, ScreenAgentSession.jobWaitLimit)
+        XCTAssertEqual(ScreenAgentSession.watchedArea.minY, 0.04, accuracy: 0.001, "the menu bar's clock is left out")
+        // What the planner is told: no screen text, and nothing after a page that loaded at once.
+        XCTAssertEqual(ScreenAgentSession.waitedLine(ms: 14_200, changed: true, settled: true, waitOnly: true),
+                       "Waited 14 s while the screen changed, until it stopped changing")
+        XCTAssertEqual(ScreenAgentSession.waitedLine(ms: 60_000, changed: true, settled: false, waitOnly: true),
+                       "Waited 60 s and the screen was still changing (it may still be working: wait again if it shows progress)")
+        XCTAssertEqual(ScreenAgentSession.waitedLine(ms: 6_400, changed: false, settled: true, waitOnly: true),
+                       "Waited 6 s and the screen didn't change")
+        XCTAssertNil(ScreenAgentSession.waitedLine(ms: 1_700, changed: true, settled: true, waitOnly: false))
+        XCTAssertNil(ScreenAgentSession.waitedLine(ms: 1_700, changed: false, settled: true, waitOnly: false))
+        XCTAssertNotNil(ScreenAgentSession.waitedLine(ms: 12_000, changed: true, settled: true, waitOnly: false))
+        // The planner ends with a wait after starting a job, and while it runs.
+        let system = ScreenAgentPrompt.system(replyLanguage: "")
+        XCTAssertTrue(system.contains("After starting a job (a render, an export, an upload, a download, an install)"))
+        XCTAssertTrue(system.contains("or for a job: a render, an export, a download"))
     }
 
     /// A value typed where the app said nothing about the keyboard: left before a button only when it is one line.
