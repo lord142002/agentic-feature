@@ -1373,12 +1373,15 @@ enum OpenAICacheProbe {
     }
 
     /// text: as before; picture: a screenshot after the marks; pictureApart: the screenshot in its own message, last;
-    /// format: the screen plan's strict JSON format.
-    static let ways = ["text", "picture", "pictureApart", "format"]
+    /// format: the screen plan's strict JSON format; formatLoose: the same format, not strict; jsonObject: JSON, no format.
+    /// 22 Dec: text, picture and pictureApart read the marked start; format never read, not even a whole repeat.
+    static let ways = ["text", "format", "formatLoose", "jsonObject"]
+
+    static func asksForJSON(_ way: String) -> Bool { ["format", "formatLoose", "jsonObject"].contains(way) }
     static let lines = 160
 
     static func instructions(_ run: String, way: String) -> String {
-        "Cache test \(run) (\(way)). Answer with the single word ok.\n"
+        "Cache test \(run) (\(way)). " + (asksForJSON(way) ? "Answer in JSON." : "Answer with the single word ok.") + "\n"
             + (1...lines).map { "Line \($0): Bibbles is checking whether a written cache is read back on the next request." }
                 .joined(separator: "\n")
     }
@@ -1400,12 +1403,21 @@ enum OpenAICacheProbe {
         messages.append(["role": "user", "content": user])
         if way == "pictureApart", let image { messages.append(["role": "user", "content": [image]]) }
         var body: [String: Any] = ["model": AgentPlanner.openAIModelID(model), "messages": messages,
-                                   "max_completion_tokens": way == "format" ? 2_000 : 400, "reasoning_effort": "low",
+                                   "max_completion_tokens": asksForJSON(way) ? 2_000 : 400, "reasoning_effort": "low",
                                    "prompt_cache_options": AgentPlanner.explicitCacheOptions,
                                    "prompt_cache_key": AgentPlanner.openAICacheKey(instructions)]
-        if way == "format" {
+        switch way {
+        case "format":
             body["response_format"] = ["type": "json_schema",
                                        "json_schema": ["name": "screen_plan", "strict": true, "schema": ScreenPlanParser.strictSchema]]
+        case "formatLoose":
+            // What the planner sends a model with no strict format: the loose schema, not strict.
+            body["response_format"] = ["type": "json_schema",
+                                       "json_schema": ["name": "screen_plan", "strict": false, "schema": ScreenPlanParser.schema]]
+        case "jsonObject":
+            body["response_format"] = ["type": "json_object"]
+        default:
+            break
         }
         return body
     }
@@ -1502,7 +1514,8 @@ enum OpenAICacheProbe {
             let verdict = changed > 0 ? "reads the marked start" : same > 0 ? "reads only a whole repeat" : "never reads"
             return "\(name): \(verdict) (\(parts))"
         }
-        let seen = ways.filter { name in calls.contains { $0.way == name } }
+        var seen = ways.filter { name in calls.contains { $0.way == name } }
+        for call in calls where !seen.contains(call.way) { seen.append(call.way) }
         return "OpenAI cache, \(AgentPlanner.loggedModel(model)): " + seen.map(way).joined(separator: " · ")
     }
 }

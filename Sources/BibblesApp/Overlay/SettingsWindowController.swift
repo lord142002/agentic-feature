@@ -2383,7 +2383,7 @@ private struct DeveloperPage: View {
             SectionLabel(text: "Cache test")
             Card {
                 SettingRow(title: "Test OpenAI cache",
-                           detail: "Sends the same made-up text 3 times in each of 4 ways (text only, with a made-up screenshot, the screenshot in its own message, the screen plan's JSON format) and says whether OpenAI reads its cache back. Never your words; about 2 cents.") {
+                           detail: "Sends the same made-up text 3 times in each of 4 ways (text only, the screen plan's strict JSON format, the same format not strict, plain JSON) and says whether OpenAI reads its cache back. Never your words; about 2 cents.") {
                     PillButton(title: controls.cacheTestRunning ? "Testing…" : "Test") { controls.testOpenAICache() }
                 }
             }

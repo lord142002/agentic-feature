@@ -1801,6 +1801,12 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertNil(body("text", 1)["response_format"])
         XCTAssertEqual(((body("format", 1)["response_format"] as? [String: Any])?["json_schema"] as? [String: Any])?["strict"] as? Bool,
                        true)
+        XCTAssertEqual(((body("formatLoose", 1)["response_format"] as? [String: Any])?["json_schema"] as? [String: Any])?["strict"] as? Bool,
+                       false)
+        XCTAssertEqual((body("jsonObject", 1)["response_format"] as? [String: Any])?["type"] as? String, "json_object")
+        // OpenAI's JSON mode refuses a request that doesn't say JSON.
+        XCTAssertTrue(OpenAICacheProbe.instructions("run1", way: "jsonObject").contains("JSON"))
+        XCTAssertEqual(OpenAICacheProbe.ways, ["text", "format", "formatLoose", "jsonObject"])
         let calls = [OpenAICacheProbe.Call(way: "text", number: 2, read: 3232, wrote: 0, problem: nil),
                      OpenAICacheProbe.Call(way: "text", number: 3, read: 3232, wrote: 0, problem: nil),
                      OpenAICacheProbe.Call(way: "picture", number: 2, read: 4000, wrote: 0, problem: nil),
