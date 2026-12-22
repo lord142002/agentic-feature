@@ -1064,13 +1064,14 @@ enum AgentPlanner {
                               strictSchema: [String: Any]?, maxTokens: Int, image: Data?, effort: String,
                               stream: Bool) throws -> URLRequest {
         let explicit = explicitOpenAICache(model) && marksCache(system, for: model)
+        let marks = explicit && openAIMarks
         let screenshot: [String: Any]? = image.map {
             ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + $0.base64EncodedString(), "detail": "high"]]
         }
         let breakpoint: [String: Any] = ["mode": "explicit"]
         let userContent: Any
         let systemContent: Any
-        if explicit {
+        if marks {
             // 22 Dec: on its own, OpenAI wrote the whole prompt (screenshot and all) at 1.25x on every look and read
             // nothing back: a write is only reused when everything up to it is the same. Marked by hand: the
             // instructions (the same on every look of every task), then the request (the same on every look of a
@@ -1196,11 +1197,17 @@ enum AgentPlanner {
 
     static let explicitCacheOptions: [String: Any] = ["mode": "explicit"]
 
+    /// Marks on GPT-6 (the instructions, the request). Off: 22 Dec, 23 GPT-6.1 Terra looks with them each wrote the
+    /// same 6.6k tokens at 1.25x and read none back. Caching by hand with no mark writes nothing: plain input, the
+    /// cheapest until a cache read is seen (Settings → Developer → Test OpenAI cache tells whether reads work).
+    static var openAIMarks = false
+
     /// Where the cache mark went, for the log.
     static func markPlace(_ model: ModelChoice, system: String, user: String) -> String {
         let request = splitAtChangingPart(user).stable != nil
         if explicitOpenAICache(model) {
             guard marksCache(system, for: model) else { return "auto+key" }
+            guard openAIMarks else { return "explicit:none" }
             return request ? "explicit:system+request" : "explicit:system"
         }
         if viaOpenAI(model) { return "auto+key" }
@@ -1224,7 +1231,7 @@ enum AgentPlanner {
         // Google's own door reports its cache in another shape (and caches by itself).
         guard !viaGemini(model), !viaVertex(model) else { return }
         let hash = stableHash(system)
-        let marked = viaOpenAI(model) ? explicitOpenAICache(model) && marksCache(system, for: model)
+        let marked = viaOpenAI(model) ? explicitOpenAICache(model) && marksCache(system, for: model) && openAIMarks
             : model.provider == .anthropic || marksCache(system, for: model)
         let read = fields["cached_tokens"] ?? fields["cache_read_input_tokens"] ?? 0
         let wrote = fields["cache_write_tokens"] ?? fields["cache_creation_input_tokens"] ?? 0
@@ -1345,4 +1352,125 @@ final class AgentLog {
         return lines.joined(separator: "\n")
     }
 }
+/// Settings → Developer → Test OpenAI cache: does OpenAI read a written cache back? (22 Dec: GPT-6 looks marked by hand
+/// wrote the same 6.6k tokens on every look and read none.) The same made-up text (never the user's), marked like a
+/// screen look, three calls per door: the first writes, the second is the same request (a read if reads work at all),
+/// the third changes only what comes after the marks (a read if the marked start is reused). Chat Completions, then
+/// the Responses API. About 3k tokens a call.
+enum OpenAICacheProbe {
+    struct Call: Equatable {
+        let door: String
+        let number: Int
+        let read: Int
+        let wrote: Int
+        let problem: String?
+    }
+
+    static let lines = 160
+
+    static func instructions(_ run: String, door: String) -> String {
+        "Cache test \(run) (\(door)). Answer with the single word ok.\n"
+            + (1...lines).map { "Line \($0): Bibbles is checking whether a written cache is read back on the next request." }
+                .joined(separator: "\n")
+    }
+
+    static let request = "User request: <<<say ok>>>\n"
+
+    static func tail(_ number: Int) -> String { number == 3 ? "Look 2: still say ok." : "Look 1: say ok." }
+
+    static func chatBody(model: ModelChoice, instructions: String, call number: Int) -> [String: Any] {
+        let mark: [String: Any] = ["mode": "explicit"]
+        return ["model": AgentPlanner.openAIModelID(model),
+                "messages": [["role": "system", "content": [["type": "text", "text": instructions, "prompt_cache_breakpoint": mark]]],
+                             ["role": "user", "content": [["type": "text", "text": request, "prompt_cache_breakpoint": mark],
+                                                          ["type": "text", "text": tail(number)]]]],
+                "max_completion_tokens": 400, "reasoning_effort": "low",
+                "prompt_cache_options": AgentPlanner.explicitCacheOptions,
+                "prompt_cache_key": AgentPlanner.openAICacheKey(instructions)]
+    }
+
+    static func responsesBody(model: ModelChoice, instructions: String, call number: Int) -> [String: Any] {
+        let mark: [String: Any] = ["mode": "explicit"]
+        return ["model": AgentPlanner.openAIModelID(model),
+                "input": [["role": "developer", "content": [["type": "input_text", "text": instructions, "prompt_cache_breakpoint": mark]]],
+                          ["role": "user", "content": [["type": "input_text", "text": request, "prompt_cache_breakpoint": mark],
+                                                       ["type": "input_text", "text": tail(number)]]]],
+                "max_output_tokens": 400, "reasoning": ["effort": "low"], "store": false,
+                "prompt_cache_options": AgentPlanner.explicitCacheOptions,
+                "prompt_cache_key": AgentPlanner.openAICacheKey(instructions)]
+    }
+
+    static let responsesURL = URL(string: "https://api.openai.com/v1/responses")!
+
+    /// The GPT-6 model the screen agent uses, else GPT-6 Luna (the cheapest).
+    static func model() -> ModelChoice? {
+        [AgentSize.medium.model, AgentSize.hard.model, ModelCatalog.gpt6Luna].first(where: AgentPlanner.explicitOpenAICache)
+    }
+
+    static func run(session: URLSession = .shared) async -> (summary: String, failed: Bool) {
+        guard let model = model() else { return ("Test OpenAI cache needs the OpenAI key saved above.", true) }
+        let run = String(UUID().uuidString.prefix(8))
+        var calls: [Call] = []
+        for door in ["chat", "responses"] {
+            let text = instructions(run, door: door)
+            for number in 1...3 {
+                if number > 1 { try? await Task.sleep(nanoseconds: 3_000_000_000) }
+                calls.append(await call(door: door, number: number, model: model, instructions: text, session: session))
+            }
+        }
+        return (summary(calls, model: model), calls.contains { $0.problem != nil })
+    }
+
+    static func call(door: String, number: Int, model: ModelChoice, instructions: String, session: URLSession) async -> Call {
+        let started = Date()
+        do {
+            let body = door == "chat" ? chatBody(model: model, instructions: instructions, call: number)
+                : responsesBody(model: model, instructions: instructions, call: number)
+            var request = URLRequest(url: door == "chat" ? AgentPlanner.openAIChatURL : responsesURL)
+            request.httpMethod = "POST"
+            request.timeoutInterval = LocalBackend.timeout
+            request.setValue("Bearer " + (try LocalBackend.key(.openai)), forHTTPHeaderField: "Authorization")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let data = try await LocalBackend.send(request, provider: "OpenAI", slot: .openai, session: session)
+            let fields = ChatStreamParser.cacheFields(inReply: data)
+            let usage = LocalCostLog.usage(in: data)
+            LocalCostLog.shared.record(LocalCostLog.Entry(
+                date: Date(), feature: "cache test \(door) \(number)", model: AgentPlanner.loggedModel(model),
+                inputTokens: usage.input, outputTokens: usage.output,
+                cost: ModelCatalog.estimatedCost(model: model.id, inputTokens: usage.input, outputTokens: usage.output),
+                milliseconds: Int(Date().timeIntervalSince(started) * 1000)))
+            let found = Call(door: door, number: number, read: Int(fields["cached_tokens"] ?? 0),
+                             wrote: Int(fields["cache_write_tokens"] ?? 0), problem: nil)
+            log(found, model: model, input: usage.input)
+            return found
+        } catch {
+            let found = Call(door: door, number: number, read: 0, wrote: 0, problem: String(error.localizedDescription.prefix(120)))
+            log(found, model: model, input: nil)
+            return found
+        }
+    }
+
+    private static func log(_ call: Call, model: ModelChoice, input: Int?) {
+        var entry: [String: Any] = ["event": "cacheTest", "door": call.door, "call": call.number, "model": model.id,
+                                    "cached_tokens": call.read, "cache_write_tokens": call.wrote, "input": input ?? -1]
+        // The provider's own words about its own fields (never the user's): which field it refused.
+        if let problem = call.problem { entry["problem"] = problem.replacingOccurrences(of: " ", with: "_") }
+        Diagnostics.log("planner", entry)
+    }
+
+    static func summary(_ calls: [Call], model: ModelChoice) -> String {
+        func door(_ name: String) -> String {
+            let mine = calls.filter { $0.door == name }
+            if let problem = mine.first(where: { $0.problem != nil })?.problem { return "\(name): failed (\(problem))" }
+            let parts = mine.map { "\($0.number) read \($0.read)/wrote \($0.wrote)" }.joined(separator: ", ")
+            let same = mine.first { $0.number == 2 }?.read ?? 0
+            let changed = mine.first { $0.number == 3 }?.read ?? 0
+            let verdict = changed > 0 ? "reads the marked start" : same > 0 ? "reads only a whole repeat" : "never reads"
+            return "\(name): \(verdict) (\(parts))"
+        }
+        return "OpenAI cache, \(AgentPlanner.loggedModel(model)): " + door("chat") + " · " + door("responses")
+    }
+}
+
 #endif

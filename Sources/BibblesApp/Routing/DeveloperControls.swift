@@ -329,6 +329,20 @@ final class DeveloperControls: ObservableObject {
         }
     }
 
+    @Published private(set) var cacheTestRunning = false
+
+    /// Settings → Developer → Test OpenAI cache (`OpenAICacheProbe`): the answer in the notice, each call in the log.
+    func testOpenAICache() {
+        guard !cacheTestRunning else { return }
+        cacheTestRunning = true
+        show("Testing the OpenAI cache (6 short calls, about 30 seconds)…")
+        Task {
+            let result = await OpenAICacheProbe.run()
+            cacheTestRunning = false
+            show(result.summary, error: result.failed)
+        }
+    }
+
     private func show(_ text: String, error: Bool = false) {
         message = text
         messageIsError = error

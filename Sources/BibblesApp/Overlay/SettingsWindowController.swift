@@ -2380,6 +2380,13 @@ private struct DeveloperPage: View {
                     }
                 }
             }
+            SectionLabel(text: "Cache test")
+            Card {
+                SettingRow(title: "Test OpenAI cache",
+                           detail: "Sends the same made-up text 3 times to Chat Completions and 3 times to the Responses API, and says whether OpenAI reads its cache back. Never your words; about a cent.") {
+                    PillButton(title: controls.cacheTestRunning ? "Testing…" : "Test") { controls.testOpenAICache() }
+                }
+            }
             SectionLabel(text: "Tool Gate log")
             Card {
                 toggleRow("Record Tool Gate Log",

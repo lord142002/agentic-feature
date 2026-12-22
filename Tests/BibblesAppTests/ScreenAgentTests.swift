@@ -1723,8 +1723,22 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(AgentPlanner.markPlace(ModelCatalog.haiku55, system: "S", user: "U"), "system")
 
         // OpenAI's own door, GPT-6: caching by hand (22 Dec: left alone, the whole prompt was written at 1.25x on every
-        // look and never read). The instructions marked, the request marked, what changes after, the screenshot last.
+        // look and never read). With the marks off (22 Dec: marked, 6.6k written per look, none read): no mark, so
+        // nothing is written; plain input.
         DeveloperKeychain.testOverride = [.openai: "oa"]
+        XCTAssertFalse(AgentPlanner.openAIMarks)
+        let unmarkedSol = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.gpt62Sol, system: "S", user: user,
+                                                                          image: image))
+        XCTAssertEqual((unmarkedSol["prompt_cache_options"] as? [String: Any])?["mode"] as? String, "explicit")
+        XCTAssertEqual((unmarkedSol["messages"] as? [[String: Any]])?.first?["content"] as? String, "S")
+        XCTAssertEqual(types(parts(unmarkedSol)), ["text", "image_url"])
+        XCTAssertEqual(parts(unmarkedSol).first?["text"] as? String, split.whole)
+        XCTAssertFalse(String(data: try JSONSerialization.data(withJSONObject: unmarkedSol), encoding: .utf8)!
+            .contains("prompt_cache_breakpoint"))
+        XCTAssertEqual(AgentPlanner.markPlace(ModelCatalog.gpt62Sol, system: "S", user: user), "explicit:none")
+        // Marks on: the instructions marked, the request marked, what changes after, the screenshot last.
+        AgentPlanner.openAIMarks = true
+        defer { AgentPlanner.openAIMarks = false }
         let sol = StubURLProtocol.json(of: try AgentPlanner.request(model: ModelCatalog.gpt62Sol, system: "S", user: user, image: image))
         XCTAssertEqual((sol["prompt_cache_options"] as? [String: Any])?["mode"] as? String, "explicit")
         XCTAssertEqual(sol["prompt_cache_key"] as? String, AgentPlanner.openAICacheKey("S"))
@@ -1757,6 +1771,34 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(types(parts(refused)), ["text", "image_url"])
         XCTAssertEqual(parts(refused).first?["text"] as? String, split.whole)
         XCTAssertEqual(AgentPlanner.markPlace(ModelCatalog.gpt62Sol, system: "S", user: user), "auto+key")
+    }
+
+    func testTheOpenAICacheTestMarksLikeALookAndChangesOnlyTheEnd() {
+        let model = ModelCatalog.gpt6Luna
+        let text = OpenAICacheProbe.instructions("run1", door: "chat")
+        XCTAssertGreaterThan(text.count, 9_000, "over OpenAI's 1,024-token least, with room")
+        XCTAssertFalse(text.contains("Bibbles Demo"), "made-up text only")
+        let first = OpenAICacheProbe.chatBody(model: model, instructions: text, call: 1)
+        let second = OpenAICacheProbe.chatBody(model: model, instructions: text, call: 2)
+        let third = OpenAICacheProbe.chatBody(model: model, instructions: text, call: 3)
+        func json(_ body: [String: Any]) -> String {
+            String(data: try! JSONSerialization.data(withJSONObject: body, options: .sortedKeys), encoding: .utf8)!
+        }
+        XCTAssertEqual(json(first), json(second), "the second call is the same request")
+        XCTAssertNotEqual(json(first), json(third), "the third changes only after the marks")
+        XCTAssertEqual((first["prompt_cache_options"] as? [String: Any])?["mode"] as? String, "explicit")
+        let responses = OpenAICacheProbe.responsesBody(model: model, instructions: text, call: 1)
+        XCTAssertEqual(responses["store"] as? Bool, false)
+        XCTAssertNotNil(responses["input"])
+        let calls = [OpenAICacheProbe.Call(door: "chat", number: 1, read: 0, wrote: 2700, problem: nil),
+                     OpenAICacheProbe.Call(door: "chat", number: 2, read: 2700, wrote: 0, problem: nil),
+                     OpenAICacheProbe.Call(door: "chat", number: 3, read: 0, wrote: 2700, problem: nil),
+                     OpenAICacheProbe.Call(door: "responses", number: 1, read: 0, wrote: 2700, problem: nil),
+                     OpenAICacheProbe.Call(door: "responses", number: 2, read: 2700, wrote: 0, problem: nil),
+                     OpenAICacheProbe.Call(door: "responses", number: 3, read: 2690, wrote: 10, problem: nil)]
+        let summary = OpenAICacheProbe.summary(calls, model: model)
+        XCTAssertTrue(summary.contains("chat: reads only a whole repeat"))
+        XCTAssertTrue(summary.contains("responses: reads the marked start"))
     }
 
     func testTheCacheLogHasWritesAsWellAsReads() {
