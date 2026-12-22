@@ -306,6 +306,154 @@ enum ScreenScriptOutcome {
 }
 /// After typing into a box: does the box show what was typed? (A dialog's old "0" left in front of
 /// "50", or nothing at all.) Only short values are checked; text added to a longer text is fine.
+/// The menu bar as the planner reads it (22 Dec, asked for: fewer tokens, and commands before hunting through panels).
+/// One line per menu ("Edit: Undo | Redo | Paste (greyed)"), a submenu's items together ("Import ▸ (Media… | Timeline…)"):
+/// the same items and paths as one line per item, in fewer words. When the menu bar is longer than what is shown, the
+/// items whose words the task uses ("Change Clip Speed…" for "set the clip speed") are always in. DaVinci Resolve: its
+/// menus were about 3,000 tokens a look, and a command a part needed was past the first 250 items.
+enum ScreenMenuLines {
+    /// Items the task's words name, shown however far down the menu bar they are (at most this many).
+    static let maxNamed = 40
+    /// Words too common to say which command is meant (verbs every request has, filler, Hinglish filler).
+    static let commonWords: Set<String> = [
+        "the", "and", "for", "with", "from", "into", "onto", "this", "that", "then", "than", "them", "your", "you", "all",
+        "any", "its", "are", "was", "but", "not", "can", "out", "off", "too", "set", "put", "get", "use", "make", "open",
+        "new", "add", "show", "one", "two", "please", "pls", "also", "just", "now", "app", "kar", "karo", "kro", "krdo",
+        "kardo", "aur", "hai", "yeh", "isko", "usko", "mein", "par", "bhi", "wala", "wali"]
+
+    /// The words of a task that may name a command: lowercased, three letters or more, not only digits, no plural s.
+    static func words(_ text: String) -> Set<String> {
+        var found = Set<String>()
+        for raw in text.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
+            let word = stem(String(raw))
+            guard word.count >= 3, word.contains(where: \.isLetter), !commonWords.contains(word) else { continue }
+            found.insert(word)
+        }
+        return found
+    }
+
+    /// "files" → "file", "clips" → "clip"; "class", "bus", "zoom" stay as they are.
+    static func stem(_ word: String) -> String {
+        guard word.count >= 5, word.hasSuffix("s"), !word.hasSuffix("ss") else { return word }
+        return String(word.dropLast())
+    }
+
+    /// The items shown: all when they fit; else the ones the task's words name first (a word few items have, such as
+    /// "speed", counts more than one many have, such as "clip"), then the rest in menu bar order, up to the limit.
+    static func shown(_ menus: [(path: [String], enabled: Bool)], words: Set<String>, limit: Int) -> Set<Int> {
+        guard menus.count > limit else { return Set(menus.indices) }
+        var shown = Set<Int>()
+        if !words.isEmpty {
+            // The menu's own name ("Timeline") isn't counted: it would name everything in it.
+            let shared = menus.map { Self.words($0.path.dropFirst().joined(separator: " ")).intersection(words) }
+            var items: [String: Int] = [:]
+            for found in shared { for word in found { items[word, default: 0] += 1 } }
+            let named = shared.enumerated().compactMap { index, found -> (index: Int, score: Double)? in
+                found.isEmpty ? nil : (index, found.reduce(0) { $0 + 1 / Double(items[$1] ?? 1) })
+            }
+            .sorted { $0.score != $1.score ? $0.score > $1.score : $0.index < $1.index }
+            for entry in named.prefix(min(maxNamed, limit)) { shown.insert(entry.index) }
+        }
+        for index in menus.indices where shown.count < limit { shown.insert(index) }
+        return shown
+    }
+
+    /// The lines, in menu bar order.
+    static func lines(_ menus: [(path: [String], enabled: Bool)], words: Set<String> = [], limit: Int) -> [String] {
+        let shown = shown(menus, words: words, limit: limit)
+        var lines: [String] = []
+        var menu: String?
+        var entries: [String] = []
+        var submenu: [String] = []
+        var subEntries: [String] = []
+        func closeSubmenu() {
+            guard !subEntries.isEmpty else { return }
+            let name = submenu.joined(separator: " ▸ ")
+            entries.append(name + " ▸ " + (subEntries.count == 1 ? subEntries[0] : "(" + subEntries.joined(separator: " | ") + ")"))
+            subEntries = []
+        }
+        func closeMenu() {
+            closeSubmenu()
+            if let menu, !entries.isEmpty { lines.append(menu + ": " + entries.joined(separator: " | ")) }
+            entries = []
+        }
+        for index in menus.indices where shown.contains(index) {
+            let path = menus[index].path
+            guard path.count >= 2, let top = path.first, let name = path.last else { continue }
+            if top != menu {
+                closeMenu()
+                menu = top
+                submenu = []
+            }
+            let entry = name + (menus[index].enabled ? "" : " (greyed)")
+            let middle = Array(path.dropFirst().dropLast())
+            if middle.isEmpty {
+                closeSubmenu()
+                submenu = []
+                entries.append(entry)
+            } else {
+                if middle != submenu {
+                    closeSubmenu()
+                    submenu = middle
+                }
+                subEntries.append(entry)
+            }
+        }
+        closeMenu()
+        return lines
+    }
+
+    /// A path as a planner may copy it from the lines: "Import ▸ Media…" in one part, "(Media…", "Paste (greyed)".
+    static func cleaned(_ path: [String]) -> [String] {
+        path.flatMap { $0.components(separatedBy: "▸") }
+            .map { raw -> String in
+                var part = raw.trimmingCharacters(in: .whitespaces)
+                if part.hasSuffix("(greyed)") { part = String(part.dropLast("(greyed)".count)).trimmingCharacters(in: .whitespaces) }
+                if part.hasPrefix("("), !part.contains(")") { part.removeFirst() }
+                if part.hasSuffix(")"), !part.contains("(") { part.removeLast() }
+                return part.trimmingCharacters(in: .whitespaces)
+            }
+            .filter { !$0.isEmpty }
+    }
+
+    /// The item a planner's menu path means: that path; else the only item with its last name (written under another
+    /// menu, or with a level left out); else, of several with that name, the only one under the menu it named.
+    static func item(_ path: [String], in menus: [(path: [String], enabled: Bool)],
+                     normalized: (String) -> String) -> (path: [String], enabled: Bool)? {
+        let key = cleaned(path).map(normalized)
+        guard let name = key.last, !name.isEmpty else { return nil }
+        if let exact = menus.first(where: { $0.path.map(normalized) == key }) { return exact }
+        let named = menus.filter { normalized($0.path.last ?? "") == name }
+        if named.count == 1 { return named[0] }
+        let underMenu = named.filter { normalized($0.path.first ?? "") == key.first }
+        return underMenu.count == 1 ? underMenu[0] : nil
+    }
+}
+
+/// Which action guides a look's message carries (22 Dec, asked for: fewer tokens). A guide the app in front calls for
+/// stays while that app is in front; one only the request's words called for leaves after `idleLooks` looks in which
+/// no step used it, when it is one that often comes from a passing word ("test files" on the Desktop, "mark", "play").
+/// DaVinci Resolve: "test files" put the files guide (~590 tokens) into all 23 looks. A step that needs a guide that
+/// left brings it back (the look is asked again with it, as before); the email and notes guides never leave, as
+/// their steps often come last in a task.
+struct ScreenGuideUse<Guide: Hashable> {
+    static var idleLooks: Int { 3 }
+    private(set) var lastUsed: [Guide: Int] = [:]
+
+    /// This look's guides. `request`: from the request's words; `app`: from the app in front; `leaving`: the guides
+    /// that may leave when unused.
+    mutating func guides(round: Int, request: Set<Guide>, app: Set<Guide>, leaving: Set<Guide>) -> Set<Guide> {
+        for guide in app { lastUsed[guide] = round }
+        for guide in request where lastUsed[guide] == nil { lastUsed[guide] = round }
+        return Set(lastUsed.filter { !leaving.contains($0.key) || round - $0.value <= Self.idleLooks }.map(\.key))
+    }
+
+    /// A plan's steps used these guides (or a look was asked again with them).
+    mutating func used(_ guides: Set<Guide>, round: Int) {
+        for guide in guides { lastUsed[guide] = max(lastUsed[guide] ?? round, round) }
+    }
+}
+
 /// A drag as a person does it, for apps that ignore a quick one (22 Dec, DaVinci Resolve: a clip dragged from the
 /// Media Pool in 0.4 s didn't land on the timeline). Press, hold a moment, a small first move (the app starts its
 /// drag), a pause, the way across, a pause over the target with a small move (so it knows something is over it),

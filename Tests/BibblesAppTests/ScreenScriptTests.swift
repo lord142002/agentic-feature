@@ -176,7 +176,8 @@ final class ScreenScriptTests: XCTestCase {
         XCTAssertTrue(zip(path, path.dropFirst()).allSatisfy { abs($1.point.x - $0.point.x) <= 13 })
         XCTAssertEqual(ScreenDragPath.points(from: from, to: from).map(\.point), [from])
         let prompt = ScreenAgentPrompt.system(replyLanguage: "")
-        XCTAssertTrue(prompt.contains("PUTTING AN ITEM IN PLACE (a clip onto a timeline"))
+        XCTAssertTrue(prompt.contains("COMMANDS FIRST, like an expert"))
+        XCTAssertTrue(prompt.contains("to put an item in place (a clip onto a timeline"))
         XCTAssertTrue(prompt.contains("Bibbles drags slowly, like a person"))
     }
 

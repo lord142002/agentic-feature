@@ -1626,6 +1626,118 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertFalse(snapshot.describe(details: MyDetails()).contains("About Safari"))
     }
 
+    /// 22 Dec: the menu bar as one line per menu (DaVinci Resolve's was about 3,000 tokens a look), and the items the
+    /// task names shown when the menu bar is longer than what is described.
+    func testMenusAreOneLinePerMenuWithTheNamedItemsFirst() {
+        let menus: [(path: [String], enabled: Bool)] = [
+            (["Edit", "Undo"], true), (["Edit", "Paste"], false), (["Edit", "Find", "Find…"], true), (["Edit", "Find", "Find Next"], true),
+            (["Edit", "Select All"], true), (["Clip", "Clip Color", "Orange"], true), (["Clip", "Change Clip Speed…"], true),
+        ]
+        XCTAssertEqual(ScreenMenuLines.lines(menus, limit: 250), [
+            "Edit: Undo | Paste (greyed) | Find ▸ (Find… | Find Next) | Select All",
+            "Clip: Clip Color ▸ Orange | Change Clip Speed…",
+        ])
+        let words = ScreenMenuLines.words("set the clip speed to 150% and zoom to 1.2")
+        XCTAssertTrue(words.contains("speed") && words.contains("clip") && !words.contains("set") && !words.contains("150"))
+        XCTAssertEqual(ScreenMenuLines.lines(menus, words: words, limit: 1), ["Clip: Change Clip Speed…"],
+                       "past the limit: the item the task's words name most")
+        XCTAssertEqual(ScreenMenuLines.lines(menus, words: words, limit: 3), ["Edit: Undo", "Clip: Clip Color ▸ Orange | Change Clip Speed…"],
+                       "the named items, then the first ones, in menu bar order")
+        var snapshot = ScreenSnapshot(appName: "DaVinci Resolve", menus: menus, controls: [], fields: [])
+        snapshot.menuLimit = 1
+        snapshot.menuWords = words
+        let text = snapshot.describe(details: MyDetails())
+        XCTAssertTrue(text.contains("Menus (part of a long menu bar"))
+        XCTAssertTrue(text.contains("Clip: Change Clip Speed…"))
+        XCTAssertEqual(ScreenMenuLines.cleaned(["File", "Import ▸ (Media…", "Paste (greyed)"]), ["File", "Import", "Media…", "Paste"])
+        XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("\"Menus\" lists one menu per line"))
+    }
+
+    /// A menu item written under another menu, a greyed one after the click that selects its item, and one past the
+    /// part of a long menu bar that was read (22 Dec, asked for: commands before panels and drags).
+    @MainActor
+    func testAMenuCommandIsFoundByItsName() {
+        let menus: [(path: [String], enabled: Bool)] = [
+            (["Edit", "Change Clip Speed…"], true), (["Clip", "Change Clip Speed…"], true),
+            (["Timeline", "Append to End of Timeline"], false), (["File", "Import", "Media…"], true),
+        ]
+        let request = "put the clip on the timeline and set its speed to 150"
+        let plan = ScreenPlan(summary: "", steps: [.menu(["Clip", "Change Clip Speed..."]), .menu(["File", "Media…"])])
+        let found = ScreenPlanValidator.preview(plan, snapshot: snapshot(menus: menus), request: request, details: me)
+        XCTAssertEqual(found.lines.map(\.text), ["Choose Clip ▸ Change Clip Speed…", "Choose File ▸ Import ▸ Media…"],
+                       "“...” and “…” match; a level left out")
+        let moved = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: [.menu(["Media…"])]), snapshot: snapshot(menus: menus),
+                                                request: request, details: me)
+        XCTAssertEqual(moved.lines.map(\.text), ["Choose File ▸ Import ▸ Media…"], "the only item with that name")
+        let both = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: [.menu(["View", "Change Clip Speed…"])]),
+                                               snapshot: snapshot(menus: menus), request: request, details: me)
+        XCTAssertTrue(both.lines.isEmpty, "two items with that name, under other menus: not guessed")
+        let greyed = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: [.menu(["Timeline", "Append to End of Timeline"])]),
+                                                 snapshot: snapshot(menus: menus), request: request, details: me)
+        XCTAssertEqual(greyed.dropped.first?.reason, "“Append to End of Timeline” is greyed out right now")
+        let selected = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: [.key("cmd+a", final: false),
+                                                                                  .menu(["Timeline", "Append to End of Timeline"])]),
+                                                   snapshot: snapshot(menus: menus), request: request, details: me)
+        XCTAssertEqual(selected.lines.last?.text, "Choose Timeline ▸ Append to End of Timeline", "the step before may select its item")
+        var cut = snapshot(menus: menus)
+        cut.menusCut = true
+        let unread = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: [.menu(["Fusion", "Reset Composition"])]),
+                                                 snapshot: cut, request: request, details: me)
+        XCTAssertEqual(unread.lines.map(\.text), ["Choose Fusion ▸ Reset Composition"], "looked for when it runs")
+        XCTAssertTrue(ScreenStepRecovery.recovers("couldn't find Fusion ▸ Reset Composition in the menus", stoppedByUser: false,
+                                                  inARow: ScreenStepRecovery.maxInARow), "not there: like a skipped step")
+        XCTAssertFalse(ScreenStepRecovery.countsInARow("couldn't find Fusion ▸ Reset Composition in the menus"))
+        XCTAssertTrue(ScreenStepRecovery.countsInARow("couldn't choose Reset Composition"))
+        let unknown = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: [.menu(["Fusion", "Reset Composition"])]),
+                                                  snapshot: snapshot(menus: menus), request: request, details: me)
+        XCTAssertTrue(unknown.lines.isEmpty)
+    }
+
+    /// 22 Dec: the first look of two DaVinci Resolve tasks couldn't be used (a paid look asked again).
+    func testOpeningAnAppWrittenAsItsOwnActionIsRead() {
+        let text = #"{"summary":"","done":false,"steps":[{"action":"open_app","name":"DaVinci Resolve"},"#
+            + #"{"action":"mac","tool":"open_app","name":"Mail"},{"action":"navigate","url":"https://example.com"},"#
+            + #"{"action":"attach","path":"~/Desktop/Videos/test files.mov"}]}"#
+        let parsed = ScreenPlanParser.parse(text)
+        XCTAssertEqual(parsed.plan?.steps, [
+            .mac(AgentToolCall(name: "open_app", input: ["name": .string("DaVinci Resolve")])),
+            .mac(AgentToolCall(name: "open_app", input: ["name": .string("Mail")])),
+            .mac(AgentToolCall(name: "open_website", input: ["url": .string("https://example.com")])),
+            .attach(name: "test files.mov", folder: "Desktop"),
+        ])
+        XCTAssertTrue(parsed.dropped.isEmpty)
+        XCTAssertEqual(ScreenPlanParser.reasonKind(ScreenPlanParser.problem(with: ["action": "fly"])), "unknownAction")
+        XCTAssertEqual(ScreenPlanParser.reasonKind(ScreenPlanParser.problem(with: "I will click Save")), "sentence")
+        XCTAssertEqual(ScreenPlanParser.reasonKind(ScreenPlanParser.problem(with: ["action": "attach"])), "missing:attach")
+        XCTAssertEqual(ScreenPlanParser.reasonKind(ScreenPlanParser.problem(with: ["target": "Save"])), "noAction")
+    }
+
+    /// 22 Dec: "test files" kept the files guide (~590 tokens) in all 23 looks of a DaVinci Resolve task, and an
+    /// Import window brought the email guide and a look asked again.
+    func testAGuideNoStepUsesLeavesTheMessages() {
+        XCTAssertNil(ScreenGuide.guide(for: .attach(name: "test files", folder: "Desktop")))
+        XCTAssertEqual(ScreenGuide.wanted(request: "import the test files from the desktop"), [.files])
+        let parts = ["Import the test files", "Put the clip on the timeline", "Set the speed to 150%"]
+        XCTAssertFalse(ScreenGuide.leaving(partsLeft: parts).contains(.files), "a part still to do names files")
+        XCTAssertTrue(ScreenGuide.leaving(partsLeft: Array(parts.dropFirst())).contains(.files))
+        XCTAssertTrue(ScreenGuide.leaving(partsLeft: []).isEmpty, "no task plan: every guide stays")
+        XCTAssertFalse(ScreenGuide.leaving(partsLeft: ["Email the total to Sam"]).contains(.email))
+        var use = ScreenGuideUse<ScreenGuide>()
+        let request: Set<ScreenGuide> = [.files, .email]
+        let leaving = ScreenGuide.leaving(partsLeft: Array(parts.dropFirst()))
+        var shown: [Set<ScreenGuide>] = []
+        for round in 1...6 {
+            shown.append(use.guides(round: round, request: request, app: round >= 3 ? [.office] : [], leaving: leaving))
+            if round == 2 { use.used([.files], round: 2) }
+        }
+        XCTAssertEqual(shown[0], [.files, .email])
+        XCTAssertEqual(shown[4], [.files, .email, .office], "used in look 2: still in look 5")
+        XCTAssertEqual(shown[5], [.email, .office], "unused for 3 looks: gone; the app's and the email guide stay")
+        var checklist = ScreenChecklist()
+        checklist.update(with: ScreenPlan(summary: "", steps: [], checklist: parts, workingOn: 2))
+        XCTAssertEqual(checklist.partsLeft, Array(parts.dropFirst()))
+    }
+
     func testClaudeKeepsTheInstructionsCached() throws {
         DeveloperKeychain.testOverride = [.openrouter: "or", .anthropic: "an"]
         defer { DeveloperKeychain.testOverride = nil }

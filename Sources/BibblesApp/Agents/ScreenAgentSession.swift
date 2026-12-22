@@ -27,6 +27,11 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// Looks a task may take (each is a paid call): 25 since 21 Dec, so a task built in an app (a screen in a design
     /// app, a document, a form) can finish; the 10-minute limit and the stall guard still stop one that goes nowhere.
     static let maxRounds = 25
+    /// Looks a task may take while it keeps getting somewhere: a part of its task plan was ticked in the last
+    /// `progressLooks` looks (22 Dec: in DaVinci Resolve Sol took 24 and Terra 23 of the 25 looks for six parts; one
+    /// part more would have stopped halfway). The 10-minute and step limits still apply.
+    static let progressingRounds = 40
+    static let progressLooks = 8
     /// One step per look (Office and apps whose buttons can't be read): more, smaller rounds.
     static let oneStepRounds = 40
     static let oneStepTotalSteps = 60
@@ -89,9 +94,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private var checks = 0
     /// The next look is such a check.
     private var checking = false
-    /// The action guides this task's messages carry (`ScreenGuide`): only more are added, so the start of the
-    /// message stays the same from look to look.
+    /// The action guides this look's message carries (`ScreenGuide`; they are after the cached part of the message).
     private var guides: Set<ScreenGuide> = []
+    /// When each guide was last called for or used (`ScreenGuideUse`): one no step needs leaves the messages.
+    private var guideUse = ScreenGuideUse<ScreenGuide>()
     /// A streamed plan used an action without its guide: the guide is in now, and the look is asked again.
     private var guideAddedInStream = false
     /// verifyTask (asked for, 22 Dec): other models are checking the finished screen against the request.
@@ -182,7 +188,13 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private var replaysClicks = false
     /// Failed steps looked at again in a row, instead of ending the task (one step per look).
     private var recoveries = 0
-    private var roundLimit: Int { oneStep ? Self.oneStepRounds : Self.maxRounds }
+    private var roundLimit: Int {
+        if oneStep { return Self.oneStepRounds }
+        guard !checklist.isEmpty, let lastTickRound, round - lastTickRound <= Self.progressLooks else { return Self.maxRounds }
+        return Self.progressingRounds
+    }
+    /// The look in which a part of the task plan was last ticked.
+    private var lastTickRound: Int?
     private var stepLimit: Int { oneStep ? Self.oneStepTotalSteps : Self.maxTotalSteps }
     /// Why Bibbles stopped by itself (shown while testing): a limit hit, or a repeat.
     private var stopReason: String?
@@ -324,6 +336,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         lookPixels = nil
         partNow = -1
         partLooks = 0
+        lastTickRound = nil
         helpedParts = []
         stuckHelpNext = false
         verifyUnseen = []
@@ -449,7 +462,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 if self.appJustLaunched {
                     self.appJustLaunched = false
                     let waited = await Self.waitUntilStill(app)
-                    Diagnostics.log("screen_agent", ["event": "appSettled", "still": waited.still, "ms": waited.ms])
+                    Diagnostics.log("screen_agent", ["event": "appSettled", "still": waited.still, "ms": waited.ms,
+                                                     "splash": waited.splash])
                     try Task.checkCancellation()
                 }
                 let shotCenter = Self.windowCenter(of: app) ?? NSEvent.mouseLocation
@@ -457,6 +471,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 var snapshot = apiOnly ? ScreenSnapshot(appName: app.localizedName ?? "this app", menus: [], controls: [], fields: [])
                     : await ScreenAX.snapshot(of: app)
                 snapshot.isBrowser = ScreenSnapshot.browserIDs.contains(app.bundleIdentifier ?? "")
+                // The menu items the request and the parts still to do name are described however far down they are.
+                snapshot.menuWords = ScreenMenuLines.words(text + " " + self.checklist.partsLeft.joined(separator: " "))
                 // The page, read through Accessibility (no setting for the user to turn on). Only when
                 // that finds little, the browser's own reading, if the user happens to allow it.
                 if snapshot.isBrowser, wantsScreenshot {
@@ -572,13 +588,17 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                         Diagnostics.log("screen_agent", ["event": "stuckHelp", "round": self.round,
                                                          "model": models.first?.id ?? "?", "looks": self.partLooks])
                     }
-                    // The guides this request and the app in front call for (kept for the rest of the task).
-                    let wanted = ScreenGuide.wanted(request: text, appName: snapshot.appName, isBrowser: snapshot.isBrowser,
-                                                    scriptable: snapshot.scriptable)
-                    if !wanted.isSubset(of: self.guides) {
-                        self.guides.formUnion(wanted)
+                    // This look's guides: the app in front's, and the request's while a step used them lately or a part
+                    // still to do names them (22 Dec: "test files" put the files guide in all 23 looks of a Resolve task).
+                    let guidesBefore = self.guides
+                    self.guides = self.guideUse.guides(
+                        round: self.round, request: ScreenGuide.wanted(request: text),
+                        app: ScreenGuide.wanted(appName: snapshot.appName, isBrowser: snapshot.isBrowser, scriptable: snapshot.scriptable),
+                        leaving: ScreenGuide.leaving(partsLeft: self.checklist.partsLeft))
+                    if self.guides != guidesBefore {
                         Diagnostics.log("screen_agent", ["event": "guides", "round": self.round,
                                                          "guides": self.guides.sorted().map(\.rawValue).joined(separator: ","),
+                                                         "left": guidesBefore.subtracting(self.guides).sorted().map(\.rawValue).joined(separator: ","),
                                                          "chars": ScreenGuide.message(self.guides).count])
                     }
                     if isFirst, self.firstScreenText == nil { self.firstScreenText = snapshot.describe(details: details) }
@@ -601,6 +621,16 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                                                guides: guides, checked: checked, checkedAfter: checkedAfter)
                     }
                     var userMessage = makeUserMessage(self.guides)
+                    // Where a look's tokens go (lengths and counts only, never the text).
+                    Diagnostics.log("screen_agent", ["event": "lookSize", "round": self.round, "message": userMessage.count,
+                                                     "screen": screenText.count,
+                                                     "menus": snapshot.menuSection.reduce(0) { $0 + $1.count + 1 },
+                                                     "menuItems": snapshot.menus.count, "menusCut": snapshot.menusCut,
+                                                     "menuMs": snapshot.menuMs,
+                                                     "controls": snapshot.controls.count, "fields": snapshot.fields.count,
+                                                     "guides": ScreenGuide.message(self.guides).count,
+                                                     "history": ScreenAgentPrompt.compactHistory(history).count,
+                                                     "shotBytes": capture?.jpeg.count ?? 0])
                     let system = ScreenAgentPrompt.system(replyLanguage: ToolGate.replyLanguageRule)
                         + ScreenAgentPrompt.connectedApps(ConnectedAppsStore.shared.connectedApps, request: text)
                     // Stuck: medium thinking until a round goes through, then low; never stuck: the size's own.
@@ -650,6 +680,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     let missing = ScreenGuide.needed(by: parsed.plan?.steps ?? []).subtracting(self.guides)
                     if answer == nil, !missing.isEmpty {
                         self.guides.formUnion(missing)
+                        self.guideUse.used(missing, round: self.round)
                         Diagnostics.log("screen_agent", ["event": "guideAdded", "round": self.round,
                                                          "guides": missing.sorted().map(\.rawValue).joined(separator: ",")])
                         userMessage = makeUserMessage(self.guides)
@@ -661,13 +692,16 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                         let reasons = parsed.dropped.prefix(4).map(\.reason).joined(separator: "; ")
                         // How often a plan can't be used (22 Dec: GPT-6 went from a strict format to plain JSON).
                         Diagnostics.log("screen_agent", ["event": "planUnusable", "round": self.round, "model": reply.model.id,
-                                                         "dropped": parsed.dropped.count])
+                                                         "dropped": parsed.dropped.count,
+                                                         "why": parsed.dropped.prefix(4).map { ScreenPlanParser.reasonKind($0.reason) }
+                                                            .joined(separator: ",")])
                         let retry = userMessage + "\n\nYour previous answer couldn't be used: \(reasons). "
                             + "Answer again with every step as an object with an \"action\" field, exactly in the format described."
                         (reply, parsed) = try await ask(retry, models: models)
                     }
                     try Task.checkCancellation()
                     guard let parsedPlan = parsed.plan else { throw AgentError.planFailed("invalid plan") }
+                    self.guideUse.used(ScreenGuide.needed(by: parsedPlan.steps), round: self.round)
                     self.log.estimatedCost = (self.log.estimatedCost ?? 0) + (reply.estimatedCost ?? 0)
                     if apiOnly, parsedPlan.steps.contains(where: { !$0.worksWithoutScreen }) {
                         // This part needs the screen after all: look at it, then plan this part again.
@@ -802,7 +836,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                                                  "kinds": preview.actions.prefix(20).map(\.kindName).joined(separator: ",")])
                 if let answer = plan.answer { self.answer = answer }
                 if plan.done, let box = plan.resultBox { self.resultBox = box }
+                let doneBefore = self.checklist.doneCount
                 self.checklist.update(with: plan)
+                if self.checklist.doneCount > doneBefore { self.lastTickRound = self.round }
                 self.countPartLook(done: plan.done)
                 if self.taskTitle == nil, let title = plan.title { self.taskTitle = title }
                 self.preview = preview
@@ -890,11 +926,15 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// look after opening one only said "wait" (a paid look). Bibbles waits itself until the app has a window and
     /// the screen stays still for about two seconds, at most 20 seconds; the planner looks after that.
     static let launchWaitLimit: TimeInterval = 20
+    /// A still window with no close button and no control is a splash (DaVinci Resolve's stays still for seconds
+    /// while it loads): waited past, up to this long from the start.
+    static let splashWaitLimit: TimeInterval = 14
 
-    private static func waitUntilStill(_ app: NSRunningApplication) async -> (still: Bool, ms: Int) {
+    private static func waitUntilStill(_ app: NSRunningApplication) async -> (still: Bool, ms: Int, splash: Bool) {
         let started = Date()
         var last: ScreenPixels?
         var stillLooks = 0
+        var splash = false
         while Date().timeIntervalSince(started) < launchWaitLimit, !Task.isCancelled, !app.isTerminated {
             try? await Task.sleep(nanoseconds: 700_000_000)
             guard let center = windowCenter(of: app) else {
@@ -910,9 +950,33 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 stillLooks = 0
             }
             last = pixels
-            if stillLooks >= 2 { return (true, Int(Date().timeIntervalSince(started) * 1000)) }
+            if stillLooks >= 2 {
+                if isWorkWindow(of: app) || Date().timeIntervalSince(started) >= splashWaitLimit {
+                    return (true, Int(Date().timeIntervalSince(started) * 1000), splash)
+                }
+                splash = true
+            }
         }
-        return (false, Int(Date().timeIntervalSince(started) * 1000))
+        return (false, Int(Date().timeIntervalSince(started) * 1000), splash)
+    }
+
+    /// The app's front window is one a person works in, not a splash: it has a close button, or a button, a box or
+    /// a link a few levels down (in any app: a splash is a picture).
+    private static func isWorkWindow(of app: NSRunningApplication) -> Bool {
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        guard let window = ScreenAX.element(appElement, kAXFocusedWindowAttribute) ?? ScreenAX.element(appElement, kAXMainWindowAttribute)
+        else { return false }
+        if ScreenAX.element(window, kAXCloseButtonAttribute) != nil { return true }
+        var queue = ScreenAX.children(window).map { ($0, 1) }
+        var read = 0
+        while !queue.isEmpty, read < 300 {
+            let (element, depth) = queue.removeFirst()
+            read += 1
+            let role = ScreenAX.string(element, kAXRoleAttribute) ?? ""
+            if ScreenAX.controlRoles.contains(role) || ScreenAX.textRoles.contains(role) { return true }
+            if depth < 4 { queue.append(contentsOf: ScreenAX.children(element).map { ($0, depth + 1) }) }
+        }
+        return false
     }
 
     /// The screen small and grey (Bibbles' own windows left out), only to see whether it still changes.
@@ -1018,7 +1082,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         if ScreenStepRecovery.recovers(roundResult.firstError, stoppedByUser: phase == .stopping
                                                   || (executor?.stopRequested ?? false), inARow: recoveries),
            let problem = roundResult.firstError {
-            recoveries += 1
+            if ScreenStepRecovery.countsInARow(problem) { recoveries += 1 }
             let at = roundResult.done - 1
             failedLine = ScreenStepRecovery.line(step: lines.indices.contains(at) ? lines[at] : nil, problem: problem)
             roundResult.firstError = nil
@@ -1188,6 +1252,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             let missing = ScreenGuide.needed(by: parsed.plan?.steps ?? []).subtracting(guides)
             if !missing.isEmpty {
                 self.guides.formUnion(missing)
+                self.guideUse.used(missing, round: round)
                 self.guideAddedInStream = true
                 Diagnostics.log("screen_agent", ["event": "guideAdded", "round": round, "streamed": true,
                                                  "guides": missing.sorted().map(\.rawValue).joined(separator: ",")])

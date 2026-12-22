@@ -295,6 +295,9 @@ struct ScreenChecklist: Equatable {
 
     var doneCount: Int { finished ? items.count : min(current, items.count) }
 
+    /// The parts not done yet (the one being worked on, and those after it).
+    var partsLeft: [String] { items.indices.filter { state(of: $0) != .done }.map { items[$0] } }
+
     /// For the planner: "1. [done] Open MakeMyTrip; 2. [now] Search flights; 3. [to do] Make the table".
     var forPlanner: String {
         items.enumerated().map { index, item in
@@ -539,6 +542,12 @@ enum ScreenPlanParser {
                           "list_files", "read_file", "write_file", "make_folder", "move_files", "copy_files", "rename_file",
                           "convert_images", "calculate", "find_app_action", "app_action", "save_screenshot", "script", "script_terms",
                           "draw", "clear_drawing"]
+    /// Opening an app or a website written as an action of its own ({"action":"open_app","name":"DaVinci Resolve"}): the
+    /// Mac tool of that name. 22 Dec: the first look of two DaVinci Resolve tasks couldn't be used (one step dropped,
+    /// asked again: a paid call), and the prompt itself names open_app beside switch_app.
+    static let openAppNames: Set<String> = ["open_app", "launch_app", "launch", "open_application", "launch_application", "start_app"]
+    static let openWebsiteNames: Set<String> = ["open_website", "open_site", "open_link", "open_web", "go_to_url", "goto_url",
+                                                "navigate", "navigate_to", "visit", "browse"]
     /// Small, unambiguous slips a model makes, mapped to Bibbles' own names.
     static let actionAliases = ["tap": "click", "left_click": "click", "mouse_click": "click", "double_click": "click",
                                 "type_text": "type", "input": "type", "write": "type", "keypress": "key", "press_key": "key",
@@ -581,7 +590,8 @@ enum ScreenPlanParser {
         if name.isEmpty {
             for key in ["type", "kind", "step", "name"] {
                 guard let candidate = (object[key] as? String)?.lowercased(),
-                      actions.contains(candidate) || actionAliases[candidate] != nil else { continue }
+                      actions.contains(candidate) || actionAliases[candidate] != nil
+                        || openAppNames.contains(candidate) || openWebsiteNames.contains(candidate) else { continue }
                 name = candidate
                 // "type" was the action's name here, not text to type.
                 if key == "type" { object.removeValue(forKey: "type") }
@@ -597,6 +607,26 @@ enum ScreenPlanParser {
             object["direction"] = name == "scroll_up" ? "up" : "down"
         }
         if ["double_click", "doubleclick", "dblclick"].contains(name) { object["double"] = true }
+        if openAppNames.contains(name), let app = object["name"] ?? object["app"] ?? object["application"] ?? object["app_name"] ?? object["target"] {
+            object["tool"] = "open_app"
+            if object["input"] == nil { object["input"] = ["name": app] }
+            name = "mac"
+        } else if openWebsiteNames.contains(name), let url = object["url"] ?? object["link"] ?? object["website"] ?? object["address"] {
+            object["tool"] = "open_website"
+            if object["input"] == nil { object["input"] = ["url": url] }
+            name = "mac"
+        }
+        // A Mac tool with its input written beside it ({"action":"mac","tool":"open_app","name":"Mail"}).
+        if name == "mac", object["input"] == nil, let tool = object["tool"] as? String {
+            if tool == "open_app", let app = object["name"] ?? object["app"] {
+                object["input"] = ["name": app]
+            } else if tool == "open_website", let url = object["url"] ?? object["link"] {
+                object["input"] = ["url": url]
+            } else {
+                let input = object.filter { ["mode", "level"].contains($0.key) }
+                if !input.isEmpty { object["input"] = input }
+            }
+        }
         name = actionAliases[name] ?? name
         object["action"] = name
         if name == "switch_app", object["app"] == nil {
@@ -622,7 +652,19 @@ enum ScreenPlanParser {
             }
             if object["body"] == nil { object["body"] = object["text"] ?? object["message"] ?? object["value"] }
         }
-        if name == "attach" || name == "open_file", object["name"] == nil { object["name"] = object["file"] ?? object["target"] }
+        if name == "attach" || name == "open_file", object["name"] == nil {
+            object["name"] = object["file"] ?? object["target"] ?? object["path"] ?? object["file_path"] ?? object["filename"] ?? object["file_name"]
+        }
+        // A path written in spite of the rule ("~/Desktop/Videos/test files.mov"): the file's name, and the user's
+        // folder it is in (Desktop, Documents or Downloads; the file is looked for in its folders too).
+        if name == "attach" || name == "open_file", let written = object["name"] as? String, written.contains("/") {
+            let parts = written.split(separator: "/").map(String.init).filter { !$0.isEmpty && $0 != "~" }
+            if let file = parts.last { object["name"] = file }
+            if object["folder"] == nil,
+               let top = parts.dropLast().first(where: { ["desktop", "documents", "downloads"].contains($0.lowercased()) }) {
+                object["folder"] = top
+            }
+        }
         // Both coordinates in "x": [512, 300] or "512,300".
         if object["y"] == nil, let pair = coordinatePair(object["x"]) {
             object["x"] = pair.0
@@ -695,6 +737,23 @@ enum ScreenPlanParser {
     }
 
     /// Why a step couldn't be used, in plain words.
+    /// Why a step couldn't be read, as a short code for the developer log (never the step's own words): "sentence",
+    /// "noAction", "unknownAction", "missing:attach"… 22 Dec: plans that couldn't be used cost a paid call each, and the
+    /// log only had their count.
+    static func reasonKind(_ reason: String) -> String {
+        if reason.hasPrefix("the planner wrote a sentence") { return "sentence" }
+        if reason.hasPrefix("the planner's step was empty") { return "empty" }
+        if reason.hasPrefix("a step without an action") { return "noAction" }
+        if reason.hasSuffix("isn't something Bibbles can do") { return "unknownAction" }
+        if reason.contains("is never pressed") { return "blockedKey" }
+        if reason.contains("isn't a key Bibbles knows") { return "unknownKey" }
+        if let open = reason.range(of: "“"), let close = reason.range(of: "” is missing "), open.upperBound <= close.lowerBound {
+            let action = String(reason[open.upperBound..<close.lowerBound])
+            return actions.contains(action) ? "missing:" + action : "missing"
+        }
+        return "other"
+    }
+
     static func problem(with value: Any) -> String {
         if let sentence = value as? String {
             return "the planner wrote a sentence, not a step: “\(sentence.prefix(50))”"
@@ -1894,8 +1953,14 @@ struct ScreenSnapshot {
     /// In a web browser the work is on the page: only the few menu items a task
     /// may need are sent (the full menu bar is ~2,000 words on every look).
     var isBrowser = false
-    /// Menu bar lines described to the planner (Office apps: more, their commands live there).
+    /// Menu bar items described to the planner (Office apps: more, their commands live there).
     var menuLimit = 250
+    /// The task's words (request and task plan, `ScreenMenuLines.words`): the menu items they name are always described.
+    var menuWords: Set<String> = []
+    /// The menu bar was read only in part (long, or slow to read): a command not among `menus` may still be there.
+    var menusCut = false
+    /// How long reading the menu bar took (for the developer log).
+    var menuMs = 0
     /// The app can be scripted (AppleScript): the planner reads and changes it with script steps first.
     var scriptable = false
 
@@ -1968,8 +2033,14 @@ struct ScreenSnapshot {
 
     /// What the planner sees: titles and field labels only. Field contents
     /// are never sent ("has text" / "empty").
+    /// The menu bar as described: one line per menu (`ScreenMenuLines`); in a browser only the few items a task may need.
+    var menuSection: [String] {
+        isBrowser ? ScreenMenuLines.lines(Self.browserMenus(menus), limit: menuLimit)
+            : ScreenMenuLines.lines(menus, words: menuWords, limit: menuLimit)
+    }
+
     func describe(details: MyDetails) -> String {
-        let menuLines = (isBrowser ? Self.browserMenus(menus) : menus).prefix(menuLimit).map { $0.path.joined(separator: " > ") + ($0.enabled ? "" : " (greyed out)") }
+        let menuLines = menuSection
         let shownControls = self.shownControls
         let controlLines = shownControls.enumerated().map { index, control -> String in
             var line = "[\(index + 1)] \(ScreenAX.kind(control.role)): \(control.title)" + position(control.center)
@@ -1992,9 +2063,10 @@ struct ScreenSnapshot {
                 + (isBrowser ? " Only the first few off-screen items of this page are listed: scroll to see the rest." : "") + ")"
             : "([n] is the item's number for click {\"element\": n}.)"
         let scripting = scriptable ? " (scriptable with AppleScript: do its work with script steps first)" : ""
+        let partOfMenus = !isBrowser && (menusCut || menus.count > menuLimit)
         return """
         App: \(appName)\(scripting)
-        Menus:
+        Menus\(partOfMenus ? " (part of a long menu bar: the items the task names, then the first ones)" : ""):
         \(menuLines.joined(separator: "\n"))
         Window controls:
         \(controlLines.isEmpty ? "(none)" : controlLines.joined(separator: "\n"))
@@ -2090,7 +2162,12 @@ enum ScreenAX {
         // Office apps: commands go through the menu bar (their ribbon is hard to read), and it is long.
         let isDocumentApp = documentApps.contains(app.bundleIdentifier ?? "")
         let deadline = Date().addingTimeInterval(isDocumentApp ? 2.0 : 1.2)
-        let menuItems = menus(of: appElement, deadline: deadline, limit: isDocumentApp ? 900 : 400)
+        // 700 since 22 Dec (was 400): pro apps (DaVinci Resolve, Photoshop, Xcode) have more, and a command a task needs
+        // may be far down; the time limit still bounds the read, and only the items described cost tokens.
+        let menusStarted = Date()
+        let readMenus = Self.menuBar(of: appElement, deadline: deadline, limit: isDocumentApp ? 900 : 700)
+        let menuMs = Int(Date().timeIntervalSince(menusStarted) * 1000)
+        let menuItems = readMenus.items
         let isBrowser = browserBundles.contains(app.bundleIdentifier ?? "")
         var found = controls(of: app, deadline: Date().addingTimeInterval(2.5), webPickers: isBrowser).map(\.control)
         // A browser that was just asked builds its page tree a moment later: look once more.
@@ -2104,6 +2181,8 @@ enum ScreenAX {
         var snapshot = ScreenSnapshot(appName: app.localizedName ?? "this app", menus: menuItems, controls: found, fields: fields,
                                       fieldCenters: centers, primaryHeight: ScreenGeometry.primaryHeight)
         if isDocumentApp { snapshot.menuLimit = 600 }
+        snapshot.menusCut = !readMenus.complete
+        snapshot.menuMs = menuMs
         if let bundle = app.bundleURL, !ScreenApps.isNeverSwitch(app.localizedName ?? ""),
            !ScreenScriptGuard.neverScripted.contains(ScreenScriptGuard.normalized(app.localizedName ?? "")) {
             snapshot.scriptable = ScreenScriptableApps.isScriptable(bundlePath: bundle.path)
@@ -2111,11 +2190,14 @@ enum ScreenAX {
         return snapshot
     }
 
-    static func menus(of appElement: AXUIElement, deadline: Date, limit: Int = 400) -> [(path: [String], enabled: Bool)] {
-        guard let bar = element(appElement, kAXMenuBarAttribute) else { return [] }
+    /// The menu bar's items, and whether all of it was read (not stopped by the limit or the time).
+    static func menuBar(of appElement: AXUIElement, deadline: Date, limit: Int) -> (items: [(path: [String], enabled: Bool)], complete: Bool) {
+        guard let bar = element(appElement, kAXMenuBarAttribute) else { return ([], true) }
         var result: [(path: [String], enabled: Bool)] = []
+        var complete = true
         // The first item is the Apple menu.
-        for top in children(bar).dropFirst() where Date() < deadline {
+        for top in children(bar).dropFirst() {
+            guard Date() < deadline, result.count < limit else { complete = false; break }
             let topTitle = title(top)
             guard !topTitle.isEmpty, let menu = children(top).first else { continue }
             for item in children(menu) where result.count < limit {
@@ -2132,7 +2214,7 @@ enum ScreenAX {
                 }
             }
         }
-        return result
+        return (result, complete && result.count < limit)
     }
 
     /// Buttons, checkboxes, tabs, pop-ups and links in the front window and its sheets.
@@ -3005,14 +3087,25 @@ enum ScreenPlanValidator {
             }
             switch step {
             case .menu(let path):
-                if let reason = blockedReason(path.last ?? "") { drop(index, reason); continue }
-                let key = path.map(ScreenAX.normalized)
-                guard let item = snapshot.menus.first(where: { $0.path.map(ScreenAX.normalized) == key }) else {
+                let asked = ScreenMenuLines.cleaned(path)
+                if let reason = blockedReason(asked.last ?? "") { drop(index, reason); continue }
+                // The path as listed, or the one item with that name (written under another menu, or with a level left out).
+                guard let item = ScreenMenuLines.item(asked, in: snapshot.menus, normalized: ScreenAX.normalized) else {
+                    // A long menu bar is read only in part (22 Dec): a command the planner knows is looked for by its
+                    // path when it runs ("couldn't find" for the next look when it isn't there).
+                    if snapshot.menusCut, asked.count >= 2 {
+                        add(.menu(asked), "Choose \(asked.joined(separator: " ▸ "))", asksFirst: isFinal(asked.last ?? ""))
+                        opensDialog = true
+                        continue
+                    }
                     if looksAgainInstead() { continue }
-                    drop(index, "“\(path.joined(separator: " ▸ "))” isn't in this app's menus"); continue
+                    drop(index, "“\(asked.joined(separator: " ▸ "))” isn't in this app's menus"); continue
                 }
-                guard item.enabled else { drop(index, "“\(path.last ?? "")” is greyed out right now"); continue }
-                add(.menu(item.path), "Choose \(item.path.joined(separator: " ▸ "))", asksFirst: isFinal(path.last ?? ""))
+                if let reason = blockedReason(item.path.last ?? "") { drop(index, reason); continue }
+                // Greyed out until a step before it in this answer selects something (click a clip, then Append to End
+                // of Timeline): checked again when it runs.
+                guard item.enabled || screenChanged else { drop(index, "“\(item.path.last ?? "")” is greyed out right now"); continue }
+                add(.menu(item.path), "Choose \(item.path.joined(separator: " ▸ "))", asksFirst: isFinal(item.path.last ?? ""))
                 opensDialog = true
             case .press(let title):
                 if let reason = blockedReason(title) { drop(index, reason); continue }
@@ -3907,15 +4000,30 @@ enum ScreenGuide: String, CaseIterable, Comparable {
         .email: ["mail", "outlook", "spark"]
     ]
 
-    /// The guides the request and the app in front call for.
-    static func wanted(request: String, appName: String, isBrowser: Bool, scriptable: Bool) -> Set<ScreenGuide> {
+    /// The guides the words of a request (or of the parts of its task plan) call for.
+    static func wanted(request: String) -> Set<ScreenGuide> {
         let text = request.lowercased()
+        return Set(words.filter { $0.value.contains { has(text, $0) } }.keys)
+    }
+
+    /// The guides the app in front calls for.
+    static func wanted(appName: String, isBrowser: Bool, scriptable: Bool) -> Set<ScreenGuide> {
         let app = appName.lowercased()
-        var wanted = Set(words.filter { $0.value.contains { has(text, $0) } }.keys)
-        wanted.formUnion(apps.filter { $0.value.contains { has(app, $0) } }.keys)
+        var wanted = Set(apps.filter { $0.value.contains { has(app, $0) } }.keys)
         if isBrowser { wanted.insert(.web) }
         if scriptable { wanted.insert(.script) }
         return wanted
+    }
+
+    /// Guides that leave a task's messages when no step used them for a few looks (`ScreenGuideUse`), the ones a
+    /// passing word often brings ("test files", "mark the clip", "play the video"). The email, notes and screenshot
+    /// guides stay: small, and their steps often come last.
+    static let mayLeave: Set<ScreenGuide> = [.web, .office, .script, .files, .table, .draw, .play]
+
+    /// This look's guides that may leave: none without a task plan; with one, those no part still to do names.
+    static func leaving(partsLeft: [String]) -> Set<ScreenGuide> {
+        guard !partsLeft.isEmpty else { return [] }
+        return mayLeave.subtracting(wanted(request: partsLeft.joined(separator: "; ")))
     }
 
     /// The word at the start of a word ("play" in "play a song", not in "display"); a word that starts with a
@@ -3940,7 +4048,9 @@ enum ScreenGuide: String, CaseIterable, Comparable {
         case .script: return .script
         case .makeTable: return .table
         case .newNote, .copyToNote: return .notes
-        case .composeEmail, .attach: return .email
+        // attach needs none: its way is in the instructions (FILE WINDOWS). 22 Dec: an Import window in DaVinci
+        // Resolve brought the email guide, a look asked again, and the guide in every look after.
+        case .composeEmail: return .email
         case .file(let task):
             if case .calculate = task { return nil }
             return .files
@@ -4003,8 +4113,8 @@ enum ScreenAgentPrompt {
         "working_on": the number (from 1) of the checklist item these steps work on. Move it on only once the earlier items are really done. When a step went wrong or was skipped, stay on that item and try another way (keys instead of clicks, a direct web address, a menu) before going on; never mark something done that you didn't see done.
         Step actions (no others):
         HOW TO DO A TASK, like an expert: pick the most direct way, in this order. (1) Connected app actions and the off-screen file tools, when they fit (never edit a document's file while it is open in its app: the app would overwrite it). (2) When the description says the app is "scriptable with AppleScript" (Excel, Numbers, Pages, Keynote, Word, PowerPoint, Notes, Reminders, Calendar, Mail, Music, Photos, Safari…), do its work with script steps: no clicks, exact, and the user can keep working. First READ what is there (the sheet's used range and header row, which column holds what, whether the values are numbers or text), then CHANGE it in one script, then READ IT BACK to check (the rules, values or formats are really there, and a count of what changed). (3) Screen steps (menu, press, click, type…) only for what scripting can't do, when the app isn't scriptable, or when a script failed twice or says Automation is off. Notice edge cases and say them in "answer": values exactly at a limit ("above 50" leaves 50 out), text that looks like numbers, empty cells, a column that isn't there. Don't save, close or print a document unless the user asked. Finish with an "answer" that leads with the result and its counts ("The GST column (D6:D24) is green above 50 and red below: 12 green, 7 red; the one at exactly 50 is left as it is. Not saved.").
-        - menu {"path":["File","Export as PDF…"]}: a menu bar path exactly as listed. A menu item that opens a window ends your answer (only a press of a button in it whose exact name you know may follow): set "done": false and fill the window on your next look.
-        CHECK AS YOU GO, like a careful person: after typing into a box in a window (a value, a name, a number), look at the box on the next screenshot before pressing OK; if it shows something else (an old "0", the text twice), select all in it (cmd+a) and type again. A "the box shows …" line in "Already done" means the typing didn't take: fix it first.
+        - menu {"path":["File","Export as PDF…"]}: a menu bar item. "Menus" lists one menu per line, items between "|", a submenu's items after "▸" in brackets ("Edit: Undo | Paste (greyed) | Find ▸ (Find… | Find Next)"): the path is the menu, then each name as written, without "(greyed)" (["Edit","Find","Find…"]). A greyed item works only after a step before it in the same answer selects what it acts on. When the menus listed are only part of a long menu bar, a command you know this app has may be used by its usual path. A menu item that opens a window ends your answer (only a press of a button in it whose exact name you know may follow): set "done": false and fill the window on your next look.
+        CHECK AS YOU GO, like a careful person: Bibbles reads a box back right after typing into it and stops before your next step when it shows something else, so type and then press return or OK in the SAME answer; never plan a look only to check a box. A "the box shows …" line in "Already done" means the typing didn't take (an old "0", the text twice): select all in it (cmd+a) and type again, first.
         CLEAR THE WAY FIRST: if something that isn't part of the task covers the work or takes the keys (macOS's screenshot toolbar, a tooltip, a notification, an open menu left from before the task), close it first (key escape, or its close button), then go on. A menu, list or dialog that YOUR last step opened is not in the way: choose from it.
         - press {"target":"Save"}: a button listed in the description. Also the NEXT thing to press when a step before it in this answer opens a menu, panel, tab or window and you know that thing's exact name (a menu item, a tab, a button in the panel): Bibbles presses it by that name as soon as it shows, in the same look, and looks again if it doesn't. Only a name you are sure of, at most 2 such presses an answer; never a guess, a date, or an option in a list or dropdown (pick those on the next look).
         - fill {"field":"Email","value":"{{email}}"}: a listed field; value is a placeholder or words the user said.
@@ -4017,7 +4127,7 @@ enum ScreenAgentPrompt {
         Always give click steps a "label" with the button's or field's visible name ("Reply", "Send", "Message body"): Bibbles presses it by that name when it can, which is exact.
         - key {"keys":"return"}: one key or shortcut: return, tab, escape, space, delete, arrows, pageup, pagedown, letters, digits, with cmd/shift/option/ctrl (e.g. "cmd+l", "cmd+n" for a new note or document). "keys" is always ONE text like "cmd+shift+n", never a list and never inside "notes" ("notes" is only for play).
         - wait {"ms":1500}: wait for a page or window to load.
-        - drag {"x":200,"y":500,"to_x":600,"to_y":500,"label":"Volume slider"}: where to press and where to let go; Bibbles drags slowly, like a person. Only when a click, a menu item or a shortcut can't do it (sliders, scroll bars, drawing; moving an item only as PUTTING AN ITEM IN PLACE says).
+        - drag {"x":200,"y":500,"to_x":600,"to_y":500,"label":"Volume slider"}: where to press and where to let go; Bibbles drags slowly, like a person. Only when a click, a menu item or a shortcut can't do it (sliders, scroll bars, drawing; moving an item only as COMMANDS FIRST says).
         - scroll {"direction":"down","amount":3,"x":500,"y":600}: scrolls the page or list under the point (x/y optional: the window's middle). amount 1 (a little) to 10 (a lot). Use it when what you need is below or above what's visible (items without "@ x,y" in the description are off screen), then set "done": false so Bibbles looks again.
         - switch_app {"app":"Mail"}: brings another app to the front (opens it if needed). Use it for tasks across apps ("take the total from this PDF and email it to Sam"). Make it the LAST step and set "done": false: Bibbles looks at that app next.
         - look_up {"query":"Real Madrid last 5 matches results"}: when the task needs facts that aren't on screen and change (scores, results, news, prices, weather, schedules), Bibbles searches the web and gives you what it found in "Already done" on the next look. Make it the LAST step of your answer with "done": false. Never make such facts up, and never open a browser to search when look_up can. For a table of such facts, make_table with "rows_from": "web" searches by itself: no look_up first.
@@ -4046,9 +4156,9 @@ enum ScreenAgentPrompt {
         Never call a step done because you planned it: an item is done only when the screen shows it (the page in the list, the star filled, the right page open, the text on the page). If an earlier step's result isn't visible, do it again another way.
         EXACT NUMBERS: when the request gives an exact amount (a time like 12 seconds, a length, a size, a position, a count), a rounded readout is not proof: a timer showing "00:12" is anywhere from 12.0 to 12.99. Before the step that uses the amount (a cut, a split, a resize, a move), get it exact: type the number into a field when the app has one, read a finer readout the app shows (a selected item's length such as "6.0s", an inspector or info field, a ruler), or work it out from exact numbers (after cuts at 6 and 12 seconds, the middle piece is 6.0s long). If it is off, move in the app's smallest steps (an arrow key moves a playhead or a selected item one frame or one point) and read it again. Never answer done on a rounded readout alone.
         PANEL BUTTONS: a button that opens a panel, a library or a sidebar usually closes it when pressed again. After one press, work in what it opened (look for it on the screenshot: it may open in a corner, or replace what was there). Don't press it again to make sure; when it seems to have opened nothing, reach it from the menu bar instead.
-        NUMBER BOXES: in video, audio, 3D and design apps a number box (a speed, a position, a volume in dB, a size) often changes when dragged, and one click doesn't let you type in it: typing goes nowhere. Set it in ONE answer: double-click the box ("double": true), select all (cmd+a), type the number, press return. Then read the box on the next screenshot. Never drag a slider or fader to reach an exact number when a box next to it takes one.
+        NUMBER BOXES: in video, audio, 3D and design apps a number box (a speed, a position, a volume in dB, a size) often changes when dragged, and one click doesn't let you type in it: typing goes nowhere. Set it in ONE answer, the four steps together: double-click the box ("double": true), select all (cmd+a), type the number, press return; never stop after the double-click or the select all to look. Bibbles reads the box back after return and stops before your next steps when the number didn't take. Boxes that are all on the screenshot now (X and Y, then Zoom): set each the same way, one after the other in that answer. Never drag a slider or fader to reach an exact number when a box next to it takes one.
         FILE WINDOWS: the Mac's own window for choosing a file (from Open, Import, Choose, Upload or a paperclip, in any app or website: a sidebar with Recents, Desktop, Documents, Downloads, and Cancel and Open buttons) is never clicked in: rows are small and a click picks the file next to it. Choose the file with attach {"name":"words of its name","folder":"Desktop"}, in the same answer as the button that opens the window: Bibbles finds the exact file on the Mac, goes to it with Cmd+Shift+G and presses Open. Never write a path. An app's own file browser drawn inside its window is not this window: there, click.
-        PUTTING AN ITEM IN PLACE (a clip onto a timeline, a file into a folder, a photo into an album, a song into a playlist, a slide or layer to another spot): first look in the listed menus for a command that does it to the selected item ("Append to End of Timeline", "Insert", "Add to Timeline", "Add to Album", "Move to…"). Click the item to select it, then menu (or its listed shortcut), in the same answer. Drag only when no menu has such a command, or it is greyed out after the item is selected.
+        COMMANDS FIRST, like an expert who knows the app, to change a setting of something (a clip's speed, a layer's size, a cell's format, a page's margins) or to put an item in place (a clip onto a timeline, a file into a folder, a photo into an album, a song into a playlist, a slide or layer to another spot): (1) when the setting's box is in front of you (listed, or on the screenshot), set it there; (2) else a command by its name: a menu item from the listed menus (one that names the setting often opens a small window with exactly that box: "Change Clip Speed…", "Format Cells…", "Image Size…"; or it does the move: "Append to End of Timeline", "Insert", "Add to Album", "Move to…"), a listed button, or its shortcut. Click the item to select it first, then the command, in the same answer. (3) Only then look through panels, inspectors and sidebars, scrolling as little as you can. (4) Drag last: only when nothing else can do it, or the command stays greyed out after the item is selected. In a web page the browser's menu bar isn't the page's: use the page's own buttons and menus (⋯, More, a gear, Settings).
         READ BACK: a line "Read back from the app: …" in Already done is a box's value as the app itself reported it after Return: that setting is done. Don't go back to show it or check it again before done; the check at the end gets these values too.
         Each thing the user named, in any app (a field, button, column, slide, card, event), gets the words that say what it is: its label, placeholder or text (an Email box shows "Email", a Login button says "Login"), unless the user asked for it empty. A plain shape or an empty box is not that thing yet. Nothing more than that: never add a title, heading, welcome line, extra text, colour, rounded corners or other part the user didn't name, however good it would look.
         Work like a careful person who knows the keyboard: prefer exact shortcuts to hunting on screen (cmd+l then type a web address, cmd+f to find words on a page, tab to the next field, return to run a search, cmd+a and cmd+c to copy), and copy text instead of retyping what you read. new_note, copy_to_note, compose_email, save and open_file are checked by Bibbles itself; after anything else whose result you couldn't see for sure (a click on a small or unclear target, a form that may show an error), set "done": false so Bibbles looks once more before you finish.
@@ -4166,8 +4276,14 @@ enum ScreenStepRecovery {
     static let endsTask = ["never pressed", "you stopped", "step limit", "failed in a row"]
 
     static func recovers(_ problem: String?, stoppedByUser: Bool, inARow: Int) -> Bool {
-        guard let problem, !stoppedByUser, inARow < maxInARow else { return false }
+        guard let problem, !stoppedByUser, inARow < maxInARow || !countsInARow(problem) else { return false }
         return !endsTask.contains { problem.contains($0) }
+    }
+
+    /// A menu command looked for in the part of a long menu bar that wasn't read, and not there, is like a step
+    /// skipped before it runs (as one in the part read is): it doesn't count toward the failures in a row that end a task.
+    static func countsInARow(_ problem: String) -> Bool {
+        !(problem.hasPrefix("couldn't find ") && problem.hasSuffix(" in the menus"))
     }
 
     /// Why a step failed, as a short code for the developer log (never the problem's own words: they may hold
@@ -4642,9 +4758,14 @@ final class ScreenExecutor {
         }
         switch action {
         case .menu(let path):
-            guard let item = ScreenAX.menuItem(path, in: app) else { return "couldn't find \(path.joined(separator: " ▸ "))" }
+            guard let item = ScreenAX.menuItem(path, in: app) else { return "couldn't find \(path.joined(separator: " ▸ ")) in the menus" }
             if let problem = await askFirstIfFinal(ScreenAX.title(item), verb: "Choose", in: app) { return problem }
-            guard ScreenAX.press(item) else { return "couldn't choose \(path.last ?? "")" }
+            // Greyed out may be old news: a closed menu can report its state from when it last opened, and a step
+            // before may have just selected what the item acts on. Pressed all the same (a greyed item does nothing).
+            let greyed = (ScreenAX.value(item, kAXEnabledAttribute) as? Bool) == false
+            guard ScreenAX.press(item) else {
+                return greyed ? "“\(path.last ?? "")” is greyed out right now: select what it acts on first" : "couldn't choose \(path.last ?? "")"
+            }
             try? await Task.sleep(nanoseconds: 700_000_000)
         case .press(let title):
             guard let found = await ScreenAX.findControl(title, in: app) else { return "couldn't find “\(title)”" }
