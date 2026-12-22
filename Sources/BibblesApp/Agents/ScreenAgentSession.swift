@@ -26,18 +26,18 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
 
     /// Looks a task may take (each is a paid call): 25 since 21 Dec, so a task built in an app (a screen in a design
     /// app, a document, a form) can finish; the 10-minute limit and the stall guard still stop one that goes nowhere.
-    static let maxRounds = 25
+    nonisolated static let maxRounds = 25
     /// Looks a task may take while it keeps getting somewhere: a part of its task plan was ticked in the last
     /// `progressLooks` looks (22 Dec: in DaVinci Resolve Sol took 24 and Terra 23 of the 25 looks for six parts; one
     /// part more would have stopped halfway). The 10-minute and step limits still apply.
-    static let progressingRounds = 40
-    static let progressLooks = 8
+    nonisolated static let progressingRounds = 40
+    nonisolated static let progressLooks = 8
     /// One step per look (Office and apps whose buttons can't be read): more, smaller rounds.
-    static let oneStepRounds = 40
-    static let oneStepTotalSteps = 60
+    nonisolated static let oneStepRounds = 40
     static let maxDuration: TimeInterval = 10 * 60
     /// Total steps across all rounds before the agent stops (borrowed from Hermes' iteration budget). Steps cost
-    /// nothing (looks do): 120 since 21 Dec, after a Figma login screen stopped at 40 halfway, in any app.
+    /// nothing (looks do): 120 since 21 Dec, after a Figma login screen stopped at 40 halfway, in any app (one step
+    /// per look too, since 22 Dec: it had 60, and it can now switch on late in a task that already ran more).
     static let maxTotalSteps = 120
 
     let id = UUID()
@@ -175,8 +175,13 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private var lastLook: (steps: [ScreenStep], screen: String)?
     /// Repeats already told to the planner since the last progress.
     private var repeatWarnings = 0
-    /// This task works one step per look, checking the screenshot after each (like a person).
+    /// This look works one step at a time, checking the screenshot after each (like a person). Decided on every
+    /// look for the app in front (`ScreenOneStep.applies`), not once for the task.
     private(set) var oneStep = false
+    /// The app the last one-step looks were in (its clicks are the ones in `knownClicks`).
+    private var oneStepApp: String?
+    /// Looks of this task worked one step at a time: each adds a look to the round limit.
+    private var oneStepLooks = 0
     /// One step per look: the last step run, to catch the same click twice in a row.
     private var lastOneStep: ScreenStep?
     /// The click held back last round (the same click twice in a row); asked for again, Bibbles stops.
@@ -189,13 +194,26 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// Failed steps looked at again in a row, instead of ending the task (one step per look).
     private var recoveries = 0
     private var roundLimit: Int {
-        if oneStep { return Self.oneStepRounds }
-        guard !checklist.isEmpty, let lastTickRound, round - lastTickRound <= Self.progressLooks else { return Self.maxRounds }
-        return Self.progressingRounds
+        Self.lookLimit(progressing: Self.progressing(checklistEmpty: checklist.isEmpty, round: round, lastTickRound: lastTickRound),
+                        oneStepLooks: oneStepLooks)
+    }
+
+    nonisolated static func progressing(checklistEmpty: Bool, round: Int, lastTickRound: Int?) -> Bool {
+        guard !checklistEmpty, let lastTickRound else { return false }
+        return round - lastTickRound <= progressLooks
+    }
+
+    /// 25 looks, 40 while a part of the task plan was ticked lately. A look worked one step at a time does less, so
+    /// each adds one, up to `oneStepRounds` (a task worked that way throughout gets 40, as before; one look of it
+    /// in Terminal before the app opened adds one, not fifteen).
+    nonisolated static func lookLimit(progressing: Bool, oneStepLooks: Int) -> Int {
+        max(progressing ? progressingRounds : maxRounds, min(oneStepRounds, maxRounds + max(0, oneStepLooks)))
     }
     /// The look in which a part of the task plan was last ticked.
     private var lastTickRound: Int?
-    private var stepLimit: Int { oneStep ? Self.oneStepTotalSteps : Self.maxTotalSteps }
+    /// The same for every look: one step at a time can switch on late in a task, and a lower limit then would leave
+    /// no steps (steps cost nothing; looks do, and the round limit counts those).
+    private var stepLimit: Int { Self.maxTotalSteps }
     /// Why Bibbles stopped by itself (shown while testing): a limit hit, or a repeat.
     private var stopReason: String?
     /// Told to the planner when it plans the same steps again on an unchanged screen.
@@ -351,6 +369,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         thinkHarder = false
         wasStuck = false
         oneStep = false
+        oneStepApp = nil
+        oneStepLooks = 0
         lastOneStep = nil
         heldClick = nil
         knownClicks = []
@@ -497,11 +517,26 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     }
                 }
                 let details = MyDetailsStore.load()
-                if !self.oneStep, !apiOnly, ScreenOneStep.applies(bundleID: app.bundleIdentifier, isBrowser: snapshot.isBrowser,
-                                                                  controls: snapshot.controls.count) {
-                    self.oneStep = true
-                    Diagnostics.log("screen_agent", ["event": "oneStep", "app": app.bundleIdentifier ?? "?",
-                                                     "controls": snapshot.controls.count])
+                // One step per look or not, for the app this look is in (not the one in front when the task began).
+                let appKey = app.bundleIdentifier ?? app.localizedName ?? "?"
+                let oneStepNow = apiOnly ? (on: false, changed: self.oneStep, otherApp: false)
+                    : ScreenOneStep.decide(wasOn: self.oneStep, lastApp: self.oneStepApp, app: appKey,
+                                           bundleID: app.bundleIdentifier, isBrowser: snapshot.isBrowser,
+                                           controls: snapshot.controls.count)
+                if oneStepNow.changed {
+                    Diagnostics.log("screen_agent", ["event": "oneStep", "on": oneStepNow.on, "app": app.bundleIdentifier ?? "?",
+                                                     "controls": snapshot.controls.count, "round": self.round])
+                    // The last click and a held one were on another screen: the same click now isn't a repeat of them.
+                    self.lastOneStep = nil
+                    self.heldClick = nil
+                    self.replaysClicks = false
+                }
+                // Clicks that worked are places in one app's window.
+                if oneStepNow.otherApp { self.knownClicks = [] }
+                self.oneStep = oneStepNow.on
+                if oneStepNow.on {
+                    self.oneStepApp = appKey
+                    self.oneStepLooks += 1
                 }
                 // One step per look: the screen only, so the description doesn't offer scripting.
                 if self.oneStep { snapshot.scriptable = false }
@@ -832,7 +867,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 Diagnostics.log("screen_agent", ["event": "look", "round": self.round, "planned": plan.steps.count,
                                                  "kept": preview.actions.count, "dropped": preview.dropped.count,
                                                  "done": plan.done, "looksAgain": preview.looksAgain, "newApp": lookAtNewApp,
-                                                 "check": wasCheck,
+                                                 "check": wasCheck, "oneStep": self.oneStep,
                                                  "kinds": preview.actions.prefix(20).map(\.kindName).joined(separator: ",")])
                 if let answer = plan.answer { self.answer = answer }
                 if plan.done, let box = plan.resultBox { self.resultBox = box }

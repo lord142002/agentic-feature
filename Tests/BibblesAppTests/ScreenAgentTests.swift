@@ -1709,7 +1709,13 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(ScreenPlanParser.reasonKind(ScreenPlanParser.problem(with: ["action": "fly"])), "unknownAction")
         XCTAssertEqual(ScreenPlanParser.reasonKind(ScreenPlanParser.problem(with: "I will click Save")), "sentence")
         XCTAssertEqual(ScreenPlanParser.reasonKind(ScreenPlanParser.problem(with: ["action": "attach"])), "missing:attach")
-        XCTAssertEqual(ScreenPlanParser.reasonKind(ScreenPlanParser.problem(with: ["target": "Save"])), "noAction")
+        // A step without an action: the fields it had, by name from Bibbles' own list only.
+        XCTAssertEqual(ScreenPlanParser.reasonKind(ScreenPlanParser.problem(with: ["target": "Save"])), "noAction:target")
+        XCTAssertEqual(ScreenPlanParser.reasonKind(ScreenPlanParser.problem(with: ["x": 500, "y": 200, "label": "Volume"] as [String: Any])),
+                       "noAction:label+x+y")
+        XCTAssertEqual(ScreenPlanParser.reasonKind(ScreenPlanParser.problem(with: ["my secret words": 1, "keys": "cmd+a"] as [String: Any])),
+                       "noAction:keys+other")
+        XCTAssertEqual(ScreenPlanParser.reasonKind(ScreenPlanParser.problem(with: [String: Any]())), "noAction")
     }
 
     /// 22 Dec: "test files" kept the files guide (~590 tokens) in all 23 looks of a DaVinci Resolve task, and an
@@ -2329,6 +2335,46 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertTrue(ScreenOneStep.applies(bundleID: "com.example.canvas", isBrowser: false, controls: 3))
         XCTAssertFalse(ScreenOneStep.applies(bundleID: "com.apple.Notes", isBrowser: false, controls: 60))
         XCTAssertFalse(ScreenOneStep.applies(bundleID: "com.google.Chrome", isBrowser: true, controls: 2))
+        // Decided on every look for the app in front. 22 Dec: typed from Terminal (0 controls), the whole DaVinci
+        // Resolve task (95 controls) went one step per look. Once on in an app, it stays on until 20 controls.
+        XCTAssertFalse(ScreenOneStep.applies(bundleID: "com.google.Chrome", isBrowser: true, controls: 2, wasOn: true))
+        XCTAssertTrue(ScreenOneStep.applies(bundleID: "com.example.video", isBrowser: false, controls: 15, wasOn: true))
+        XCTAssertFalse(ScreenOneStep.applies(bundleID: "com.example.video", isBrowser: false, controls: 15))
+        var on = false, lastApp: String?, looks: [String] = []
+        for (app, controls) in [("Terminal", 0), ("Resolve", 15), ("Resolve", 4), ("Resolve", 15), ("Resolve", 95),
+                                ("Resolve", 8), ("Resolve", 5), ("Resolve", 95)] {
+            let next = ScreenOneStep.decide(wasOn: on, lastApp: lastApp, app: app, bundleID: app, isBrowser: false, controls: controls)
+            looks.append("\(app) \(controls): " + (next.on ? "on" : "off") + (next.changed ? " changed" : "")
+                         + (next.otherApp ? " otherApp" : ""))
+            on = next.on
+            if next.on { lastApp = app }
+        }
+        XCTAssertEqual(looks, ["Terminal 0: on changed otherApp", "Resolve 15: off changed", "Resolve 4: on changed otherApp",
+                               "Resolve 15: on", "Resolve 95: off changed", "Resolve 8: off", "Resolve 5: on changed",
+                               "Resolve 95: off changed"])
+        // Each look worked one step at a time adds one to the 25-look limit, up to 40 (40 while ticking parts off).
+        XCTAssertEqual(ScreenAgentSession.lookLimit(progressing: false, oneStepLooks: 0), 25)
+        XCTAssertEqual(ScreenAgentSession.lookLimit(progressing: false, oneStepLooks: 1), 26)
+        XCTAssertEqual(ScreenAgentSession.lookLimit(progressing: false, oneStepLooks: 30), 40)
+        XCTAssertEqual(ScreenAgentSession.lookLimit(progressing: true, oneStepLooks: 0), 40)
+        XCTAssertTrue(ScreenAgentSession.progressing(checklistEmpty: false, round: 17, lastTickRound: 9))
+        XCTAssertFalse(ScreenAgentSession.progressing(checklistEmpty: false, round: 18, lastTickRound: 9))
+        XCTAssertFalse(ScreenAgentSession.progressing(checklistEmpty: true, round: 10, lastTickRound: 9))
+        // A number box is one move even one step per look: double-click, select all, type, Return (or OK).
+        let speed: [ScreenStep] = [.doubleClick(x: 0.5, y: 0.4, label: "Speed"), .key("cmd+a", final: false), .type("150"),
+                                   .key("return", final: false), .click(x: 0.1, y: 0.1, label: "Home", final: false)]
+        XCTAssertEqual(ScreenOneStep.typingLength(speed), 4)
+        XCTAssertEqual(ScreenOneStep.first(of: ScreenPlan(summary: "", steps: speed)).steps, Array(speed.prefix(4)))
+        let zoom: [ScreenStep] = [.click(x: 0.5, y: 0.4, label: "Zoom", final: false), .key("⌘A", final: false), .type("1.2"),
+                                  .press("OK")]
+        XCTAssertEqual(ScreenOneStep.first(of: ScreenPlan(summary: "", steps: zoom)).steps, zoom)
+        XCTAssertTrue(ScreenStep.press("Done").finishesTyping)
+        XCTAssertFalse(ScreenStep.press("Format").finishesTyping)
+        XCTAssertFalse(ScreenStep.key("cmd+shift+a", final: false).selectsAll)
+        // A click that sends isn't a box: it stays a step of its own.
+        let send: [ScreenStep] = [.click(x: 0.5, y: 0.4, label: "Send", final: true), .key("cmd+a", final: false), .type("x")]
+        XCTAssertEqual(ScreenOneStep.typingLength(send), 0)
+        XCTAssertTrue(ScreenOneStep.note.contains("a number box → double-click it, select all (cmd+a), type the number, press return"))
         // At most two steps from one look (type 50, then OK); the rest is planned from the next screenshot.
         let plan = ScreenPlan(summary: "Format", steps: [.click(x: 0.1, y: 0.2, label: "Home", final: false),
                                                          .click(x: 0.3, y: 0.4, label: "Conditional Formatting", final: false),

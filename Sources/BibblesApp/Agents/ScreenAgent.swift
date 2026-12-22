@@ -133,10 +133,25 @@ extension ScreenStep {
         switch self {
         case let .key(name, _):
             return ["return", "enter"].contains(name.lowercased().trimmingCharacters(in: .whitespaces))
-        case .click(_, _, let label, _), .clickItem(_, let label, _):
+        case .click(_, _, let label, _), .clickItem(_, let label, _), .press(let label):
             return ["ok", "apply", "done"].contains(Self.target(label).trimmingCharacters(in: .whitespacesAndNewlines))
         default:
             return false
+        }
+    }
+
+    /// Cmd+A: selects what a box holds, so the typing after it replaces it.
+    var selectsAll: Bool {
+        guard case let .key(name, _) = self else { return false }
+        return ScreenKeys.normalizedParts(name) == ["cmd", "a"]
+    }
+
+    /// A click or double-click that puts the cursor in a box (not one that sends or buys).
+    var focusesBox: Bool {
+        switch self {
+        case let .click(_, _, _, final), let .clickItem(_, _, final): return !final
+        case .doubleClick: return true
+        default: return false
         }
     }
 
@@ -736,14 +751,33 @@ enum ScreenPlanParser {
         return combo(object["keys"]) ?? combo(object["key"]) ?? combo(object["shortcut"])
     }
 
-    /// Why a step couldn't be used, in plain words.
+    /// Field names a step can have, for the developer log of a step without an action (22 Dec: one such plan ended a
+    /// Terra run's look; which fields it had says what it meant).
+    static let fieldNames: Set<String> = [
+        "x", "y", "to_x", "to_y", "label", "text", "value", "keys", "key", "shortcut", "ms", "seconds", "path", "element",
+        "field", "option", "name", "url", "link", "app", "application", "folder", "file", "files", "final", "double",
+        "direction", "amount", "tool", "input", "target", "title", "query", "on", "count", "button", "point", "coordinate",
+        "coordinates", "position", "note", "notes", "body", "subject", "recipients", "hold", "select_all", "step", "kind",
+        "type", "done", "summary", "answer", "result_box", "working_on", "checklist", "needs_user", "script", "code",
+        "mode", "level", "content", "message", "description", "reason", "thought", "menu", "item", "items", "to",
+        "from", "number", "index", "id", "role", "steps", "wait", "duration"
+    ]
+
     /// Why a step couldn't be read, as a short code for the developer log (never the step's own words): "sentence",
     /// "noAction", "unknownAction", "missing:attach"… 22 Dec: plans that couldn't be used cost a paid call each, and the
     /// log only had their count.
     static func reasonKind(_ reason: String) -> String {
         if reason.hasPrefix("the planner wrote a sentence") { return "sentence" }
         if reason.hasPrefix("the planner's step was empty") { return "empty" }
-        if reason.hasPrefix("a step without an action") { return "noAction" }
+        if reason.hasPrefix("a step without an action") {
+            // The fields it had instead (what it meant), named only from Bibbles' own list: any other is "other".
+            guard let open = reason.range(of: "(it had: "), let close = reason.range(of: ")", options: .backwards),
+                  open.upperBound <= close.lowerBound else { return "noAction" }
+            let names = reason[open.upperBound..<close.lowerBound].components(separatedBy: ", ")
+                .filter { !$0.isEmpty && $0 != "nothing" }
+                .map { fieldNames.contains($0) ? $0 : "other" }
+            return names.isEmpty ? "noAction" : "noAction:" + names.joined(separator: "+")
+        }
         if reason.hasSuffix("isn't something Bibbles can do") { return "unknownAction" }
         if reason.contains("is never pressed") { return "blockedKey" }
         if reason.contains("isn't a key Bibbles knows") { return "unknownKey" }
@@ -3744,10 +3778,27 @@ enum ScreenOneStep {
                                           "com.microsoft.Outlook", "com.microsoft.onenote.mac"]
     /// Fewer named controls than this (outside browsers): the app can't be read by name.
     static let fewControls = 8
+    /// Once on in an app, one step per look stays on until its screen has this many named controls again, so a
+    /// screen with about `fewControls` doesn't switch it on and off look after look.
+    static let enoughControls = 20
 
-    static func applies(bundleID: String?, isBrowser: Bool, controls: Int) -> Bool {
+    /// Decided on every look, for the app that look is in. 22 Dec: decided once, at the start, a task typed while
+    /// Terminal was in front (0 controls) went one step per look in DaVinci Resolve (95 controls) for all 25 looks:
+    /// a number box took two looks, nothing streamed, and a click asked for twice stopped the task.
+    /// `wasOn`: the last look went one step at a time in this same app.
+    static func applies(bundleID: String?, isBrowser: Bool, controls: Int, wasOn: Bool = false) -> Bool {
         if officeApps.contains(bundleID ?? "") { return true }
-        return !isBrowser && controls < fewControls
+        return !isBrowser && controls < (wasOn ? enoughControls : fewControls)
+    }
+
+    /// This look's choice from the last look's: `on`; `changed` when it switched on or off, or is on in another app
+    /// (what the last look clicked doesn't count as the step before); `otherApp` when it's on in an app other than
+    /// the one of the clicks remembered so far. `lastApp`: the app of the last look that went one step at a time.
+    static func decide(wasOn: Bool, lastApp: String?, app: String, bundleID: String?, isBrowser: Bool,
+                       controls: Int) -> (on: Bool, changed: Bool, otherApp: Bool) {
+        let sameApp = lastApp == app
+        let on = applies(bundleID: bundleID, isBrowser: isBrowser, controls: controls, wasOn: wasOn && sameApp)
+        return (on, on != wasOn || (on && !sameApp), on && !sameApp)
     }
 
     /// Before the next screenshot: menus and lists take a moment to appear. Excel's Conditional
@@ -3797,7 +3848,7 @@ enum ScreenOneStep {
             one.done = false
             return one
         }
-        var kept = Array(steps.prefix(maxStepsPerLook))
+        var kept = Array(steps.prefix(max(maxStepsPerLook, typingLength(steps))))
         if kept.count < steps.count, case .type? = kept.last, steps[kept.count].finishesTyping {
             kept.append(steps[kept.count])
         }
@@ -3805,6 +3856,19 @@ enum ScreenOneStep {
         one.steps = kept
         one.done = false
         return one
+    }
+
+    /// A value typed into a box is one move: the click or double-click that puts the cursor in it, select all
+    /// (cmd+a), the typing, and the Return or OK that finishes it. 22 Dec, one step per look: each number box in
+    /// DaVinci Resolve took two looks (double-click and select all, then type and OK). How many of the first steps
+    /// that is; 0 when they don't type into a box.
+    static func typingLength(_ steps: [ScreenStep]) -> Int {
+        var count = steps.first?.focusesBox == true ? 1 : 0
+        if steps.indices.contains(count), steps[count].selectsAll { count += 1 }
+        guard steps.indices.contains(count), case .type = steps[count] else { return 0 }
+        count += 1
+        if steps.indices.contains(count), steps[count].finishesTyping { count += 1 }
+        return count
     }
 
     /// At most this many clicks replayed in one look (Conditional Formatting ▸ Highlight Cells Rules ▸ Text that
@@ -3877,7 +3941,8 @@ enum ScreenOneStep {
         screenshot (x and y, the centre of the thing), a key, or typing. In the SAME answer, add the step that \
         finishes it when its target is already on this screenshot and nothing else in that box or dialog still needs \
         changing: you type a value → also click OK (or press return); you pick an option in a list that is already \
-        open → also click OK; the Name Box → click it, type the range, press return. Leave OK for the next look only \
+        open → also click OK; the Name Box → click it, type the range, press return; a number box → double-click it, \
+        select all (cmd+a), type the number, press return, all four in that answer. Leave OK for the next look only \
         when something else in the dialog must change first (another option, the format). Never a second step after a \
         click that opens a menu, sub-menu, list or dialog, except to go a way that already worked (below). Bibbles runs them and shows you the new screenshot. On \
         that screenshot, first check your last step worked (the menu opened, the right item is highlighted, the box \
