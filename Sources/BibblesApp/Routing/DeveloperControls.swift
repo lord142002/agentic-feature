@@ -335,7 +335,7 @@ final class DeveloperControls: ObservableObject {
     func testOpenAICache() {
         guard !cacheTestRunning else { return }
         cacheTestRunning = true
-        show("Testing the OpenAI cache (6 short calls, about 30 seconds)…")
+        show("Testing the OpenAI cache (12 short calls, about a minute)…")
         Task {
             let result = await OpenAICacheProbe.run()
             cacheTestRunning = false

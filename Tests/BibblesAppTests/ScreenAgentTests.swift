@@ -1773,32 +1773,42 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(AgentPlanner.markPlace(ModelCatalog.gpt62Sol, system: "S", user: user), "auto+key")
     }
 
-    func testTheOpenAICacheTestMarksLikeALookAndChangesOnlyTheEnd() {
+    func testTheOpenAICacheTestMarksLikeALookAndChangesOnlyTheEnd() throws {
         let model = ModelCatalog.gpt6Luna
-        let text = OpenAICacheProbe.instructions("run1", door: "chat")
+        let text = OpenAICacheProbe.instructions("run1", way: "text")
         XCTAssertGreaterThan(text.count, 9_000, "over OpenAI's 1,024-token least, with room")
-        XCTAssertFalse(text.contains("Bibbles Demo"), "made-up text only")
-        let first = OpenAICacheProbe.chatBody(model: model, instructions: text, call: 1)
-        let second = OpenAICacheProbe.chatBody(model: model, instructions: text, call: 2)
-        let third = OpenAICacheProbe.chatBody(model: model, instructions: text, call: 3)
         func json(_ body: [String: Any]) -> String {
             String(data: try! JSONSerialization.data(withJSONObject: body, options: .sortedKeys), encoding: .utf8)!
         }
-        XCTAssertEqual(json(first), json(second), "the second call is the same request")
-        XCTAssertNotEqual(json(first), json(third), "the third changes only after the marks")
-        XCTAssertEqual((first["prompt_cache_options"] as? [String: Any])?["mode"] as? String, "explicit")
-        let responses = OpenAICacheProbe.responsesBody(model: model, instructions: text, call: 1)
-        XCTAssertEqual(responses["store"] as? Bool, false)
-        XCTAssertNotNil(responses["input"])
-        let calls = [OpenAICacheProbe.Call(door: "chat", number: 1, read: 0, wrote: 2700, problem: nil),
-                     OpenAICacheProbe.Call(door: "chat", number: 2, read: 2700, wrote: 0, problem: nil),
-                     OpenAICacheProbe.Call(door: "chat", number: 3, read: 0, wrote: 2700, problem: nil),
-                     OpenAICacheProbe.Call(door: "responses", number: 1, read: 0, wrote: 2700, problem: nil),
-                     OpenAICacheProbe.Call(door: "responses", number: 2, read: 2700, wrote: 0, problem: nil),
-                     OpenAICacheProbe.Call(door: "responses", number: 3, read: 2690, wrote: 10, problem: nil)]
+        func body(_ way: String, _ number: Int) -> [String: Any] {
+            OpenAICacheProbe.body(way: way, model: model, instructions: text, call: number,
+                                  picture: way.hasPrefix("picture") ? OpenAICacheProbe.picture(look: number) : nil)
+        }
+        for way in OpenAICacheProbe.ways {
+            XCTAssertEqual(json(body(way, 1)), json(body(way, 2)), way + ": the second call is the same request")
+            XCTAssertNotEqual(json(body(way, 1)), json(body(way, 3)), way + ": the third changes only after the marks")
+            XCTAssertEqual((body(way, 1)["prompt_cache_options"] as? [String: Any])?["mode"] as? String, "explicit")
+        }
+        let picture = try XCTUnwrap(OpenAICacheProbe.picture(look: 1))
+        XCTAssertNotEqual(picture, OpenAICacheProbe.picture(look: 3), "look 3 has another picture")
+        // A screenshot after the marks, in the same message; or in a message of its own, last.
+        let same = body("picture", 1)["messages"] as? [[String: Any]] ?? []
+        XCTAssertEqual(same.count, 2)
+        XCTAssertEqual(((same.last?["content"] as? [[String: Any]])?.last?["type"]) as? String, "image_url")
+        let apart = body("pictureApart", 1)["messages"] as? [[String: Any]] ?? []
+        XCTAssertEqual(apart.count, 3)
+        XCTAssertEqual((apart.last?["content"] as? [[String: Any]])?.map { $0["type"] as? String ?? "" }, ["image_url"])
+        XCTAssertNil(body("text", 1)["response_format"])
+        XCTAssertEqual(((body("format", 1)["response_format"] as? [String: Any])?["json_schema"] as? [String: Any])?["strict"] as? Bool,
+                       true)
+        let calls = [OpenAICacheProbe.Call(way: "text", number: 2, read: 3232, wrote: 0, problem: nil),
+                     OpenAICacheProbe.Call(way: "text", number: 3, read: 3232, wrote: 0, problem: nil),
+                     OpenAICacheProbe.Call(way: "picture", number: 2, read: 4000, wrote: 0, problem: nil),
+                     OpenAICacheProbe.Call(way: "picture", number: 3, read: 0, wrote: 3232, problem: nil)]
         let summary = OpenAICacheProbe.summary(calls, model: model)
-        XCTAssertTrue(summary.contains("chat: reads only a whole repeat"))
-        XCTAssertTrue(summary.contains("responses: reads the marked start"))
+        XCTAssertTrue(summary.contains("text: reads the marked start"))
+        XCTAssertTrue(summary.contains("picture: reads only a whole repeat"))
+        XCTAssertFalse(summary.contains("format"), "only the ways that ran")
     }
 
     func testTheCacheLogHasWritesAsWellAsReads() {

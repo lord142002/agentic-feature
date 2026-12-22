@@ -1,5 +1,9 @@
 #if BIBBLES_DEVELOPER
 import Foundation
+#if canImport(ImageIO)
+import CoreGraphics
+import ImageIO
+#endif
 
 // The reusable agent pipeline (developer builds only):
 // scan → summarize → plan → apply + validate → preview → execute → undo → summary.
@@ -1353,23 +1357,28 @@ final class AgentLog {
     }
 }
 /// Settings → Developer → Test OpenAI cache: does OpenAI read a written cache back? (22 Dec: GPT-6 looks marked by hand
-/// wrote the same 6.6k tokens on every look and read none.) The same made-up text (never the user's), marked like a
-/// screen look, three calls per door: the first writes, the second is the same request (a read if reads work at all),
-/// the third changes only what comes after the marks (a read if the marked start is reused). Chat Completions, then
-/// the Responses API. About 3k tokens a call.
+/// wrote the same ~6.6k tokens, give or take a few, on every look and read none; this test, with text only, read the
+/// marked start back on both doors.) The same made-up text (never the user's), marked like a screen look, three calls
+/// a way: the first writes, the second is the same request, the third changes only what comes after the marks (a read
+/// there means the marked start is reused). Each way adds one thing a screen look has: a screenshot after the marks
+/// (a made-up picture, one colour per look), the screenshot in a message of its own, the screen plan's JSON format.
+/// About 3k tokens a call.
 enum OpenAICacheProbe {
     struct Call: Equatable {
-        let door: String
+        let way: String
         let number: Int
         let read: Int
         let wrote: Int
         let problem: String?
     }
 
+    /// text: as before; picture: a screenshot after the marks; pictureApart: the screenshot in its own message, last;
+    /// format: the screen plan's strict JSON format.
+    static let ways = ["text", "picture", "pictureApart", "format"]
     static let lines = 160
 
-    static func instructions(_ run: String, door: String) -> String {
-        "Cache test \(run) (\(door)). Answer with the single word ok.\n"
+    static func instructions(_ run: String, way: String) -> String {
+        "Cache test \(run) (\(way)). Answer with the single word ok.\n"
             + (1...lines).map { "Line \($0): Bibbles is checking whether a written cache is read back on the next request." }
                 .joined(separator: "\n")
     }
@@ -1378,29 +1387,50 @@ enum OpenAICacheProbe {
 
     static func tail(_ number: Int) -> String { number == 3 ? "Look 2: still say ok." : "Look 1: say ok." }
 
-    static func chatBody(model: ModelChoice, instructions: String, call number: Int) -> [String: Any] {
+    static func body(way: String, model: ModelChoice, instructions: String, call number: Int, picture: Data?) -> [String: Any] {
         let mark: [String: Any] = ["mode": "explicit"]
-        return ["model": AgentPlanner.openAIModelID(model),
-                "messages": [["role": "system", "content": [["type": "text", "text": instructions, "prompt_cache_breakpoint": mark]]],
-                             ["role": "user", "content": [["type": "text", "text": request, "prompt_cache_breakpoint": mark],
-                                                          ["type": "text", "text": tail(number)]]]],
-                "max_completion_tokens": 400, "reasoning_effort": "low",
-                "prompt_cache_options": AgentPlanner.explicitCacheOptions,
-                "prompt_cache_key": AgentPlanner.openAICacheKey(instructions)]
+        var user: [[String: Any]] = [["type": "text", "text": request, "prompt_cache_breakpoint": mark],
+                                     ["type": "text", "text": tail(number)]]
+        let image: [String: Any]? = picture.map {
+            ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + $0.base64EncodedString(), "detail": "high"]]
+        }
+        var messages: [[String: Any]] = [["role": "system", "content": [["type": "text", "text": instructions,
+                                                                          "prompt_cache_breakpoint": mark]]]]
+        if way == "picture", let image { user.append(image) }
+        messages.append(["role": "user", "content": user])
+        if way == "pictureApart", let image { messages.append(["role": "user", "content": [image]]) }
+        var body: [String: Any] = ["model": AgentPlanner.openAIModelID(model), "messages": messages,
+                                   "max_completion_tokens": way == "format" ? 2_000 : 400, "reasoning_effort": "low",
+                                   "prompt_cache_options": AgentPlanner.explicitCacheOptions,
+                                   "prompt_cache_key": AgentPlanner.openAICacheKey(instructions)]
+        if way == "format" {
+            body["response_format"] = ["type": "json_schema",
+                                       "json_schema": ["name": "screen_plan", "strict": true, "schema": ScreenPlanParser.strictSchema]]
+        }
+        return body
     }
 
-    static func responsesBody(model: ModelChoice, instructions: String, call number: Int) -> [String: Any] {
-        let mark: [String: Any] = ["mode": "explicit"]
-        return ["model": AgentPlanner.openAIModelID(model),
-                "input": [["role": "developer", "content": [["type": "input_text", "text": instructions, "prompt_cache_breakpoint": mark]]],
-                          ["role": "user", "content": [["type": "input_text", "text": request, "prompt_cache_breakpoint": mark],
-                                                       ["type": "input_text", "text": tail(number)]]]],
-                "max_output_tokens": 400, "reasoning": ["effort": "low"], "store": false,
-                "prompt_cache_options": AgentPlanner.explicitCacheOptions,
-                "prompt_cache_key": AgentPlanner.openAICacheKey(instructions)]
+    /// A made-up picture the size of a small screenshot: one colour for looks 1 and 2, another for look 3.
+    static func picture(look: Int) -> Data? {
+        #if canImport(ImageIO)
+        let width = 1_024, height = 640
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        context.setFillColor(look == 3 ? CGColor(red: 0.2, green: 0.5, blue: 0.9, alpha: 1)
+                                       : CGColor(red: 0.9, green: 0.4, blue: 0.2, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        context.fill(CGRect(x: 100 * look, y: 200, width: 300, height: 120))
+        guard let image = context.makeImage() else { return nil }
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data as CFMutableData, "public.jpeg" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality as String: 0.7] as CFDictionary)
+        return CGImageDestinationFinalize(destination) ? data as Data : nil
+        #else
+        return nil
+        #endif
     }
-
-    static let responsesURL = URL(string: "https://api.openai.com/v1/responses")!
 
     /// The GPT-6 model the screen agent uses, else GPT-6 Luna (the cheapest).
     static func model() -> ModelChoice? {
@@ -1411,48 +1441,51 @@ enum OpenAICacheProbe {
         guard let model = model() else { return ("Test OpenAI cache needs the OpenAI key saved above.", true) }
         let run = String(UUID().uuidString.prefix(8))
         var calls: [Call] = []
-        for door in ["chat", "responses"] {
-            let text = instructions(run, door: door)
+        for way in ways {
+            let text = instructions(run, way: way)
             for number in 1...3 {
                 if number > 1 { try? await Task.sleep(nanoseconds: 3_000_000_000) }
-                calls.append(await call(door: door, number: number, model: model, instructions: text, session: session))
+                let picture = way.hasPrefix("picture") ? Self.picture(look: number) : nil
+                calls.append(await call(way: way, number: number, model: model, instructions: text, picture: picture,
+                                        session: session))
             }
         }
         return (summary(calls, model: model), calls.contains { $0.problem != nil })
     }
 
-    static func call(door: String, number: Int, model: ModelChoice, instructions: String, session: URLSession) async -> Call {
+    static func call(way: String, number: Int, model: ModelChoice, instructions: String, picture: Data?,
+                     session: URLSession) async -> Call {
         let started = Date()
         do {
-            let body = door == "chat" ? chatBody(model: model, instructions: instructions, call: number)
-                : responsesBody(model: model, instructions: instructions, call: number)
-            var request = URLRequest(url: door == "chat" ? AgentPlanner.openAIChatURL : responsesURL)
+            if way.hasPrefix("picture"), picture == nil { throw LocalBackendError.invalidResponse("no test picture") }
+            var request = URLRequest(url: AgentPlanner.openAIChatURL)
             request.httpMethod = "POST"
             request.timeoutInterval = LocalBackend.timeout
             request.setValue("Bearer " + (try LocalBackend.key(.openai)), forHTTPHeaderField: "Authorization")
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            request.httpBody = try JSONSerialization.data(withJSONObject: body(way: way, model: model, instructions: instructions,
+                                                                                call: number, picture: picture))
             let data = try await LocalBackend.send(request, provider: "OpenAI", slot: .openai, session: session)
             let fields = ChatStreamParser.cacheFields(inReply: data)
             let usage = LocalCostLog.usage(in: data)
             LocalCostLog.shared.record(LocalCostLog.Entry(
-                date: Date(), feature: "cache test \(door) \(number)", model: AgentPlanner.loggedModel(model),
+                date: Date(), feature: "cache test \(way) \(number)", model: AgentPlanner.loggedModel(model),
                 inputTokens: usage.input, outputTokens: usage.output,
                 cost: ModelCatalog.estimatedCost(model: model.id, inputTokens: usage.input, outputTokens: usage.output),
                 milliseconds: Int(Date().timeIntervalSince(started) * 1000)))
-            let found = Call(door: door, number: number, read: Int(fields["cached_tokens"] ?? 0),
+            let found = Call(way: way, number: number, read: Int(fields["cached_tokens"] ?? 0),
                              wrote: Int(fields["cache_write_tokens"] ?? 0), problem: nil)
             log(found, model: model, input: usage.input)
             return found
         } catch {
-            let found = Call(door: door, number: number, read: 0, wrote: 0, problem: String(error.localizedDescription.prefix(120)))
+            let found = Call(way: way, number: number, read: 0, wrote: 0, problem: String(error.localizedDescription.prefix(120)))
             log(found, model: model, input: nil)
             return found
         }
     }
 
     private static func log(_ call: Call, model: ModelChoice, input: Int?) {
-        var entry: [String: Any] = ["event": "cacheTest", "door": call.door, "call": call.number, "model": model.id,
+        var entry: [String: Any] = ["event": "cacheTest", "way": call.way, "call": call.number, "model": model.id,
                                     "cached_tokens": call.read, "cache_write_tokens": call.wrote, "input": input ?? -1]
         // The provider's own words about its own fields (never the user's): which field it refused.
         if let problem = call.problem { entry["problem"] = problem.replacingOccurrences(of: " ", with: "_") }
@@ -1460,8 +1493,8 @@ enum OpenAICacheProbe {
     }
 
     static func summary(_ calls: [Call], model: ModelChoice) -> String {
-        func door(_ name: String) -> String {
-            let mine = calls.filter { $0.door == name }
+        func way(_ name: String) -> String {
+            let mine = calls.filter { $0.way == name }
             if let problem = mine.first(where: { $0.problem != nil })?.problem { return "\(name): failed (\(problem))" }
             let parts = mine.map { "\($0.number) read \($0.read)/wrote \($0.wrote)" }.joined(separator: ", ")
             let same = mine.first { $0.number == 2 }?.read ?? 0
@@ -1469,7 +1502,8 @@ enum OpenAICacheProbe {
             let verdict = changed > 0 ? "reads the marked start" : same > 0 ? "reads only a whole repeat" : "never reads"
             return "\(name): \(verdict) (\(parts))"
         }
-        return "OpenAI cache, \(AgentPlanner.loggedModel(model)): " + door("chat") + " · " + door("responses")
+        let seen = ways.filter { name in calls.contains { $0.way == name } }
+        return "OpenAI cache, \(AgentPlanner.loggedModel(model)): " + seen.map(way).joined(separator: " · ")
     }
 }
 
