@@ -306,6 +306,47 @@ enum ScreenScriptOutcome {
 }
 /// After typing into a box: does the box show what was typed? (A dialog's old "0" left in front of
 /// "50", or nothing at all.) Only short values are checked; text added to a longer text is fine.
+/// A box Bibbles typed into and pressed Return in, read back afterwards: the app's own word that the value is set.
+/// 22 Dec, DaVinci Resolve: with nothing to show for it, the planner went back three looks to show a zoom it had set,
+/// and the check at the end couldn't see two values in panels no longer open (it passed them unseen).
+enum ScreenReadBack {
+    static let prefix = "Read back from the app: "
+
+    /// Numbers only (a speed, a size, a volume): not a web address or a search, which say nothing about a setting.
+    static func applies(typed: String) -> Bool {
+        typed.count <= 30 && !typed.contains("\n") && ScreenTypedCheck.number(typed) != nil
+    }
+
+    /// The history line: what was typed and what the box shows now (the box's name when the app gives one).
+    static func line(typed: String, shown: String, box: String) -> String {
+        prefix + "typed “\(typed)” and pressed Return; " + (box.isEmpty ? "the box" : "the “\(box)” box")
+            + " now shows “\(Self.shown(shown))”"
+    }
+
+    /// The box kept what was typed (a number the same number however it is written: 150 → 150.00).
+    static func kept(typed: String, shown: String) -> Bool {
+        !shown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && ScreenTypedCheck.problem(typed: typed, shown: shown) == nil
+    }
+
+    /// After Return the box shows something else: the app didn't take it (out of range, or the box went back).
+    static func notKept(typed: String, shown: String) -> String {
+        "After typing “\(typed)” and pressing Return, the box shows “\(Self.shown(shown))”: the app didn't keep it "
+            + "(it may be out of range, or the box went back). Look at it before going on."
+    }
+
+    /// For the check at the end: the values, after the text read from the screen.
+    static func forChecker(_ lines: [String]) -> String {
+        guard !lines.isEmpty else { return "" }
+        return "\n\nValues the app itself reported right after Bibbles typed them and pressed Return (exact):\n"
+            + lines.suffix(12).joined(separator: "\n")
+    }
+
+    private static func shown(_ text: String) -> String {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.count > 40 ? String(text.prefix(40)) + "…" : text
+    }
+}
+
 enum ScreenTypedCheck {
     static func problem(typed: String, shown: String) -> String? {
         let typed = typed.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -341,7 +382,7 @@ enum ScreenTypedCheck {
             + "screenshot, it didn't take: " + numberBoxHow(typed)
     }
 
-    private static func number(_ text: String) -> Double? {
+    static func number(_ text: String) -> Double? {
         let cleaned = text.replacingOccurrences(of: ",", with: "").replacingOccurrences(of: "$", with: "")
             .replacingOccurrences(of: "₹", with: "").trimmingCharacters(in: .whitespaces)
         return Double(cleaned)

@@ -139,5 +139,26 @@ final class ScreenScriptTests: XCTestCase {
             ["action": "click", "x": 500, "y": 300, "label": "Speed"])),
                        .click(x: 0.5, y: 0.3, label: "Speed", final: false))
     }
+
+    /// 22 Dec, DaVinci Resolve: a number box read back after Return is the app's own word that the value is set.
+    func testANumberBoxReadBackAfterReturnSaysTheValueIsSet() {
+        XCTAssertTrue(ScreenReadBack.applies(typed: "150"))
+        XCTAssertTrue(ScreenReadBack.applies(typed: "-6"))
+        XCTAssertFalse(ScreenReadBack.applies(typed: "google.com"))
+        XCTAssertFalse(ScreenReadBack.applies(typed: "best laptops"))
+        XCTAssertTrue(ScreenReadBack.kept(typed: "150", shown: "150.00"))
+        XCTAssertTrue(ScreenReadBack.kept(typed: "1.2", shown: "1.200"))
+        XCTAssertFalse(ScreenReadBack.kept(typed: "150", shown: "100.00"))
+        XCTAssertFalse(ScreenReadBack.kept(typed: "150", shown: ""))
+        let line = ScreenReadBack.line(typed: "150", shown: "150.00", box: "")
+        XCTAssertEqual(line, "Read back from the app: typed “150” and pressed Return; the box now shows “150.00”")
+        XCTAssertTrue(ScreenAgentPrompt.isData(line))
+        XCTAssertTrue(ScreenAgentPrompt.compactHistory(Array(repeating: "Click “X”", count: 20) + [line]).contains("150.00"))
+        XCTAssertTrue(ScreenReadBack.forChecker([line]).contains("Values the app itself reported"))
+        XCTAssertEqual(ScreenReadBack.forChecker([]), "")
+        XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("READ BACK: a line \"Read back from the app: …\""))
+        XCTAssertTrue(ScreenVerifier.instruction.contains("READ BACK: values listed under"))
+    }
+
 }
 #endif

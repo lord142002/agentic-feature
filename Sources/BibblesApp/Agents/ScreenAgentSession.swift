@@ -116,6 +116,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private var checkerFindings: ScreenVerifier.Findings?
     /// Parts the last check couldn't see (can't see is not a pass: the card says so).
     private var verifyUnseen: [ScreenVerifier.Item] = []
+    /// What boxes read back after typing and Return, this task (`ScreenReadBack`): evidence for the check at the end.
+    private var readBackLines: [String] = []
     /// Rounds that only made unseen parts show, and whether this round is one (only steps that look run).
     private var lookCloserPasses = 0
     private var lookingCloser = false
@@ -1052,6 +1054,11 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         if let failedLine { self.history.append(failedLine) }
         // What a web search found: the next look plans with it (kept in full).
         self.history += roundResult.foundOnWeb
+        // Boxes the app read back after typing, with the part of the task being worked on: for the planner and the check.
+        let part = self.checklist.items.indices.contains(self.checklist.current) ? self.checklist.items[self.checklist.current] : nil
+        let readBack = roundResult.readBack.map { $0 + (part.map { " (for “\($0)”)" } ?? "") }
+        self.history += readBack
+        self.readBackLines += readBack
         self.knownFiles += roundResult.knownFiles
         self.totalStepsDone += roundResult.done - roundResult.waits
         self.log.executeMilliseconds = (self.log.executeMilliseconds ?? 0) + Int(Date().timeIntervalSince(roundStarted) * 1000)
@@ -1289,6 +1296,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         result.connectedLink = part.connectedLink ?? result.connectedLink
         result.madeTables += part.madeTables
         result.foundOnWeb += part.foundOnWeb
+        result.readBack += part.readBack
     }
 
     func stop() {
@@ -1395,6 +1403,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             let pendingShot = Task.detached(priority: .userInitiated) { await ScreenVerifier.capture(center: center) }
             let snapshot = await ScreenAX.snapshot(of: app)
             let screenText = ScreenVerifier.trimmedText(now: snapshot.describe(details: MyDetailsStore.load()), before: beforeText)
+                + ScreenReadBack.forChecker(self.readBackLines)
             let shot = await pendingShot.value
             guard !Task.isCancelled else { return }
             guard let shot else { self.verified(nil, check: check); return }
