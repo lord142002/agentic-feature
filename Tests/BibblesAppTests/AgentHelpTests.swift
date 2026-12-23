@@ -151,6 +151,78 @@ final class AgentHelpTests: XCTestCase {
         XCTAssertEqual(moved.role, .planner)
     }
 
+    /// 23 Dec, Resolve: Terra imported the wrong file, looked for the video, asked which one, and imported the one the
+    /// user named. With the question and its answer the part reached 5 looks, and Sonnet 5.6 came for two easy looks.
+    func testAnAnswerToBibblesQuestionCountsThePartsLooksAfresh() {
+        var unanswered = Ladder(light: false)
+        for _ in 1...5 { unanswered.looked(.init(part: 0)) }
+        XCTAssertEqual(unanswered.role, .helper, "the same looks without an answer: the help")
+        var ladder = Ladder(light: false)
+        for _ in 1...4 { ladder.looked(.init(part: 0)) }
+        ladder.roundEnded(wentWrong: true, progressed: false)
+        ladder.questionAnswered()
+        XCTAssertEqual(ladder.partLooks, 0)
+        XCTAssertEqual(ladder.badInARow, 0)
+        for look in 1...4 {
+            ladder.looked(.init(part: 0))
+            XCTAssertEqual(ladder.role, .planner, "look \(look) after the answer")
+        }
+        ladder.roundEnded(wentWrong: true, progressed: false)
+        XCTAssertEqual(ladder.role, .planner, "a bad look before the question and one after aren't two in a row")
+        ladder.looked(.init(part: 0))
+        XCTAssertEqual(ladder.role, .helper, "5 looks after the answer: stuck after all")
+        XCTAssertEqual(ladder.reason, .partLooks)
+        let log = ladder.looked(.init(part: 1, ticked: true))
+        XCTAssertEqual(log, Ladder.PartLog(part: 0, looks: 9, bad: 2, by: "help", helped: true), "every look is logged")
+        XCTAssertEqual(ladder.role, .planner)
+        // Haiku asked: Haiku goes on, with its own 4 looks again.
+        var small = Ladder(light: true)
+        for _ in 1...3 { small.looked(.init(part: 0)) }
+        small.questionAnswered()
+        for _ in 1...3 { small.looked(.init(part: 0)) }
+        XCTAssertTrue(small.usesLightModel)
+        small.looked(.init(part: 0))
+        XCTAssertFalse(small.usesLightModel)
+    }
+
+    func testTheHelpOrItsBackupGoesOnAfterAnAnswer() {
+        // Sonnet asked: Sonnet goes on, its looks counted afresh.
+        var ladder = Ladder(light: false)
+        ladder.looked(.init(part: 0, caught: .loop))
+        for _ in 1...5 { ladder.looked(.init(part: 0)) }
+        ladder.questionAnswered()
+        XCTAssertEqual(ladder.role, .helper)
+        XCTAssertEqual(ladder.helpLooks, 0)
+        XCTAssertEqual(models(ladder), [help.id, backup.id])
+        for _ in 1...5 { ladder.looked(.init(part: 0)) }
+        XCTAssertFalse(ladder.mustAsk, "5 more help looks after the answer")
+        ladder.looked(.init(part: 0))
+        XCTAssertTrue(ladder.mustAsk)
+        // The look that ran the help out asked too: the answer is enough, no stuck question right after it.
+        ladder.questionAnswered()
+        XCTAssertFalse(ladder.mustAsk)
+        XCTAssertEqual(ladder.role, .helper)
+        XCTAssertEqual(ladder.looked(.init(part: 1, ticked: true))?.by, "help")
+        XCTAssertEqual(ladder.role, .planner, "the part ticked: back to the task's model")
+        // Sol (Sonnet failed) asked: Sol goes on.
+        var sol = Ladder(light: false)
+        sol.looked(.init(part: 0, caught: .loop))
+        sol.secondModelAnswered()
+        sol.looked(.init(part: 0))
+        sol.questionAnswered()
+        XCTAssertEqual(sol.role, .backup)
+        XCTAssertEqual(models(sol), [backup.id, help.id])
+        // The second help keeps the rest of the task, with or without a question.
+        var twice = Ladder(light: false)
+        twice.looked(.init(part: 0, caught: .loop))
+        twice.looked(.init(part: 1, ticked: true))
+        twice.looked(.init(part: 1, caught: .sameClick))
+        twice.questionAnswered()
+        twice.looked(.init(part: 2, ticked: true))
+        XCTAssertEqual(twice.role, .helper)
+        XCTAssertTrue(twice.restOnHelp)
+    }
+
     func testTheHelpModelsAreSonnetThenSol() {
         XCTAssertEqual(AgentHelp.defaultModel.id, "claude-sonnet-5-6")
         XCTAssertEqual(AgentHelp.defaultBackup.id, "openai/gpt-6.2-sol")

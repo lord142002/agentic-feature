@@ -54,6 +54,9 @@ enum AgentHelp {
 ///   a row: the user is asked in the notch. Keep trying: another model tries afresh (the help after the planner, the
 ///   backup after the help, the help after the backup). A hint: the model on it goes on with it, its looks counted
 ///   afresh. Skip this part: the planner goes on with the next part.
+/// - The user answers a question Bibbles asked on its own (which file, which name): whoever plans goes on (the task's
+///   model, the help or its backup), its looks counted afresh. The looks that found what to ask weren't it being stuck
+///   (23 Dec: a Resolve part with a question and its answer reached 5 looks, and Sonnet 5.6 came for two easy looks).
 struct AgentHelpLadder: Equatable {
     enum Role: String, Equatable { case planner, helper, backup }
     /// Why help came, or why a look was wasted. `asked`: the user tapped Keep trying.
@@ -107,7 +110,7 @@ struct AgentHelpLadder: Equatable {
     private(set) var mustAsk = false
     private(set) var badInARow = 0
     private(set) var part: Int?
-    /// Looks on `part` since its planner took it (counted afresh when a light task moves up).
+    /// Looks on `part` since its planner took it (counted afresh when a light task moves up, or the user answers).
     private(set) var partLooks = 0
     /// Looks the help planned since it came, or since the user answered.
     private(set) var helpLooks = 0
@@ -202,10 +205,7 @@ struct AgentHelpLadder: Equatable {
     /// The user answered Bibbles' stuck question. Returns the skipped part's log.
     @discardableResult
     mutating func answered(_ answer: Answer) -> PartLog? {
-        mustAsk = false
-        badInARow = 0
-        helpLooks = 0
-        partLooks = 0
+        countAfresh()
         switch answer {
         case .keepTrying:
             // A fresh try by a model that didn't just fail on it.
@@ -223,7 +223,20 @@ struct AgentHelpLadder: Equatable {
         return nil
     }
 
+    /// The user answered a question Bibbles asked on its own (not the stuck question): the model on the part goes on
+    /// with what it was told, its looks counted afresh.
+    mutating func questionAnswered() { countAfresh() }
+
     // MARK: Private
+
+    /// The user said something: the part's looks, the help's and the bad looks in a row count from here, and the
+    /// question for a help that ran out isn't due.
+    private mutating func countAfresh() {
+        mustAsk = false
+        badInARow = 0
+        helpLooks = 0
+        partLooks = 0
+    }
 
     private mutating func start(_ newPart: Int) {
         part = newPart

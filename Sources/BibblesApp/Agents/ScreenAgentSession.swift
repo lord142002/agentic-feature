@@ -2094,7 +2094,14 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         // "continue" to a question: the planner chooses itself and doesn't ask it again.
         if handoff.takesAnswer, !answered { answers.append(ScreenAnswer(question: handoff.ask, answer: nil)) }
         history.append(handoff.doneByUser)
-        if let part = stuckAsked { helpedAfterStuck(part: part, answered: answered) }
+        if let part = stuckAsked {
+            helpedAfterStuck(part: part, answered: answered)
+        } else if answered, handoff.takesAnswer {
+            // The user answered Bibbles' own question: the model on the part goes on, its looks counted afresh, so the
+            // looks that found what to ask don't bring the help. (A code or a login adds the user's step to the task
+            // plan, and the part after it is counted afresh anyway.)
+            updateLadder { $0.questionAnswered(); return nil }
+        }
         // A question isn't a page the user got past: the finished page is still checked for a code after it.
         if !handoff.takesAnswer { handoffsDone += 1 }
         checklist.finishUserStep()
