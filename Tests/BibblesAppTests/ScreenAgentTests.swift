@@ -959,6 +959,7 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(ScreenAgentSession.maxLooksPerPart, 6)
         let stuck = ScreenAgentSession.stuckLine(String(repeating: "change the speed ", count: 10))
         XCTAssertTrue(stuck.hasPrefix(ScreenAgentSession.stuckPrefix))
+        XCTAssertTrue(stuck.contains("look_up"))
         XCTAssertLessThan(stuck.count, 160, "history lines are cut at 160")
         XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("Never answer done on a rounded readout alone."))
     }
@@ -2286,6 +2287,46 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertFalse(ScreenHandoff.from("Solve the captcha")!.acceptsSpokenCode)
     }
 
+    @MainActor
+    func testWhenStuckBibblesAsksInTheNotchInsteadOfStopping() {
+        // 23 Dec, DaVinci Resolve: 13 looks on "Create the opening card", then "Reached the 34-round limit" with six parts
+        // left. Now the user is asked how to go on: a hint in the box, Keep trying, or Skip this part (Stop is the button).
+        let stuck = ScreenHandoff.stuck(part: "Create the opening card", tries: 12, app: "DaVinci Resolve")
+        XCTAssertEqual(stuck.kind, .question)
+        XCTAssertTrue(stuck.takesAnswer)
+        XCTAssertEqual(stuck.ask, "I'm stuck on “Create the opening card” after 12 tries in DaVinci Resolve. Tell me how to do it, or pick one:")
+        XCTAssertEqual(stuck.options, [ScreenHandoff.keepTrying, ScreenHandoff.skipPart])
+        XCTAssertLessThanOrEqual(ScreenHandoff.stuck(part: String(repeating: "a long part ", count: 40), tries: 9, app: nil).ask.count,
+                                 ScreenHandoff.questionLimit)
+        XCTAssertEqual(ScreenHandoff.stuck(part: nil, tries: 25, app: "Figma").options, [ScreenHandoff.keepTrying])
+        let long = ScreenHandoff.long(looks: 80, partsLeft: 2)
+        XCTAssertEqual(long.ask, "This task is long: 80 looks so far, 2 parts to go. Keep going, or tell me what to do:")
+        XCTAssertEqual(long.options, [ScreenHandoff.keepGoing])
+        XCTAssertTrue(ScreenHandoff.isSkip("Skip this part"))
+        XCTAssertTrue(ScreenHandoff.isSkip(" skip this part. "))
+        XCTAssertFalse(ScreenHandoff.isSkip("Keep trying"))
+        XCTAssertFalse(ScreenHandoff.isSkip("don't skip this part"))
+        // Skip: the part reads "(skipped)" and the next one is worked on; the planner sees it as done.
+        var plan = ScreenPlan(summary: "", steps: [])
+        plan.checklist = ["Create the project", "Create the opening card", "Edit video part A"]
+        plan.workingOn = 2
+        var checklist = ScreenChecklist()
+        checklist.update(with: plan)
+        checklist.skip(1)
+        XCTAssertEqual(checklist.current, 2)
+        XCTAssertEqual(checklist.items[1], "Create the opening card (skipped)")
+        XCTAssertEqual(checklist.state(of: 1), .done)
+        XCTAssertEqual(checklist.state(of: 2), .now)
+        XCTAssertTrue(checklist.forPlanner.contains("2. [done] Create the opening card (skipped); 3. [now] Edit video part A"))
+        checklist.skip(1)
+        XCTAssertEqual(checklist.items[1], "Create the opening card (skipped)", "skipped once")
+        // When stuck, the planner may look up how the app does it (a general question, never the user's details).
+        let line = ScreenAgentSession.stuckLine("Create the opening card")
+        XCTAssertTrue(line.contains("look_up how this app does it"))
+        XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("Also when you don't know how this app does something"))
+        XCTAssertEqual(ScreenAgentSession.looksAfterHelp, 8)
+    }
+
     /// 22 Dec, DaVinci Resolve on Terra: the planner got only the first 600 characters of a 2,900-character request,
     /// asked for the rest under "other", and the notch had only "Done, continue". Now the request goes whole, and a
     /// question shows with a box: its answer goes to the next looks after the cache mark, so the cached start stays.
@@ -2406,15 +2447,21 @@ final class ScreenAgentTests: XCTestCase {
                                "Resolve 15: on", "Resolve 95: off changed", "Resolve 8: off", "Resolve 5: on changed",
                                "Resolve 95: off changed"])
         // Each look worked one step at a time adds one to the 25-look limit, up to 40. Once a part is ticked, the next
-        // part gets 12 looks from there (up to 40), and each look that only waits for a running job adds one (up to 10).
+        // part gets 12 looks from there (up to 80), and each look that only waits for a running job adds one (up to 10).
         XCTAssertEqual(ScreenAgentSession.lookLimit(lastTickRound: nil, oneStepLooks: 0), 25)
         XCTAssertEqual(ScreenAgentSession.lookLimit(lastTickRound: nil, oneStepLooks: 1), 26)
         XCTAssertEqual(ScreenAgentSession.lookLimit(lastTickRound: nil, oneStepLooks: 30), 40)
         XCTAssertEqual(ScreenAgentSession.lookLimit(lastTickRound: 5, oneStepLooks: 0), 25, "an early tick doesn't lower it")
         XCTAssertEqual(ScreenAgentSession.lookLimit(lastTickRound: 22, oneStepLooks: 4), 34, "22 Dec: it fell to 29 at round 31")
-        XCTAssertEqual(ScreenAgentSession.lookLimit(lastTickRound: 35, oneStepLooks: 0), 40)
+        XCTAssertEqual(ScreenAgentSession.lookLimit(lastTickRound: 35, oneStepLooks: 0), 47, "23 Dec: 40 stopped a nine-part task")
+        XCTAssertEqual(ScreenAgentSession.lookLimit(lastTickRound: 75, oneStepLooks: 0), 80)
         XCTAssertEqual(ScreenAgentSession.lookLimit(lastTickRound: 22, oneStepLooks: 4, waitLooks: 3), 37)
-        XCTAssertEqual(ScreenAgentSession.lookLimit(lastTickRound: 35, oneStepLooks: 0, waitLooks: 30), 50)
+        XCTAssertEqual(ScreenAgentSession.lookLimit(lastTickRound: 35, oneStepLooks: 0, waitLooks: 30), 57)
+        // The time limit the same way: 10 minutes, then 5 from the last ticked part, up to 30 (work time only).
+        XCTAssertEqual(ScreenAgentSession.timeLimit(lastTickAfter: nil), 600)
+        XCTAssertEqual(ScreenAgentSession.timeLimit(lastTickAfter: 60), 600)
+        XCTAssertEqual(ScreenAgentSession.timeLimit(lastTickAfter: 500), 800)
+        XCTAssertEqual(ScreenAgentSession.timeLimit(lastTickAfter: 1_700), 1_800)
         // Never lower than the rule before (40 within 8 looks of a tick) while that let a task go on.
         for tick in 1...39 {
             for round in tick...min(39, tick + 8) {
@@ -2581,6 +2628,13 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertTrue(ScreenStep.same([topLeft, .key("return", final: false)], [topLeft, .key("return", final: false)]))
         XCTAssertFalse(ScreenStep.same([topLeft], [bottomRight]))
         XCTAssertFalse(ScreenStep.same([topLeft], [topLeft, topLeft]))
+        // 23 Dec, DaVinci Resolve: the same panel scrolled down and up for four looks, a few points apart each time.
+        let down = ScreenStep.scroll(direction: "down", amount: 5, x: 0.52, y: 0.61)
+        XCTAssertTrue(down.repeats(.scroll(direction: "down", amount: 3, x: 0.55, y: 0.64)), "the amount doesn't matter")
+        XCTAssertFalse(down.repeats(.scroll(direction: "up", amount: 5, x: 0.52, y: 0.61)))
+        XCTAssertFalse(down.repeats(.scroll(direction: "down", amount: 5, x: 0.52, y: 0.75)), "another panel")
+        XCTAssertFalse(down.repeats(.scroll(direction: "down", amount: 5, x: nil, y: nil)))
+        XCTAssertTrue(ScreenStep.scroll(direction: "up", amount: 2, x: nil, y: nil).repeats(.scroll(direction: "up", amount: 9, x: nil, y: nil)))
         // No scripts in these apps: a script is skipped for the screen step after it, or Bibbles looks again.
         let script = ScreenStep.script(.run(app: "Microsoft Excel", code: "get name of active sheet", about: "read"))
         let mixed = ScreenOneStep.first(of: ScreenPlan(summary: "", steps: [script, .click(x: 1, y: 2, label: "Home", final: false)]))

@@ -100,6 +100,34 @@ struct ScreenHandoff: Equatable {
         return from(object)
     }
 
+    static let keepTrying = "Keep trying"
+    static let skipPart = "Skip this part"
+
+    /// Bibbles' own question when it is stuck (a part took its looks, or the same steps came back): the user says how
+    /// to do it in the box, or taps Keep trying or Skip this part (Stop here is the box's own button).
+    static func stuck(part: String?, tries: Int, app: String?) -> ScreenHandoff {
+        let place = app.map { $0.isEmpty ? "" : " in \($0)" } ?? ""
+        let ask = part.map { "I'm stuck on “\($0.prefix(60))” after \(tries) tries\(place). Tell me how to do it, or pick one:" }
+            ?? "This is taking too long (\(tries) tries\(place)). Tell me how to go on, or pick one:"
+        return ScreenHandoff(kind: .question, ask: String(ask.prefix(questionLimit)), then: nil,
+                             options: part == nil ? [keepTrying] : [keepTrying, skipPart])
+    }
+
+    static let keepGoing = "Keep going"
+
+    /// The looks or the time ran out on a part that only just started: the task is long, not stuck.
+    static func long(looks: Int, partsLeft: Int) -> ScreenHandoff {
+        let left = partsLeft == 1 ? "1 part" : "\(partsLeft) parts"
+        return ScreenHandoff(kind: .question, ask: "This task is long: \(looks) looks so far, \(left) to go. Keep going, or tell me what to do:",
+                             then: nil, options: [keepGoing])
+    }
+
+    /// The user tapped Skip this part (or said it).
+    static func isSkip(_ answer: String) -> Bool {
+        ToolGateText.fold(answer).trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
+            == ToolGateText.fold(skipPart)
+    }
+
     /// Up to 4 short, different answers; nothing for anything else.
     static func options(from value: Any?) -> [String] {
         var seen = Set<String>()

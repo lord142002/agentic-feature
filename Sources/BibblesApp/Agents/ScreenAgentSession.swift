@@ -29,16 +29,26 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     nonisolated static let maxRounds = 25
     /// Looks a task may take while it keeps getting somewhere: each ticked part of its task plan gives the next one
     /// `lookLimitPerPart` looks from there (22 Dec: in DaVinci Resolve Sol took 24 and Terra 23 of the 25 looks for six
-    /// parts; one part more would have stopped halfway). The 10-minute and step limits still apply.
-    nonisolated static let progressingRounds = 40
+    /// parts; one part more would have stopped halfway). 80 since 23 Dec: 40 could never fit a nine-part Resolve task
+    /// (three parts took 21 looks). A part going nowhere still ends at its own 12 looks, and the user is asked then.
+    /// The time and step limits grow the same way.
+    nonisolated static let progressingRounds = 80
     /// Looks the part after a ticked one may take (the stuck help comes after `maxLooksPerPart`).
     nonisolated static let lookLimitPerPart = 12
     /// One step per look (Office and apps whose buttons can't be read): more, smaller rounds.
     nonisolated static let oneStepRounds = 40
-    static let maxDuration: TimeInterval = 10 * 60
+    nonisolated static let maxDuration: TimeInterval = 10 * 60
+    /// Time the part after a ticked one may take (work time: waiting for the user never counts), up to `maxTaskDuration`.
+    nonisolated static let timePerPart: TimeInterval = 5 * 60
+    nonisolated static let maxTaskDuration: TimeInterval = 30 * 60
+    /// Looks after the user said how to go on, when Bibbles was stuck and asked (Keep trying, Skip this part, a hint).
+    nonisolated static let looksAfterHelp = 8
+    /// The step limit grows with the look limit: this many steps a look on average.
+    nonisolated static let stepsPerLook = 4
     /// Total steps across all rounds before the agent stops (borrowed from Hermes' iteration budget). Steps cost
     /// nothing (looks do): 120 since 21 Dec, after a Figma login screen stopped at 40 halfway, in any app (one step
     /// per look too, since 22 Dec: it had 60, and it can now switch on late in a task that already ran more).
+    /// A long task that keeps getting somewhere has `stepsPerLook` for each look it may take, when that is more.
     static let maxTotalSteps = 120
 
     let id = UUID()
@@ -214,8 +224,25 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// Failed steps looked at again in a row, instead of ending the task (one step per look).
     private var recoveries = 0
     private var roundLimit: Int {
-        Self.lookLimit(lastTickRound: checklist.isEmpty ? nil : lastTickRound, oneStepLooks: oneStepLooks,
-                       waitLooks: jobWaitLooks)
+        max(Self.lookLimit(lastTickRound: checklist.isEmpty ? nil : lastTickRound, oneStepLooks: oneStepLooks,
+                           waitLooks: jobWaitLooks), limitFloor ?? 0)
+    }
+    /// After the user said how to go on (Bibbles was stuck and asked): the looks and the work time it has from then.
+    private var limitFloor: Int?
+    private var timeFloor: TimeInterval?
+    /// Work time (seconds since the start, waiting for the user left out) when a part of the task plan was last ticked.
+    private var lastTickAfter: TimeInterval?
+    /// The question waiting in the notch is Bibbles' own, asked because it got stuck on this part of the task plan
+    /// (-1: a task without one); nil when the planner asked it, or nothing waits.
+    private var stuckAsked: Int?
+    /// The time this task may take: 10 minutes, or `timePerPart` from the last ticked part, up to 30 minutes.
+    private var timeLimit: TimeInterval {
+        max(Self.timeLimit(lastTickAfter: checklist.isEmpty ? nil : lastTickAfter), timeFloor ?? 0)
+    }
+
+    nonisolated static func timeLimit(lastTickAfter: TimeInterval?) -> TimeInterval {
+        guard let lastTickAfter else { return maxDuration }
+        return max(maxDuration, min(maxTaskDuration, lastTickAfter + timePerPart))
     }
     /// Looks that only waited for a job the screen showed running (a render, an export, a download).
     private var jobWaitLooks = 0
@@ -236,7 +263,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private var lastTickRound: Int?
     /// The same for every look: one step at a time can switch on late in a task, and a lower limit then would leave
     /// no steps (steps cost nothing; looks do, and the round limit counts those).
-    private var stepLimit: Int { Self.maxTotalSteps }
+    private var stepLimit: Int { max(Self.maxTotalSteps, roundLimit * Self.stepsPerLook) }
     /// Why Bibbles stopped by itself (shown while testing): a limit hit, or a repeat.
     private var stopReason: String?
     /// Told to the planner when it plans the same steps again on an unchanged screen.
@@ -396,6 +423,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         partNow = -1
         partLooks = 0
         lastTickRound = nil
+        lastTickAfter = nil
+        limitFloor = nil
+        timeFloor = nil
+        stuckAsked = nil
         helpedParts = []
         stuckHelpNext = false
         verifyUnseen = []
@@ -540,7 +571,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 // watched here, free, until it stops changing, rather than with a paid look every few seconds.
                 if let waitOnly = self.jobWaitNext {
                     self.jobWaitNext = nil
-                    let timeLeft = Self.maxDuration - 60 - Date().timeIntervalSince(self.startedAt)
+                    let timeLeft = self.timeLimit - 60 - Date().timeIntervalSince(self.startedAt)
                     let waited = await Self.waitUntilSettled(app, waitOnly: waitOnly,
                                                              limit: min(waitOnly ? Self.jobWaitLimit : Self.pageWaitLimit, timeLeft))
                     self.lastWaitChanged = waited.changed
@@ -817,6 +848,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     if self.oneStep {
                         if ScreenOneStep.hasScript(parsedPlan) { self.history.append(ScreenOneStep.scriptsOffLine) }
                         if let heldClick = self.heldClick, let step = thisPlan.steps.first, step.repeats(heldClick) {
+                            if self.askWhenStuck("click") { return }
                             self.result.stopped = true
                             self.stopReason = ScreenOneStep.stuckLine(Self.stepName(step))
                             Diagnostics.log("screen_agent", ["event": "stuckOnClick", "round": self.round])
@@ -861,6 +893,11 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     if self.repeatWarnings >= 1 {
                         let count = stepsNow.count
                         let first = plan.steps.first.map(Self.stepName) ?? ""
+                        // Told once and the same again: the user is asked how to go on (or the task stops, as before).
+                        if self.askWhenStuck("repeat") {
+                            self.log.stepsPlanned += plan.steps.count
+                            return
+                        }
                         self.result.stopped = true
                         self.stopReason = "repeated the same \(count) step\(count == 1 ? "" : "s") twice and the screen didn't "
                             + "change (round \(self.round)); first step: \(first)"
@@ -894,6 +931,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                                                      "warned": self.loopWarnings])
                     if self.loopWarnings >= 1 {
                         let count = stepsNow.count
+                        if self.askWhenStuck("loop") {
+                            self.log.stepsPlanned += plan.steps.count
+                            return
+                        }
                         self.result.stopped = true
                         self.stopReason = "went round in a loop: the same \(count) step\(count == 1 ? "" : "s") on the screen of round "
                             + "\(loopedFrom), after being told once (round \(self.round)); first step: "
@@ -986,6 +1027,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 self.checklist.update(with: plan)
                 if self.checklist.doneCount > doneBefore {
                     self.lastTickRound = self.round
+                    self.lastTickAfter = Date().timeIntervalSince(self.startedAt)
                     // A part done: what came before it is no loop.
                     self.seenLooks = []
                     self.loopWarnings = 0
@@ -1346,7 +1388,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         self.knownFiles += roundResult.knownFiles
         self.totalStepsDone += roundResult.done - roundResult.waits
         self.log.executeMilliseconds = (self.log.executeMilliseconds ?? 0) + Int(Date().timeIntervalSince(roundStarted) * 1000)
-        let outOfTime = Date().timeIntervalSince(self.startedAt) > Self.maxDuration
+        let outOfTime = Date().timeIntervalSince(self.startedAt) > self.timeLimit
         // A list opened that Bibbles couldn't pick from: look again before going on.
         if roundResult.looksAgain || roundResult.failed > 0 || roundResult.switchedApp != nil { self.lookCarefully = true }
         if roundResult.looksAgain {
@@ -1359,10 +1401,16 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             }
         }
         let outOfBudget = self.totalStepsDone >= self.stepLimit
+        // The looks or the time ran out with the task not done (one part going nowhere: a long task that keeps ticking
+        // parts gets more of both): the user is asked how to go on, rather than the task stopping halfway.
+        if !self.planDone, !roundResult.stopped, roundResult.firstError == nil, !outOfBudget,
+           self.round >= self.roundLimit || outOfTime, self.askWhenStuck(outOfTime ? "time" : "looks") {
+            return
+        }
         if roundResult.stopped || roundResult.firstError != nil || self.planDone || self.round >= self.roundLimit || outOfTime || outOfBudget {
             if !self.planDone, self.round >= self.roundLimit || outOfTime {
                 self.result.stopped = true
-                self.stopReason = outOfTime ? "reached the \(Int(Self.maxDuration / 60))-minute limit (round \(self.round))"
+                self.stopReason = outOfTime ? "reached the \(Int(self.timeLimit / 60))-minute limit (round \(self.round))"
                     : "reached the \(self.roundLimit)-round limit (round \(self.round))"
             }
             if outOfBudget, !self.planDone {
@@ -1664,7 +1712,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         guard ScreenVerifier.isOn, let app, !app.isTerminated, !madeOnMac, !apiOnly, !handedOver,
               result.firstError == nil, !result.stopped, LiveSecurity.captureAllowed(app),
               verifyChecks < ScreenVerifier.maxChecks,
-              Date().timeIntervalSince(startedAt) < Self.maxDuration - 20 else { return false }
+              Date().timeIntervalSince(startedAt) < timeLimit - 20 else { return false }
         if verifyChecks > 0 { return true }
         return (sizing.map { $0.size != .small } ?? true) && (checklist.items.count >= 2 || round > 1)
     }
@@ -1763,7 +1811,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             end = "maxFixes"
         } else if ScreenVerifier.nothingFixed(before: before, now: failed) {
             end = "sameGap"
-        } else if Date().timeIntervalSince(startedAt) > Self.maxDuration - 60 || round >= roundLimit {
+        } else if Date().timeIntervalSince(startedAt) > timeLimit - 60 || round >= roundLimit {
             end = "noTime"
         } else {
             end = nil
@@ -1792,7 +1840,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// (nor after one was asked), and only with time left.
     private var mayLookCloser: Bool {
         lookCloserPasses < ScreenVerifier.maxLookCloser && !ScreenVerifier.forbidsAutoFix(request.text) && confirmsAsked == 0
-            && Date().timeIntervalSince(startedAt) < Self.maxDuration - 60 && round < roundLimit
+            && Date().timeIntervalSince(startedAt) < timeLimit - 60 && round < roundLimit
     }
 
     /// Words on a button that can open a code, CAPTCHA or sign-in step.
@@ -1837,7 +1885,27 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// login screen was called done with three unlabelled boxes. Small tasks (one or two steps) aren't checked.
     private var shouldCheck: Bool {
         checks < Self.maxChecks && !madeOnMac && !apiOnly && (sizing.map { $0.size != .small } ?? true) && (checklist.items.count >= 2 || round > 1) && round < roundLimit
-            && Date().timeIntervalSince(startedAt) < Self.maxDuration - 30
+            && Date().timeIntervalSince(startedAt) < timeLimit - 30
+    }
+
+    /// Bibbles is stuck: one part took its looks (or the time) and isn't done, or the same steps came back after the
+    /// warning. Rather than stopping halfway, it asks in the notch how to go on: a hint in the box, Keep trying or
+    /// Skip this part (Stop is the button). No looks while it waits, and the answer goes after the cache mark like any
+    /// other. False when it can't ask (the user stopped, the task's 3 questions are used): the task stops as before.
+    private func askWhenStuck(_ why: String) -> Bool {
+        guard phase != .stopping, !(executor?.stopRequested ?? false), handoff == nil, !Task.isCancelled,
+              answers.count < ScreenAnswer.maxQuestions else { return false }
+        let index = checklist.current
+        let part = !checklist.finished && checklist.items.indices.contains(index) ? checklist.items[index] : nil
+        let tries = part == nil ? round : max(1, partLooks)
+        // The limit came on a part that only just started: the task is long (80 looks, or 30 minutes), not stuck.
+        let long = part != nil && (why == "looks" || why == "time") && partLooks < Self.maxLooksPerPart
+        Diagnostics.log("screen_agent", ["event": "stuckAsk", "round": round, "why": why, "tries": tries, "long": long,
+                                         "limit": roundLimit, "asked": answers.count + 1])
+        stuckAsked = part == nil ? -1 : index
+        enterHandoff(long ? ScreenHandoff.long(looks: round, partsLeft: checklist.partsLeft.count)
+                          : ScreenHandoff.stuck(part: part, tries: tries, app: app?.localizedName))
+        return true
     }
 
     private func enterHandoff(_ handoff: ScreenHandoff) {
@@ -1860,7 +1928,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         handoffCountdown = nil
         handoffNote = nil
         handoffStarted = Date()
-        checklist.addUserStep(handoff.userStep)
+        // A question can come in the middle of a task: the task plan stays as it is (a user's step would tick
+        // every part after it, and add "Verify and finish").
+        if !handoff.takesAnswer { checklist.addUserStep(handoff.userStep) }
         phase = .needsYou
         NSSound(named: "Glass")?.play()
         onWaiting?()
@@ -1928,6 +1998,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         // "continue" to a question: the planner chooses itself and doesn't ask it again.
         if handoff.takesAnswer, !answered { answers.append(ScreenAnswer(question: handoff.ask, answer: nil)) }
         history.append(handoff.doneByUser)
+        if let part = stuckAsked { helpedAfterStuck(part: part, answered: answered) }
         // A question isn't a page the user got past: the finished page is still checked for a code after it.
         if !handoff.takesAnswer { handoffsDone += 1 }
         checklist.finishUserStep()
@@ -1938,6 +2009,32 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         round += 1
         app?.activate(options: [.activateIgnoringOtherApps])
         planRound()
+    }
+
+    /// The user answered Bibbles' stuck question (or said "continue"): `looksAfterHelp` more looks and `timePerPart` more
+    /// time from now, the loop and repeat checks start again, and "Skip this part" moves the task plan on.
+    private func helpedAfterStuck(part: Int, answered: Bool) {
+        stuckAsked = nil
+        limitFloor = round + Self.looksAfterHelp
+        timeFloor = Date().timeIntervalSince(startedAt) + Self.timePerPart
+        repeatWarnings = 0
+        loopWarnings = 0
+        seenLooks = []
+        lastLook = nil
+        heldClick = nil
+        lastOneStep = nil
+        partLooks = 0
+        thinkHarder = true
+        let skips = answered && ScreenHandoff.isSkip(answers.last?.answer ?? "")
+        if skips, checklist.items.indices.contains(part) {
+            let name = checklist.items[part]
+            checklist.skip(part)
+            history.append("The user said to skip “\(String(name.prefix(60)))”: leave it as it is and go on with the next part.")
+            lastTickRound = round
+            lastTickAfter = Date().timeIntervalSince(startedAt)
+        }
+        Diagnostics.log("screen_agent", ["event": "stuckHelped", "round": round, "answered": answered, "skip": skips,
+                                         "limit": roundLimit])
     }
 
     /// "4 8 2 9 1 5" said while Bibbles waits for a code: typed into the code boxes, then Verify.
@@ -1982,6 +2079,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     func stopAtHandoff() {
         guard phase == .needsYou, !handoffAnswered else { return }
         handoffAnswered = true
+        stuckAsked = nil
         handoffWatch?.cancel()
         handoffCountdown = nil
         handedOver = true
@@ -2084,8 +2182,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     nonisolated static let stuckPrefix = "STUCK: "
 
     nonisolated static func stuckLine(_ part: String) -> String {
-        stuckPrefix + "\(maxLooksPerPart) looks on “\(String(part.prefix(50)))” and it isn't done: do it another way (menu, dialog, "
-            + "shortcut), not again"
+        stuckPrefix + "\(maxLooksPerPart) looks on “\(String(part.prefix(45)))”, not done: another way (menu, dialog, shortcut) "
+            + "or look_up how this app does it"
     }
 
     private func countPartLook(done: Bool) {

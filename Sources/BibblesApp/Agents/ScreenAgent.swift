@@ -114,10 +114,25 @@ extension ScreenStep {
             return near(x, otherX) && near(y, otherY) && (one.isEmpty || two.isEmpty || one == two)
         case let (.drag(x, y, toX, toY, _, _), .drag(otherX, otherY, otherToX, otherToY, _, _)):
             return near(x, otherX) && near(y, otherY) && near(toX, otherToX) && near(toY, otherToY)
+        case let (.scroll(direction, _, x, y), .scroll(otherDirection, _, otherX, otherY)):
+            // The same way over the same part of the window (or both where the pointer is), whatever the amount.
+            // 23 Dec, DaVinci Resolve: four looks scrolled one panel down and up again a few points apart, and an
+            // exact match missed the loop.
+            func close(_ a: Double?, _ b: Double?) -> Bool {
+                switch (a, b) {
+                case (nil, nil): return true
+                case let (a?, b?): return abs(a - b) <= Self.sameScrollSpot
+                default: return false
+                }
+            }
+            return direction == otherDirection && close(x, otherX) && close(y, otherY)
         default:
             return repeatKey == other.repeatKey
         }
     }
+
+    /// How close two scrolls (0…1) are to scroll the same thing: about 5% of the screen each way.
+    static let sameScrollSpot = 0.05
 
     /// The same steps as `other`, one for one.
     static func same(_ steps: [ScreenStep], _ other: [ScreenStep]) -> Bool {
@@ -306,6 +321,20 @@ struct ScreenChecklist: Equatable {
 
     /// Index of the user's own step, if any.
     var userStepIndex: Int? { items.lastIndex { $0.hasSuffix("(you)") } }
+
+    /// The user said to skip this part (Bibbles was stuck on it and asked): it reads "(skipped)", and the next part is
+    /// the one worked on.
+    mutating func skip(_ index: Int, at now: Date = Date()) {
+        guard items.indices.contains(index), !finished else { return }
+        if !items[index].hasSuffix(Self.skippedMark) {
+            items[index] = String(items[index].prefix(Self.maxLength - Self.skippedMark.count)) + Self.skippedMark
+        }
+        markDone(upTo: index + 1, at: now)
+        current = max(current, index + 1)
+        failed = false
+    }
+
+    static let skippedMark = " (skipped)"
 
     /// The task stopped or went wrong on the current item.
     mutating func stop() {
@@ -4240,7 +4269,7 @@ enum ScreenAgentPrompt {
         - drag {"x":200,"y":500,"to_x":600,"to_y":500,"label":"Volume slider"}: where to press and where to let go; Bibbles drags slowly, like a person. Only when a click, a menu item or a shortcut can't do it (sliders, scroll bars, drawing; moving an item only as COMMANDS FIRST says).
         - scroll {"direction":"down","amount":3,"x":500,"y":600}: scrolls the page or list under the point (x/y optional: the window's middle). amount 1 (a little) to 10 (a lot). Use it when what you need is below or above what's visible (items without "@ x,y" in the description are off screen), then set "done": false so Bibbles looks again.
         - switch_app {"app":"Mail"}: brings another app to the front (opens it if needed). Use it for tasks across apps ("take the total from this PDF and email it to Sam"). Make it the LAST step and set "done": false: Bibbles looks at that app next.
-        - look_up {"query":"Real Madrid last 5 matches results"}: when the task needs facts that aren't on screen and change (scores, results, news, prices, weather, schedules), Bibbles searches the web and gives you what it found in "Already done" on the next look. Make it the LAST step of your answer with "done": false. Never make such facts up, and never open a browser to search when look_up can. For a table of such facts, make_table with "rows_from": "web" searches by itself: no look_up first.
+        - look_up {"query":"Real Madrid last 5 matches results"}: when the task needs facts that aren't on screen and change (scores, results, news, prices, weather, schedules), Bibbles searches the web and gives you what it found in "Already done" on the next look. Also when you don't know how this app does something, or your way didn't work twice: look up how ({"query":"how to change the slide size in Keynote"}), with the app's name and the feature in general words, never the user's names, words or details. Make it the LAST step of your answer with "done": false. Never make such facts up, and never open a browser to search when look_up can. For a table of such facts, make_table with "rows_from": "web" searches by itself: no look_up first.
         - remember {"text":"Invoice total: ₹4,250"}: keeps a fact you can see now for later steps in another app (it appears in "Already done"). Copy it exactly from the screen; never guess.
         MORE ACTIONS, each with a guide that comes in the message under "Guides for this task" when the task needs it: read an action's guide before you use it. When a step needs one whose guide isn't there, write the step anyway: Bibbles adds the guide and asks you again before anything runs.
         - script {"app","about","code"} and script_terms {"app","query"}: AppleScript for ONE scriptable app, with no clicks; what it returns comes on the next look.
