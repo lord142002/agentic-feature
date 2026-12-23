@@ -70,8 +70,9 @@ final class GPTLivePeer {
         channel.delegate = delegate
     }
 
-    /// Sends the offer with the session settings; nil when it started, otherwise why not.
-    func connect(key: String, body: (String) -> [String: Any]) async throws -> String? {
+    /// The offer, once ICE has gathered (1.5 s at most). After a sleep it is made while the user is still speaking,
+    /// so waking doesn't wait for it. Making it doesn't open the microphone (that happens once connected).
+    func offer() async throws -> String {
         let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
         let offer = try await connection.offer(for: constraints)
         try await connection.setLocalDescription(offer)
@@ -80,11 +81,18 @@ final class GPTLivePeer {
         }
         try Task.checkCancellation()
         guard !closed, let sdp = connection.localDescription?.sdp else { throw RealtimeError.transport }
+        return sdp
+    }
+
+    /// Sends the offer with the session settings; nil when it started, otherwise why not.
+    func connect(key: String, body: [String: Any]) async throws -> String? {
+        try Task.checkCancellation()
+        guard !closed else { throw RealtimeError.transport }
         var request = URLRequest(url: GPTLive.endpoint, timeoutInterval: 15)
         request.httpMethod = "POST"
         request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONSerialization.data(withJSONObject: body(sdp))
+        request.httpBody = try GPTLive.bodyData(body)
         let session = URLSession(configuration: .ephemeral)
         defer { session.finishTasksAndInvalidate() }
         var (data, response) = try await session.data(for: request)
@@ -131,20 +139,46 @@ final class GPTLivePeer {
 /// Live mode with GPT-Live-1.2 as the voice and GPT Sol (medium effort) as its backend: GPT-Live
 /// talks with the user and hands each Mac task to Sol, which calls the same Live tools Gemini and
 /// Qwen use. Bibbles runs every call with its own executor and checks (send, buy, delete still ask).
+///
+/// Deep sleep (Settings → Developer → Live): after a quiet spell with no task working, the session is
+/// closed, so nothing is billed or sent, and Silero VAD listens on the Mac. When the user speaks, what they
+/// said is written out (any language) and a new session starts with the conversation so far and that request.
 @MainActor
 final class GPTLiveAdapter {
+    /// Live between tasks, for the notch.
+    enum Rest: Equatable {
+        case awake
+        /// No session is open; Bibbles listens on the Mac. A hint says why the last words didn't wake it.
+        case asleep(hint: String?)
+        /// The user is speaking while Live sleeps.
+        case hearing
+        /// Writing out what they said and starting a session.
+        case waking
+    }
+
+    var onRest: (Rest) -> Void = { _ in }
+    /// No OpenAI session is open: Live sleeps, or is waking.
+    private(set) var isResting = false
+
     private let feed: LiveWindowFeed
     private let notify: (GeminiLiveAdapter.Event) -> Void
-    private var peer: GPTLivePeer?
+    private var key = ""
     private var actions: LiveActions?
+    private var share = false
+    private var closed = false
+    private var announcedReady = false
+
+    // One awake session.
+    private var peer: GPTLivePeer?
     private var receive: Task<Void, Never>?
     private var screenTask: Task<Void, Never>?
     private var deadline: Task<Void, Never>?
+    private var idleTask: Task<Void, Never>?
     private var calls = GPTLiveCalls()
     private var argumentFragments = LiveToolFragments()
     private var ready = false
-    private var closed = false
-    private var share = false
+    /// A session is being opened and isn't ready yet.
+    private var connecting = false
     private var window: ScreenTaskWindow?
     private var windowBounds: CGRect?
     private var lastFrame = 0.0
@@ -152,12 +186,46 @@ final class GPTLiveAdapter {
     private var lastSent = Date.distantPast
     private var lastPrepare = Date.distantPast
     private var speaking = false
-    private var backend = GPTLive.backendModel
-    private var fellBack = false
-    private var started = Date()
-    private var seconds = 0.0
+    private var bill = GPTLiveBill()
+    private var sessionStarted = Date()
     private var delegations = 0
     private var toolCalls = 0
+    /// The backend is on a task (from its delegation to its last answer).
+    private var delegationOpen = false
+    private var lastWork = Date.distantPast
+    /// This session started from words heard while asleep, and nobody has spoken or answered in it yet.
+    private var wokeQuietly = false
+    private var answered = false
+
+    // The whole run.
+    private var backend = GPTLive.backendModel
+    private var fellBack = false
+    private var history = LiveHistory()
+    private var idle = LiveIdleClock(limit: LiveSleepSettings.after)
+    private var strictness = LiveWakeStrictness()
+    private var sleepEnabled = false
+    private var sleeper: LiveSleeper?
+    private var rest = Rest.awake
+    private var prewarm: (peer: GPTLivePeer, offer: Task<String, Error>)?
+    private var audioWatch: Task<Void, Never>?
+    private var transcribing: Task<Void, Never>?
+    private var otherAudioAtOnset = false
+    private var missedWakes = 0
+    /// Sessions in a row that didn't start after a wake.
+    private var failedWakes = 0
+    private var runStarted = Date()
+    private var asleepSince: Date?
+    private var asleepSeconds = 0.0
+    private var wakes = 0
+    private var emptyWakes = 0
+    private var runCost = 0.0
+    /// Writing out the words heard while asleep, until the next session's cost line takes it.
+    private var wakeCost = 0.0
+
+    /// A woken session that nobody speaks in, and that answers nothing, sleeps again after this.
+    static let quietWakeLimit: TimeInterval = 15
+    /// A task with no sign from the backend for this long no longer keeps Live awake.
+    static let silentTaskLimit: TimeInterval = 120
 
     init(feed: LiveWindowFeed, notify: @escaping (GeminiLiveAdapter.Event) -> Void) {
         self.feed = feed
@@ -165,8 +233,42 @@ final class GPTLiveAdapter {
     }
 
     func start(key: String, share: Bool, actions: LiveActions) {
+        self.key = key
         self.actions = actions
         self.share = share
+        runStarted = Date()
+        sleepEnabled = LiveSleepSettings.enabled
+        if sleepEnabled {
+            sleeper = LiveSleeper { [weak self] event in self?.heardWhileAsleep(event) }
+            if sleeper == nil {
+                // No Silero model in this build: Live stays awake, as before.
+                sleepEnabled = false
+                Diagnostics.log("gptLive", ["sleep": "unavailable"])
+            }
+        }
+        connect(input: nil, prepared: nil)
+    }
+
+    /// Opens a GPT-Live session: the first when Live starts; later ones when the user speaks after a sleep,
+    /// with the conversation so far and what they said (`input`).
+    private func connect(input: [[String: Any]]?, prepared: (peer: GPTLivePeer, offer: Task<String, Error>)?) {
+        let first = !announcedReady
+        ready = false
+        connecting = true
+        calls = GPTLiveCalls()
+        argumentFragments = LiveToolFragments()
+        bill = GPTLiveBill()
+        delegations = 0
+        toolCalls = 0
+        delegationOpen = false
+        speaking = false
+        answered = false
+        wokeQuietly = input != nil
+        window = nil
+        windowBounds = nil
+        lastFrame = 0
+        captureFailures = 0
+        lastSent = .distantPast
         deadline = Task { [weak self] in
             try? await Task.sleep(for: .seconds(15))
             if !Task.isCancelled, self?.ready == false {
@@ -175,29 +277,32 @@ final class GPTLiveAdapter {
         }
         receive = Task { [weak self] in
             guard let self else { return }
-            guard await AVCaptureDevice.requestAccess(for: .audio), !Task.isCancelled else {
-                if !Task.isCancelled { fail("Microphone access is required for GPT-Live.") }
-                return
-            }
-            if share && !CGPreflightScreenCaptureAccess() {
-                fail("Grant Screen Recording and Accessibility before sharing the screen with GPT-Live.")
-                return
-            }
-            do {
-                let peer = try GPTLivePeer()
-                self.peer = peer
-                let tools = LiveActions.declarations(gemini: false)
-                let instructions = LiveActions.instructions
-                if let refusal = try await peer.connect(key: key, body: { sdp in
-                    GPTLive.sessionBody(sdp: sdp, instructions: instructions, tools: tools)
-                }) {
-                    Diagnostics.log("gptLive", ["refused": true])
-                    fail(refusal)
+            if first {
+                guard await AVCaptureDevice.requestAccess(for: .audio), !Task.isCancelled else {
+                    if !Task.isCancelled { fail("Microphone access is required for GPT-Live.") }
                     return
                 }
-                started = Date()
+                if share && !CGPreflightScreenCaptureAccess() {
+                    fail("Grant Screen Recording and Accessibility before sharing the screen with GPT-Live.")
+                    return
+                }
+            }
+            do {
+                let peer = try prepared?.peer ?? GPTLivePeer()
+                self.peer = peer
+                let sdp: String
+                if let prepared { sdp = try await prepared.offer.value } else { sdp = try await peer.offer() }
+                let body = GPTLive.sessionBody(sdp: sdp, instructions: LiveActions.backendInstructions,
+                                               tools: LiveActions.declarations(gemini: false, guided: true),
+                                               backend: backend, input: input)
+                if let refusal = try await peer.connect(key: key, body: body) {
+                    Diagnostics.log("gptLive", ["refused": true])
+                    fail(refusal, permanent: true)
+                    return
+                }
+                sessionStarted = Date()
                 Diagnostics.log("gptLive", ["connected": true, "voice": GPTLive.voiceModel, "backend": backend,
-                                            "effort": GPTLive.effort])
+                                            "effort": GPTLive.effort, "woken": input != nil])
                 for await data in peer.events {
                     guard !Task.isCancelled, !closed else { break }
                     guard !peer.hasFailed else { fail("GPT-Live's event queue overflowed or disconnected."); break }
@@ -218,6 +323,7 @@ final class GPTLiveAdapter {
     private func handle(_ incoming: [String: Any]) {
         var event = incoming
         if event["type"] as? String == "response.event", var backendEvent = event["event"] as? [String: Any] {
+            lastWork = Date()
             switch backendEvent["type"] as? String {
             case "response.function_call_arguments.delta":
                 guard let id = (backendEvent["call_id"] ?? backendEvent["item_id"]) as? String,
@@ -233,6 +339,9 @@ final class GPTLiveAdapter {
                     backendEvent["item"] = item
                     event["event"] = backendEvent
                 }
+            case "response.completed", "response.done", "response.incomplete":
+                // Its tokens, once per response.
+                if let response = backendEvent["response"] as? [String: Any] { bill.backend(response) }
             default: break
             }
         }
@@ -243,6 +352,8 @@ final class GPTLiveAdapter {
         case "bibbles.channel_closed":
             fail("GPT-Live disconnected. Check your internet, then try again.")
             return
+        case "session.usage.updated", "session.closed":
+            bill.session(event)
         default:
             break
         }
@@ -251,6 +362,11 @@ final class GPTLiveAdapter {
             becomeReady()
         case .heard(let text):
             guard !text.isEmpty else { return }
+            idle.touch()
+            wokeQuietly = false
+            history.heard(text)
+            // The checks of a task read the user's own words (names, folders, what to type, what may run unasked).
+            actions?.hear(history.recentUserText())
             actions?.userSpoke()
             speaking = false
             // Read the app in front while the user talks, so the first call doesn't wait.
@@ -260,16 +376,28 @@ final class GPTLiveAdapter {
             }
         case .said(let text):
             guard !text.isEmpty else { return }
+            idle.touch()
+            answered = true
+            history.said(text)
             notify(.caption(speaking ? text : "\n" + text))
             speaking = true
         case .delegated:
+            idle.touch()
             delegations += 1
+            delegationOpen = true
+            lastWork = Date()
+            actions?.hear(history.recentUserText())
             actions?.endTurn()
             actions?.prepare()
         case .call(let id, let name, let arguments):
+            idle.touch()
             run(id: id, name: name, arguments: arguments)
         case .backendDone:
-            deliver(calls.backendDone())
+            idle.touch()
+            let sends = calls.backendDone()
+            // The backend's last answer (no tool runs, none to wait for): the task is over.
+            if !sends.contains(.continueBackend), calls.pending == 0, !calls.responseActive { delegationOpen = false }
+            deliver(sends)
         case .backendFailed:
             Diagnostics.log("gptLive", ["backendFailed": true])
             fail("GPT-Live's backend failed. Start Live again.")
@@ -287,10 +415,13 @@ final class GPTLiveAdapter {
                 fail("GPT-Live reported an API error. Restart Live.")
             }
         case .closed(let reason):
-            fail(Self.ending(reason))
-        case .usage(let value):
-            seconds = value
-        case .other:
+            // A session's time ran out between tasks: Live sleeps instead of stopping.
+            if reason == "expired", sleepEnabled, ready, !isWorking {
+                sleep()
+            } else {
+                fail(Self.ending(reason))
+            }
+        case .usage, .other:
             break
         }
     }
@@ -298,9 +429,20 @@ final class GPTLiveAdapter {
     private func becomeReady() {
         guard !ready, !closed else { return }
         ready = true
+        connecting = false
+        failedWakes = 0
         deadline?.cancel()
-        notify(.ready)
+        sessionStarted = Date()
+        idle = LiveIdleClock(limit: LiveSleepSettings.after)
+        if announcedReady {
+            isResting = false
+            setRest(.awake)
+        } else {
+            announcedReady = true
+            notify(.ready)
+        }
         if share { startScreen() }
+        watchIdle()
     }
 
     private func run(id: String, name: String, arguments: String) {
@@ -309,6 +451,7 @@ final class GPTLiveAdapter {
         guard calls.pending < 8 else { fail("Too many GPT-Live tool calls are pending."); return }
         guard calls.called(id) else { return }
         toolCalls += 1
+        lastWork = Date()
         guard LiveActions.names.contains(name) else {
             deliver(calls.result(id, output: #"{"error":"Tool not allowed."}"#))
             return
@@ -320,9 +463,13 @@ final class GPTLiveAdapter {
             return
         }
         actions.admit(id, name: name)
+        let session = peer
         Task { [weak self] in
             let response = await actions.run(name, args: args, id: id)
-            guard let self, !self.closed else { return }
+            // A result for a session that has ended (Live stopped) goes nowhere.
+            guard let self, !self.closed, self.peer === session, session != nil else { return }
+            self.idle.touch()
+            self.lastWork = Date()
             // The new picture goes out with the result.
             if self.screenTask != nil { self.screenTick() }
             let output = (try? JSONSerialization.data(withJSONObject: response)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
@@ -341,9 +488,247 @@ final class GPTLiveAdapter {
         }
     }
 
+    // MARK: Sleep
+
+    /// A task is working, or about to: Live stays awake however long it takes.
+    private var isWorking: Bool {
+        if calls.pending > 0 || calls.responseActive || actions?.isWorking == true { return true }
+        return delegationOpen && Date().timeIntervalSince(lastWork) < Self.silentTaskLimit
+    }
+
+    private func watchIdle() {
+        idleTask?.cancel()
+        guard sleepEnabled else { return }
+        idleTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, !Task.isCancelled, self.ready, !self.closed else { return }
+                let now = Date()
+                // Woken by words that weren't for Bibbles: back to sleep soon, not after the whole quiet spell.
+                let quietWake = wokeQuietly && !answered && delegations == 0
+                    && now.timeIntervalSince(sessionStarted) >= Self.quietWakeLimit
+                if !isWorking, quietWake || idle.mayClose(now: now, working: false) {
+                    sleep()
+                    return
+                }
+            }
+        }
+    }
+
+    /// Closes the session after a quiet spell (nothing is billed or sent while asleep) and listens on the Mac.
+    private func sleep() {
+        guard ready, !closed, !isResting, let sleeper else { return }
+        // A wake that came to nothing (no reply, no task) makes the next one need clearer speech; a task resets that.
+        if wakes > 0, delegations == 0, !answered {
+            strictness.cameToNothing(at: Date())
+            emptyWakes += 1
+        } else if delegations > 0 {
+            strictness.realRequest()
+        }
+        endSession(reason: "sleep")
+        isResting = true
+        asleepSince = Date()
+        do {
+            try sleeper.listen(rules: rules())
+        } catch {
+            fail("Live couldn't open the microphone to listen while asleep. Start Live again.", permanent: true)
+            return
+        }
+        setRest(.asleep(hint: nil))
+        watchOtherAudio()
+        Diagnostics.log("gptLive", ["sleep": "asleep"])
+    }
+
+    private func rules() -> LiveWakeGate.Rules {
+        strictness.rules(now: Date(), otherAudioPlaying: LiveOtherAudio.playing())
+    }
+
+    private func setRest(_ state: Rest) {
+        rest = state
+        onRest(state)
+    }
+
+    /// While asleep: sound starting or stopping on the Mac changes how clear speech must be, and whether
+    /// the user must say "Bibbles" first.
+    private func watchOtherAudio() {
+        audioWatch?.cancel()
+        audioWatch = Task { [weak self] in
+            var last: Bool?
+            while !Task.isCancelled {
+                guard let self, self.isResting, !self.closed else { return }
+                let playing = LiveOtherAudio.playing()
+                if playing != last {
+                    last = playing
+                    sleeper?.setRules(strictness.rules(now: Date(), otherAudioPlaying: playing))
+                    if case .asleep = rest {
+                        setRest(.asleep(hint: playing ? "Sound is playing · start with “Bibbles”" : nil))
+                    }
+                }
+                try? await Task.sleep(for: .seconds(3))
+            }
+        }
+    }
+
+    private func heardWhileAsleep(_ event: LiveSleeper.Event) {
+        guard isResting, !closed else { return }
+        switch event {
+        case .began:
+            otherAudioAtOnset = LiveOtherAudio.playing()
+            setRest(.hearing)
+        case .ended(let pcm, let speechMs):
+            setRest(.waking)
+            // The microphone closes until Live knows whether to wake; the next session's connection is made
+            // meanwhile, so waking doesn't wait for it.
+            sleeper?.stop()
+            prewarmPeer()
+            transcribe(pcm, speechMs: speechMs)
+        case .failed(let message):
+            fail(message + " Start Live again.", permanent: true)
+        }
+    }
+
+    /// The next session's connection, made while what the user said is written out.
+    private func prewarmPeer() {
+        guard prewarm == nil, let peer = try? GPTLivePeer() else { return }
+        prewarm = (peer, Task { try await peer.offer() })
+    }
+
+    private func dropPrewarm() {
+        prewarm?.offer.cancel()
+        prewarm?.peer.close()
+        prewarm = nil
+    }
+
+    /// What the user said, written out by gpt-transcribe (the language is detected). Only this clip goes out.
+    private func transcribe(_ pcm: Data, speechMs: Int) {
+        let request = LiveWakeAudio.request(wav: LiveWakeAudio.wav(pcm16: pcm), key: key)
+        let seconds = Double(pcm.count) / Double(SileroFramer.sampleRate * 2)
+        transcribing?.cancel()
+        transcribing = Task { [weak self] in
+            let session = URLSession(configuration: .ephemeral)
+            defer { session.finishTasksAndInvalidate() }
+            var text: String?
+            var status = 0
+            if let reply = try? await session.data(for: request) {
+                status = (reply.1 as? HTTPURLResponse)?.statusCode ?? 0
+                if (200..<300).contains(status) { text = LiveWakeAudio.transcript(reply.0) }
+            }
+            guard let self, !Task.isCancelled, !self.closed, self.isResting else { return }
+            transcribing = nil
+            wakeCost += seconds * LiveWakeAudio.pricePerMinute / 60
+            decide(text, status: status, speechMs: speechMs)
+        }
+    }
+
+    /// Wake for words meant for Bibbles; otherwise go on sleeping.
+    private func decide(_ text: String?, status: Int, speechMs: Int) {
+        guard let text else {
+            dropPrewarm()
+            missedWakes += 1
+            Diagnostics.log("gptLive", ["wake": "notWrittenOut", "status": status])
+            if status == 401 {
+                fail("OpenAI rejected the key. Update the OpenAI key in Settings → Developer → API keys.", permanent: true)
+                return
+            }
+            if missedWakes >= 3 {
+                fail("Live couldn't write out what you said three times. Check your internet, then start Live again.", permanent: true)
+                return
+            }
+            listenAgain(hint: "Couldn't catch that · say it again")
+            return
+        }
+        missedWakes = 0
+        let meaningful = LiveWakeAudio.meaningful(text)
+        guard meaningful, !otherAudioAtOnset || LiveWakeAudio.namesBibbles(text) else {
+            dropPrewarm()
+            emptyWakes += 1
+            strictness.cameToNothing(at: Date())
+            Diagnostics.log("gptLive", ["wake": meaningful ? "needsName" : "noWords", "speechMs": speechMs])
+            listenAgain(hint: otherAudioAtOnset ? "Sound is playing · start with “Bibbles”" : nil)
+            return
+        }
+        // A password box is in use: Live doesn't come back (and share the screen) until it's done.
+        guard !LiveSecurity.secureInput() else {
+            dropPrewarm()
+            listenAgain(hint: "Finish the password box, then say it again")
+            return
+        }
+        wake(with: text)
+    }
+
+    private func listenAgain(hint: String?) {
+        do {
+            try sleeper?.listen(rules: rules())
+        } catch {
+            fail("Live couldn't open the microphone to listen while asleep. Start Live again.", permanent: true)
+            return
+        }
+        setRest(.asleep(hint: hint))
+    }
+
+    /// A new session, with the conversation so far and what the user just said: GPT-Live answers it at once.
+    private func wake(with text: String) {
+        sleeper?.stop()
+        audioWatch?.cancel()
+        audioWatch = nil
+        if let asleepSince { asleepSeconds += Date().timeIntervalSince(asleepSince) }
+        asleepSince = nil
+        wakes += 1
+        history.add(.user, text)
+        actions?.hear(history.recentUserText())
+        actions?.userSpoke()
+        let input = history.sessionInput(developer: LiveWakeAudio.wakeMessage(text))
+        let prepared = prewarm
+        prewarm = nil
+        Diagnostics.log("gptLive", ["wake": "connecting", "history": input.count - 1])
+        connect(input: input, prepared: prepared)
+    }
+
+    /// Ends the awake session: its cost goes in the log and the screen stops going out. The run goes on.
+    private func endSession(reason: String) {
+        idleTask?.cancel()
+        idleTask = nil
+        deadline?.cancel()
+        receive?.cancel()
+        receive = nil
+        screenTask?.cancel()
+        screenTask = nil
+        feed.stop()
+        if ready {
+            peer?.send(GPTLive.close())
+            logSession(reason: reason)
+        }
+        peer?.close()
+        peer = nil
+        ready = false
+        connecting = false
+        actions?.rest()
+    }
+
+    /// One line per awake session in the cost log: seconds (audio, standby, video), the backend's tokens
+    /// (cached and written to the cache apart) and writing out the words that woke it. Never what was said.
+    private func logSession(reason: String) {
+        let elapsed = Date().timeIntervalSince(sessionStarted)
+        let voice = bill.voiceCost(video: share, elapsed: elapsed)
+        let backendCost = bill.backendCost
+        let cost = voice + backendCost + wakeCost
+        runCost += cost
+        let tokens = bill.backendTokens
+        LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: "live", model: "GPT-Live 1.2 + " + backend,
+                                                      inputTokens: tokens.input, outputTokens: tokens.output, cost: cost,
+                                                      milliseconds: Int(elapsed * 1_000)))
+        Diagnostics.log("gptLive", ["session": reason, "cost": String(format: "%.4f", cost),
+                                    "voiceCost": String(format: "%.4f", voice), "backendCost": String(format: "%.4f", backendCost),
+                                    "wakeCost": String(format: "%.5f", wakeCost),
+                                    "usage": bill.summary(video: share, elapsed: elapsed, backendModel: backend,
+                                                          delegations: delegations, tools: toolCalls)])
+        wakeCost = 0
+    }
+
     // MARK: The window picture
 
     private func startScreen() {
+        screenTask?.cancel()
         screenTask = Task { [weak self] in
             while !Task.isCancelled {
                 self?.screenTick()
@@ -355,6 +740,7 @@ final class GPTLiveAdapter {
     /// Follows the window in front. Only an allowed app's own window goes out, with password boxes hidden;
     /// a still picture is sent again every 2 s so the backend's sampled frames stay current.
     private func screenTick() {
+        guard ready else { return }
         guard AXIsProcessTrusted(), !LiveSecurity.secureInput() else {
             fail("Live stopped during protected input or permission revocation.")
             return
@@ -407,26 +793,46 @@ final class GPTLiveAdapter {
         }
     }
 
-    private func fail(_ message: String) {
+    /// Live stops and says why. A session that was starting after a sleep and didn't (no answer, the connection
+    /// dropped) sends Live back to sleep instead, twice; a refused key, a broken microphone or model stop it.
+    private func fail(_ message: String, permanent: Bool = false) {
         guard !closed else { return }
+        if !permanent, isResting, connecting, sleeper != nil, failedWakes < 2 {
+            failedWakes += 1
+            Diagnostics.log("gptLive", ["wake": "sessionFailed", "times": failedWakes])
+            endSession(reason: "wakeFailed")
+            asleepSince = Date()
+            listenAgain(hint: "Couldn't reach GPT-Live · say it again")
+            watchOtherAudio()
+            return
+        }
         stop()
         notify(.ended(message))
     }
 
     func stop() {
         guard !closed else { return }
-        if ready { peer?.send(GPTLive.close()) }
+        transcribing?.cancel()
+        transcribing = nil
+        audioWatch?.cancel()
+        audioWatch = nil
+        dropPrewarm()
+        sleeper?.stop()
+        endSession(reason: "stop")
         closed = true
-        ready = false
-        Diagnostics.log("gptLive", ["ended": true, "seconds": Int(max(seconds, Date().timeIntervalSince(started))),
-                                    "delegations": delegations, "tools": toolCalls, "backend": backend])
+        if let asleepSince { asleepSeconds += Date().timeIntervalSince(asleepSince) }
+        asleepSince = nil
+        if wakeCost > 0 {
+            // Words written out after the last session: their own line.
+            runCost += wakeCost
+            LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: "live", model: LiveWakeAudio.model,
+                                                          inputTokens: nil, outputTokens: nil, cost: wakeCost, milliseconds: 0))
+            wakeCost = 0
+        }
+        Diagnostics.log("gptLive", ["ended": true, "seconds": Int(Date().timeIntervalSince(runStarted)),
+                                    "asleepSeconds": Int(asleepSeconds), "wakes": wakes, "emptyWakes": emptyWakes,
+                                    "cost": String(format: "%.4f", runCost), "backend": backend])
         actions?.stop()
-        deadline?.cancel()
-        receive?.cancel()
-        screenTask?.cancel()
-        feed.stop()
-        peer?.close()
-        peer = nil
     }
 }
 #endif

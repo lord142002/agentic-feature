@@ -103,6 +103,8 @@ final class RealtimeSession: ObservableObject {
     @Published private(set) var connected = false
     @Published private(set) var localOnly = false
     @Published private(set) var privacyStatus: String?
+    /// GPT-Live between tasks (deep sleep): "Sleeping · …", "Listening…", "Waking…"; nil while awake.
+    @Published private(set) var restStatus: String?
     @Published var deviceVoiceOnly = false
     @Published var nativeAudioPreferred = UserDefaults.standard.bool(forKey: "liveNativeAudio") {
         didSet { UserDefaults.standard.set(nativeAudioPreferred, forKey: "liveNativeAudio") }
@@ -1281,7 +1283,8 @@ final class RealtimeSession: ObservableObject {
         desktopVoice = !managedGeminiShareScreen
         targetName = desktopVoice ? "Microphone only" : "Window in front"
         phase = .connecting
-        armSafetyMonitor()
+        // With deep sleep a Live run can last a working day: nothing is billed or sent while it sleeps.
+        armSafetyMonitor(limit: LiveSleepSettings.enabled ? .seconds(8 * 3_600) : .seconds(20 * 60))
         status = "Connecting to \(brand)…"
         LiveCompanion.shared.thinking()
         let id = UUID()
@@ -1320,21 +1323,52 @@ final class RealtimeSession: ObservableObject {
             guard let self, self.generation == id else { return }
             self.status = "\(brand) · " + step
         }
+        adapter.onRest = { [weak self] rest in
+            guard let self, self.generation == id else { return }
+            self.rest(rest, brand: brand)
+        }
         gptLive = adapter
         adapter.start(key: key, share: managedGeminiShareScreen, actions: actions)
         onActivityChanged?()
     }
 
+    /// The notch while GPT-Live sleeps, hears the user, wakes and is awake again.
+    private func rest(_ rest: GPTLiveAdapter.Rest, brand: String) {
+        switch rest {
+        case .asleep(let hint):
+            restStatus = hint.map { "Sleeping · " + $0 } ?? "Sleeping · say anything to wake Bibbles"
+            privacyStatus = nil
+            words = ""
+            replyCaption = ""
+            status = "\(brand) · Sleeping"
+            LiveCompanion.shared.hide()
+        case .hearing:
+            restStatus = "Listening…"
+            LiveCompanion.shared.idle()
+        case .waking:
+            restStatus = "Waking…"
+            LiveCompanion.shared.thinking()
+        case .awake:
+            restStatus = nil
+            privacyStatus = desktopVoice ? nil : "Sharing the window in front with \(brand) · password boxes hidden"
+            status = desktopVoice ? "\(brand) · Mic only" : "\(brand) · Listening · Say a task"
+            LiveCompanion.shared.idle()
+        }
+        onActivityChanged?()
+    }
+
     /// Permission revocation has no public notification; a low-rate timer complements
     /// immediate input/capture checks. Sleep and display changes have explicit notifications.
-    private func armSafetyMonitor() {
+    private func armSafetyMonitor(limit: Duration = .seconds(20 * 60)) {
         disarmSafetyMonitor()
-        let deadline = ContinuousClock.now + .seconds(20 * 60)
+        let deadline = ContinuousClock.now + limit
         safetyTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.active else { return }
+                // Asleep, GPT-Live sees and sends nothing: a password box doesn't stop it (it won't wake until it's done).
+                let resting = self.gptLive?.isResting == true
                 if ContinuousClock.now >= deadline { self.stop("Live session time limit reached. Start Live again.") }
-                else if !AXIsProcessTrusted() || LiveSecurity.secureInput() {
+                else if !AXIsProcessTrusted() || (!resting && LiveSecurity.secureInput()) {
                     self.stop("Live stopped because Accessibility was revoked or protected keyboard input is active.")
                 }
             }
@@ -1343,7 +1377,12 @@ final class RealtimeSession: ObservableObject {
             Task { @MainActor in if self?.active == true { self?.stop("Live stopped before Mac sleep. Start Live again after waking.") } }
         }
         displayObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in if self?.active == true { self?.stop("Display configuration changed. Restart Live to refresh coordinates.") } }
+            Task { @MainActor in
+                // Asleep there are no coordinates to refresh: the next session reads the screen afresh.
+                if self?.active == true, self?.gptLive?.isResting != true {
+                    self?.stop("Display configuration changed. Restart Live to refresh coordinates.")
+                }
+            }
         }
     }
 
@@ -1381,6 +1420,7 @@ final class RealtimeSession: ObservableObject {
         scope = nil
         bounds = nil
         privacyStatus = nil
+        restStatus = nil
         if !keepWords { words = "" }
         if message == "Live stopped." { LiveCompanion.shared.hide() }
         else if keepWords && (!draft.isEmpty || sentScroll) {

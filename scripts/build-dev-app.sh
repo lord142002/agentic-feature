@@ -59,6 +59,11 @@ if [ -d "$PROJECT_DIR/Resources/AppLogos" ]; then
   rm -rf "$CONTENTS/Resources/AppLogos"
   cp -R "$PROJECT_DIR/Resources/AppLogos" "$CONTENTS/Resources/AppLogos"
 fi
+# Silero VAD (Core ML): hears speech on the Mac while GPT-Live sleeps (Live → Deep sleep).
+if [ -d "$PROJECT_DIR/Resources/SileroVAD/silero-vad.mlmodelc" ]; then
+  rm -rf "$CONTENTS/Resources/silero-vad.mlmodelc"
+  cp -R "$PROJECT_DIR/Resources/SileroVAD/silero-vad.mlmodelc" "$CONTENTS/Resources/silero-vad.mlmodelc"
+fi
 
 export CLANG_MODULE_CACHE_PATH=${CLANG_MODULE_CACHE_PATH:-/private/tmp/bibbles-clang-cache}
 export SWIFTPM_MODULECACHE_OVERRIDE=${SWIFTPM_MODULECACHE_OVERRIDE:-/private/tmp/bibbles-swiftpm-cache}

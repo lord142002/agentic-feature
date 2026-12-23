@@ -2159,6 +2159,8 @@ private struct DeveloperPage: View {
     @AppStorage(AgentNarration.key) private var agentNarration = true
     @AppStorage(ScreenVerifier.key) private var checkTaskAtEnd = true
     @AppStorage(LiveVoiceModel.key) private var liveVoiceModel = LiveVoiceModel.gemini
+    @AppStorage(LiveSleepSettings.enabledKey) private var liveSleep = true
+    @AppStorage(LiveSleepSettings.afterKey) private var liveSleepAfter = LiveSleepSettings.defaultAfter
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -2290,6 +2292,31 @@ private struct DeveloperPage: View {
                     .labelsHidden()
                     .frame(width: 280)
                     .accessibilityLabel("Live voice model")
+                }
+                if liveVoiceModel == LiveVoiceModel.gptLive {
+                    RowDivider()
+                    SettingRow(title: "Deep sleep (Silero VAD)",
+                               detail: "After a quiet spell with no task working, GPT-Live's session closes, so nothing is billed or "
+                                   + "sent. Silero VAD listens on this Mac; when you speak, your words are written out "
+                                   + "(gpt-transcribe, any language) and Live wakes with the conversation so far.") {
+                        Toggle("", isOn: $liveSleep)
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                            .accessibilityLabel("Deep sleep")
+                    }
+                    if liveSleep {
+                        RowDivider()
+                        SettingRow(title: "Sleep after", detail: "Quiet time before Live sleeps. A task that is working keeps it awake.") {
+                            Picker("", selection: $liveSleepAfter) {
+                                ForEach(LiveSleepSettings.choices, id: \.self) { seconds in
+                                    Text(seconds < 60 ? "\(seconds) s" : "\(seconds / 60) min").tag(seconds)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 110)
+                            .accessibilityLabel("Sleep after")
+                        }
+                    }
                 }
             }
             SectionLabel(text: "Connected apps")

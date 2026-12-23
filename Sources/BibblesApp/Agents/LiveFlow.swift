@@ -262,7 +262,8 @@ enum LiveBatch {
             guard value.utf8.count <= 64, value.first == "c", value.dropFirst().allSatisfy(\.isASCII),
                   !value.dropFirst().isEmpty, value.dropFirst().allSatisfy(\.isNumber) else { return nil }
         case "type_text":
-            guard value.utf8.count <= 8_000, value.count <= 2_000,
+            // The most for an app is checked when it types (code and document pages take more).
+            guard value.utf8.count <= 80_000, value.count <= 20_000,
                   !value.unicodeScalars.contains(where: { $0.value < 32 && ![9, 10, 13].contains($0.value) }) else { return nil }
         case "press_keys": guard value.utf8.count <= 80, ScreenKeys.parse(value) != nil else { return nil }
         case "scroll": guard ["up", "down"].contains(value.lowercased()) else { return nil }
@@ -955,12 +956,75 @@ enum LiveDrawing {
 }
 
 /// show_desktop: leave full screen only, or leave it and show the desktop (apps hidden, nothing closed).
-enum LiveDesktop: Equatable {
-    case exitFullScreen, desktop
+enum LiveDesktop: String, Equatable, CaseIterable {
+    case desktop, restore
+    case exitFullScreen = "exit_full_screen"
+    case missionControl = "mission_control"
+    case apps
+    case nextSpace = "next_space"
+    case previousSpace = "previous_space"
+    case previousApp = "previous_app"
 
+    /// The mode by its name, else by its words; the desktop when nothing else fits.
     static func mode(_ raw: Any?) -> LiveDesktop {
-        let text = ((raw as? String) ?? "").lowercased()
-        return text.contains("full") || text.contains("exit") ? .exitFullScreen : .desktop
+        let text = ((raw as? String) ?? "").lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = text.replacingOccurrences(of: " ", with: "_").replacingOccurrences(of: "-", with: "_")
+        if let exact = LiveDesktop(rawValue: name) { return exact }
+        func has(_ words: String...) -> Bool { words.contains { text.contains($0) } }
+        if has("full") { return .exitFullScreen }
+        if has("mission", "expos", "all windows", "every window") { return .missionControl }
+        if has("space") {
+            return has("prev", "left", "last", "back", "pichh") ? .previousSpace : .nextSpace
+        }
+        if has("previous app", "last app", "previous_app", "last_app", "other app", "switch back", "pichhla app", "pichla app") {
+            return .previousApp
+        }
+        if has("launchpad", "app list", "apps list", "all apps", "app_list") || text == "apps" || text == "app" { return .apps }
+        if has("restore", "unhide", "bring back", "bring them back", "show the apps", "show apps", "undo", "wapas la") { return .restore }
+        if has("exit") { return .exitFullScreen }
+        return .desktop
+    }
+}
+
+/// The screenshot tool's sums, kept apart so they can be tested.
+enum LiveShot {
+    /// x, y, to_x, to_y from 0 to 1000 on the window picture → a share of the window (0-1), edges in either order.
+    static func box(_ args: [String: Any]) -> CGRect? {
+        func number(_ key: String) -> Double? {
+            if let value = args[key] as? NSNumber { return value.doubleValue }
+            return (args[key] as? String).flatMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+        }
+        guard let x = number("x"), let y = number("y"), let toX = number("to_x"), let toY = number("to_y"),
+              [x, y, toX, toY].allSatisfy({ $0.isFinite }) else { return nil }
+        func clamp(_ value: Double) -> Double { min(max(value, 0), 1000) / 1000 }
+        let left = clamp(min(x, toX)), right = clamp(max(x, toX)), top = clamp(min(y, toY)), bottom = clamp(max(y, toY))
+        guard right - left >= 0.01, bottom - top >= 0.01 else { return nil }
+        return CGRect(x: left, y: top, width: right - left, height: bottom - top)
+    }
+
+    /// A region of the screen (global points) as a share of its display (0-1, top-left), cut to the display;
+    /// nil when less than 1% of it is left on either side.
+    static func normalized(_ region: CGRect, in display: CGRect) -> CGRect? {
+        guard display.width > 0, display.height > 0 else { return nil }
+        let part = region.intersection(display)
+        guard !part.isNull, part.width >= display.width * 0.01, part.height >= display.height * 0.01 else { return nil }
+        return CGRect(x: (part.minX - display.minX) / display.width, y: (part.minY - display.minY) / display.height,
+                      width: part.width / display.width, height: part.height / display.height)
+    }
+
+    /// "~/Desktop/Astronaut.png" for a file in the home folder, else the full path.
+    static func homePath(_ url: URL, home: String = NSHomeDirectory()) -> String {
+        let path = url.standardizedFileURL.path
+        let base = home.hasSuffix("/") ? String(home.dropLast()) : home
+        return path.hasPrefix(base + "/") ? "~" + path.dropFirst(base.count) : path
+    }
+
+    /// An optional yes/no field: true, "true", "yes", "1".
+    static func yes(_ value: Any?) -> Bool {
+        if let flag = value as? Bool { return flag }
+        if let number = value as? NSNumber { return number.boolValue }
+        guard let text = (value as? String)?.lowercased().trimmingCharacters(in: .whitespaces) else { return false }
+        return ["true", "yes", "1", "y", "haan", "ha"].contains(text)
     }
 }
 
@@ -1070,7 +1134,7 @@ struct LiveCallQueue: Equatable {
     /// Tools that never touch the screen or the app in front.
     static let offScreenTools: Set<String> = ["move_files", "undo_files", "create_reminder", "create_calendar_event",
                                               "set_volume", "set_brightness", "set_dark_mode", "find_files", "create_folder",
-                                              "rename_item", "clear_drawing", "set_timer"]
+                                              "rename_item", "clear_drawing", "set_timer", "screen_recording", "find_app_action"]
 
     static func lane(_ tool: String) -> Lane { offScreenTools.contains(tool) ? .offScreen : .screen }
 
@@ -1117,6 +1181,9 @@ struct LiveCallQueue: Equatable {
     }
 
     var screenBusy: Bool { running[.screen] != nil || !(waiting[.screen] ?? []).isEmpty }
+
+    /// Nothing runs or waits in either lane.
+    var isIdle: Bool { running.isEmpty && waiting.values.allSatisfy(\.isEmpty) }
 }
 
 /// Qwen's tool results: each is sent once the response that asked for it is done (the server takes no

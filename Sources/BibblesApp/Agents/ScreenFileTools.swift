@@ -80,7 +80,13 @@ enum ScreenFileTools {
     static let maxReadBytes = 30 * 1_024 * 1_024
     static let maxTextRead = 6_000
     static let maxTextWritten = 20_000
-    static let writableTypes: Set<String> = ["txt", "md", "csv", "html", "json"]
+    /// Code and settings files a program the user asked for is made of. Written as plain text and never made
+    /// runnable: shell scripts and other files that run when opened (.sh, .command, .applescript…) aren't here.
+    static let codeTypes: Set<String> = ["py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "swift", "java", "kt", "kts", "c", "h",
+                                         "cpp", "cc", "hpp", "m", "mm", "cs", "go", "rs", "rb", "php", "css", "scss", "sass",
+                                         "less", "xml", "yaml", "yml", "toml", "sql", "r", "lua", "dart", "scala", "vue",
+                                         "svelte", "gradle", "htm"]
+    static let writableTypes: Set<String> = Set(["txt", "md", "csv", "html", "json"]).union(codeTypes)
     static let imageFormats: [String: UTType] = ["jpg": .jpeg, "jpeg": .jpeg, "png": .png, "heic": .heic, "tiff": .tiff]
     static let kinds: [String: Set<String>] = [
         "pdf": ["pdf"],
@@ -116,7 +122,9 @@ enum ScreenFileTools {
         case .writeFile(let name, let folder, let text):
             guard let clean = fileName(name, defaultExtension: "txt") else { return fail("“\(name)” isn't a file name Bibbles can use") }
             let ext = (clean as NSString).pathExtension.lowercased()
-            guard writableTypes.contains(ext) else { return fail("Bibbles writes only .txt, .md, .csv, .html and .json files") }
+            guard writableTypes.contains(ext) else {
+                return fail("Bibbles writes only text, Markdown, CSV, HTML, JSON and code files (never shell scripts or apps)")
+            }
             switch existingFolder(folder ?? "Desktop", request: requestFolded, madeFolders: madeFolders, fileManager: fileManager) {
             case .failure(let problem): return .failure(problem)
             case .success(let parent):
@@ -277,7 +285,7 @@ enum ScreenFileTools {
     static func readableText(_ url: URL) -> Bool {
         let ext = url.pathExtension.lowercased()
         return ["txt", "md", "markdown", "csv", "tsv", "json", "xml", "log", "pdf", "rtf", "rtfd", "doc", "docx", "odt", "html", "htm",
-                "webarchive"].contains(ext)
+                "webarchive", "sh", "zsh", "bash"].contains(ext) || codeTypes.contains(ext)
     }
 
     // MARK: Running

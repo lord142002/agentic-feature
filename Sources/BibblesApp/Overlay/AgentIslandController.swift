@@ -1251,6 +1251,7 @@ private struct IslandLiveStatus: View {
     @ObservedObject var live: RealtimeSession
 
     private var line: String {
+        if let rest = live.restStatus { return rest }
         if let privacy = live.privacyStatus { return privacy }
         if !live.words.isEmpty { return live.words }
         if live.microphoneQuiet && live.phase == .listening { return "No speech heard yet. Check your microphone." }
@@ -1262,7 +1263,8 @@ private struct IslandLiveStatus: View {
         if live.active || (!live.status.isEmpty && live.status != "Live stopped.") {
             HStack(spacing: 7) {
                 Circle()
-                    .fill(live.active ? AgentIslandView.red : Color.white.opacity(0.4))
+                    // Asleep: nothing is heard by the cloud or sent; the dot is dimmed.
+                    .fill(live.active ? (live.restStatus == nil ? AgentIslandView.red : Color.white.opacity(0.55)) : Color.white.opacity(0.4))
                     .frame(width: 7, height: 7)
                 Text(line)
                     .font(.system(size: 12))

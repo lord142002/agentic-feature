@@ -38,9 +38,14 @@ struct ConnectedApp: Identifiable, Equatable {
         ConnectedApp(slug: "github", name: "GitHub", about: "Search repos, issues and pull requests.", words: ["github", "pull request", "pull requests"])
     ]
 
+    /// Short names people use for a connected app ("post it on my insta").
+    static let aliases = ["insta": "instagram", "ig": "instagram", "gcal": "googlecalendar", "gdrive": "googledrive",
+                          "drive": "googledrive", "docs": "googledocs", "sheets": "googlesheets"]
+
     static func named(_ text: String) -> ConnectedApp? {
         let key = text.lowercased().filter { $0.isLetter || $0.isNumber }
-        return all.first { $0.slug == key || $0.name.lowercased().filter { $0.isLetter || $0.isNumber } == key }
+        let slug = aliases[key] ?? key
+        return all.first { $0.slug == slug || $0.name.lowercased().filter { $0.isLetter || $0.isNumber } == key }
     }
 
     /// The app a tool belongs to: "GOOGLECALENDAR_CREATE_EVENT" → Google Calendar.

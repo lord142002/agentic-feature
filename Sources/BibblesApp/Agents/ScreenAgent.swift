@@ -2782,10 +2782,26 @@ enum ScreenAX {
         return documentApps.contains(bundleID) || documentAppPrefixes.contains { bundleID.hasPrefix($0) }
     }
 
+    /// Code editors and IDEs (VS Code, Cursor, Windsurf, Zed, Xcode, JetBrains, Android Studio, Sublime…).
+    nonisolated static let codeEditorApps: Set<String> = [
+        "com.microsoft.VSCode", "com.microsoft.VSCodeInsiders", "com.visualstudio.code.oss", "com.todesktop.230313mzl4w4u92",
+        "com.exafunction.windsurf", "dev.zed.Zed", "dev.zed.Zed-Preview", "com.apple.dt.Xcode", "com.google.android.studio",
+        "com.sublimetext.4", "com.sublimetext.3", "com.panic.Nova", "com.barebones.bbedit", "com.macromates.TextMate",
+        "com.coteditor.CotEditor"
+    ]
+    nonisolated static let codeEditorPrefixes = ["com.jetbrains.", "com.vscodium"]
+
+    nonisolated static func isCodeEditor(_ bundleID: String?) -> Bool {
+        guard let bundleID else { return false }
+        return codeEditorApps.contains(bundleID) || codeEditorPrefixes.contains { bundleID.hasPrefix($0) }
+    }
+
     /// Text written onto a document's page (a letter, an essay) goes in as one paste: whole, at once, any
-    /// length, instead of key by key. Spreadsheets keep typing their cells.
+    /// length, instead of key by key. Spreadsheets keep typing their cells. Code always goes in as one paste:
+    /// typed key by key, an editor's auto-closing brackets and quotes and its auto-indent garble it.
     nonisolated static func pastesOntoPage(_ text: String, bundleID: String?) -> Bool {
-        isDocumentApp(bundleID) && !spreadsheetApps.contains(bundleID ?? "") && (text.count > 80 || text.contains("\n"))
+        if isCodeEditor(bundleID) { return true }
+        return isDocumentApp(bundleID) && !spreadsheetApps.contains(bundleID ?? "") && (text.count > 80 || text.contains("\n"))
     }
 
     /// The keyboard focus is on the content itself (a cell, a table, a page), not on a text box: typing
@@ -2794,6 +2810,8 @@ enum ScreenAX {
     /// - Returns: nil when keys may be typed; otherwise the focused role (for the log, no text).
     static func refusesTypedKeys(in app: NSRunningApplication) -> String? {
         guard !ScreenSnapshot.browserIDs.contains(app.bundleIdentifier ?? "") else { return "browser" }
+        // An editor's text view doesn't always say it has the keyboard (JetBrains): code is pasted where the cursor is.
+        if isCodeEditor(app.bundleIdentifier) { return nil }
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         guard let focused = element(appElement, kAXFocusedUIElementAttribute) else { return "nothing focused" }
         let role = string(focused, kAXRoleAttribute) ?? "?"
