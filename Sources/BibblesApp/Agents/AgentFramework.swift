@@ -585,6 +585,8 @@ enum AgentPlanner {
         // Each model's own problem, so the card says what really went wrong.
         var problems: [String] = []
         for (index, model) in models.enumerated() {
+            // Stopped (Esc, Stop) between two models: the next one isn't asked.
+            try Task.checkCancellation()
             let started = Date()
             var problem: String
             do {
@@ -620,6 +622,9 @@ enum AgentPlanner {
                 problem = object == nil ? "its plan wasn't JSON" : "its plan was JSON without usable steps ("
                     + (object?.keys.sorted().prefix(4).joined(separator: ",") ?? "") + ")"
             } catch is CancellationError {
+                throw CancellationError()
+            } catch where Task.isCancelled {
+                // Stopped (Esc, Stop) while the model answered: not its failure (no FAILED cost line), and no backup.
                 throw CancellationError()
             } catch AgentError.needsLocalMode {
                 throw AgentError.needsLocalMode

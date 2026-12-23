@@ -186,6 +186,9 @@ final class GlobalHotkeyMonitor {
 
     private func handleKey(_ event: NSEvent) {
         if event.keyCode == 53 {
+            // Bibbles' own Escape (an agent step closing a menu) is for the app: it mustn't close Bibbles' panels,
+            // nor stop Live or the task that pressed it.
+            if let cg = event.cgEvent, BibblesEvents.isOwn(cg) { return }
             onAction?(.dismissPanels)
             return
         }

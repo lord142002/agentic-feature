@@ -694,7 +694,10 @@ final class AppsAgentSession: ObservableObject, Identifiable {
     let request: AgentRequest
     let layer: String
 
-    @Published private(set) var phase: Phase = .planning
+    @Published private(set) var phase: Phase = .planning {
+        // Esc is Bibbles' while the task works (`EscapeTap`).
+        didSet { AgentActivity.changed() }
+    }
     @Published private(set) var preview = AppsPreview()
     @Published private(set) var planSummary = ""
     @Published private(set) var resultSummary = ""
@@ -728,6 +731,7 @@ final class AppsAgentSession: ObservableObject, Identifiable {
 
     func start() {
         work?.cancel()
+        cancelled = false
         phase = .planning
         log = AgentLogEntry(route: "agent_apps", layer: layer)
         let text = request.text
@@ -870,8 +874,22 @@ final class AppsAgentSession: ObservableObject, Identifiable {
 
     /// Cancel before Start: nothing has changed.
     func cancel() {
+        cancelled = true
+        AgentActivity.changed()
         work?.cancel()
         executor?.stop()
+    }
+
+    /// Closed from the island before it ran (`cancel()`): nothing of it works any more, whatever its phase.
+    private(set) var cancelled = false
+
+    /// While this is true, Esc is Bibbles' wherever it is pressed (`EscapeTap`), and stops the task as "stop" does.
+    var escapeStops: Bool {
+        guard !cancelled else { return false }
+        switch phase {
+        case .planning, .running, .stopping: return true
+        default: return false
+        }
     }
 }
 #endif

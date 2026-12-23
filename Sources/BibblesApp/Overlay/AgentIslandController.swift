@@ -51,6 +51,8 @@ final class AgentIslandController {
     }
 
     var isVisible: Bool { panel.isVisible }
+    /// The island has the keyboard (its answer box or task box): an Esc pressed now was pressed in the notch.
+    var hasKeyboard: Bool { panel.isVisible && panel.isKeyWindow }
     /// A screen task is working with the island tucked away (nothing else should open over the screen).
     var isWorking: Bool { session.map { Self.tucksAway($0.phase, asking: false) } ?? false }
     var frame: CGRect { panel.frame }

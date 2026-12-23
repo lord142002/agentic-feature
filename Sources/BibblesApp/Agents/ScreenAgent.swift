@@ -2482,8 +2482,8 @@ enum ScreenAX {
         return descendants(of: sheet, limit: 800) { node, role in role == "AXButton" && isSave(node) }.first
     }
 
-    /// Marks the keys Bibbles itself presses, so "Esc stops the agent" ignores its own Escape.
-    nonisolated static let postedMarker: Int64 = 0x4242_4C53
+    /// Marks the keys Bibbles itself presses, so "Esc stops the agent" ignores its own Escape (`BibblesEvents`).
+    nonisolated static let postedMarker: Int64 = BibblesEvents.marker
 
     /// Presses a key in the front app (⌘⇧G opens "Go to folder" in save sheets).
     /// `down` nil: press and release.
@@ -4478,6 +4478,8 @@ struct ScreenRunResult {
     var total = 0
     var failed = 0
     var stopped = false
+    /// The user pressed Esc while these steps ran (`EscapeTap`): a stop by the user, whatever else they ended with.
+    var escaped = false
     var filled = 0
     var verified = 0
     var unverified = 0
@@ -4509,7 +4511,12 @@ struct ScreenRunResult {
 /// the current step. Never presses a blocked button, even if the screen changed.
 @MainActor
 final class ScreenExecutor {
-    private(set) var stopRequested = false
+    /// Stop asked for: the Stop button, "stop", Esc once it reaches the task, the task closing.
+    private var stopFlag = false
+    /// While steps run: how many Escs Bibbles had taken (`EscapeTap`) when they began. One more, and nothing else is
+    /// pressed or typed, even before the stop reaches the task (it waits for the main thread).
+    private var escapesAtStart: Int?
+    var stopRequested: Bool { stopFlag || escapesAtStart.map { $0 != EscapeTap.shared.taken } == true }
     private let inserter: FocusedTextInserter
     /// The folder of the document on screen (a likely save location).
     private var documentFolder: URL?
@@ -4604,10 +4611,10 @@ final class ScreenExecutor {
         return await confirm("\(verb) “\(title)”", app) ? nil : "you stopped before “\(title)”"
     }
 
-    func stop() { stopRequested = true }
+    func stop() { stopFlag = true }
 
     /// Live: a cancelled call was stopped; the next call may run.
-    func clearStop() { stopRequested = false }
+    func clearStop() { stopFlag = false }
 
     static var isDarkMode: Bool { UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark" }
 
@@ -4727,6 +4734,10 @@ final class ScreenExecutor {
                      mayRun: (ScreenAction) -> Bool = { _ in true },
                      progress: (Int, Int) -> Void) async -> ScreenRunResult {
         var result = ScreenRunResult(total: total())
+        // Esc from here on stops these steps at once.
+        let outerEscapes = escapesAtStart
+        escapesAtStart = outerEscapes ?? EscapeTap.shared.taken
+        defer { escapesAtStart = outerEscapes }
         clicksThisRun = 0
         consecutiveFailures = 0
         lastFailedActionKind = nil
@@ -4786,8 +4797,13 @@ final class ScreenExecutor {
             progress(result.done, result.total)
             if result.looksAgain { break }
         }
-        // A streamed round stopped while it waited for the next step (Stop closes the stream).
-        if frontFirst == nil, stopRequested { result.stopped = true }
+        // Stopped during the last step (its wait), or while a streamed round waited for the next one (Stop closes the
+        // stream): stopped all the same, so the task ends rather than looking again.
+        if stopRequested || Task.isCancelled { result.stopped = true }
+        if let mark = escapesAtStart, mark != EscapeTap.shared.taken {
+            result.escaped = true
+            result.stopped = true
+        }
         return result
     }
 
@@ -5685,7 +5701,7 @@ final class ScreenExecutor {
             guard !stopRequested, !Task.isCancelled, LiveSecurity.contextProblem(in: app) == nil else { break }
             let now = ContinuousClock.now
             dispatchTimes.removeAll { $0.duration(to: now) >= .seconds(1) }
-            guard dispatchTimes.count < 120 else { stopRequested = true; break }
+            guard dispatchTimes.count < 120 else { stopFlag = true; break }
             dispatchTimes.append(now)
             switch item.event {
             case .keyDown(let key):

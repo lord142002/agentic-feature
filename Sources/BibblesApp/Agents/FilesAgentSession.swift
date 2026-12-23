@@ -24,7 +24,10 @@ final class FilesAgentSession: ObservableObject, Identifiable {
     /// Where the request was recognised (developer log): "keyword" or "router".
     let layer: String
 
-    @Published private(set) var phase: Phase = .scanning
+    @Published private(set) var phase: Phase = .scanning {
+        // Esc is Bibbles' while the task works (`EscapeTap`).
+        didSet { AgentActivity.changed() }
+    }
     @Published private(set) var preview = FilesAgentPreview()
     /// The planner's one-sentence description, in the user's language.
     @Published private(set) var planSummary = ""
@@ -58,6 +61,7 @@ final class FilesAgentSession: ObservableObject, Identifiable {
 
     func start() {
         work?.cancel()
+        cancelled = false
         phase = .scanning
         log = AgentLogEntry(layer: layer)
         let text = request.text
@@ -213,8 +217,22 @@ final class FilesAgentSession: ObservableObject, Identifiable {
 
     /// Cancel before Start: nothing has changed.
     func cancel() {
+        cancelled = true
+        AgentActivity.changed()
         work?.cancel()
         executor?.stop()
+    }
+
+    /// Closed from the island before it ran (`cancel()`): nothing of it works any more, whatever its phase.
+    private(set) var cancelled = false
+
+    /// While this is true, Esc is Bibbles' wherever it is pressed (`EscapeTap`), and stops the task as "stop" does.
+    var escapeStops: Bool {
+        guard !cancelled else { return false }
+        switch phase {
+        case .scanning, .planning, .running, .stopping: return true
+        default: return false
+        }
     }
 }
 

@@ -59,7 +59,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private(set) var app: NSRunningApplication?
     private let inserter: FocusedTextInserter
 
-    @Published private(set) var phase: Phase = .looking
+    @Published private(set) var phase: Phase = .looking {
+        // Esc is Bibbles' while the task works (`EscapeTap`).
+        didSet { AgentActivity.changed() }
+    }
     @Published private(set) var preview = ScreenPreview()
     @Published private(set) var planSummary = ""
     /// Bibbles has moved the pointer or typed in this task: from then on the violet frame shows
@@ -393,6 +396,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
 
     func start() {
         work?.cancel()
+        cancelled = false
+        stoppedByUser = false
+        ended = false
+        streamedRun = nil
         round = 1
         history = []
         checklist = ScreenChecklist()
@@ -475,7 +482,6 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         startedAt = Date()
         log = AgentLogEntry(route: "agent_screen", layer: layer)
         takesControl = false
-        watchEscape(true)
         planRound()
     }
 
@@ -488,24 +494,47 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         takesControl = true
         planSummary = Self.handsOffLine
     }
-    private var escapeMonitor: Any?
+    /// Closed from the island or by voice before it ran (`cancel()`): nothing of it works any more, whatever its phase.
+    private(set) var cancelled = false
+    /// The user stopped it (the Stop button, "stop", Esc): the card says so, rather than a step's error.
+    private(set) var stoppedByUser = false
+    /// The task has ended (`finish()`): a look it stopped can't make it count as working again, and keep Esc.
+    private(set) var ended = false
+    /// The steps of a streamed round, while they run: Stop and Esc end them at once, also once the reply is in (the
+    /// round no longer counts as streamed then, and the rest of its plan runs in the same task).
+    private var streamedRun: Task<ScreenRunResult, Never>?
 
-    /// Escape pressed by the user (not by Bibbles' own steps) stops the run, like the Stop button.
-    private func watchEscape(_ on: Bool) {
-        if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor) }
-        escapeMonitor = nil
-        guard on else { return }
-        escapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard event.keyCode == 53,
-                  event.cgEvent?.getIntegerValueField(.eventSourceUserData) != ScreenAX.postedMarker else { return }
-            Task { @MainActor in
-                guard let self else { return }
-                switch self.phase {
-                case .looking, .planning, .running: self.stop()
-                case .preview: self.onDismiss?()
-                default: break
-                }
-            }
+    /// While this is true, Esc is Bibbles' wherever it is pressed (`EscapeTap`): the task works (it looks, plans or
+    /// acts). Not while it waits for the user (its plan for Start, their own turn: a code, a CAPTCHA, a question):
+    /// nothing moves on screen then, and Esc is the app's as well.
+    var escapeStops: Bool {
+        guard !cancelled, !ended else { return false }
+        switch phase {
+        case .looking, .planning, .running, .stopping: return true
+        default: return false
+        }
+    }
+
+    /// Esc, pressed by the user (Bibbles' own Escape never comes here). A task that works stops at once, as with
+    /// Stop; a plan waiting for Start closes, as with Close (as before 23 Dec). A task waiting on the user's turn
+    /// stops only when Esc was pressed in the notch (`inNotch`: its answer box had the keys); elsewhere the Esc was
+    /// for the app the user works in. Returns whether it did anything.
+    @discardableResult
+    func escape(inNotch: Bool) -> Bool {
+        guard !cancelled, !ended else { return false }
+        switch phase {
+        case .looking, .planning, .running, .stopping:
+            stop()
+            return true
+        case .preview:
+            if let onDismiss { onDismiss() } else { cancel() }
+            return true
+        case .needsYou:
+            guard inNotch else { return false }
+            stopAtHandoff()
+            return true
+        default:
+            return false
         }
     }
 
@@ -710,6 +739,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     if isFirst, self.firstLook == nil, let pixels = capture?.pixels {
                         self.firstLook = (pixels, app.bundleIdentifier)
                     }
+                    // Stopped while the screen was read (Esc, Stop): the task has ended, and its card stays as it is.
+                    try Task.checkCancellation()
                     self.phase = .planning
                     let started = Date()
                     // Jev sizes the task once; the size picks the planner.
@@ -1126,6 +1157,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             } catch is CancellationError {
                 return
             } catch {
+                // Stopped or closed while a model was asked: the task has ended already (its card says so).
+                if self.stoppedByUser || self.cancelled || Task.isCancelled { return }
                 if isFirst {
                     self.phase = .failed(error.localizedDescription)
                     AgentLog.shared.record(self.log)
@@ -1376,13 +1409,15 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     /// After a round's steps ran: what they did goes in the history, then the task ends or the next look starts.
     private func afterRun(_ roundResult: ScreenRunResult, actions: [ScreenAction], lines: [String], roundStarted: Date) {
         var roundResult = roundResult
+        // Esc came while the steps ran: the user stopped it, even before the stop itself got here.
+        if roundResult.escaped { stoppedByUser = true }
         if actions.contains(where: { if case .draw(let drawing) = $0 { return !drawing.clear } else { return false } }) {
             drewOnScreen = true
         }
         // A step that failed is looked at again (another way), rather than ending the task: one step per look, and
         // since 21 Dec every round too (Figma: one click that didn't go through ended the whole task).
         var failedLine: String?
-        if ScreenStepRecovery.recovers(roundResult.firstError, stoppedByUser: phase == .stopping
+        if ScreenStepRecovery.recovers(roundResult.firstError, stoppedByUser: phase == .stopping || stoppedByUser
                                                   || (executor?.stopRequested ?? false), inARow: recoveries),
            let problem = roundResult.firstError {
             if ScreenStepRecovery.countsInARow(problem) { recoveries += 1 }
@@ -1406,7 +1441,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             wasStuck = true
         }
         // A round that went wrong is a bad look (two in a row: a stronger model); one that went through ends a run of them.
-        updateLadder { $0.roundEnded(wentWrong: wentWrong, progressed: roundResult.done > 0); return nil }
+        // Not a round the user stopped: the step it cut short didn't go wrong, and no next look follows.
+        if !stoppedByUser {
+            updateLadder { $0.roundEnded(wentWrong: wentWrong, progressed: roundResult.done > 0); return nil }
+        }
         // Clicks that worked, where they were: a way through menus can be replayed later.
         if oneStep, actions.count == roundSteps.count {
             let worked = roundResult.done - (failedLine == nil && roundResult.firstError == nil ? 0 : 1)
@@ -1450,11 +1488,12 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         let outOfBudget = self.totalStepsDone >= self.stepLimit
         // The looks or the time ran out with the task not done (one part going nowhere: a long task that keeps ticking
         // parts gets more of both): the user is asked how to go on, rather than the task stopping halfway.
-        if !self.planDone, !roundResult.stopped, roundResult.firstError == nil, !outOfBudget,
+        if !self.planDone, !roundResult.stopped, !self.stoppedByUser, roundResult.firstError == nil, !outOfBudget,
            self.round >= self.roundLimit || outOfTime, self.askWhenStuck(outOfTime ? "time" : "looks") {
             return
         }
-        if roundResult.stopped || roundResult.firstError != nil || self.planDone || self.round >= self.roundLimit || outOfTime || outOfBudget {
+        if roundResult.stopped || roundResult.firstError != nil || self.planDone || self.round >= self.roundLimit || outOfTime || outOfBudget
+            || self.stoppedByUser {
             if !self.planDone, self.round >= self.roundLimit || outOfTime {
                 self.result.stopped = true
                 self.stopReason = outOfTime ? "reached the \(Int(self.timeLimit / 60))-minute limit (round \(self.round))"
@@ -1466,7 +1505,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     self.result.firstError = "reached the \(self.stepLimit)-step limit (round \(self.round))"
                 }
             }
-            if self.planDone, !self.result.stopped, self.result.firstError == nil {
+            if self.planDone, !self.result.stopped, !self.stoppedByUser, self.result.firstError == nil {
                 // "Done" — unless the page now waits for a code or a check only the user can do.
                 self.finishOrHandOff(after: actions)
             } else {
@@ -1626,6 +1665,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             pipeline.executorEnded()
             return result
         }
+        streamedRun = live.run
     }
 
     /// The app in front, how many windows the app has, and whether its window shows a sheet.
@@ -1683,12 +1723,20 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
 
     func stop() {
         answerConfirmation(false)
-        streamed?.pipeline.stop("you stopped it")
+        let live = streamed
+        live?.pipeline.stop("you stopped it")
         switch phase {
-        case .running:
+        case .running, .stopping:
+            stoppedByUser = true
             executor?.stop()
+            // At once: a wait (a pause, a page loading, a job to finish) ends now rather than running out, and the
+            // round ends with what ran (`afterRun` finishes the task).
+            live?.run?.cancel()
+            streamedRun?.cancel()
+            work?.cancel()
             phase = .stopping
         case .looking, .planning:
+            stoppedByUser = true
             work?.cancel()
             result.stopped = true
             finish()
@@ -2180,9 +2228,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     }
 
     private func finish() {
+        ended = true
         verifying = false
         fixLooksLeft = nil
-        watchEscape(false)
         handoffWatch?.cancel()
         handoffCountdown = nil
         finishedAt = Date()
@@ -2205,7 +2253,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             sentences.append("Skipped \(skipped.count) step\(skipped.count == 1 ? "" : "s"): \(skipped[0]).")
         }
         if result.unverified > 0 { sentences.append("\(result.unverified) action\(result.unverified == 1 ? "" : "s") couldn't be verified.") }
-        if let problem = result.firstError { sentences.append("Stopped: \(problem).") }
+        // Stopped by the user: said so, rather than the error of the step it cut short ("Input context changed…").
+        if stoppedByUser { sentences.append(strings.stopped(result.done, result.total)) }
+        else if let problem = result.firstError { sentences.append("Stopped: \(problem).") }
         else if let stopReason { sentences.append("Stopped: \(stopReason).") }
         else if result.stopped { sentences.append(strings.stopped(result.done, result.total)) }
         // The task plan: all ticked when it finished well, else where it stopped.
@@ -2427,11 +2477,13 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     }
 
     func cancel() {
-        watchEscape(false)
+        cancelled = true
+        AgentActivity.changed()
         answerConfirmation(false)
         streamed?.pipeline.stop("you stopped it")
         handoffWatch?.cancel()
         work?.cancel()
+        streamedRun?.cancel()
         executor?.stop()
     }
 }

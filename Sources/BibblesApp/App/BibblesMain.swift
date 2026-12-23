@@ -95,7 +95,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     private lazy var chatPanel = ChatPanelController(
         store: chatStore,
         onDismiss: { [weak self] in self?.closeChatPanel() },
-        onEscape: { [weak self] in self?.dismissPanels() },
+        onEscape: { [weak self] in self?.escapePressed() },
         onVisibilityChanged: { [weak self] in self?.updateEscapeCapture() },
         onSubmit: { [weak self] text, documents, searchWeb in
             self?.submitFromChat(text, documents: documents, searchWeb: searchWeb) ?? false
@@ -378,7 +378,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         circleFocus.start()
         hotkeys.onFocusModifiersChanged = { [weak self] flags in self?.circleFocus.modifiersChanged(flags) }
         composer.onVisibilityChanged = { [weak self] in self?.updateEscapeCapture() }
-        composer.onEscape = { [weak self] in self?.dismissPanels() }
+        composer.onEscape = { [weak self] in self?.escapePressed() }
         speech.onAudioFrame = { [weak self] frame in self?.voiceMeter.receive(frame) }
         hotkeys.onAction = { [weak self] action in self?.handle(action) }
         hotkeys.onDesktopScroll = { [weak self] in
@@ -409,6 +409,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         // The menu's New Agent Task… opens the task box (the robot is gone: tasks show in the notch).
         agentPanel.entry.onTask = { [weak self] task in self?.startAgentFromRobot(task) }
         agentPanel.entry.onToggleVoice = { [weak self] in self?.toggleRobotVoice() }
+        // Esc stops any task that works, wherever it is pressed (`EscapeTap`); a task's phase arms and disarms it.
+        EscapeTap.shared.onStop = { [weak self] in self?.escapePressed(byTap: true) }
+        AgentActivity.changed = { [weak self] in self?.updateEscapeCapture() }
         #if BIBBLES_WEBRTC
         configureLive()
         #endif
@@ -982,7 +985,8 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             reopenChatWhenNearNotch = false
             chatPanel.show()
         case .dismissPanels:
-            dismissPanels()
+            // Esc (the hotkey, or the key monitors).
+            escapePressed()
         }
     }
 
@@ -2130,10 +2134,51 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         #if BIBBLES_DEVELOPER && BIBBLES_WEBRTC
         liveActive = agentPanel.entry.realtime.active
         #endif
+        #if BIBBLES_DEVELOPER
+        // While a task works (an agent task, Live), Esc is the keyboard tap's: it stops the task wherever it is
+        // pressed, and the app in front doesn't get it. The hotkey is off then: it would take Bibbles' own Escape too
+        // (a step closing a menu), which must reach the app. No tap (no Accessibility access): Esc as before.
+        let working = liveActive || agentIsWorking
+        if EscapeTap.shared.arm(working), working {
+            hotkeys.setEscapeCaptureEnabled(false)
+            return
+        }
+        #endif
         hotkeys.setEscapeCaptureEnabled(overlay.isVisible || chatPanel.isVisible || composer.isVisible
             || visualExplanation.isVisible || taskHistory.isVisible || firstRunTutorial.isVisible || circleFocus.isActive
             || liveActive)
     }
+
+    /// Esc: what Bibbles is doing stops at once (an agent task, Live), then its panels close as Esc always did.
+    /// `byTap`: the keyboard tap took it (a task worked), else the hotkey or the key monitors saw it.
+    private func escapePressed(byTap: Bool = false) {
+        #if BIBBLES_DEVELOPER
+        stopTasksForEscape(byTap: byTap)
+        #endif
+        dismissPanels()
+    }
+
+    #if BIBBLES_DEVELOPER
+    /// An agent task works (it looks, plans or acts): Esc is Bibbles' (`EscapeTap`).
+    private var agentIsWorking: Bool {
+        activeScreenSession?.escapeStops == true || activeFilesSession?.escapeStops == true
+            || activeAppsSession?.escapeStops == true
+    }
+
+    /// Every agent task that works stops, as with Stop (Live stops in `dismissPanels`). A task waiting on the user (a
+    /// question, a code, their turn) stops only when Esc was pressed in the notch: elsewhere it was for the app.
+    private func stopTasksForEscape(byTap: Bool) {
+        var stopped: [String] = []
+        if let session = activeScreenSession, session.escape(inNotch: agentIsland.hasKeyboard) { stopped.append("screen") }
+        if let session = activeFilesSession, session.escapeStops, session.handle(.stop) { stopped.append("files") }
+        if let session = activeAppsSession, session.escapeStops, session.handle(.stop) { stopped.append("apps") }
+        #if BIBBLES_WEBRTC
+        if agentPanel.entry.realtime.active { stopped.append("live") }
+        #endif
+        guard !stopped.isEmpty else { return }
+        Diagnostics.log("escape", ["event": "stopped", "what": stopped.joined(separator: ","), "by": byTap ? "tap" : "monitor"])
+    }
+    #endif
 
     private func requestVisualExplanation(_ question: String) {
         stopWalkthrough()
@@ -2706,6 +2751,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         agentIsland.follow(session)
         interaction.transition(to: .idle)
         session.start()
+        updateEscapeCapture()
     }
 
     /// The Screen agent works in the app the user was in (never in Bibbles).
@@ -2797,6 +2843,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         // (like Files and Apps tasks).
         interaction.transition(to: .idle)
         session.start()
+        updateEscapeCapture()
     }
 
     /// The Apps & windows agent: open, quit, hide and arrange apps after a preview.
@@ -2826,6 +2873,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         // The island shows the planning and progress from here: no "Thinking" in the pill too.
         interaction.transition(to: .idle)
         session.start()
+        updateEscapeCapture()
     }
 
     /// The page asks for a code: the mic opens by itself (after Bibbles has finished
