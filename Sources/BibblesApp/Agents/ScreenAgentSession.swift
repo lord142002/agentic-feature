@@ -158,8 +158,12 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     private var partLooks = 0
     /// Parts that already had the hard model's look: once a part.
     private var helpedParts: Set<Int> = []
-    /// The next look is planned by the hard model (one look).
+    /// The next look is planned by the hard model (one look). Only while help is off (`helpLadder` nil).
     private var stuckHelpNext = false
+    /// Who plans each look once Jev sized the task, and when the user is asked, while help is on (`AgentHelpLadder`).
+    private var helpLadder: AgentHelpLadder?
+    /// The question waiting in the notch came because the task is long, not stuck ("Keep going").
+    private var stuckAskLong = false
     /// The last round started an app: the next look waits until it has loaded (free, on this Mac).
     private var appJustLaunched = false
     /// The last look's steps ended with a wait that ran (a render, an export, a download, a page): the next look first
@@ -429,6 +433,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         stuckAsked = nil
         helpedParts = []
         stuckHelpNext = false
+        helpLadder = nil
+        stuckAskLong = false
         verifyUnseen = []
         lookCloserPasses = 0
         lookingCloser = false
@@ -514,6 +520,16 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 return
             }
             fixLooksLeft = left - 1
+        }
+        // The help's looks ran out on this part, or it went wrong twice: the user is asked how to go on before another look.
+        if helpLadder?.mustAsk == true {
+            helpLadder?.asked()
+            if askWhenStuck("help") { return }
+            // Can't ask (the task's questions are used, or it is stopping): it stops here, as a stuck task did before.
+            result.stopped = true
+            stopReason = stopReason ?? "stuck on one part after the help model's looks too (round \(round))"
+            finish()
+            return
         }
         phase = .looking
         let text = request.text
@@ -640,6 +656,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 self.log.filesScanned += snapshot.fields.count + snapshot.controls.count
                 let plan: ScreenPlan
                 var dropped: [AgentDroppedStep] = []
+                // The same click held back this look (one step per look): the ladder hears of it with the look.
+                var caughtNow: AgentHelpLadder.Reason?
                 // The same request worked here before: reuse those steps if they all still fit this screen.
                 var remembered: ScreenPlan?
                 if isFirst, !apiOnly, !ScreenAgentDetector.isDetailsFill(text),
@@ -711,9 +729,15 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                         try Task.checkCancellation()
                     }
                     let sizing = self.sizing
+                    // Jev sized the task: from here the ladder says who plans each look, while help is on.
+                    if self.helpLadder == nil, AgentHelp.isOn, let sizing { self.helpLadder = AgentHelpLadder(light: sizing.size == .small) }
                     var models = sizing?.size.models ?? [ModelCatalog.selected(.screenAgent), ModelCatalog.selected(.agentBackup)]
-                    // One part took too many looks: this one look, the hard-task model plans it (once a part).
-                    if self.stuckHelpNext {
+                    if let ladder = self.helpLadder {
+                        // Stuck: the help model plans (its backup if it fails); a light task stuck once goes on medium.
+                        models = ladder.models(light: AgentSize.small.model, medium: AgentSize.medium.model,
+                                               help: AgentHelp.model, backup: AgentHelp.backup)
+                    } else if self.stuckHelpNext {
+                        // One part took too many looks: this one look, the hard-task model plans it (once a part).
                         self.stuckHelpNext = false
                         let hard = AgentSize.hard.model
                         if AgentSize.hardIsOn, hard.id != models.first?.id { models = [hard] }
@@ -766,9 +790,12 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                                                      "shotBytes": capture?.jpeg.count ?? 0])
                     let system = ScreenAgentPrompt.system(replyLanguage: ToolGate.replyLanguageRule)
                         + ScreenAgentPrompt.connectedApps(ConnectedAppsStore.shared.connectedApps, request: text)
-                    // Stuck: medium thinking until a round goes through, then low; never stuck: the size's own.
-                    let effort = self.thinkHarder ? AgentSize.stuckThinking
-                        : self.wasStuck ? AgentSize.afterStuckThinking : sizing.map { $0.size.thinking }
+                    // The help: medium on all its looks (one level keeps Claude's cache). Stuck: medium until a round goes
+                    // through, then low but never below the model's usual level; never stuck: the size's own.
+                    let effort = self.helpLadder?.thinking
+                        ?? (self.thinkHarder ? AgentSize.stuckThinking
+                            : self.wasStuck ? AgentPlanner.atLeastUsual(AgentSize.afterStuckThinking, for: models.first)
+                            : sizing.map { $0.size.thinking })
                     if self.thinkHarder { Diagnostics.log("screen_agent", ["event": "thinkHarder", "round": self.round]) }
                     func ask(_ message: String, models: [ModelChoice]) async throws -> (AgentPlannerReply, ScreenParseResult) {
                         try await AgentPlanner.planned(
@@ -828,6 +855,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                                                          "dropped": parsed.dropped.count,
                                                          "why": parsed.dropped.prefix(4).map { ScreenPlanParser.reasonKind($0.reason) }
                                                             .joined(separator: ",")])
+                        self.updateLadder { $0.planUnusable(); return nil }
                         let retry = userMessage + "\n\nYour previous answer couldn't be used: \(reasons). "
                             + "Answer again with every step as an object with an \"action\" field, exactly in the format described."
                         (reply, parsed) = try await ask(retry, models: models)
@@ -842,6 +870,10 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                         self.lookCarefully = true
                         self.planRound()
                         return
+                    }
+                    // The help model failed and its backup planned (or the other way round): it goes on with this help.
+                    if self.helpLadder?.role != .planner, let first = models.first, reply.model.id != first.id {
+                        self.updateLadder { $0.secondModelAnswered(); return nil }
                     }
                     // One step per look: only the first step runs; Bibbles looks again after it.
                     var thisPlan = self.oneStep ? ScreenOneStep.first(of: parsedPlan, earlierClicks: self.knownClicks) : parsedPlan
@@ -861,6 +893,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                             thisPlan = held
                             self.history.append(ScreenOneStep.repeatedClickLine)
                             self.thinkHarder = true
+                            caughtNow = .sameClick
                             Diagnostics.log("screen_agent", ["event": "heldRepeatedClick", "round": self.round])
                         }
                         // The step that runs last this look (a look may run two: type 50, then OK).
@@ -876,8 +909,11 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                     dropped = parsed.dropped
                     self.log.planMilliseconds = (self.log.planMilliseconds ?? 0) + Int(Date().timeIntervalSince(started) * 1000)
                     self.log.plannerModel = reply.model.id + (reply.usedBackup ? " (backup)" : "")
-                    self.modelNote = sizing.map { AgentSizing.note(model: reply.model, size: $0.size, backup: reply.usedBackup, effort: effort) }
-                        ?? reply.model.name
+                    let helping = self.helpLadder.map { $0.role != .planner } ?? false
+                    self.modelNote = sizing.map {
+                        AgentSizing.note(model: reply.model, size: $0.size, backup: reply.usedBackup || self.helpLadder?.movedUp == true,
+                                         effort: effort, helping: helping)
+                    } ?? reply.model.name
                 }
                 // The same steps again on a screen that didn't change: the last ones did nothing.
                 // Once, the planner is told and tries another way; a second time, Bibbles stops (each look costs).
@@ -890,6 +926,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 if waitsForJob { self.jobWaitLooks += 1 }
                 if !stepsNow.isEmpty, !waitsForJob, let last = self.lastLook, ScreenStep.same(last.steps, stepsNow),
                    last.screen == screenNow {
+                    // A wasted look: twice in a row, a stronger model plans (and is warned afresh, below).
+                    self.ladderCaught(.repeated)
                     if self.repeatWarnings >= 1 {
                         let count = stepsNow.count
                         let first = plan.steps.first.map(Self.stepName) ?? ""
@@ -929,6 +967,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                    let loopedFrom = Self.loopStart(steps: stepsNow, screen: screenNow, seen: self.seenLooks) {
                     Diagnostics.log("screen_agent", ["event": "loop", "looksAgo": self.round - loopedFrom, "round": self.round,
                                                      "warned": self.loopWarnings])
+                    // A loop: a stronger model plans from the next look (and is warned afresh, below).
+                    self.ladderCaught(.loop)
                     if self.loopWarnings >= 1 {
                         let count = stepsNow.count
                         if self.askWhenStuck("loop") {
@@ -1025,7 +1065,12 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 if plan.done, let box = plan.resultBox { self.resultBox = box }
                 let doneBefore = self.checklist.doneCount
                 self.checklist.update(with: plan)
-                if self.checklist.doneCount > doneBefore {
+                let ticked = self.checklist.doneCount > doneBefore
+                let look = AgentHelpLadder.Look(part: self.checklist.isEmpty ? nil : self.checklist.current, ticked: ticked,
+                                                onlyWaits: ScreenStep.onlyWaits(plan.steps), done: plan.done,
+                                                oneStep: self.oneStep, caught: caughtNow)
+                self.updateLadder { $0.looked(look) }
+                if ticked {
                     self.lastTickRound = self.round
                     self.lastTickAfter = Date().timeIntervalSince(self.startedAt)
                     // A part done: what came before it is no loop.
@@ -1360,6 +1405,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             thinkHarder = false
             wasStuck = true
         }
+        // A round that went wrong is a bad look (two in a row: a stronger model); one that went through ends a run of them.
+        updateLadder { $0.roundEnded(wentWrong: wentWrong, progressed: roundResult.done > 0); return nil }
         // Clicks that worked, where they were: a way through menus can be replayed later.
         if oneStep, actions.count == roundSteps.count {
             let worked = roundResult.done - (failedLine == nil && roundResult.firstError == nil ? 0 : 1)
@@ -1903,6 +1950,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         Diagnostics.log("screen_agent", ["event": "stuckAsk", "round": round, "why": why, "tries": tries, "long": long,
                                          "limit": roundLimit, "asked": answers.count + 1])
         stuckAsked = part == nil ? -1 : index
+        stuckAskLong = long
         enterHandoff(long ? ScreenHandoff.long(looks: round, partsLeft: checklist.partsLeft.count)
                           : ScreenHandoff.stuck(part: part, tries: tries, app: app?.localizedName))
         return true
@@ -2033,8 +2081,16 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             lastTickRound = round
             lastTickAfter = Date().timeIntervalSince(startedAt)
         }
+        // Stuck (not only long): Keep trying, or "continue", brings a fresh model; a hint keeps the one on it; Skip moves on.
+        if !stuckAskLong {
+            let said = answered ? (answers.last?.answer ?? "") : ""
+            let answer: AgentHelpLadder.Answer = skips ? .skip
+                : (!answered || ScreenHandoff.isKeepTrying(said)) ? .keepTrying : .hint
+            updateLadder { $0.answered(answer) }
+        }
+        stuckAskLong = false
         Diagnostics.log("screen_agent", ["event": "stuckHelped", "round": round, "answered": answered, "skip": skips,
-                                         "limit": roundLimit])
+                                         "limit": roundLimit, "next": helpLadder?.who ?? "none"])
     }
 
     /// "4 8 2 9 1 5" said while Bibbles waits for a code: typed into the code boxes, then Verify.
@@ -2177,12 +2233,13 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     }
 
     /// 22 Dec, DaVinci Resolve: 19 looks on one part ("speed to 200%"), trying the same thing. After this many looks on
-    /// one part of the checklist, the next look is planned by the hard-task model, told to try another way.
+    /// one part of the checklist, the planner is told to try another way, and with help off the next look is planned by
+    /// the hard-task model. With help on, `AgentHelpLadder` brings the help model sooner (5 looks, 4 on a light task).
     nonisolated static let maxLooksPerPart = 6
     nonisolated static let stuckPrefix = "STUCK: "
 
-    nonisolated static func stuckLine(_ part: String) -> String {
-        stuckPrefix + "\(maxLooksPerPart) looks on “\(String(part.prefix(45)))”, not done: another way (menu, dialog, shortcut) "
+    nonisolated static func stuckLine(_ part: String, looks: Int = maxLooksPerPart) -> String {
+        stuckPrefix + "\(looks) looks on “\(String(part.prefix(45)))”, not done: another way (menu, dialog, shortcut) "
             + "or look_up how this app does it"
     }
 
@@ -2190,11 +2247,50 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         guard !checklist.isEmpty, !done else { return }
         let part = checklist.current
         if part == partNow { partLooks += 1 } else { partNow = part; partLooks = 1 }
+        // While help is on, the ladder says when a stronger model plans (`updateLadder`).
+        guard helpLadder == nil else { return }
         guard partLooks > Self.maxLooksPerPart, !helpedParts.contains(part), checklist.items.indices.contains(part) else { return }
         helpedParts.insert(part)
         stuckHelpNext = true
         thinkHarder = true
         history.append(Self.stuckLine(checklist.items[part]))
+    }
+
+    /// Tells the help ladder about a look or a round. When a stronger model takes over (the help, or the medium model
+    /// on a light task), the loop and repeat checks warn it afresh, its look gets full thought, and after a part's looks
+    /// the history says so. Who plans, why, and each part done go in the developer log (counts and kinds only).
+    private func updateLadder(_ change: (inout AgentHelpLadder) -> AgentHelpLadder.PartLog?) {
+        guard var ladder = helpLadder else { return }
+        let before = ladder
+        let finished = change(&ladder)
+        helpLadder = ladder
+        if let finished {
+            var fields = finished.fields
+            fields["round"] = round
+            Diagnostics.log("screen_agent", fields)
+        }
+        let steppedUp = ladder.helps > before.helps || ladder.movedUp != before.movedUp
+        if steppedUp {
+            loopWarnings = 0
+            repeatWarnings = 0
+            lookCarefully = true
+            if ladder.reason == .partLooks, checklist.items.indices.contains(checklist.current) {
+                history.append(Self.stuckLine(checklist.items[checklist.current], looks: before.partLooks + 1))
+            }
+        }
+        guard steppedUp || ladder.role != before.role || (ladder.mustAsk && !before.mustAsk) else { return }
+        let next = ladder.models(light: AgentSize.small.model, medium: AgentSize.medium.model,
+                                 help: AgentHelp.model, backup: AgentHelp.backup).first
+        Diagnostics.log("screen_agent", ["event": "stuckHelp", "round": round, "from": before.who, "to": ladder.who,
+                                         "why": ladder.reason?.rawValue ?? "none", "helps": ladder.helps,
+                                         "rest": ladder.restOnHelp, "ask": ladder.mustAsk, "model": next?.id ?? "?",
+                                         "looks": before.partLooks])
+    }
+
+    /// A look caught going round, or repeating, before its steps ran: the ladder hears of it as a look.
+    private func ladderCaught(_ reason: AgentHelpLadder.Reason) {
+        let look = AgentHelpLadder.Look(part: checklist.isEmpty ? nil : checklist.current, oneStep: self.oneStep, caught: reason)
+        updateLadder { $0.looked(look) }
     }
 
     /// A line of the history that says a step that ran (not a note to the planner: skipped, remembered, a check…).

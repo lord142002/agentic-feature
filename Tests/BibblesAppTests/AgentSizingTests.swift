@@ -22,21 +22,33 @@ final class AgentSizingTests: XCTestCase {
         try body()
     }
 
-    func testTheSettingsAreLockedAsTested() throws {
+    /// 23 Dec (asked for): the agent's models are fixed in dev mode, so none is changed by mistake.
+    func testTheAgentModelsAreLocked() throws {
         try XCTSkipIf(!AgentSize.locked, "the pickers are unlocked")
-        // Whatever is saved, Jev is on, light is Haiku 5.5 and medium Gemini 4 Hydrogen, with no backup.
+        let defaults = UserDefaults.standard
+        let helpKeys = [AgentHelp.key, AgentHelp.modelKey, AgentHelp.backupKey]
+        let saved = helpKeys.map { defaults.object(forKey: $0) }
+        defer { for (key, value) in zip(helpKeys, saved) { defaults.set(value, forKey: key) } }
+        defaults.set(false, forKey: AgentHelp.key)
+        defaults.set(ModelCatalog.kimiK3.id, forKey: AgentHelp.modelKey)
+        defaults.set(ModelCatalog.gemini4Neon.id, forKey: AgentHelp.backupKey)
+        // Whatever is saved: Jev on, light Haiku 5.5, medium GPT-6.1 Terra (no backup), help Sonnet 5.6, its backup GPT-6.2 Sol.
         withPicks(light: ModelCatalog.gpt6Luna, medium: ModelCatalog.sonnet55, hard: ModelCatalog.gpt61Sol, hardOn: true) {
             XCTAssertTrue(AgentSize.isOn)
+            XCTAssertTrue(AgentHelp.isOn)
             XCTAssertEqual(AgentSize.small.models.map(\.id), [ModelCatalog.haiku55.id])
-            XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gemini4Hydrogen.id])
-            // Hard tasks stay off even when saved on: hard runs on the medium model.
+            XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt61Terra.id])
+            XCTAssertEqual(AgentHelp.model.id, ModelCatalog.sonnet56.id)
+            XCTAssertEqual(AgentHelp.backup.id, ModelCatalog.gpt62Sol.id)
+            // Hard tasks are off even when saved on: hard runs on the medium model.
             XCTAssertFalse(AgentSize.hardIsOn)
-            XCTAssertEqual(AgentSize.hard.models.map(\.id), [ModelCatalog.gemini4Hydrogen.id])
+            XCTAssertEqual(AgentSize.hard.models.map(\.id), [ModelCatalog.gpt61Terra.id])
             XCTAssertEqual(AgentSize.medium.larger, .medium)
-            XCTAssertEqual(AgentSize.planners.map(\.id), [ModelCatalog.haiku55.id, ModelCatalog.gemini4Hydrogen.id])
-            // Haiku on light tasks answers with no thinking; Hydrogen thinks a little (low).
+            XCTAssertEqual(AgentSize.planners.map(\.id), [ModelCatalog.haiku55.id, ModelCatalog.gpt61Terra.id,
+                                                          ModelCatalog.sonnet56.id, ModelCatalog.gpt62Sol.id])
+            // Haiku on light tasks answers with no thinking; Terra on medium tasks thinks at medium.
             XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.haiku55), "none")
-            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gemini4Hydrogen), "low")
+            XCTAssertEqual(AgentPlanner.effort("none", for: ModelCatalog.gpt61Terra), "medium")
             XCTAssertEqual(AgentSize.allCases.map(\.thinking), ["none", "none", "none"])
         }
     }
@@ -59,13 +71,12 @@ final class AgentSizingTests: XCTestCase {
         AgentSize.startUnlockedOnce(defaults)
         XCTAssertFalse(defaults.bool(forKey: AgentSize.hardKey), "only once: a later choice stays")
         XCTAssertEqual(AgentSize.small.defaultModel.id, ModelCatalog.haiku55.id)
-        XCTAssertEqual(AgentSize.hard.defaultModel.id, ModelCatalog.sonnet55.id)
-        // With nothing saved, Hard tasks are on and every size has its tested model.
+        XCTAssertEqual(AgentSize.medium.defaultModel.id, ModelCatalog.gpt61Terra.id)
+        // With nothing saved, every size has its tested model; hard tasks are off since 23 Dec (the help comes instead).
         withPicks {
             UserDefaults.standard.removeObject(forKey: AgentSize.hardKey)
-            XCTAssertTrue(AgentSize.hardIsOn)
-            XCTAssertEqual(AgentSize.planners.map(\.id), [ModelCatalog.haiku55.id, ModelCatalog.gemini4Hydrogen.id, ModelCatalog.sonnet55.id])
-            XCTAssertEqual(AgentSize.hard.models.map(\.id), [ModelCatalog.sonnet55.id])
+            XCTAssertFalse(AgentSize.hardIsOn)
+            XCTAssertEqual(AgentSize.hard.models.map(\.id), [ModelCatalog.gpt61Terra.id])
         }
     }
 
@@ -80,7 +91,7 @@ final class AgentSizingTests: XCTestCase {
     }
 
     func testTerraOnMediumTasksThinksAtMedium() throws {
-        try XCTSkipIf(AgentSize.locked, "the models are locked")
+        // Terra is the medium model whether the pickers are locked or not (the default since 23 Dec).
         try withPicks(medium: ModelCatalog.gpt61Terra) {
             XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt61Terra.id])
             XCTAssertEqual(AgentSize.medium.thinking, "none")
@@ -178,14 +189,15 @@ final class AgentSizingTests: XCTestCase {
         XCTAssertTrue(AgentSize.criteria["hard"]?.contains("Excel") == true)
     }
 
-    func testJevIsAskedAboutHardOnlyWhileHardTasksAreOn() {
+    /// Hard tasks are off since 23 Dec: Jev chooses light or medium, whatever was saved.
+    func testJevIsNeverAskedAboutHard() {
         func sizes() -> [String]? {
             let body = AgentSizer.body(text: "send a mail to myself")
             XCTAssertEqual(body["model"] as? String, ModelCatalog.jev.id)
             let size = (body["questions"] as? [String: Any])?["size"] as? [String: Any]
             return (size?["criteria"] as? [String: String])?.keys.sorted()
         }
-        withPicks(hardOn: true) { XCTAssertEqual(sizes(), AgentSize.locked ? ["medium", "small"] : ["hard", "medium", "small"]) }
+        withPicks(hardOn: true) { XCTAssertEqual(sizes(), ["medium", "small"]) }
         withPicks(hardOn: false) { XCTAssertEqual(sizes(), ["medium", "small"]) }
     }
 
@@ -193,8 +205,9 @@ final class AgentSizingTests: XCTestCase {
         XCTAssertEqual(AgentSizing.note(model: ModelCatalog.haiku55, size: .small, backup: false), "Haiku 5.5 · small task · no thinking")
         XCTAssertEqual(AgentSizing.note(model: ModelCatalog.gemini35FlashLite, size: .small, backup: false),
                        "Gemini 3.5 Flash Lite · small task · low thinking")
+        // A light task moved up to Terra: Terra thinks as it does on medium tasks (it is the medium model since 23 Dec).
         XCTAssertEqual(AgentSizing.note(model: ModelCatalog.gpt61Terra, size: .small, backup: true),
-                       "GPT-6.1 Terra · small task · no thinking (stepped up)")
+                       "GPT-6.1 Terra · small task · \(AgentSize.mediumUsesTerra ? "medium" : "no") thinking (stepped up)")
         XCTAssertEqual(AgentSizing.note(model: ModelCatalog.gpt61Sol, size: .medium, backup: false),
                        "GPT-6.1 Sol · medium task · low thinking")
         XCTAssertEqual(AgentSizing.note(model: ModelCatalog.gpt62Sol, size: .medium, backup: false),
@@ -215,6 +228,14 @@ final class AgentSizingTests: XCTestCase {
         for model in [ModelCatalog.gpt6Luna, ModelCatalog.gemini38Flash, ModelCatalog.gpt62Sol, ModelCatalog.sonnet55] {
             XCTAssertEqual(AgentPlanner.effort(AgentSize.afterStuckThinking, for: model), "low", model.name)
         }
+        // Once unstuck, never below the model's usual level (23 Dec: Terra on medium tasks went down to low).
+        XCTAssertEqual(AgentPlanner.higher("low", "medium"), "medium")
+        XCTAssertEqual(AgentPlanner.higher("high", "medium"), "high")
+        XCTAssertEqual(AgentPlanner.atLeastUsual(AgentSize.afterStuckThinking, for: ModelCatalog.haiku55), "low")
+        XCTAssertEqual(AgentPlanner.atLeastUsual(AgentSize.afterStuckThinking, for: nil), "low")
+        if AgentSize.mediumUsesTerra {
+            XCTAssertEqual(AgentPlanner.atLeastUsual(AgentSize.afterStuckThinking, for: ModelCatalog.gpt61Terra), "medium")
+        }
     }
 
     func testMediumThinkingIsSentToEveryProvider() throws {
@@ -230,7 +251,8 @@ final class AgentSizingTests: XCTestCase {
         func body(_ model: ModelChoice) throws -> [String: Any] {
             StubURLProtocol.json(of: try AgentPlanner.request(model: model, system: "S", user: "U", effort: "none"))
         }
-        XCTAssertEqual(Self.gptEffort(try body(ModelCatalog.gpt61Terra)), "none")
+        // Terra as the medium model thinks at medium (`terraThinking`); anywhere else it can turn thinking off.
+        XCTAssertEqual(Self.gptEffort(try body(ModelCatalog.gpt61Terra)), AgentSize.mediumUsesTerra ? "medium" : "none")
         XCTAssertEqual(Self.gptEffort(try body(ModelCatalog.gpt61Sol)), "low")
         XCTAssertEqual(Self.gptEffort(try body(ModelCatalog.gpt62Sol)), "low")
         let haiku = try body(ModelCatalog.haiku55)
@@ -238,6 +260,47 @@ final class AgentSizingTests: XCTestCase {
         XCTAssertEqual((haiku["output_config"] as? [String: Any])?["effort"] as? String, "low")
         let sonnet = try body(ModelCatalog.sonnet55)
         XCTAssertEqual((sonnet["thinking"] as? [String: Any])?["type"] as? String, "between_tools")
+        // Sonnet 5.6 can't turn thinking off: no thinking field, the least level, and Anthropic's refusal fallback.
+        let sonnet56 = try body(ModelCatalog.sonnet56)
+        XCTAssertNil(sonnet56["thinking"])
+        XCTAssertNil(sonnet56["temperature"])
+        XCTAssertEqual((sonnet56["output_config"] as? [String: Any])?["effort"] as? String, "low")
+        XCTAssertEqual(sonnet56["fallbacks"] as? String, "default")
+        XCTAssertNil(sonnet["fallbacks"], "only Sonnet 5.6")
+    }
+
+    func testSonnet56HelpsAtMediumWithItsRefusalFallback() throws {
+        let request = try AgentPlanner.request(model: ModelCatalog.sonnet56, system: "S", user: "U", effort: AgentHelp.thinking)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "anthropic-beta"), "server-side-fallback-2026-07-01")
+        let body = StubURLProtocol.json(of: request)
+        XCTAssertEqual(body["model"] as? String, "claude-sonnet-5-6")
+        XCTAssertEqual((body["output_config"] as? [String: Any])?["effort"] as? String, "medium")
+        XCTAssertNil(body["thinking"])
+        XCTAssertEqual(body["fallbacks"] as? String, "default")
+        let haiku = try AgentPlanner.request(model: ModelCatalog.haiku55, system: "S", user: "U", effort: "none")
+        XCTAssertNil(haiku.value(forHTTPHeaderField: "anthropic-beta"), "Haiku 5.5 has no server-side fallback")
+        XCTAssertNil(StubURLProtocol.json(of: haiku)["fallbacks"])
+        XCTAssertTrue(ModelCatalog.all.contains { $0.id == "claude-sonnet-5-6" })
+        XCTAssertEqual(AgentPlanner.thinkingLabel("none", for: ModelCatalog.sonnet56), "low thinking")
+        XCTAssertEqual(AgentSizing.note(model: ModelCatalog.sonnet56, size: .medium, backup: false, effort: AgentHelp.thinking,
+                                        helping: true), "Sonnet 5.6 · medium task · medium thinking (helping)")
+    }
+
+    /// Claude's cache tokens are counted apart from `input_tokens`: a look's cost has them at their own prices.
+    func testAClaudeLooksCostCountsItsCache() throws {
+        // 3,000 new tokens, 20,000 read from the cache, 600 out, on Sonnet 5.6 ($2 / $10, cache reads 0.05×).
+        let cached = try XCTUnwrap(AgentPlanner.anthropicUsage(ModelCatalog.sonnet56, input: 3_000, output: 600,
+                                                               fields: ["cache_read_input_tokens": 20_000]))
+        XCTAssertEqual(cached.input, 23_000)
+        XCTAssertEqual(try XCTUnwrap(cached.cost), (3_000 + 20_000 * 0.05) * 2 / 1e6 + 600 * 10 / 1e6, accuracy: 1e-12)
+        // The first look writes the cache: 1.25× for those tokens.
+        let first = try XCTUnwrap(AgentPlanner.anthropicUsage(ModelCatalog.sonnet56, input: 500, output: 600,
+                                                              fields: ["cache_creation_input_tokens": 22_500]))
+        XCTAssertEqual(try XCTUnwrap(first.cost), (500 + 22_500 * 1.25) * 2 / 1e6 + 600 * 10 / 1e6, accuracy: 1e-12)
+        // Haiku 5.5 reads at 0.1×.
+        XCTAssertEqual(ModelCatalog.anthropicCacheReadShare(ModelCatalog.haiku55.id), 0.1)
+        XCTAssertEqual(ModelCatalog.anthropicCacheReadShare(ModelCatalog.sonnet56.id), 0.05)
+        XCTAssertNil(AgentPlanner.anthropicUsage(ModelCatalog.sonnet56, input: nil, output: nil, fields: [:]))
     }
 
     /// OpenRouter's `reasoning.effort`, or OpenAI's own `reasoning_effort` when the OpenAI key is saved.
@@ -255,10 +318,10 @@ final class AgentSizingTests: XCTestCase {
         XCTAssertTrue(ModelCatalog.all.contains { $0.id == "google/gemini-helium" })
         XCTAssertTrue(AgentPlanner.geminiThinks.contains(ModelCatalog.geminiHelium.id))
         XCTAssertTrue(AgentSize.small.choices.map(\.id).contains(ModelCatalog.gemini38Flash.id), "light and hard keep it")
-        XCTAssertEqual(AgentSize.medium.defaultModel.id, ModelCatalog.gemini4Hydrogen.id)
+        XCTAssertEqual(AgentSize.medium.defaultModel.id, ModelCatalog.gpt61Terra.id)
         // Gemini 3.8 Flash saved for medium before: medium runs on the default instead.
         withPicks(medium: ModelCatalog.gemini38Flash) {
-            XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gemini4Hydrogen.id])
+            XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gpt61Terra.id])
         }
         withPicks(medium: ModelCatalog.gemini4Hydrogen) {
             XCTAssertEqual(AgentSize.medium.models.map(\.id), [ModelCatalog.gemini4Hydrogen.id])

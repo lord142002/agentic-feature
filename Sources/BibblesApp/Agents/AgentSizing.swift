@@ -18,7 +18,8 @@ enum AgentSize: String, CaseIterable, Codable {
     static let pickable: [ModelChoice] = [ModelCatalog.gemini35FlashLite, ModelCatalog.gemini38Flash, ModelCatalog.gemini4Hydrogen,
                                           ModelCatalog.geminiHelium, ModelCatalog.gemini4Neon, ModelCatalog.haiku55,
                                           ModelCatalog.gpt6Luna, ModelCatalog.gpt61Terra, ModelCatalog.kimiK3,
-                                          ModelCatalog.gpt62Sol, ModelCatalog.gpt61Sol, ModelCatalog.sonnet55]
+                                          ModelCatalog.gpt62Sol, ModelCatalog.gpt61Sol, ModelCatalog.sonnet55,
+                                          ModelCatalog.sonnet56]
 
     /// This size's picker: medium has no Gemini 3.8 Flash (asked for, 21 Dec).
     var choices: [ModelChoice] {
@@ -28,17 +29,20 @@ enum AgentSize: String, CaseIterable, Codable {
     /// Where this size's model is saved.
     var modelKey: String { "bibbles.dev.agentModel." + rawValue }
 
-    /// False (asked for, 22 Dec): Jev, the Hard tasks switch and the three pickers in Settings → Developer → Models
-    /// can be changed. True fixes them as tested on 21 Dec (Jev on, light Haiku 5.5, medium Gemini 4 Hydrogen, Hard
-    /// tasks off): the switches and pickers show that and can't be changed.
-    static let locked = false
+    /// True (asked for, 23 Dec): the agent's models are fixed in dev mode, so none is changed by mistake (22 Dec: a
+    /// run went on GPT-6.2 Sol because its picker had been changed). Jev on, light Haiku 5.5, medium GPT-6.1 Terra, and
+    /// where a task gets stuck Sonnet 5.6 helps, with GPT-6.2 Sol as its backup (`AgentHelp`). Settings → Developer →
+    /// Models shows them and can't change them, and the older agent pickers there (Agent planner, Agent backup, Screen
+    /// agent) are hidden: agent tasks never use them while Jev is on. False: all of them can be changed again.
+    static let locked = true
 
-    /// The models while locked, and until one is picked when not: light Haiku 5.5, medium Gemini 4 Hydrogen (through
-    /// OpenRouter; fast and right in testing, 21 Dec), hard Sonnet 5.5 (used only while hard tasks are on).
+    /// The models while locked, and until one is picked when not: light Haiku 5.5, medium GPT-6.1 Terra (23 Dec: about
+    /// half Sonnet's price a look and faster, with Sonnet 5.6 helping where it gets stuck), hard Sonnet 5.5 (used only
+    /// while hard tasks are on, which they no longer are).
     var defaultModel: ModelChoice {
         switch self {
         case .small: return ModelCatalog.haiku55
-        case .medium: return ModelCatalog.gemini4Hydrogen
+        case .medium: return ModelCatalog.gpt61Terra
         case .hard: return ModelCatalog.sonnet55
         }
     }
@@ -50,11 +54,12 @@ enum AgentSize: String, CaseIterable, Codable {
         return choices.first { $0.id == id } ?? defaultModel
     }
 
-    /// Settings → Developer → Hard tasks. On (the default since 22 Dec): Jev chooses among all three, and hard tasks
-    /// get their own model. Off (and always while locked): Jev chooses light or medium, and a task it calls hard runs
-    /// as medium.
+    /// Hard tasks are off since 23 Dec (asked for): Jev chooses light or medium, and a task it calls hard runs as medium.
+    /// Where a task gets stuck, the help model plans those looks instead (`AgentHelp`, Settings → Developer → Help when
+    /// stuck): a stronger model on the looks that need it, rather than on a whole task Jev guessed was hard.
+    /// The old switch's key is kept only so `startUnlockedOnce` still runs as before.
     static let hardKey = "bibbles.dev.agentHardTasks"
-    static var hardIsOn: Bool { !locked && ((UserDefaults.standard.object(forKey: hardKey) as? Bool) ?? true) }
+    static var hardIsOn: Bool { false }
 
     /// Unlocked on 22 Dec with Hard tasks on. Once, on the first launch after that: model picks saved before the lock
     /// are cleared, so nothing changes quietly (Haiku 5.5, Gemini 4 Hydrogen, Sonnet 5.5 for hard), and Jev and Hard
@@ -68,8 +73,10 @@ enum AgentSize: String, CaseIterable, Codable {
         defaults.set(true, forKey: unlockedKey)
     }
 
-    /// The planners in use: light and medium, and hard while hard tasks are on.
-    static var planners: [ModelChoice] { [small.model, medium.model] + (hardIsOn ? [hard.model] : []) }
+    /// The planners in use: light and medium, hard while hard tasks are on, and the help and its backup while help is on.
+    static var planners: [ModelChoice] {
+        [small.model, medium.model] + (hardIsOn ? [hard.model] : []) + (AgentHelp.isOn ? [AgentHelp.model, AgentHelp.backup] : [])
+    }
 
     /// Every planner in use is a Google model: they go to Google on the Gemini key only, never OpenRouter
     /// (with no Gemini key the call fails saying so). True with the default picks.
@@ -93,7 +100,9 @@ enum AgentSize: String, CaseIterable, Codable {
     /// (`AgentPlanner.geminiThinks`): they can't be sure to turn thinking off.
     static let geminiQuickThinking = "low"
     /// Any size, any model, while the agent is stuck (a step failed, the same steps did nothing, the same click
-    /// twice): it thinks at this until a round goes through, then at `afterStuckThinking` (asked for, 21 Dec).
+    /// twice): it thinks at this until a round goes through, then at `afterStuckThinking` (asked for, 21 Dec), but
+    /// never below what the model thinks at on a usual look (`AgentPlanner.atLeastUsual`, 23 Dec: Terra on medium
+    /// tasks thinks at medium, and went down to low once unstuck). While the help plans, it thinks at `AgentHelp.thinking`.
     static let stuckThinking = "medium"
     static let afterStuckThinking = "low"
 
@@ -173,10 +182,10 @@ struct AgentSizing: Equatable {
         return copy
     }
 
-    /// "Haiku 5.5 · small task", what the card and the notch show.
-    static func note(model: ModelChoice, size: AgentSize, backup: Bool, effort: String? = nil) -> String {
+    /// "Haiku 5.5 · small task", what the card and the notch show; "(helping)" while the help model plans.
+    static func note(model: ModelChoice, size: AgentSize, backup: Bool, effort: String? = nil, helping: Bool = false) -> String {
         model.name + " · \(size.rawValue) task · " + AgentPlanner.thinkingLabel(effort ?? size.thinking, for: model)
-            + (backup ? " (stepped up)" : "")
+            + (helping ? " (helping)" : backup ? " (stepped up)" : "")
     }
 }
 

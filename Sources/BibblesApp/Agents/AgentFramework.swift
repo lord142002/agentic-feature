@@ -674,12 +674,17 @@ enum AgentPlanner {
             throw emptyReplyProblem(data, provider: provider)
         }
         if prefills(model), !text.trimmingCharacters(in: .whitespaces).hasPrefix("{") { text = "{" + text }
-        let usage = vertex ? GoogleVertex.usage(in: data) : LocalCostLog.usage(in: data)
+        var usage = vertex ? GoogleVertex.usage(in: data) : LocalCostLog.usage(in: data)
+        // Claude: the cache's tokens are counted apart from `input_tokens`, and priced at their own share.
+        let claude = model.provider == .anthropic
+            ? anthropicUsage(model, input: usage.input, output: usage.output, fields: ChatStreamParser.cacheFields(inReply: data)) : nil
+        if let claude { usage.input = claude.input }
         let reply = AgentPlannerReply(text: text, model: model, milliseconds: Int(Date().timeIntervalSince(started) * 1000),
                                       inputTokens: usage.input, outputTokens: usage.output, usedBackup: backup,
                                       reportedCost: viaOpenAI(model)
                                           ? openAICost(model, input: usage.input, output: usage.output,
                                                        fields: ChatStreamParser.cacheFields(inReply: data))
+                                          : claude != nil ? claude?.cost
                                           : model.provider == .openrouter && !viaGemini(model)
                                           ? AgentPlannerReply.reportedCost(in: data) : nil)
         LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: schemaName.replacingOccurrences(of: "_", with: " ") + (careful ? "" : " (quick)")
@@ -736,7 +741,11 @@ enum AgentPlanner {
         }
         var text = result.text
         if !prefix.isEmpty, !text.trimmingCharacters(in: .whitespaces).hasPrefix("{") { text = prefix + text }
-        let usage = WorkerAPI.lastUsage
+        var usage = WorkerAPI.lastUsage
+        // Claude: the cache's tokens are counted apart from `input_tokens`, and priced at their own share.
+        let claude = model.provider == .anthropic
+            ? anthropicUsage(model, input: usage?.input, output: usage?.output, fields: WorkerAPI.lastCacheFields) : nil
+        if let claude { usage = (input: claude.input, output: usage?.output) }
         // OpenRouter reports the real cost in the stream's last event (cached input is cheaper): the log
         // showed full-price estimates for every streamed look before.
         let reply = AgentPlannerReply(text: text, model: model, milliseconds: Int(Date().timeIntervalSince(started) * 1000),
@@ -744,6 +753,7 @@ enum AgentPlanner {
                                       reportedCost: viaOpenAI(model)
                                           ? openAICost(model, input: usage?.input, output: usage?.output,
                                                        fields: WorkerAPI.lastCacheFields)
+                                          : claude != nil ? claude?.cost
                                           : model.provider == .openrouter && !viaGemini(model)
                                           ? WorkerAPI.lastCost : nil)
         LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: schemaName.replacingOccurrences(of: "_", with: " ")
@@ -763,6 +773,19 @@ enum AgentPlanner {
         ModelCatalog.estimatedOpenAICost(model: model.id, inputTokens: input, outputTokens: output,
                                          cachedTokens: fields["cached_tokens"] ?? 0,
                                          writtenTokens: fields["cache_write_tokens"] ?? 0)
+    }
+
+    /// A Claude reply's input, all of it (`input_tokens` leaves out the tokens read from the cache and written to it),
+    /// and its cost with the cache at its own prices (`ModelCatalog.estimatedAnthropicCost`). Nil with no usage.
+    static func anthropicUsage(_ model: ModelChoice, input: Int?, output: Int?,
+                               fields: [String: Double]) -> (input: Int, cost: Double?)? {
+        guard input != nil || output != nil else { return nil }
+        let read = Int(fields["cache_read_input_tokens"] ?? 0)
+        let written = Int(fields["cache_creation_input_tokens"] ?? 0)
+        let uncached = input ?? 0
+        return (uncached + read + written,
+                ModelCatalog.estimatedAnthropicCost(model: model.id, uncached: uncached, read: read, written: written,
+                                                    outputTokens: output))
     }
 
     /// Why a reply had no text: the model ran out of room (often while
@@ -974,16 +997,20 @@ enum AgentPlanner {
             if model.acceptsTemperature {
                 body["temperature"] = 0
             } else {
-                // Sonnet 5.5 thinks at "high" by default, billed as output: a plan needs less,
-                // and a routine look (same screen, last part went fine) less still: faster.
+                // Always a level: Sonnet 5.5 thinks at "high" when none is sent, billed as output (a plan needs less, and
+                // a routine look, same screen and the last part went fine, less still: faster).
                 body["output_config"] = ["effort": effort == "none" ? "low" : effort ?? (careful ? "medium" : "low")]
                 if effort == "none" {
-                    // Thinking off: Haiku 5.5 takes "disabled"; Sonnet 5.5 refuses it and takes "between_tools".
+                    // Thinking off: Haiku 5.5 takes "disabled"; Sonnet 5.5 refuses it and takes "between_tools". Sonnet
+                    // 5.6 takes neither (`mustThink`: it never gets "none" here).
                     body["thinking"] = ["type": model.id == ModelCatalog.sonnet55.id ? "between_tools" : "disabled"]
                 }
             }
+            if Self.fallsBackOnRefusal(model) { body["fallbacks"] = "default" }
             if stream { body["stream"] = true }
-            return try LocalBackend.anthropicRequest(body: body, key: LocalBackend.key(.anthropic), stream: stream)
+            var request = try LocalBackend.anthropicRequest(body: body, key: LocalBackend.key(.anthropic), stream: stream)
+            if Self.fallsBackOnRefusal(model) { request.setValue(Self.refusalFallbackBeta, forHTTPHeaderField: "anthropic-beta") }
+            return request
         }
     }
 
@@ -1144,8 +1171,30 @@ enum AgentPlanner {
         return request
     }
 
-    /// Models that can't turn thinking off (OpenRouter lists their reasoning as mandatory, "low" the least).
-    static let mustThink: Set<String> = [ModelCatalog.gpt61Sol.id, ModelCatalog.gpt62Sol.id]
+    /// Models that can't turn thinking off, "low" the least: GPT-6.2 and 6.1 Sol (OpenRouter lists their reasoning as
+    /// mandatory) and Sonnet 5.6 (it refuses "disabled" and "between_tools").
+    static let mustThink: Set<String> = [ModelCatalog.gpt61Sol.id, ModelCatalog.gpt62Sol.id, ModelCatalog.sonnet56.id]
+    /// Sonnet 5.6 can decline a request (a safety check, `stop_reason` "refusal"): with `fallbacks: "default"` Anthropic
+    /// runs the same request on the model it names for that kind of decline (Sonnet 5.5) and returns that answer, in
+    /// the same call. Busy, overloaded and failed calls are not retried this way: those go to the help's backup.
+    static func fallsBackOnRefusal(_ model: ModelChoice) -> Bool { model.id == ModelCatalog.sonnet56.id }
+    static let refusalFallbackBeta = "server-side-fallback-2026-07-01"
+
+    /// Thinking levels, least first.
+    static let effortOrder = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+    /// The higher of two levels.
+    static func higher(_ first: String, _ second: String) -> String {
+        (effortOrder.firstIndex(of: first) ?? 0) >= (effortOrder.firstIndex(of: second) ?? 0) ? first : second
+    }
+
+    /// `effort`, but never below what the model thinks at on a usual look (21–23 Dec: once unstuck, Terra on medium
+    /// tasks went down to "low", below its usual "medium").
+    static func atLeastUsual(_ effort: String, for model: ModelChoice?) -> String {
+        guard let model else { return effort }
+        return higher(effort, Self.effort("none", for: model))
+    }
+
     /// Gemini 3 models can't be sure to turn thinking off: "low" is the least sent to them.
     static let geminiThinks: Set<String> = [ModelCatalog.gemini38Flash.id, ModelCatalog.gemini35FlashLite.id,
                                             ModelCatalog.gemini4Neon.id, ModelCatalog.gemini4Hydrogen.id,
@@ -1480,9 +1529,9 @@ enum OpenAICacheProbe {
         #endif
     }
 
-    /// The GPT-6 model the screen agent uses, else GPT-6 Luna (the cheapest).
+    /// The GPT-6 model the screen agent uses (the medium model, or the help's), else GPT-6 Luna (the cheapest).
     static func model() -> ModelChoice? {
-        [AgentSize.medium.model, AgentSize.hard.model, ModelCatalog.gpt6Luna].first(where: AgentPlanner.explicitOpenAICache)
+        [AgentSize.medium.model, AgentHelp.model, AgentHelp.backup, ModelCatalog.gpt6Luna].first(where: AgentPlanner.explicitOpenAICache)
     }
 
     static func run(session: URLSession = .shared) async -> (summary: String, failed: Bool) {

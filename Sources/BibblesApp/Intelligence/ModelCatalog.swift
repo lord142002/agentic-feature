@@ -60,6 +60,11 @@ enum ModelCatalog {
     static let sonnet55 = ModelChoice(id: "claude-sonnet-5-5", provider: .anthropic,
                                       name: "Sonnet 5.5", inputPerMillion: 2.00, outputPerMillion: 10.00,
                                       acceptsTemperature: false)
+    /// Sonnet 5.5's successor at the same price (out 21 Dec): the helper for a stuck part of an agent task. Its thinking
+    /// can't be turned off (no "disabled", no "between_tools"): "low" is the least, and its default is "medium".
+    static let sonnet56 = ModelChoice(id: "claude-sonnet-5-6", provider: .anthropic,
+                                      name: "Sonnet 5.6", inputPerMillion: 2.00, outputPerMillion: 10.00,
+                                      acceptsTemperature: false)
     static let gpt5Mini = ModelChoice(id: "openai/gpt-5-mini", provider: .openrouter,
                                       name: "GPT-5 mini", inputPerMillion: 0.25, outputPerMillion: 2.00,
                                       acceptsTemperature: false)
@@ -126,7 +131,7 @@ enum ModelCatalog {
     /// The price is an estimate: check it against Google's price list.
     static let gemini35FlashLite = ModelChoice(id: "google/gemini-3.5-flash-lite", provider: .openrouter,
                                                name: "Gemini 3.5 Flash Lite", inputPerMillion: 0.10, outputPerMillion: 0.40)
-    static let all: [ModelChoice] = [deepSeekFlash, haiku45, haiku55, sonnet55, gpt5Mini, gemini38Flash, gemini4Neon, gemini4Hydrogen, geminiHelium, gemini35FlashLite, jev, gpt61Sol, gpt62Sol, gpt61Terra, gpt6Luna, kimiK3]
+    static let all: [ModelChoice] = [deepSeekFlash, haiku45, haiku55, sonnet55, sonnet56, gpt5Mini, gemini38Flash, gemini4Neon, gemini4Hydrogen, geminiHelium, gemini35FlashLite, jev, gpt61Sol, gpt62Sol, gpt61Terra, gpt6Luna, kimiK3]
 
     // MARK: Choices
 
@@ -191,6 +196,23 @@ enum ModelCatalog {
         let read = min(max(cachedTokens, 0), all)
         let written = min(max(writtenTokens, 0), all - read)
         let input = (all - read - written) + read * openAICacheReadShare(model) + written * openAICacheWriteShare
+        return (input * choice.inputPerMillion + Double(outputTokens ?? 0) * choice.outputPerMillion) / 1_000_000
+    }
+
+    /// Anthropic's cache prices: a token read from the cache costs 0.05× the input price on Sonnet 5.5 and 5.6
+    /// ($0.10 / M), 0.1× on the others in this catalog (Haiku 5.5: $0.01 / M); a token written to it (kept 5 minutes) 1.25×.
+    static func anthropicCacheReadShare(_ model: String) -> Double {
+        [sonnet55.id, sonnet56.id].contains(model) ? 0.05 : 0.1
+    }
+
+    static let anthropicCacheWriteShare = 1.25
+
+    /// A call to Anthropic: its `input_tokens` leaves out the tokens read from the cache and written to it, which are
+    /// counted apart and priced at their own shares. Before 23 Dec the planner's estimate priced `input_tokens` alone,
+    /// so a Claude look's cache was never in its cost.
+    static func estimatedAnthropicCost(model: String, uncached: Int, read: Int, written: Int, outputTokens: Int?) -> Double? {
+        guard let choice = choice(id: model) else { return nil }
+        let input = Double(uncached) + Double(read) * anthropicCacheReadShare(model) + Double(written) * anthropicCacheWriteShare
         return (input * choice.inputPerMillion + Double(outputTokens ?? 0) * choice.outputPerMillion) / 1_000_000
     }
 

@@ -2152,8 +2152,10 @@ private struct DeveloperPage: View {
     @AppStorage(AgentSize.enabledKey) private var agentSizing = true
     @AppStorage(AgentSize.small.modelKey) private var agentLightModel = AgentSize.small.defaultModel.id
     @AppStorage(AgentSize.medium.modelKey) private var agentMediumModel = AgentSize.medium.defaultModel.id
-    @AppStorage(AgentSize.hard.modelKey) private var agentHardModel = AgentSize.hard.defaultModel.id
-    @AppStorage(AgentSize.hardKey) private var agentHardTasks = true
+    /// Help for a stuck part of an agent task: the help model and its backup.
+    @AppStorage(AgentHelp.key) private var agentHelp = true
+    @AppStorage(AgentHelp.modelKey) private var agentHelpModel = AgentHelp.defaultModel.id
+    @AppStorage(AgentHelp.backupKey) private var agentHelpBackup = AgentHelp.defaultBackup.id
     @AppStorage(AgentNarration.key) private var agentNarration = true
     @AppStorage(ScreenVerifier.key) private var checkTaskAtEnd = true
     @AppStorage(LiveVoiceModel.key) private var liveVoiceModel = LiveVoiceModel.gemini
@@ -2319,8 +2321,8 @@ private struct DeveloperPage: View {
             SectionLabel(text: "Models (local testing)")
             Card {
                 SettingRow(title: "Jev picks the agent model",
-                           detail: "Jev sizes each agent task and the size picks the model below: light, medium, and hard while Hard tasks is on. "
-                               + "No backup model. Off: the agent planner and screen agent models further down.") {
+                           detail: "Jev sizes each agent task and the size picks the model below: light or medium. No backup model for them. "
+                               + (AgentSize.locked ? "" : "Off: the agent planner and screen agent models further down.")) {
                     Toggle("", isOn: AgentSize.locked ? .constant(true) : $agentSizing).toggleStyle(.switch).labelsHidden()
                         .disabled(AgentSize.locked)
                         .accessibilityLabel("Jev picks the agent model")
@@ -2334,22 +2336,28 @@ private struct DeveloperPage: View {
                               selection: AgentSize.locked ? .constant(AgentSize.medium.model.id) : $agentMediumModel,
                               enabled: agentSizing && !AgentSize.locked)
                 RowDivider()
-                SettingRow(title: "Hard tasks",
-                           detail: AgentSize.hardIsOn
-                               ? "On: Jev chooses among light, medium and hard. Hard tasks (many steps, several apps, tables in Excel…) use the model below."
-                               : "Off: Jev chooses only light or medium; a task it calls hard runs on the medium model.") {
-                    Toggle("", isOn: AgentSize.locked ? .constant(false) : $agentHardTasks).toggleStyle(.switch).labelsHidden()
+                SettingRow(title: "Help when stuck",
+                           detail: "Where a task gets stuck (a loop, the same click again, two looks that went wrong, or 5 looks on one part of "
+                               + "its plan; 4 on a light task), the help model plans until that part is done, then the task's own model goes on. "
+                               + "A light task first moves up to the medium model. The second time in a task, the help plans the rest of it.") {
+                    Toggle("", isOn: AgentSize.locked ? .constant(true) : $agentHelp).toggleStyle(.switch).labelsHidden()
                         .disabled(AgentSize.locked)
-                        .accessibilityLabel("Hard tasks")
+                        .accessibilityLabel("Help when stuck")
                 }
                 RowDivider()
-                agentModelRow(title: "Hard task model", size: .hard, detail: "Many steps, several apps or sites, research, tables and formulas.",
-                              selection: AgentSize.locked ? .constant(AgentSize.hard.model.id) : $agentHardModel,
-                              enabled: agentSizing && agentHardTasks && !AgentSize.locked)
-                Text((AgentSize.locked ? "These settings are locked: light Haiku 5.5, medium Gemini 4 Hydrogen, hard tasks off. " : "")
+                pickerRow(title: "Help model", detail: "Plans the looks of a part the task's model got stuck on, at medium thinking.",
+                          choices: AgentHelp.choices, used: AgentHelp.model.id,
+                          selection: AgentSize.locked ? .constant(AgentHelp.model.id) : $agentHelpModel,
+                          enabled: agentHelp && !AgentSize.locked)
+                RowDivider()
+                pickerRow(title: "Help backup", detail: "When the help model is busy, out of credit or gives no usable answer, and when you tap Keep trying.",
+                          choices: AgentHelp.choices, used: AgentHelp.backup.id,
+                          selection: AgentSize.locked ? .constant(AgentHelp.backup.id) : $agentHelpBackup,
+                          enabled: agentHelp && !AgentSize.locked)
+                Text(lockedModelsNote
                      + "Gemini 4 Neon and Hydrogen use your OpenRouter key only (never Google straight). Other Gemini models use the Vertex key when saved, else your Gemini key. "
                      + "GPT models use your OpenAI key when saved, else OpenRouter. Haiku and Sonnet use your Anthropic key. "
-                     + "Sol and Gemini always think a little (low); Terra and Luna think at medium on medium and hard tasks. A stuck task thinks at medium.")
+                     + "Sol and Gemini always think a little (low); Terra and Luna think at medium on medium tasks. A stuck task thinks at medium, and so does the help.")
                     .font(.system(size: 12)).foregroundStyle(.white.opacity(0.45))
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 22)
@@ -2371,7 +2379,9 @@ private struct DeveloperPage: View {
                         .accessibilityLabel("Check the result at the end")
                 }
                 RowDivider()
-                ForEach(Array(ModelFeature.allCases.enumerated()), id: \.element) { index, feature in
+                // While the agent's models are locked, its older pickers are hidden: agent tasks never use them.
+                ForEach(Array(ModelFeature.allCases.filter { !(AgentSize.locked && Self.agentFeatures.contains($0)) }.enumerated()),
+                        id: \.element) { index, feature in
                     if index > 0 { RowDivider() }
                     modelRow(feature)
                 }
@@ -2417,15 +2427,29 @@ private struct DeveloperPage: View {
         .onAppear { controls.refresh() }
     }
 
-    /// One feature's model picker, with its price per million tokens.
+    /// The model pickers agent tasks used before Jev sized them.
+    private static let agentFeatures: Set<ModelFeature> = [.agentPlanner, .agentBackup, .screenAgent]
+
+    /// What the agent's models are fixed to, while they are locked.
+    private var lockedModelsNote: String {
+        guard AgentSize.locked else { return "" }
+        return "Fixed for agent tasks, so none changes by mistake: light \(AgentSize.small.model.name), medium \(AgentSize.medium.model.name), "
+            + "help \(AgentHelp.model.name), help backup \(AgentHelp.backup.name). "
+    }
+
     /// One size's model for agent tasks (Settings → Developer → Models).
     private func agentModelRow(title: String, size: AgentSize, detail: String, selection: Binding<String>, enabled: Bool) -> some View {
-        // A pick no longer offered for this size (Gemini 3.8 Flash on medium) shows the model actually used.
-        let shown = Binding(get: { size.choices.contains { $0.id == selection.wrappedValue } ? selection.wrappedValue : size.model.id },
+        pickerRow(title: title, detail: detail, choices: size.choices, used: size.model.id, selection: selection, enabled: enabled)
+    }
+
+    /// A model picker for agent tasks. A pick no longer offered (Gemini 3.8 Flash on medium) shows the model used.
+    private func pickerRow(title: String, detail: String, choices: [ModelChoice], used: String, selection: Binding<String>,
+                           enabled: Bool) -> some View {
+        let shown = Binding(get: { choices.contains { $0.id == selection.wrappedValue } ? selection.wrappedValue : used },
                             set: { selection.wrappedValue = $0 })
         return SettingRow(title: title, detail: detail) {
             Picker("", selection: shown) {
-                ForEach(size.choices, id: \.id) { model in
+                ForEach(choices, id: \.id) { model in
                     Text(model.name).tag(model.id)
                 }
             }
@@ -2436,6 +2460,7 @@ private struct DeveloperPage: View {
         }
     }
 
+    /// One feature's model picker, with its price per million tokens.
     private func modelRow(_ feature: ModelFeature) -> some View {
         let choices = ModelCatalog.choices(for: feature)
         let selected = controls.models[feature] ?? ModelCatalog.defaultChoice(for: feature).id

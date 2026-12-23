@@ -123,9 +123,14 @@ struct ScreenHandoff: Equatable {
     }
 
     /// The user tapped Skip this part (or said it).
-    static func isSkip(_ answer: String) -> Bool {
+    static func isSkip(_ answer: String) -> Bool { says(answer, skipPart) }
+
+    /// The user tapped Keep trying (or said it).
+    static func isKeepTrying(_ answer: String) -> Bool { says(answer, keepTrying) }
+
+    private static func says(_ answer: String, _ option: String) -> Bool {
         ToolGateText.fold(answer).trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
-            == ToolGateText.fold(skipPart)
+            == ToolGateText.fold(option)
     }
 
     /// Up to 4 short, different answers; nothing for anything else.
