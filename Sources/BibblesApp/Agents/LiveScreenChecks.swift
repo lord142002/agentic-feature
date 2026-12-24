@@ -189,6 +189,148 @@ struct LiveTiles<Key> {
     }
 }
 
+/// Small buttons that say no name (the cross of a pop-up, a heart, three dots): apps and pages leave them unnamed, but what
+/// the developer called them is often there ("modal__close", "btn-close", "closeButton").
+enum LiveIcons {
+    static let mark = " (icon)", noName = "(no name)"
+    static let real: Set<String> = ["AXButton", "AXLink", "AXMenuButton", "AXPopUpButton", "AXCheckBox", "AXRadioButton", "AXSwitch"]
+    static let roles = real.union(["AXImage", "AXGroup"])
+    /// More unnamed ones than this are a pattern (a board, a map): listing them would only crowd the others out.
+    static let mostUnnamed = 12, mostNamed = 24
+
+    /// What they are → the words developers use for it. The first that fits counts: "menu-item-delete" deletes.
+    private static let kinds: [(name: String, words: Set<String>)] = [
+        ("close", ["close", "dismiss", "cross"]), ("delete", ["delete", "trash", "remove", "bin"]), ("send", ["send"]),
+        ("search", ["search", "magnifier", "magnify"]), ("edit", ["edit", "pencil"]), ("share", ["share"]), ("download", ["download"]),
+        ("upload", ["upload"]), ("attach", ["attach", "attachment", "paperclip"]), ("copy", ["copy"]), ("cart", ["cart", "basket"]),
+        ("favorite", ["favorite", "favourite", "wishlist", "heart", "bookmark"]), ("settings", ["settings", "gear", "cog"]),
+        ("refresh", ["refresh", "reload"]), ("microphone", ["mic", "microphone"]), ("sound", ["mute", "unmute", "volume", "sound"]),
+        ("play", ["play"]), ("pause", ["pause"]), ("full screen", ["fullscreen"]), ("notifications", ["notification", "notifications", "bell"]),
+        ("profile", ["profile", "avatar", "account"]), ("filter", ["filter", "filters"]), ("calendar", ["calendar", "datepicker"]),
+        ("help", ["help", "info", "tooltip"]), ("back", ["back", "prev", "previous"]), ("next", ["next", "forward"]),
+        ("plus", ["plus", "increment", "increase"]), ("minus", ["minus", "decrement", "decrease"]), ("more", ["more", "kebab", "ellipsis", "overflow"]),
+        ("menu", ["menu", "hamburger", "burger"])
+    ]
+
+    static func canBe(_ frame: CGRect, role: String) -> Bool {
+        guard frame.width >= 8, frame.height >= 8 else { return false }
+        if real.contains(role) { return frame.width <= 260 && frame.height <= 120 }
+        return frame.width <= 72 && frame.height <= 72 && (0.4...2.5).contains(frame.width / frame.height)
+    }
+
+    /// From its class names and identifiers: whole words only, so "disclosure" is not a close button.
+    static func name(from names: [String]) -> String? {
+        let words = Set(names.flatMap(words))
+        return kinds.first { !$0.words.isDisjoint(with: words) }?.name
+    }
+
+    static func isUnnamed(_ title: String) -> Bool { title == noName || title.hasSuffix(mark) }
+
+    /// For the notch.
+    static func shown(_ title: String) -> String {
+        title == noName ? "a button" : title.hasSuffix(mark) ? String(title.dropLast(mark.count)) : title
+    }
+
+    /// "commonModal__close" → common, modal, close.
+    private static func words(_ name: String) -> [String] {
+        var words: [String] = [], word = "", wasLower = false
+        for character in name {
+            guard character.isLetter else { words.append(word); word = ""; wasLower = false; continue }
+            if character.isUppercase, wasLower { words.append(word); word = "" }
+            wasLower = character.isLowercase
+            word.append(contentsOf: character.lowercased())
+        }
+        return (words + [word]).filter { !$0.isEmpty }
+    }
+}
+
+/// The small nameless things met while a window or page is read.
+struct LiveIconList<Key> {
+    struct Icon { let key: Key, role: String, frame: CGRect, parts: [Key] }
+
+    /// Asking about more would take too long.
+    static var most: Int { 60 }
+
+    private(set) var all: [Icon] = []
+    var count: Int { all.count }
+
+    /// After everything inside it was read, with nothing named found there. `since`: how many there were before. A picture in
+    /// a box in a button is one icon, known by what all of them are called; the real button is the one to click.
+    mutating func add(_ key: Key, role: String, frame: CGRect, since: Int) {
+        let inside = all.count - since
+        guard inside <= 1 else { return }
+        guard inside == 1 else { return all.append(Icon(key: key, role: role, frame: frame, parts: [key])) }
+        let inner = all.removeLast()
+        let keeps = LiveIcons.real.contains(inner.role) && !LiveIcons.real.contains(role)
+        all.append(Icon(key: keeps ? inner.key : key, role: keeps ? inner.role : role, frame: keeps ? inner.frame : frame, parts: [key] + inner.parts))
+    }
+
+    /// Those worth listing, with what to call them. What comes last on a page lies on top (a pop-up), so it is asked first.
+    /// `tiles`: already listed by their place. `name`: what a thing says of itself; `called`: its names in the code;
+    /// `takesClicks`: asked only of what isn't a button by its kind.
+    func listed(besides tiles: [CGRect], name: (Key) -> String, called: (Key) -> [String], takesClicks: (Key) -> Bool) -> [(icon: Icon, title: String)] {
+        var named: [(Icon, String)] = [], unnamed: [(Icon, String)] = []
+        let icons = all.reversed().filter { icon in !tiles.contains { $0.contains(CGPoint(x: icon.frame.midX, y: icon.frame.midY)) } }
+        for icon in icons.prefix(Self.most) where named.count < LiveIcons.mostNamed {
+            let isReal = LiveIcons.real.contains(icon.role)
+            // A real button was asked for its name already.
+            let own = isReal ? nil : icon.parts.lazy.map(name).first { !$0.isEmpty }
+            let hint = own == nil ? LiveIcons.name(from: icon.parts.flatMap(called)) : nil
+            // Pages can take a click far above the thing clicked, and don't say so; a cross is one all the same.
+            guard isReal || hint == "close" || icon.parts.contains(where: takesClicks) else { continue }
+            if let title = own ?? hint.map({ $0 + LiveIcons.mark }) { named.append((icon, title)) } else { unnamed.append((icon, LiveIcons.noName)) }
+        }
+        return named + (unnamed.count > LiveIcons.mostUnnamed ? [] : unnamed)
+    }
+}
+
+/// Where the listed controls are on the window's picture, x,y from 0 to 1000: `c12 button "Delete" @512,300`. It tells two of the
+/// same name apart, and ties the list to the picture.
+enum LiveSpots {
+    /// The parts of a result that list controls.
+    private static let lists = ["controls", "screen", "appeared", "changed"]
+    static let most = 80
+
+    /// Each control's id → its middle, from global points (top-left origin). Those outside the window have none.
+    static func make(_ middles: [(id: String, middle: CGPoint?)], in window: CGRect) -> [String: String] {
+        guard window.width > 0, window.height > 0 else { return [:] }
+        var spots: [String: String] = [:]
+        for (id, middle) in middles {
+            guard let middle else { continue }
+            let x = (middle.x - window.minX) / window.width * 1_000, y = (middle.y - window.minY) / window.height * 1_000
+            guard (0...1_000).contains(x), (0...1_000).contains(y) else { continue }
+            spots[id] = "\(Int(x.rounded())),\(Int(y.rounded()))"
+        }
+        return spots
+    }
+
+    /// The part of a page that is seen. Safari gives a page's whole length, and what clips it in `outer` (its scroll area, the
+    /// window): without them the list would stay the top of the page however far one scrolls.
+    static func seen(of page: CGRect, within outer: [CGRect?]) -> CGRect {
+        let seen = outer.compactMap { $0 }.filter { $0.width > 0 && $0.height > 0 }.reduce(page) { $0.intersection($1) }
+        return seen.isNull || seen.width < 1 || seen.height < 1 ? page : seen
+    }
+
+    static func add(_ spots: [String: String], to response: inout [String: Any]) {
+        guard !spots.isEmpty else { return }
+        for key in lists {
+            guard let list = response[key] as? String else { continue }
+            response[key] = list.split(separator: "\n", omittingEmptySubsequences: false).map { line -> String in
+                spots[String(line.prefix { $0 != " " })].map { line + " @" + $0 } ?? String(line)
+            }.joined(separator: "\n")
+        }
+    }
+
+    static func hasList(_ response: [String: Any]) -> Bool { response["controls"] != nil || response["screen"] != nil }
+
+    /// For a picture that comes without a list: the controls it knows may have moved since they were listed. nil: none are known.
+    static func line(_ spots: [String: String]) -> String? {
+        guard !spots.isEmpty else { return nil }
+        let sorted = spots.sorted { $0.key.count == $1.key.count ? $0.key < $1.key : $0.key.count < $1.key.count }
+        return "On it now: " + sorted.prefix(most).map { "\($0.key) @\($0.value)" }.joined(separator: ", ")
+    }
+}
+
 /// Web addresses as people say them.
 enum LiveSpokenAddress {
     private static let marks = ["dot": ".", "डॉट": ".", "डाट": ".", "punto": ".", "ponto": ".", "punkt": ".",

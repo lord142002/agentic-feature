@@ -1492,7 +1492,8 @@ enum ScreenSuggestion {
 /// Faint guide lines every 100 (of 0-1000), numbered on the top and left
 /// edges, drawn on the screenshot so the AI reads x and y exactly.
 enum ScreenGrid {
-    static func overlay(_ image: CGImage) -> CGImage? {
+    /// `digits`: how high the numbers are at least, in pixels.
+    static func overlay(_ image: CGImage, digits: CGFloat = 10) -> CGImage? {
         let width = CGFloat(image.width), height = CGFloat(image.height)
         guard width > 0, height > 0,
               let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0,
@@ -1512,7 +1513,7 @@ enum ScreenGrid {
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: max(10, width / 120), weight: .bold),
+            .font: NSFont.monospacedDigitSystemFont(ofSize: max(digits, width / 120), weight: .bold),
             .foregroundColor: NSColor.white,
             .backgroundColor: NSColor.systemPink.withAlphaComponent(0.85),
         ]

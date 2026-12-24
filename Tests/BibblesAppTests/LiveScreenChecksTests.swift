@@ -75,6 +75,98 @@ final class LiveScreenChecksTests: XCTestCase {
         XCTAssertEqual(try LiveGrid.spot(["action": "click", "x": 5, "y": 6])["x"] as? Int, 5)
     }
 
+    // MARK: Places on the picture
+
+    func testAControlsPlaceIsItsMiddleOnTheWindowsPicture() {
+        let window = CGRect(x: 100, y: 50, width: 1_000, height: 500)
+        let spots = LiveSpots.make([("c1", CGPoint(x: 600, y: 175)), ("c2", CGPoint(x: 100, y: 550)), ("c3", CGPoint(x: 90, y: 60)),
+                                    ("c4", CGPoint(x: 600, y: 4_000)), ("c5", nil)], in: window)
+        XCTAssertEqual(spots, ["c1": "500,250", "c2": "0,1000"], "scrolled away, or behind the window's edge: none")
+        XCTAssertTrue(LiveSpots.make([("c1", .zero)], in: .zero).isEmpty)
+    }
+
+    func testAListSaysWhereEachControlIs() {
+        let spots = ["c1": "10,20", "c12": "500,250", "n1": "1,1"]
+        var response: [String: Any] = ["ok": "Clicked", "controls": "c1 button \"Save\" on\nc12 text \"c1 of 3\"\nc2 link \"Home\"\n(+4 more: call get_screen for all)",
+                                       "appeared": "c12 button \"OK\"", "gone": "c1,c9", "app": "c1"]
+        LiveSpots.add(spots, to: &response)
+        XCTAssertEqual(response["controls"] as? String,
+                       "c1 button \"Save\" on @10,20\nc12 text \"c1 of 3\" @500,250\nc2 link \"Home\"\n(+4 more: call get_screen for all)")
+        XCTAssertEqual(response["appeared"] as? String, "c12 button \"OK\" @500,250")
+        XCTAssertEqual(response["gone"] as? String, "c1,c9")
+        XCTAssertEqual(response["app"] as? String, "c1")
+        XCTAssertTrue(LiveSpots.hasList(response))
+        XCTAssertFalse(LiveSpots.hasList(["appeared": "c1 button"]))
+        XCTAssertEqual(LiveSpots.line(["c12": "5,6", "c9": "3,4"]), "On it now: c9 @3,4, c12 @5,6")
+        XCTAssertNil(LiveSpots.line([:]))
+    }
+
+    func testOnlyThePartOfAPageInItsWindowIsSeen() {
+        // Safari: the page's whole length, scrolled by 1,800.
+        let page = CGRect(x: 0, y: -1_720, width: 1_280, height: 5_000), scroll = CGRect(x: 0, y: 80, width: 1_280, height: 720)
+        let window = CGRect(x: 0, y: 0, width: 1_280, height: 800)
+        XCTAssertEqual(LiveSpots.seen(of: page, within: [scroll, window]), scroll)
+        XCTAssertEqual(LiveSpots.seen(of: page, within: [nil, window]), CGRect(x: 0, y: 0, width: 1_280, height: 800))
+        // Nothing known, or nothing that makes sense: as the page says.
+        XCTAssertEqual(LiveSpots.seen(of: page, within: [nil, .zero]), page)
+        XCTAssertEqual(LiveSpots.seen(of: page, within: [CGRect(x: 5_000, y: 0, width: 10, height: 10)]), page)
+    }
+
+    // MARK: Buttons without a name
+
+    func testAnIconIsKnownByWhatItIsCalledInTheCode() {
+        for name in ["commonModal__close", "btn-close", "closeButton", "mfp-close", "icon_dismiss", "ModalCloseIcon"] {
+            XCTAssertEqual(LiveIcons.name(from: ["css-1x2y", name]), "close", name)
+        }
+        XCTAssertEqual(LiveIcons.name(from: ["menu-item-delete"]), "delete")
+        XCTAssertEqual(LiveIcons.name(from: ["header__search-icon"]), "search")
+        XCTAssertEqual(LiveIcons.name(from: ["kebab"]), "more")
+        for name in ["disclosure", "enclosed", "_NS:92", "css-1x2y", "backdrop", "", "displayed"] { XCTAssertNil(LiveIcons.name(from: [name]), name) }
+        XCTAssertTrue(LiveIcons.isUnnamed("close (icon)") && LiveIcons.isUnnamed("(no name)") && !LiveIcons.isUnnamed("Close"))
+        XCTAssertEqual(LiveIcons.shown("close (icon)"), "close")
+        XCTAssertEqual(LiveIcons.shown("(no name)"), "a button")
+        XCTAssertEqual(LiveIcons.shown("Save"), "Save")
+    }
+
+    func testAPictureInABoxInAButtonIsOneIcon() {
+        var icons = LiveIconList<String>()
+        let small = CGRect(x: 10, y: 10, width: 20, height: 20), large = CGRect(x: 5, y: 5, width: 40, height: 40)
+        icons.add("picture", role: "AXImage", frame: small, since: 0)
+        icons.add("button", role: "AXButton", frame: large, since: 0)
+        icons.add("box", role: "AXGroup", frame: large, since: 0)
+        XCTAssertEqual(icons.count, 1)
+        let shown = icons.listed(besides: [], name: { _ in "" }, called: { $0 == "box" ? ["trash"] : [] }, takesClicks: { _ in false })
+        XCTAssertEqual(shown.map(\.icon.key), ["button"])
+        XCTAssertEqual(shown.map(\.title), ["delete (icon)"])
+        // A box around two of them is none.
+        icons.add("other", role: "AXImage", frame: small, since: 1)
+        icons.add("both", role: "AXGroup", frame: large, since: 0)
+        XCTAssertEqual(icons.all.map(\.key), ["button", "other"])
+    }
+
+    func testOnlyIconsThatAreWorthItAreListed() {
+        var icons = LiveIconList<Int>()
+        for index in 0..<70 { icons.add(index, role: "AXGroup", frame: CGRect(x: index * 30, y: 0, width: 20, height: 20), since: index) }
+        icons.add(70, role: "AXImage", frame: CGRect(x: 0, y: 100, width: 20, height: 20), since: 70)
+        // The one on top (last on the page) is always asked about; a cross counts though it doesn't say that it takes clicks.
+        let shown = icons.listed(besides: [], name: { _ in "" }, called: { $0 == 70 ? ["close"] : ["heart"] }, takesClicks: { $0 < 70 })
+        XCTAssertEqual(shown.first?.title, "close (icon)")
+        XCTAssertEqual(shown.count, LiveIcons.mostNamed)
+        // What takes no click is an ornament; many without any name are a pattern; tiles are listed by their place.
+        XCTAssertTrue(icons.listed(besides: [], name: { _ in "" }, called: { _ in ["heart"] }, takesClicks: { _ in false }).isEmpty)
+        XCTAssertTrue(icons.listed(besides: [], name: { _ in "" }, called: { _ in [] }, takesClicks: { _ in true }).isEmpty)
+        XCTAssertEqual(icons.listed(besides: [CGRect(x: 0, y: 0, width: 3_000, height: 50)], name: { _ in "" }, called: { _ in [] }, takesClicks: { _ in true }).map(\.title), ["(no name)"])
+        // Named for screen readers: by that name.
+        XCTAssertEqual(icons.listed(besides: [], name: { $0 == 70 ? "Close dialog" : "" }, called: { _ in [] }, takesClicks: { $0 == 70 }).map(\.title), ["Close dialog"])
+    }
+
+    func testTheSizeOfAnIcon() {
+        XCTAssertTrue(LiveIcons.canBe(CGRect(x: 0, y: 0, width: 24, height: 24), role: "AXGroup"))
+        XCTAssertFalse(LiveIcons.canBe(CGRect(x: 0, y: 0, width: 200, height: 40), role: "AXGroup"))
+        XCTAssertTrue(LiveIcons.canBe(CGRect(x: 0, y: 0, width: 200, height: 40), role: "AXButton"))
+        XCTAssertFalse(LiveIcons.canBe(CGRect(x: 0, y: 0, width: 4, height: 24), role: "AXButton"))
+    }
+
     // MARK: Addresses
 
     func testASpokenAddressIsWrittenOut() {

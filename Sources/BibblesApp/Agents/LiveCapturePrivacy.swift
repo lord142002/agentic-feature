@@ -25,15 +25,21 @@ final class LiveCapturePrivacy {
 
     private let app: AXUIElement
     private let bounds: CGRect
+    /// How long an app may take to answer. One picture can wait for a busy page to say where its password boxes are; a video can't.
+    private let patience: Double
     private var cache: (window: AXUIElement, until: TimeInterval, fields: [CGRect])?
     private var blank: CVPixelBuffer?
     private var lastMessage: String?
 
-    init(pid: pid_t, bounds: CGRect) {
+    init(pid: pid_t, bounds: CGRect, patience: Double = 1) {
         app = AXUIElementCreateApplication(pid)
         self.bounds = bounds
-        AXUIElementSetMessagingTimeout(app, 0.035)
+        self.patience = patience
+        AXUIElementSetMessagingTimeout(app, Float(0.035 * patience))
     }
+
+    /// Nothing of the window is in the picture then: it is black.
+    static func hidesAll(_ message: String?) -> Bool { message?.hasPrefix("Video hidden") == true }
 
     func protect(_ input: CVPixelBuffer) -> (pixels: CVPixelBuffer?, message: String?) {
         let mask: Mask
@@ -205,7 +211,7 @@ final class LiveCapturePrivacy {
         guard AXIsProcessTrusted(), CGPreflightScreenCaptureAccess(), let window = FormFieldScanner.element(app, kAXFocusedWindowAttribute) else {
             throw InspectionError.unknown
         }
-        AXUIElementSetMessagingTimeout(window, 0.035)
+        AXUIElementSetMessagingTimeout(window, Float(0.035 * patience))
         if let title = FormFieldScanner.string(window, kAXTitleAttribute), LiveSecurity.sensitiveTitle(title) {
             return .hidden(.password)
         }
@@ -219,7 +225,7 @@ final class LiveCapturePrivacy {
         var pageFields: [CGRect] = []
         if status == .success, let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() {
             let node = unsafeBitCast(focused, to: AXUIElement.self)
-            let (role, focus) = try Self.kind(node)
+            let (role, focus) = try Self.kind(node, patience: patience)
             if focus != .ordinary {
                 cache = nil
                 return .hidden(focus)
@@ -228,7 +234,7 @@ final class LiveCapturePrivacy {
                 // Browsers sometimes report the page itself as the focused field.
                 // Check its inputs afresh on each new frame. Never infer that an
                 // inaccessible, empty or partially checked page is safe.
-                pageFields = try Self.scan(node, requirePage: true)
+                pageFields = try Self.scan(node, requirePage: true, patience: patience)
             }
         } else if status != .noValue {
             throw InspectionError.unknown
@@ -239,15 +245,15 @@ final class LiveCapturePrivacy {
         } else {
             // Other controls are best effort. Keep the walk bounded, local to
             // this AX window and separate from the mandatory per-frame focus check.
-            let fields = try Self.scan(window, requirePage: false)
+            let fields = try Self.scan(window, requirePage: false, patience: patience)
             cache = (window, now + 0.4, fields)
             pageFields += fields
         }
         return Self.plan(focus: .ordinary, fields: pageFields, window: bounds, pixels: size)
     }
 
-    private static func kind(_ element: AXUIElement) throws -> (String, Focus) {
-        AXUIElementSetMessagingTimeout(element, 0.035)
+    private static func kind(_ element: AXUIElement, patience: Double) throws -> (String, Focus) {
+        AXUIElementSetMessagingTimeout(element, Float(0.035 * patience))
         guard let role = FormFieldScanner.string(element, kAXRoleAttribute), !role.isEmpty else {
             throw InspectionError.unknown
         }
@@ -263,8 +269,8 @@ final class LiveCapturePrivacy {
         return name
     }
 
-    private static func scan(_ root: AXUIElement, requirePage: Bool) throws -> [CGRect] {
-        let deadline = ProcessInfo.processInfo.systemUptime + 0.055
+    private static func scan(_ root: AXUIElement, requirePage: Bool, patience: Double) throws -> [CGRect] {
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.055 * patience
         var stack = [root], fields: [CGRect] = []
         var visited = Set<AXUIElement>()
         let limit = 384
@@ -274,7 +280,7 @@ final class LiveCapturePrivacy {
                 break
             }
             guard visited.insert(element).inserted else { continue }
-            guard let (role, type) = try? kind(element) else {
+            guard let (role, type) = try? kind(element, patience: patience) else {
                 if requirePage { throw InspectionError.unknown }
                 continue
             }
@@ -297,7 +303,7 @@ final class LiveCapturePrivacy {
                     guard inputs.count < limit else { throw InspectionError.unknown }
                     for input in inputs {
                         guard ProcessInfo.processInfo.systemUptime < deadline else { throw InspectionError.unknown }
-                        let (_, type) = try kind(input)
+                        let (_, type) = try kind(input, patience: patience)
                         if type == .unknown { throw InspectionError.unknown }
                         if type == .password {
                             guard let rect = ScreenControlAnchor.frame(of: input) else { throw InspectionError.unknown }

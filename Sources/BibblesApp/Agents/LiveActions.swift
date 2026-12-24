@@ -615,6 +615,7 @@ final class LiveActions {
                 Diagnostics.log("live", ["loopGuard": true])
             }
         }
+        if keysFirst { LiveSpots.add(spots(), to: &response) }
         // Names and outcomes only: never screen text or what was typed.
         var line: [String: Any] = ["tool": name, "ok": response["error"] == nil,
                                    "controls": (response["controls"] as? String).map { $0.split(separator: "\n").count } ?? -1]
@@ -753,7 +754,7 @@ final class LiveActions {
                 return ["error": "Bibbles never presses “\(never)”. Tell the user to do it themselves."]
             }
             let label = control.title.isEmpty ? control.role : control.title
-            onStep("Clicking \(label)…")
+            onStep("Clicking \(LiveIcons.shown(label))…")
             guard let element = cache.entry(id)?.element else { return gone(id, in: app) }
             raiseWindow(of: element, in: app)
             let final = ScreenSafety.blockedWord(in: control.title) != nil
@@ -879,6 +880,20 @@ final class LiveActions {
         var result: [String: Any] = ["app": app.localizedName ?? "App", "controls": lines.joined(separator: "\n")]
         if ScreenAX.focusedEditable(in: app) != nil { result["text_box_focused"] = true }
         return result
+    }
+
+    /// The window whose picture the model sees: x and y from 0 to 1000 are on it. For MiniMax's steps exactly the one that is
+    /// photographed; an app that names no window to Accessibility (a game, a canvas) is known by that too.
+    private func pictured(_ app: NSRunningApplication) -> CGRect? {
+        if keysFirst, let window = ScreenTaskWindow.capture(), window.pid == app.processIdentifier, let bounds = window.bounds() { return bounds }
+        return ScreenAX.element(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedWindowAttribute).flatMap { ScreenAX.frame(of: $0) }
+            ?? ScreenTaskWindow.capture()?.bounds()
+    }
+
+    /// Where the controls read last are on the window's picture (MiniMax's steps).
+    func spots() -> [String: String] {
+        guard keysFirst, let app = Self.frontApp(), app.processIdentifier == cache.app?.processIdentifier, let window = pictured(app) else { return [:] }
+        return LiveSpots.make(cache.entries.map { ($0.id, $0.control.center) }, in: window)
     }
 
     /// A stale id never clicks a guess: say so and give the current list.
@@ -1166,8 +1181,7 @@ final class LiveActions {
         let primaryHeight = ScreenGeometry.primaryHeight
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         // An app that names no window to Accessibility (a game, a canvas): the one in the picture, which its spots are on.
-        let windowFrame = ScreenAX.element(appElement, kAXFocusedWindowAttribute).flatMap { ScreenAX.frame(of: $0) }
-            ?? ScreenTaskWindow.capture()?.bounds()
+        let windowFrame = pictured(app)
         let anchor = windowFrame.map { CGPoint(x: $0.midX, y: primaryHeight - $0.midY) } ?? NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(anchor) }) ?? NSScreen.main ?? NSScreen.screens.first else {
             return ["error": "No screen found."]

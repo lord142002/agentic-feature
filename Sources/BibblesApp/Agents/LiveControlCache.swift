@@ -163,13 +163,14 @@ final class LiveControlCache {
         for item in found where listed.count < chromeLimit {
             let isText = ScreenAX.textRoles.contains(item.control.role)
             guard let key = LiveScreenLines.listingKey(role: item.control.role, title: item.control.title, isText: isText),
-                  labels.insert(key).inserted else { continue }
+                  labels.insert(key).inserted || (namesTiles && LiveIcons.isUnnamed(item.control.title)) else { continue }
             listed.append(item)
         }
         let assigned = ids.assign(listed.map(\.element))
         entries = zip(assigned, listed).map { id, item in
             Entry(id: id, control: item.control, element: item.element,
-                  line: LiveScreenLines.line(id: id, role: item.control.role, title: item.control.title, isOn: item.control.isOn))
+                  line: LiveScreenLines.line(id: id, role: namesTiles && LiveIcons.isUnnamed(item.control.title) ? "AXButton" : item.control.role,
+                                             title: item.control.title, isOn: item.control.isOn))
         }
     }
 
@@ -283,6 +284,27 @@ final class LiveControlCache {
         return (list, whole)
     }
 
+    /// Nameless small buttons, by what the app or page calls them in its code.
+    private static func listed(_ icons: LiveIconList<AXUIElement>, besides tiles: [CGRect]) -> [(control: ScreenControl, element: AXUIElement, frame: CGRect)] {
+        let deadline = Date().addingTimeInterval(0.2)
+        return icons.listed(besides: tiles, name: { Date() < deadline ? ScreenAX.title($0) : "" }, called: { node in
+            guard Date() < deadline else { return [] }
+            return ((ScreenAX.value(node, "AXDOMClassList") as? [String]) ?? [])
+                + ["AXDOMIdentifier", "AXIdentifier"].compactMap { ScreenAX.string(node, $0) }
+        }, takesClicks: { node in
+            var names: CFArray?
+            return Date() < deadline && AXUIElementCopyActionNames(node, &names) == .success && (names as? [String])?.contains(kAXPressAction as String) == true
+        }).map { icon, title in
+            (ScreenControl(role: icon.role, title: title, isOn: nil, options: [], center: CGPoint(x: icon.frame.midX, y: icon.frame.midY)),
+             icon.key, icon.frame)
+        }
+    }
+
+    /// The window's own three buttons have no names either.
+    private static func isWindowButton(_ node: AXUIElement) -> Bool {
+        ["AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"].contains(ScreenAX.string(node, kAXSubroleAttribute) ?? "")
+    }
+
     /// Live's own read of the focused window: buttons, links, toggles, text boxes, and also the rows of
     /// sidebars and lists (System Settings' Wi-Fi, Notion's pages, Mail's mailboxes), which the Screen
     /// agent's reader skips. Only rows on screen are read, so long tables stay cheap.
@@ -294,6 +316,7 @@ final class LiveControlCache {
         let roles = ScreenAX.controlRoles.union(ScreenAX.textRoles)
         var found: [(control: ScreenControl, element: AXUIElement)] = []
         var cells = LiveTiles<AXUIElement>()
+        var icons = LiveIconList<AXUIElement>()
         var budget = start
         var largestPage: CGFloat = 0
         func visit(_ node: AXUIElement, depth: Int) {
@@ -322,11 +345,15 @@ final class LiveControlCache {
                     if tiles, !ScreenAX.textRoles.contains(role), let frame = ScreenAX.frame(of: node) { cells.named(found.count - 1, frame) }
                 } else if tiles, name.isEmpty, let frame = ScreenAX.frame(of: node) {
                     cells.nameless(node, role: role, frame, enabled: enabled)
+                    if enabled, LiveIcons.canBe(frame, role: role), !isWindowButton(node) {
+                        icons.add(node, role: role, frame: frame, since: icons.count)
+                    }
                 }
                 if role != "AXPopUpButton" { return }
             }
             if tiles, role == "AXImage", let frame = ScreenAX.frame(of: node), LiveGrid.canBeCell(frame), ScreenAX.title(node).isEmpty {
                 cells.nameless(node, role: role, frame, enabled: enabled)
+                if enabled, LiveIcons.canBe(frame, role: role) { icons.add(node, role: role, frame: frame, since: icons.count) }
                 return
             }
             if role == "AXRow" {
@@ -357,7 +384,7 @@ final class LiveControlCache {
         }
         return found + places.nameless.map { tile in
             (ScreenControl(role: tile.role, title: tile.words, isOn: nil, options: [], center: CGPoint(x: tile.frame.midX, y: tile.frame.midY)), tile.key)
-        }
+        } + listed(icons, besides: places.nameless.map(\.frame)).map { ($0.control, $0.element) }
     }
 
     /// The web page as the user sees it: links, buttons, boxes, tabs, days and options, and the text
@@ -365,13 +392,19 @@ final class LiveControlCache {
     /// in view, top to bottom. Parts of the page that are off screen aren't walked at all.
     static func readPage(_ area: AXUIElement, deadline: Date, budget start: Int, limit: Int, tiles: Bool = false)
         -> [(control: ScreenControl, element: AXUIElement)] {
-        guard let view = ScreenAX.frame(of: area), view.width > 0, view.height > 0 else { return [] }
+        guard var view = ScreenAX.frame(of: area), view.width > 0, view.height > 0 else { return [] }
+        if tiles {
+            let parent = ScreenAX.element(area, kAXParentAttribute)
+            let scrolls = parent.flatMap { ScreenAX.string($0, kAXRoleAttribute) == "AXScrollArea" ? ScreenAX.frame(of: $0) : nil }
+            view = LiveSpots.seen(of: view, within: [scrolls, ScreenAX.element(area, kAXWindowAttribute).flatMap { ScreenAX.frame(of: $0) }])
+        }
         let roles = ScreenAX.controlRoles.union(ScreenAX.textRoles).union(["AXTab", "AXMenuItem", "AXSwitch", "AXCell"])
         var found: [(control: ScreenControl, element: AXUIElement, top: CGFloat, left: CGFloat)] = []
         var cells = LiveTiles<AXUIElement>()
+        var icons = LiveIconList<AXUIElement>()
         var peeks = 12
         var budget = start
-        func visit(_ node: AXUIElement, depth: Int, inTile: Bool = false) {
+        func visit(_ node: AXUIElement, depth: Int, inTile: Bool = false, view: CGRect) {
             guard budget > 0, depth < 80, found.count < limit * 2, Date() < deadline else { return }
             budget -= 1
             let frame = ScreenAX.frame(of: node)
@@ -396,11 +429,13 @@ final class LiveControlCache {
                 }
                 return
             }
+            var isEnabled = true
             if roles.contains(role) {
                 let isText = ScreenAX.textRoles.contains(role)
                 var name = ScreenAX.title(node).replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
                 if name.isEmpty, isText { name = ScreenAX.string(node, kAXPlaceholderValueAttribute) ?? "" }
                 let enabled = (ScreenAX.value(node, kAXEnabledAttribute) as? Bool) ?? true
+                isEnabled = enabled
                 if visible, enabled, let frame, !name.isEmpty || isText {
                     let isOn = ["AXCheckBox", "AXRadioButton", "AXSwitch", "AXTab"].contains(role)
                         ? (ScreenAX.value(node, kAXValueAttribute) as? NSNumber).map { $0.intValue != 0 } : nil
@@ -412,14 +447,22 @@ final class LiveControlCache {
                 }
             }
             let children = ScreenAX.children(node)
+            let foundBefore = found.count, iconsBefore = icons.count
+            defer {
+                if tiles, visible, isEnabled, found.count == foundBefore, let frame, LiveIcons.roles.contains(role), LiveIcons.canBe(frame, role: role) {
+                    icons.add(node, role: role, frame: frame, since: iconsBefore)
+                }
+            }
+            // A page in the page (an ad, a payment box) shows only as much as its own frame.
+            let inner = tiles && role == "AXScrollArea" ? LiveSpots.seen(of: view, within: [frame]) : view
             // A tile of a board or a seat plan: a button, a picture or a small box without a name.
             guard tiles, !inTile, let frame, LiveGrid.canBeCell(frame), LiveTiles<AXUIElement>.roles.contains(role),
                   role != "AXGroup" || children.count <= 2 else {
-                for child in children { visit(child, depth: depth + 1, inTile: inTile) }
+                for child in children { visit(child, depth: depth + 1, inTile: inTile, view: inner) }
                 return
             }
             let before = found.count
-            for child in children { visit(child, depth: depth + 1, inTile: true) }
+            for child in children { visit(child, depth: depth + 1, inTile: true, view: inner) }
             if !visible {
                 cells.beyond(frame)
             } else {
@@ -428,7 +471,7 @@ final class LiveControlCache {
                 cells.nameless(node, role: role, frame, enabled: enabled && !named)
             }
         }
-        visit(area, depth: 0)
+        visit(area, depth: 0, view: view)
         if tiles {
             let places = cells.places()
             for (index, words) in places.named {
@@ -440,6 +483,7 @@ final class LiveControlCache {
                 (ScreenControl(role: tile.role, title: tile.words, isOn: nil, options: [], center: CGPoint(x: tile.frame.midX, y: tile.frame.midY)),
                  tile.key, tile.frame.minY, tile.frame.minX)
             }
+            found += listed(icons, besides: places.nameless.map(\.frame)).map { ($0.control, $0.element, $0.frame.minY, $0.frame.minX) }
         }
         found.sort { abs($0.top - $1.top) > 6 ? $0.top < $1.top : $0.left < $1.left }
         return found.prefix(limit).map { (control: $0.control, element: $0.element) }

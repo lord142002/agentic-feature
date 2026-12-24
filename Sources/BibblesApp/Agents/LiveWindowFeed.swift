@@ -73,6 +73,11 @@ private final class WindowSamples: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    /// The latest frame, and whether it is only black: password boxes couldn't be told apart, or one is in use.
+    func still() -> (value: CVPixelBuffer, hidden: Bool)? {
+        lock.withLock { failed ? nil : frames.latest.map { ($0.value, LiveCapturePrivacy.hidesAll(message)) } }
+    }
+
     func latest(since boundary: Double) -> CVPixelBuffer? {
         lock.withLock { failed ? nil : frames.read(since: boundary, now: CMClockGetTime(CMClockGetHostTimeClock()).seconds) }
     }
@@ -92,7 +97,7 @@ final class LiveWindowFeed {
 
     var videoPrivacyMessage: String? { samples?.videoPrivacyMessage }
 
-    func begin(_ target: ScreenTaskWindow, protectingVideo: Bool = false) {
+    func begin(_ target: ScreenTaskWindow, protectingVideo: Bool = false, patience: Double = 1) {
         guard #available(macOS 14.2, *), CGPreflightScreenCaptureAccess(), AXIsProcessTrusted(),
               let app = NSRunningApplication(processIdentifier: target.pid), LiveSecurity.captureAllowed(app),
               NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid,
@@ -106,7 +111,7 @@ final class LiveWindowFeed {
         stop()
         window = target
         bounds = frame
-        let output = WindowSamples(privacy: protectingVideo ? LiveCapturePrivacy(pid: target.pid, bounds: frame) : nil)
+        let output = WindowSamples(privacy: protectingVideo ? LiveCapturePrivacy(pid: target.pid, bounds: frame, patience: patience) : nil)
         samples = output
         startup = Task.detached(priority: .userInitiated) { [weak self] in
             do {
@@ -179,23 +184,34 @@ final class LiveWindowFeed {
     }
 
     /// The latest frame as a JPEG, for the cascade's MiniMax: only from a feed that hides password boxes, and only of the
-    /// window in front. nil when there is none yet; unlike `currentFrame`, it never ends the feed.
-    func picture(longestEdge: CGFloat = 1_280, quality: CGFloat = 0.6) async -> Data? {
+    /// window in front, with the numbered guide lines the agent's screenshots have. Unlike `currentFrame`, it never ends the
+    /// feed. nil, and why: there is none yet, or all of it is hidden.
+    ///
+    /// A window that stands still sends no new frame, so its last one is how it is now however old: every feed is one window's
+    /// at one size. (Asking for one newer than the last `begin` never gave a picture: 25 Dec.)
+    func picture(longestEdge: CGFloat = 1_280, quality: CGFloat = 0.6) async -> (jpeg: Data?, why: PictureProblem) {
         guard let window, let bounds, let samples, samples.protectingVideo,
               CGPreflightScreenCaptureAccess(), AXIsProcessTrusted(), !LiveSecurity.secureInput(),
               let app = NSRunningApplication(processIdentifier: window.pid), LiveSecurity.captureAllowed(app),
               NSWorkspace.shared.frontmostApplication?.processIdentifier == window.pid, window.bounds() == bounds,
-              let frame = try? samples.current(), frame.time >= boundary else { return nil }
+              let frame = samples.still() else { return (nil, .noFrame) }
+        guard !frame.hidden else { return (nil, .hidden) }
         let source = CIImage(cvPixelBuffer: frame.value)
         let context = Self.context
-        return await Task.detached(priority: .userInitiated) { () -> Data? in
+        let jpeg = await Task.detached(priority: .userInitiated) { () -> Data? in
             let scale = min(1, longestEdge / max(source.extent.width, source.extent.height, 1))
             let small = scale < 1 ? source.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : source
             guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+            let whole = CGRect(x: small.extent.minX, y: small.extent.minY, width: small.extent.width.rounded(.down), height: small.extent.height.rounded(.down))
+            if let image = context.createCGImage(small, from: whole, format: .RGBA8, colorSpace: space), let guided = ScreenGrid.overlay(image, digits: 13),
+               let jpeg = NSBitmapImageRep(cgImage: guided).representation(using: .jpeg, properties: [.compressionFactor: quality]) { return jpeg }
             let options = [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): quality]
             return context.jpegRepresentation(of: small, colorSpace: space, options: options)
         }.value
+        return (jpeg, .notMade)
     }
+
+    enum PictureProblem: String { case noFrame, hidden, notMade }
 
     func stop() {
         startup?.cancel()

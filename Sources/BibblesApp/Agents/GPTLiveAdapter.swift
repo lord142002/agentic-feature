@@ -1025,11 +1025,11 @@ final class GPTLiveAdapter {
         }
         miniSeconds = 0
         miniCalls = 0
+        let usage = bill.summary(video: video, elapsed: elapsed, backendModel: backend, delegations: delegations, tools: toolCalls)
         Diagnostics.log("gptLive", ["session": reason, "cost": String(format: "%.4f", cost),
                                     "voiceCost": String(format: "%.4f", voice), "backendCost": String(format: "%.4f", backendCost),
                                     "wakeCost": String(format: "%.5f", wakeCost),
-                                    "usage": bill.summary(video: video, elapsed: elapsed, backendModel: backend,
-                                                          delegations: delegations, tools: toolCalls)])
+                                    "usage": realtime == nil ? usage : usage.replacingOccurrences(of: "GPT-Live 1.2", with: LiveRealtime.name)])
         if let realtime { Diagnostics.log("gptLive", ["realtime": realtime.bill.summary]) }
         wakeCost = 0
     }
@@ -1057,6 +1057,7 @@ final class GPTLiveAdapter {
                 self.actions?.cancel([id])
             },
             picture: { [weak self] in await self?.windowPicture() },
+            spots: { [weak self] in self?.actions?.spots() ?? [:] },
             send: { [weak self] body, seconds, isNew in
                 guard let self, !self.closed else { throw CancellationError() }
                 var request = try worker == .haiku ? LocalBackend.anthropicRequest(body: [:], key: key)
@@ -1127,14 +1128,25 @@ final class GPTLiveAdapter {
     /// The window in front, with password boxes hidden, only while the user shares the screen. The first one of a
     /// window takes a moment.
     private func windowPicture() async -> Data? {
-        for round in 0..<15 {
+        var why = "", hidden = 0
+        for round in 0..<25 {
             if round > 0 { try? await Task.sleep(for: .milliseconds(100)) }
             guard share, ready, !closed, !Task.isCancelled, AXIsProcessTrusted(), !LiveSecurity.secureInput(),
                   CGPreflightScreenCaptureAccess(), let front = ScreenTaskWindow.capture(),
-                  let app = NSRunningApplication(processIdentifier: front.pid), LiveSecurity.captureAllowed(app) else { return nil }
-            feed.begin(front, protectingVideo: true)
-            if let picture = await feed.picture() { return picture }
+                  let app = NSRunningApplication(processIdentifier: front.pid), LiveSecurity.captureAllowed(app) else {
+                why = "notAllowed"
+                break
+            }
+            feed.begin(front, protectingVideo: true, patience: 4)
+            let picture = await feed.picture()
+            if let jpeg = picture.jpeg { return jpeg }
+            why = picture.why.rawValue
+            guard picture.why == .hidden else { continue }
+            // The app was too busy to say where its password boxes are, and a window that stands still sends no other frame.
+            hidden += 1
+            if hidden % 4 == 0 { feed.stop() }
         }
+        Diagnostics.log("gptLive", ["picture": "none", "why": why])
         return nil
     }
 

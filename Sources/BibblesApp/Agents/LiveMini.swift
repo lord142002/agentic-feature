@@ -96,12 +96,22 @@ enum LiveMiniWire {
         file for the user: never use it to look.
         - You see the window only in a picture: ask with get_screen picture "yes" when the controls don't tell enough \
         (a video, a canvas, a photo, a design app). "The window picture" in a tool's text is the last one you got; x and y \
-        run from 0 to 1000 on it. A step that failed or changed nothing may come with one.
+        run from 0 to 1000 on it. The faint pink lines on it, numbered every 100 along the top and left edges, are drawn by \
+        Bibbles so that you read x and y exactly: they aren't in the window, so never mention them. A step that failed or \
+        changed nothing may come with one.
+        - "@512,300" after a control is where its middle is on that picture. Use it to tell which one is meant: the left or \
+        the right one, the top or the last one, or the Delete beside a name. Then click its id: that never misses. Give x and y \
+        only for what has no id. "(icon)" is a small button known only by its picture; "(no name)" says nothing about itself, so \
+        look at the picture before you click it.
+        - To close a pop-up, an ad or a banner, click its close button by id, often "close (icon)" at its top right corner; if \
+        none is listed, get the picture and click its cross there. Use escape only when it has no cross: in full screen, escape \
+        leaves full screen instead. It is closed only when a result shows it gone.
         - Several calls in one answer run in order and stop at the first that doesn't work: put steps together when you \
         already know each of them.
         - When a result has "stop", call no more tools: tell the user what was done and what wasn't.
-        - If a detail is unclear, take the most sensible choice, go on, and say what you chose. Bibbles itself asks the user \
-        before it sends, posts, buys, bets or deletes: just call the tool.
+        - If a detail is unclear, take the most sensible choice, go on, and say what you chose. When the user wants something \
+        sent, posted, bought, bet or deleted, call the tool for it at once: Bibbles itself asks them in a window before it \
+        happens. So never ask that in your answer, and never leave the step out.
         - "The user just said" after a result is new: follow it.
         - Say that something is open, showing or done only when a result says so. A request takes at most \(LiveMiniRun.maxRounds) answers.
         """
@@ -465,6 +475,8 @@ final class LiveMiniRun {
         var cancelStep: () -> Void
         /// The window in front, when the user shares the screen.
         var picture: () async -> Data?
+        /// Where the controls it knows by id are on that picture now.
+        var spots: () -> [String: String] = { [:] }
         /// One request to OpenRouter: its body, how long it may take, and whether it goes over a new connection.
         var send: (Data, Double, Bool) async throws -> LiveMiniWire.Reply
         /// Sends an event to GPT-Live; false if it couldn't be sent.
@@ -954,6 +966,7 @@ final class LiveMiniRun {
     private func run(_ calls: [LiveMiniWire.Call]) async -> Bool {
         var skip = more && words.hasUser ? "the user just said something new" : nil
         var jpeg: Data?
+        var hasList = false
         var plain = 0
         for call in calls {
             if stopping { skip = "the user stopped it" }
@@ -977,6 +990,7 @@ final class LiveMiniRun {
                 // It only wanted to look, and a file on the user's Desktop for each look is no way to do that.
                 looked = true
                 jpeg = shown
+                hasList = false
                 messages.append(LiveMiniWire.result(call.id, ["ok": "Nothing was saved: the window is in the picture that follows. To look, use "
                     + "get_screen with picture \"yes\". If the user did ask for a file, call screenshot once more."]))
                 continue
@@ -1004,6 +1018,7 @@ final class LiveMiniRun {
             }
             if wantsPicture, !stopping {
                 jpeg = await picture(call.name == "get_screen" ? "asked" : "trouble")
+                hasList = LiveSpots.hasList(response)
                 if jpeg == nil, call.name == "get_screen" { response["picture"] = "none: the user isn't sharing the screen, or it can't be shown" }
             }
             messages.append(LiveMiniWire.result(call.id, response))
@@ -1011,7 +1026,7 @@ final class LiveMiniRun {
         }
         // Results hold only text: the picture and the user's new words follow them.
         var after: [String] = []
-        if jpeg != nil { after.append("The window now:") }
+        if jpeg != nil { after.append(["The window now:", hasList ? nil : LiveSpots.line(hooks.spots())].compactMap { $0 }.joined(separator: "\n")) }
         if !stopping, words.hasUser {
             await wordsEnd(after: clock())
             if !stopping, let said = words.take() {
