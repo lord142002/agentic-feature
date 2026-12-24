@@ -4,7 +4,7 @@ import AppKit
 /// Live mode doing the task itself: the Live model (Gemini or Qwen) reads the
 /// front window and calls these tools; Bibbles' own executor does each step.
 /// Send, buy, delete and the like still ask the user first (the executor's
-/// confirmation), and the never-press list is never pressed.
+/// confirmation; not for clicks in the cascade), and the never-press list is never pressed.
 @MainActor
 final class LiveActions {
     struct Tool {
@@ -728,11 +728,11 @@ final class LiveActions {
         case "click":
             guard let id = step.args["id"], let title = cache.entry(id)?.control.title else { return .go }
             if let never = ScreenSafety.neverWord(in: title) { return .neverPress(never) }
-            if ScreenSafety.blockedWord(in: title) != nil { return .needsConfirmation("click “\(title)”") }
+            if !keysFirst, ScreenSafety.blockedWord(in: title) != nil { return .needsConfirmation("click “\(title)”") }
         case "press_keys":
             guard let keys = step.args["keys"]?.lowercased() else { return .go }
+            if let never = neverPressed(by: keys, in: app) { return .neverPress(never) }
             if sends(keys, in: app) { return .needsConfirmation("press \(keys)") }
-            if let command = menuCommand(keys, in: app), Self.asksFirst(command) { return .needsConfirmation("“\(command.title)”") }
         default:
             break
         }
@@ -782,9 +782,12 @@ final class LiveActions {
                 return ["error": "Give the keys to press."]
             }
             guard ScreenKeys.parse(keys) != nil else { return ["error": "Bibbles can't press \(keys)."] }
+            if let never = neverPressed(by: keys, in: app) {
+                return ["error": "Bibbles never presses “\(never)”. Tell the user to do it themselves."]
+            }
             let command = menuCommand(keys, in: app)
-            if let command, Self.asksFirst(command) {
-                // Its own menu item: the question then names what it does.
+            if let command, Self.isFinal(command) {
+                // Its own menu item, which the executor checks by its name.
                 onStep(command.title + "…")
                 return await runAction(.menu(command.path), in: app, done: "Chose \(command.title)")
             }
@@ -817,13 +820,25 @@ final class LiveActions {
         return Int32(min(6, max(2, (height * 0.7 / 35 / 4).rounded()))) * 4
     }
 
+    /// The name of the button that has the keyboard: these keys press it, so it counts as a click on it.
+    private func focusedButton(_ keys: String, in app: NSRunningApplication) -> String? {
+        guard ["return", "enter", "space"].contains(keys),
+              let focused = ScreenAX.element(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedUIElementAttribute),
+              ScreenAX.string(focused, kAXRoleAttribute) == "AXButton" else { return nil }
+        return ScreenAX.title(focused)
+    }
+
+    /// What Bibbles never presses, when these keys would (the cascade: without it, they are asked about).
+    private func neverPressed(by keys: String, in app: NSRunningApplication) -> String? {
+        guard keysFirst else { return nil }
+        return [focusedButton(keys, in: app), menuCommand(keys, in: app).flatMap { Self.isFinal($0) ? $0.title : nil }]
+            .compactMap { $0 }.lazy.compactMap(ScreenSafety.neverWord(in:)).first
+    }
+
     /// Return that sends a message (a chat app) or runs a command (a terminal, or an editor's terminal panel):
     /// the user says OK first.
     private func sends(_ keys: String, in app: NSRunningApplication) -> Bool {
-        // A button that has the keyboard is pressed by these: asked as for a click on it.
-        if ["return", "enter", "space"].contains(keys),
-           let focused = ScreenAX.element(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedUIElementAttribute),
-           ScreenAX.string(focused, kAXRoleAttribute) == "AXButton", ScreenSafety.blockedWord(in: ScreenAX.title(focused)) != nil { return true }
+        if !keysFirst, let button = focusedButton(keys, in: app), ScreenSafety.blockedWord(in: button) != nil { return true }
         guard ["return", "enter"].contains(keys) else { return false }
         if Self.chatApps.contains(where: { (app.localizedName ?? "").lowercased().contains($0) }) { return true }
         if Self.terminalApps.contains(app.bundleIdentifier ?? "") { return true }
@@ -989,6 +1004,7 @@ final class LiveActions {
     var keysFirst = false {
         didSet {
             cache.namesTiles = keysFirst
+            executor.clicksUnasked = keysFirst
             cache.markStale()
         }
     }
@@ -1008,9 +1024,9 @@ final class LiveActions {
         return LiveShortcuts.command(keys, in: cache.shortcuts(of: app))
     }
 
-    /// Whether the user is asked before this command runs, as before its menu item or button (Mail's Send). One that
-    /// ends in "…" only opens a window.
-    private static func asksFirst(_ command: LiveShortcut) -> Bool {
+    /// A command that does something lasting by itself, like its button would (Mail's Send). One that ends in "…" only
+    /// opens a window.
+    private static func isFinal(_ command: LiveShortcut) -> Bool {
         ScreenSafety.blockedWord(in: command.title) != nil && !command.title.hasSuffix("…") && !command.title.hasSuffix("...")
     }
 
@@ -1231,11 +1247,13 @@ final class LiveActions {
         if let problem = LiveSecurity.inputProblem(in: app) { return ["error": problem] }
         let before = cache.state(for: app)
         let started = Date()
-        onStep((preview.lines.first?.text ?? "Working") + "…")
+        // The cascade's clicks aren't asked about: it isn't told that they are.
+        let told = preview.lines.map { keysFirst ? $0.text.replacingOccurrences(of: " (asks you first)", with: "") : $0.text }
+        onStep((told.first ?? "Working") + "…")
         activity.beginActing()
         let result = await executor.run(preview.actions, in: app) { _, _ in }
         activity.endActing(at: Date())
-        var response: [String: Any] = ["ok": "Done: " + preview.lines.map(\.text).joined(separator: "; ")]
+        var response: [String: Any] = ["ok": "Done: " + told.joined(separator: "; ")]
         if preview.looksAgain || result.looksAgain {
             response["continuation_required"] = true
         }

@@ -1532,7 +1532,7 @@ enum ScreenGrid {
 /// "Bibbles is about to press Send in Mail. Press it?"
 @MainActor
 enum ScreenConfirm {
-    static func ask(_ action: String, in app: NSRunningApplication) -> Bool {
+    static func ask(_ action: String, in app: NSRunningApplication) async -> Bool {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "\(action) in \(app.localizedName ?? "this app")?"
@@ -1540,8 +1540,22 @@ enum ScreenConfirm {
         alert.addButton(withTitle: "Do it")
         alert.addButton(withTitle: "Stop")
         let yes = alert.runModal() == .alertFirstButtonReturn
-        app.activate(options: [.activateIgnoringOtherApps])
+        await giveBack(to: app)
         return yes
+    }
+
+    /// The app is in front again before the step goes on: nothing is clicked or typed while Bibbles is (25 Dec: “Do it” was
+    /// pressed four times for one button, and each click was refused because the question had only just closed).
+    private static func giveBack(to app: NSRunningApplication) async {
+        func isInFront() -> Bool { NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier }
+        if #available(macOS 14.0, *) { NSApp.yieldActivation(to: app) }
+        app.activate(options: [.activateIgnoringOtherApps])
+        let deadline = Date().addingTimeInterval(2)
+        while !isInFront(), !app.isTerminated, Date() < deadline, !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        // Its window takes the keyboard a moment after the app comes forward.
+        try? await Task.sleep(nanoseconds: 150_000_000)
     }
 }
 
@@ -4703,7 +4717,17 @@ final class ScreenExecutor {
 
     /// Asks before a final action (Send, Buy, Delete…); tests replace it.
     /// The session sets this: the question waits in the agent card (the robot shows a red 1).
-    var confirm: @MainActor (String, NSRunningApplication) async -> Bool = { action, app in ScreenConfirm.ask(action, in: app) }
+    var confirm: @MainActor (String, NSRunningApplication) async -> Bool = { action, app in await ScreenConfirm.ask(action, in: app) }
+    /// Live's cascade: a click goes ahead without that question, as the user asked for it aloud (25 Dec). Sending with Return,
+    /// scripts, drags and connected apps are still asked about, and what Bibbles never presses stays so.
+    var clicksUnasked = false
+
+    private func mayClick(_ question: String, in app: NSRunningApplication) async -> Bool {
+        guard clicksUnasked else { return await confirm(question, app) }
+        Diagnostics.log("screen_agent", ["event": "clickUnasked"])
+        return true
+    }
+
     /// Said just before `confirm` for an action in a connected app: the files it sends (shown as
     /// thumbnails so the user sees what goes out) and that it isn't in the app on screen.
     var aboutNextConfirm: @MainActor (_ files: [URL], _ connectedApp: String?) -> Void = { _, _ in }
@@ -4762,7 +4786,7 @@ final class ScreenExecutor {
     private func askFirstIfFinal(_ title: String, verb: String, in app: NSRunningApplication) async -> String? {
         if ScreenSafety.neverWord(in: title) != nil { return "“\(title)” is never pressed by Bibbles" }
         guard ScreenSafety.blockedWord(in: title) != nil else { return nil }
-        return await confirm("\(verb) “\(title)”", app) ? nil : "you stopped before “\(title)”"
+        return await mayClick("\(verb) “\(title)”", in: app) ? nil : "you stopped before “\(title)”"
     }
 
     func stop() { stopFlag = true }
@@ -5068,8 +5092,8 @@ final class ScreenExecutor {
         }
         let sensitive = titles.first { ScreenSafety.blockedWord(in: $0) != nil }
         if final || sensitive != nil {
-            Self.logAsk(plannerFinal: final, nameWord: sensitive.flatMap(ScreenSafety.blockedWord(in:)), labelWord: nil)
-            guard await confirm("Click “\(sensitive ?? label)”", app) else { return "Stopped before clicking." }
+            if !clicksUnasked { Self.logAsk(plannerFinal: final, nameWord: sensitive.flatMap(ScreenSafety.blockedWord(in:)), labelWord: nil) }
+            guard await mayClick("Click “\(sensitive ?? label)”", in: app) else { return "Stopped before clicking." }
         }
         await AgentPointerController.shared.fly(to: first)
         guard let point = target() else { return stale }
@@ -5291,7 +5315,7 @@ final class ScreenExecutor {
                 return "“\(underneath.isEmpty ? label : underneath)” is never pressed by Bibbles"
             }
             if ScreenSafety.blockedWord(in: underneath) != nil {
-                guard await confirm("Double-click “\(underneath)”", app) else { return "you stopped before “\(underneath)”" }
+                guard await mayClick("Double-click “\(underneath)”", in: app) else { return "you stopped before “\(underneath)”" }
             }
             await AgentPointerController.shared.fly(to: point)
             guard await physicalClick(at: point, count: 2, valid: { app.isActive }) else {
@@ -5370,9 +5394,9 @@ final class ScreenExecutor {
             let nameWord = ScreenSafety.blockedWord(in: underneath)
             let labelWord = ownName.isEmpty ? ScreenSafety.blockedWord(in: label) : nil
             if isFinalStep || nameWord != nil || labelWord != nil {
-                Self.logAsk(plannerFinal: isFinalStep, nameWord: nameWord, labelWord: labelWord)
+                if !clicksUnasked { Self.logAsk(plannerFinal: isFinalStep, nameWord: nameWord, labelWord: labelWord) }
                 let name = [underneath, label].first { !$0.isEmpty } ?? "this"
-                guard await confirm("Click “\(name)”", app) else { return "you stopped before “\(name)”" }
+                guard await mayClick("Click “\(name)”", in: app) else { return "you stopped before “\(name)”" }
             }
             await AgentPointerController.shared.fly(to: target)
             var delivered = await physicalClick(at: target) {
