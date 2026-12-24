@@ -21,6 +21,12 @@ final class LiveControlCache {
     /// Things read from the web page in front (0 outside a browser): a loading page has few.
     private(set) var pageItems = 0
 
+    /// The step it is on began on a page that was already changing by itself (a video, moving ads): it won't get quiet.
+    private var restless: (title: String?, isOn: Bool) = (nil, false)
+    /// Each app's menu shortcuts, read once while it runs.
+    private var knownShortcuts: [pid_t: [LiveShortcut]] = [:]
+    private var shortcutReads: [pid_t: Int] = [:]
+
     private var ids = LiveControlIDs<AXUIElement>()
     private var observer: AXObserver?
     private var stale = true
@@ -69,6 +75,14 @@ final class LiveControlCache {
         }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .defaultMode)
         observer = created
+    }
+
+    /// Another app came to the front (MiniMax's steps): what the last one's page did says nothing about it.
+    func turn(to target: NSRunningApplication) {
+        guard target.processIdentifier != app?.processIdentifier else { return }
+        attach(target)
+        pageItems = 0
+        restless = (nil, false)
     }
 
     /// The next read takes the controls afresh (their places moved: a display changed), keeping their ids.
@@ -195,6 +209,16 @@ final class LiveControlCache {
         return title.isEmpty ? kind : "\(kind) \"\(title)\""
     }
 
+    private var windowTitle: String? {
+        app.flatMap { ScreenAX.element(AXUIElementCreateApplication($0.processIdentifier), kAXFocusedWindowAttribute) }.map { ScreenAX.title($0) }
+    }
+
+    /// A step begins (MiniMax's only): notes whether the page was changing by itself already.
+    func stepBegins() {
+        let moving = pageItems > 0 && Date().timeIntervalSince(lastChange) < 0.4
+        restless = (moving ? windowTitle : nil, moving)
+    }
+
     /// Returns once Accessibility has been quiet for 150 ms after `started` (1 s at most).
     /// On a web page: quiet for 400 ms (a page fills in bit by bit), 2.5 s at most.
     func waitUntilSettled(since started: Date) async {
@@ -202,11 +226,56 @@ final class LiveControlCache {
         let quiet = page ? 0.4 : 0.15
         let deadline = started.addingTimeInterval(page ? 2.5 : 1)
         while !Task.isCancelled {
+            if restless.isOn, page, Date().timeIntervalSince(started) >= LivePageReady.restless, windowTitle == restless.title { return }
             let next = min(deadline, max(started, lastChange).addingTimeInterval(quiet))
-            let remaining = next.timeIntervalSinceNow
+            var remaining = next.timeIntervalSinceNow
             guard remaining > 0 else { return }
+            if restless.isOn, page { remaining = min(remaining, 0.2) }
             do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
         }
+    }
+
+    /// The app's menu commands that have a shortcut. Read once; an app that was still starting, or was too slow to be
+    /// read whole, once more.
+    func shortcuts(of target: NSRunningApplication) -> [LiveShortcut] {
+        let pid = target.processIdentifier
+        if let known = knownShortcuts[pid] { return known }
+        let read = Self.readShortcuts(target, deadline: Date().addingTimeInterval(0.25))
+        shortcutReads[pid, default: 0] += 1
+        if (read.whole && !read.list.isEmpty) || shortcutReads[pid, default: 0] >= 3 { knownShortcuts[pid] = read.list }
+        return read.list
+    }
+
+    private static func readShortcuts(_ target: NSRunningApplication, deadline: Date) -> (list: [LiveShortcut], whole: Bool) {
+        let appElement = AXUIElementCreateApplication(target.processIdentifier)
+        AXUIElementSetMessagingTimeout(appElement, 0.2)
+        guard let bar = ScreenAX.element(appElement, kAXMenuBarAttribute) else { return ([], false) }
+        var list: [LiveShortcut] = []
+        var whole = true
+        func visit(_ menu: AXUIElement, path: [String]) {
+            // Commands come first; a long menu goes on with pages visited or files opened.
+            for item in ScreenAX.children(menu).prefix(60) {
+                guard Date() < deadline else { whole = false; return }
+                if path.count < 2, let inner = ScreenAX.children(item).first {
+                    visit(inner, path: path + [ScreenAX.string(item, kAXTitleAttribute) ?? ""])
+                    continue
+                }
+                let character = ScreenAX.string(item, "AXMenuItemCmdChar")
+                let glyph = (ScreenAX.value(item, "AXMenuItemCmdGlyph") as? NSNumber)?.intValue
+                guard character?.isEmpty == false || (glyph ?? 0) > 0,
+                      let keys = LiveShortcuts.keys(character: character, glyph: glyph,
+                                                    modifiers: (ScreenAX.value(item, "AXMenuItemCmdModifiers") as? NSNumber)?.intValue),
+                      let title = ScreenAX.string(item, kAXTitleAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty,
+                      ScreenSafety.neverWord(in: title) == nil else { continue }
+                list.append(LiveShortcut(path: path + [title], keys: keys))
+            }
+        }
+        // The first menu is Apple's own (Restart, Log Out).
+        for top in ScreenAX.children(bar).dropFirst() {
+            guard whole, let menu = ScreenAX.children(top).first else { continue }
+            visit(menu, path: [ScreenAX.string(top, kAXTitleAttribute) ?? ""])
+        }
+        return (list, whole)
     }
 
     /// Live's own read of the focused window: buttons, links, toggles, text boxes, and also the rows of

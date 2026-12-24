@@ -1080,6 +1080,12 @@ final class LocalCostLog {
         }
         lines.append("")
         lines.append("Total estimated: \(ModelCatalog.formatted(totalCost)) over \(entries.count) requests")
+        // Live's voice and its tasks are other companies' bills: each model's own sum.
+        let models = Dictionary(grouping: entries.filter { $0.cost != nil }, by: \.model).mapValues { $0.reduce(0) { $0 + ($1.cost ?? 0) } }
+        if models.count > 1 {
+            lines.append("")
+            lines += models.sorted { ($1.value, $0.key) < ($0.value, $1.key) }.map { "- \($0.key): \(ModelCatalog.formatted($0.value))" }
+        }
         return lines.joined(separator: "\n")
     }
 }

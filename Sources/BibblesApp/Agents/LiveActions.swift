@@ -530,8 +530,9 @@ final class LiveActions {
     /// pressed or typed, and nothing runs that a call would check first. Web pages are read only
     /// when asked (they change all the time), and never while a call runs.
     func prepare() {
-        guard !calls.screenBusy, !executor.stopRequested, let app = Self.frontApp(),
-              !ScreenSnapshot.browserIDs.contains(app.bundleIdentifier ?? "") else { return }
+        guard !calls.screenBusy, !executor.stopRequested, let app = Self.frontApp() else { return }
+        if keysFirst { _ = cache.shortcuts(of: app) }
+        guard !ScreenSnapshot.browserIDs.contains(app.bundleIdentifier ?? "") else { return }
         cache.attach(app)
         guard cache.isStale, cache.pageItems == 0 else { return }
         cache.refresh()
@@ -601,14 +602,32 @@ final class LiveActions {
             // Typed text doesn't show in the control list: typing that worked is progress.
             let unchanged = response["changes"] as? String == "none visible" && name != "type_text"
             let steps = (response["steps"] as? [Any])?.count ?? 1
-            if let stopped = loop.record(changedScreen: !unchanged, failed: response["error"] != nil, steps: steps) {
+            // A copy, a save or a select-all shows nothing: only the same keys once more without effect are a circle.
+            var saysNothing = false
+            if keysFirst, unchanged, response["stopped_at"] == nil, let keys = Self.onlyKeys(name, args) {
+                saysNothing = keys != quietKeys
+                quietKeys = keys
+            } else {
+                quietKeys = ""
+            }
+            if let stopped = loop.record(changedScreen: !unchanged, failed: response["error"] != nil, steps: steps, saysNothing: saysNothing) {
                 response["stop"] = stopped
                 Diagnostics.log("live", ["loopGuard": true])
             }
         }
         // Names and outcomes only: never screen text or what was typed.
-        Diagnostics.log("live", ["tool": name, "ok": response["error"] == nil,
-                                 "controls": (response["controls"] as? String).map { $0.split(separator: "\n").count } ?? -1])
+        var line: [String: Any] = ["tool": name, "ok": response["error"] == nil,
+                                   "controls": (response["controls"] as? String).map { $0.split(separator: "\n").count } ?? -1]
+        if let why = LiveStuck.why(response) {
+            line["why"] = why
+            if name == "do_steps" {
+                line["steps"] = (LiveAgentSteps.list(args["steps"]) ?? []).prefix(6).map { step -> String in
+                    let action = ScreenPlanParser.normalized(step)["action"] as? String ?? ""
+                    return ScreenPlanParser.actions.contains(action) ? action : "other"
+                }.joined(separator: ",")
+            }
+        }
+        Diagnostics.log("live", line)
         return response
     }
 
@@ -617,6 +636,7 @@ final class LiveActions {
             return ["error": "Live is stopped or protected input is active. Finish the protected interaction yourself."]
         }
         watchUser()
+        if keysFirst { cache.stepBegins() }
         if name != "get_screen", let reason = await waitForUser() { return ["error": reason] }
         if name == "open_app" { return await openApp(args["name"] as? String ?? "") }
         if name == "quit_app" { return await quitApp(args["name"] as? String ?? "") }
@@ -709,7 +729,9 @@ final class LiveActions {
             if let never = ScreenSafety.neverWord(in: title) { return .neverPress(never) }
             if ScreenSafety.blockedWord(in: title) != nil { return .needsConfirmation("click “\(title)”") }
         case "press_keys":
-            if let keys = step.args["keys"]?.lowercased(), sends(keys, in: app) { return .needsConfirmation("press \(keys)") }
+            guard let keys = step.args["keys"]?.lowercased() else { return .go }
+            if sends(keys, in: app) { return .needsConfirmation("press \(keys)") }
+            if let command = menuCommand(keys, in: app), Self.asksFirst(command) { return .needsConfirmation("“\(command.title)”") }
         default:
             break
         }
@@ -756,7 +778,13 @@ final class LiveActions {
                 return ["error": "Give the keys to press."]
             }
             guard ScreenKeys.parse(keys) != nil else { return ["error": "Bibbles can't press \(keys)."] }
-            onStep("Pressing \(keys)…")
+            let command = menuCommand(keys, in: app)
+            if let command, Self.asksFirst(command) {
+                // Its own menu item: the question then names what it does.
+                onStep(command.title + "…")
+                return await runAction(.menu(command.path), in: app, done: "Chose \(command.title)")
+            }
+            onStep(command.map { "\($0.title) (\(keys))…" } ?? "Pressing \(keys)…")
             var done = "Pressed \(keys)"
             if LiveAutocomplete.dismissFirst(keys: keys, menuOpenedByTyping: menuOpenedByTyping, menuStillOpen: cache.menuOpen,
                                              app: app.localizedName ?? "") {
@@ -867,11 +895,11 @@ final class LiveActions {
     }
 
     /// Adds what changed on screen once it settles: focus, new popups, controls that came and went.
-    private func changes(_ outcome: [String: Any], since before: LiveScreenState?, started: Date) async -> [String: Any] {
+    private func changes(_ outcome: [String: Any], since before: LiveScreenState?, started: Date, isRead: Bool = false) async -> [String: Any] {
         await cache.waitUntilSettled(since: started)
         guard let front = Self.frontApp() else { return outcome.merging(["app": "none in front"]) { first, _ in first } }
         cache.attach(front)
-        cache.refresh()
+        if !isRead || cache.isStale { cache.refresh() }
         let delta = LiveScreenDelta.make(before: before, after: cache.state(for: front))
         return outcome.merging(delta) { first, _ in first }
     }
@@ -920,6 +948,42 @@ final class LiveActions {
         early = (target.name, Task { await ScreenApps.activate(target) })
         Diagnostics.log("live", ["earlyApp": true])
         return true
+    }
+
+    /// What a request plainly asks to open: an app on this Mac by its name here, or a well-known website.
+    func whatToOpen(in words: String) -> LiveOpenRequest? { LiveOpenRequest(words, apps: appNames) }
+
+    /// MiniMax does the steps (Live's cascade): it is given the app's shortcuts and works by keyboard first, and steps wait
+    /// only as long as the screen needs. Off: everything is as without the cascade.
+    var keysFirst = false
+    /// The shortcut pressed last without anything to see.
+    private var quietKeys = ""
+
+    /// The shortcuts of the app in front, as MiniMax reads them.
+    func shortcuts() -> (app: String, list: String)? {
+        guard keysFirst, !closed, let app = Self.frontApp(), LiveSecurity.inputProblem(in: app) == nil else { return nil }
+        let list = LiveShortcuts.text(cache.shortcuts(of: app))
+        return list.isEmpty ? nil : (app.localizedName ?? "App", list)
+    }
+
+    /// The menu command these keys run in the app in front.
+    private func menuCommand(_ keys: String, in app: NSRunningApplication) -> LiveShortcut? {
+        guard keysFirst, let parsed = ScreenKeys.parse(keys), !parsed.flags.isDisjoint(with: [.maskCommand, .maskControl]) else { return nil }
+        return LiveShortcuts.command(keys, in: cache.shortcuts(of: app))
+    }
+
+    /// Whether the user is asked before this command runs, as before its menu item or button (Mail's Send). One that
+    /// ends in "…" only opens a window.
+    private static func asksFirst(_ command: LiveShortcut) -> Bool {
+        ScreenSafety.blockedWord(in: command.title) != nil && !command.title.hasSuffix("…") && !command.title.hasSuffix("...")
+    }
+
+    /// Only keys, or keys and typing, that went through.
+    private static func onlyKeys(_ name: String, _ args: [String: Any]) -> String? {
+        if name == "press_keys" { return args["keys"] as? String }
+        guard name == "act", case .steps(let steps) = LiveBatch.parse(args["steps"]),
+              steps.allSatisfy({ $0.tool == "press_keys" || $0.tool == "type_text" }) else { return nil }
+        return steps.map { $0.args["keys"] ?? "typing" }.joined(separator: " ")
     }
 
     /// The next spoken task starts fresh.
@@ -1080,7 +1144,9 @@ final class LiveActions {
         }
         let primaryHeight = ScreenGeometry.primaryHeight
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        // An app that names no window to Accessibility (a game, a canvas): the one in the picture, which its spots are on.
         let windowFrame = ScreenAX.element(appElement, kAXFocusedWindowAttribute).flatMap { ScreenAX.frame(of: $0) }
+            ?? ScreenTaskWindow.capture()?.bounds()
         let anchor = windowFrame.map { CGPoint(x: $0.midX, y: primaryHeight - $0.midY) } ?? NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(anchor) }) ?? NSScreen.main ?? NSScreen.screens.first else {
             return ["error": "No screen found."]
@@ -1539,34 +1605,48 @@ final class LiveActions {
         let before = Self.frontApp().map { cache.state(for: $0) }
         let started = Date()
         let expected = (chosen ?? NSWorkspace.shared.urlForApplication(toOpen: url))?.standardizedFileURL
-        let wasOpen = NSWorkspace.shared.runningApplications.contains { $0.bundleURL?.standardizedFileURL == expected }
+        let wasOpen = NSWorkspace.shared.runningApplications.contains { ScreenApps.isApp($0, at: expected) }
         if let chosen {
             NSWorkspace.shared.open([url], withApplicationAt: chosen, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
         } else {
             guard NSWorkspace.shared.open(url) else { return ["error": "The browser didn't open."] }
         }
-        var browser = await ScreenApps.waitForFront(timeout: wasOpen ? 4 : 15) { app in
-            expected == nil || app.bundleURL?.standardizedFileURL == expected
+        let settle: TimeInterval = keysFirst ? 0 : 0.6
+        var browser = await ScreenApps.waitForFront(timeout: wasOpen ? 4 : 15, settle: settle) { app in
+            expected == nil || ScreenApps.isApp(app, at: expected)
         }
         if browser == nil, let expected, let running = NSWorkspace.shared.runningApplications.first(where: {
-            $0.bundleURL?.standardizedFileURL == expected && !$0.isTerminated
+            ScreenApps.isApp($0, at: expected) && !$0.isTerminated
         }) {
             running.activate(options: [.activateIgnoringOtherApps])
-            browser = await ScreenApps.waitForFront(timeout: 3) { $0.processIdentifier == running.processIdentifier }
+            browser = await ScreenApps.waitForFront(timeout: 3, settle: settle) { $0.processIdentifier == running.processIdentifier }
         }
         guard let browser else { return ["error": "The browser didn't come to the front."] }
         cache.attach(browser)
         let appElement = AXUIElementCreateApplication(browser.processIdentifier)
         let oldTitle = before?.app == browser.localizedName ? before?.window : nil
         let deadline = Date().addingTimeInterval(10)
+        let waiting = Date()
+        var counts: [Int] = []
+        var readable: Date?
         while Date() < deadline, !executor.stopRequested {
             try? await Task.sleep(nanoseconds: 300_000_000)
             let title = ScreenAX.element(appElement, kAXFocusedWindowAttribute).map { ScreenAX.title($0) }
-            guard title != nil, title != oldTitle else { continue }
+            // The same title for long: the same page again.
+            guard title != nil, title != oldTitle || (keysFirst && Date().timeIntervalSince(waiting) > 2.5) else { continue }
             cache.refresh()
+            if keysFirst {
+                counts.append(cache.pageItems)
+                if cache.pageItems >= 8, readable == nil { readable = Date() }
+                if LivePageReady.isReady(counts: counts, quiet: Date().timeIntervalSince(cache.lastChange),
+                                         enough: readable.map { Date().timeIntervalSince($0) } ?? 0) { break }
+                continue
+            }
             if cache.pageItems >= 8, Date().timeIntervalSince(cache.lastChange) > 0.5 { break }
         }
-        return await changes(["ok": "Opened \(host) in \(browser.localizedName ?? "the browser")." + note], since: before, started: started)
+        // Read a moment ago, once it was filled in: not again.
+        return await changes(["ok": "Opened \(host) in \(browser.localizedName ?? "the browser")." + note], since: before,
+                             started: keysFirst ? .distantPast : started, isRead: keysFirst && !cache.isStale)
     }
 
     /// A browser: one Bibbles knows, or an app macOS lists for web addresses.
@@ -1590,7 +1670,7 @@ final class LiveActions {
         if let early, early.name == target.name {
             opening = await early.task.value
         } else {
-            opening = await ScreenApps.activate(target)
+            opening = await ScreenApps.activate(target, settle: keysFirst ? 0 : 0.6)
         }
         guard let app = opening else {
             return ["error": "\(target.name) didn't come to the front. Try open_app once more."]
@@ -1601,7 +1681,10 @@ final class LiveActions {
         while ScreenAX.element(appElement, kAXFocusedWindowAttribute) == nil, Date() < windowDeadline, !executor.stopRequested {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
-        return await changes(["ok": "\(app.localizedName ?? target.name) is open and in front."], since: before, started: started)
+        // An app that just started still fills its window: its list is read once that has settled (1 s at most).
+        if keysFirst { cache.turn(to: app) }
+        return await changes(["ok": "\(app.localizedName ?? target.name) is open and in front."], since: before,
+                             started: keysFirst ? Date() : started)
     }
 }
 #endif

@@ -1246,7 +1246,8 @@ enum ScreenKeys {
         "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11, "q": 12, "w": 13, "e": 14,
         "r": 15, "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27,
         "8": 28, "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41,
-        ",": 43, "/": 44, "n": 45, "m": 46, ".": 47,
+        ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "\\": 42, "`": 50,
+        "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
         "return": 36, "enter": 36, "tab": 48, "space": 49, "delete": 51, "backspace": 51, "escape": 53, "esc": 53,
         "left": 123, "right": 124, "down": 125, "up": 126, "pageup": 116, "pagedown": 121, "home": 115, "end": 119
     ]
@@ -1781,35 +1782,51 @@ enum ScreenApps {
         }.max { cleaned($0).count < cleaned($1).count }
     }
 
+    /// Whether a running app is the one at `url`. The path alone doesn't tell: macOS runs Safari from another folder
+    /// than the one it is listed in, so it was in front and Bibbles waited 25 s for it (24 Dec).
+    static func isApp(_ app: NSRunningApplication, at url: URL?) -> Bool {
+        guard let url else { return false }
+        return sameApp(app.bundleURL, id: app.bundleIdentifier, as: url, id: Bundle(url: url)?.bundleIdentifier)
+    }
+
+    /// The same place, or the same app (its identifier and its file's name: Xcode and Xcode-beta share the first).
+    nonisolated static func sameApp(_ running: URL?, id: String?, as wanted: URL, id wantedID: String?) -> Bool {
+        guard let running else { return false }
+        if running.standardizedFileURL == wanted.standardizedFileURL { return true }
+        guard let id, let wantedID else { return false }
+        return id == wantedID && running.lastPathComponent == wanted.lastPathComponent
+    }
+
     /// Brings the app to the front (opening it if needed) and returns it once it is in front.
-    static func activate(_ target: ScreenAppTarget) async -> NSRunningApplication? {
+    static func activate(_ target: ScreenAppTarget, settle: TimeInterval = 0.6) async -> NSRunningApplication? {
         var starting = false
+        var opened: pid_t?
         if let pid = target.processID, let running = NSRunningApplication(processIdentifier: pid), !running.isTerminated {
             running.activate(options: [.activateIgnoringOtherApps])
         } else if let url = target.bundleURL {
             starting = true
             let configuration = NSWorkspace.OpenConfiguration()
             configuration.activates = true
-            _ = try? await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
+            opened = (try? await NSWorkspace.shared.openApplication(at: url, configuration: configuration))?.processIdentifier
         }
         // Big apps (Excel, Photoshop, Xcode) can take well over 8 s to start.
-        return await waitForFront(timeout: starting ? 25 : 8, where: { app in
+        return await waitForFront(timeout: starting ? 25 : 8, settle: settle, where: { app in
             if let pid = target.processID { return app.processIdentifier == pid }
-            return app.bundleURL?.standardizedFileURL == target.bundleURL?.standardizedFileURL
+            return app.processIdentifier == opened || isApp(app, at: target.bundleURL)
         })
     }
 
     /// Waits up to 8 s for an app other than Bibbles that matches to be in front.
-    static func waitForFront(timeout: TimeInterval = 8, where match: (NSRunningApplication) -> Bool) async -> NSRunningApplication? {
+    static func waitForFront(timeout: TimeInterval = 8, settle: TimeInterval = 0.6, where match: (NSRunningApplication) -> Bool) async -> NSRunningApplication? {
         let end = Date().addingTimeInterval(timeout)
         repeat {
             if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != ProcessInfo.processInfo.processIdentifier,
                match(front) {
                 // Give its window a moment to appear.
-                try? await Task.sleep(nanoseconds: 600_000_000)
+                if settle > 0 { try? await Task.sleep(nanoseconds: UInt64(settle * 1_000_000_000)) }
                 return front
             }
-            try? await Task.sleep(nanoseconds: 250_000_000)
+            try? await Task.sleep(nanoseconds: settle > 0 ? 250_000_000 : 100_000_000)
         } while Date() < end && !Task.isCancelled
         return nil
     }
@@ -5196,7 +5213,7 @@ final class ScreenExecutor {
             let opener = NSWorkspace.shared.urlForApplication(toOpen: url)?.standardizedFileURL
             guard opener != nil else { return "there's no mail app set up on this Mac" }
             guard NSWorkspace.shared.open(url) else { return "couldn't open your mail app" }
-            guard let front = await ScreenApps.waitForFront(where: { app in app.bundleURL?.standardizedFileURL == opener }) else {
+            guard let front = await ScreenApps.waitForFront(where: { app in ScreenApps.isApp(app, at: opener) }) else {
                 return "your mail app didn't open"
             }
             // The new message window takes a moment.
@@ -5661,7 +5678,7 @@ final class ScreenExecutor {
             let opener = NSWorkspace.shared.urlForApplication(toOpen: url)?.standardizedFileURL
             guard NSWorkspace.shared.open(url) else { return "couldn't open “\(url.lastPathComponent)”" }
             guard let front = await ScreenApps.waitForFront(where: { app in
-                opener == nil || app.bundleURL?.standardizedFileURL == opener
+                opener == nil || ScreenApps.isApp(app, at: opener)
             }) else { return "“\(url.lastPathComponent)” didn't open" }
             // Its window may take a moment longer than the app.
             try? await Task.sleep(nanoseconds: 700_000_000)
@@ -5671,7 +5688,7 @@ final class ScreenExecutor {
             // Checked before opening: an app that has to start (Excel) gets longer than one already open.
             let expectedBefore = call.name == "open_website" || call.name == "open_app" ? Self.expectedApp(for: call) : nil
             let wasOpen = expectedBefore.map { url in
-                NSWorkspace.shared.runningApplications.contains { $0.bundleURL?.standardizedFileURL == url }
+                NSWorkspace.shared.runningApplications.contains { ScreenApps.isApp($0, at: url) }
             } ?? true
             do {
                 _ = try await CommandAgent.run(call) { _, _, _ in false }
@@ -5684,9 +5701,9 @@ final class ScreenExecutor {
                 let expected = Self.expectedApp(for: call)
                 try? await Task.sleep(nanoseconds: 600_000_000)
                 if let expected {
-                    var front = await ScreenApps.waitForFront(timeout: wasOpen ? 4 : 25, where: { $0.bundleURL?.standardizedFileURL == expected })
+                    var front = await ScreenApps.waitForFront(timeout: wasOpen ? 4 : 25, where: { ScreenApps.isApp($0, at: expected) })
                     if front == nil, let running = NSWorkspace.shared.runningApplications.first(where: {
-                        $0.bundleURL?.standardizedFileURL == expected && !$0.isTerminated
+                        ScreenApps.isApp($0, at: expected) && !$0.isTerminated
                     }) {
                         running.activate(options: [.activateIgnoringOtherApps])
                         front = await ScreenApps.waitForFront(timeout: 3, where: { $0.processIdentifier == running.processIdentifier })

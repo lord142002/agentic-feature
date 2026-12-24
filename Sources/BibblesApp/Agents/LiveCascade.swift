@@ -56,6 +56,22 @@ enum LiveStuck {
         return String(reason[failed.upperBound...])
     }
 
+    /// Which kind of trouble it was, for the developer log: one of the phrases above, never the result's own words
+    /// (they can hold names from the screen). nil: none.
+    static func why(_ response: [String: Any]) -> String? {
+        guard let problem = (problem(response) ?? response["stop"] as? String)?.lowercased() else { return nil }
+        let more = ["changed nothing", "no visible result", "needs the user's confirmation", "json array", "couldn't read", "is gone",
+                    "at most", "arguments", "not a tool", "give "]
+        return (more + usersOwn + fixable + failed).first { problem.contains($0) }?.trimmingCharacters(in: .whitespaces) ?? "other"
+    }
+
+    /// Bibbles ended the steps for this request: going round in circles, or too many.
+    static func isOver(_ response: [String: Any]) -> Bool {
+        if response["stop"] != nil { return true }
+        guard let error = response["error"] as? String else { return false }
+        return (error.hasPrefix("Stopped: ") && error.contains("changed nothing")) || (error.hasPrefix("Stopped after ") && error.contains(" steps"))
+    }
+
     static func sign(_ tool: String, _ response: [String: Any]) -> Sign {
         func has(_ phrases: [String], in text: String) -> Bool { phrases.contains { text.contains($0) } }
         let problem = problem(response)?.lowercased()

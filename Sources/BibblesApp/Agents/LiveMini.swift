@@ -56,6 +56,8 @@ enum LiveMiniWire {
     static let effort = "low"
     /// Thinking counts towards it, and a step may type a whole block of code.
     static let maxTokens = 16_000
+    /// The request that only gets the host ready.
+    static let warmTokens = 16
     /// The most of one result it reads.
     static let maxText = 24_000
 
@@ -72,11 +74,22 @@ enum LiveMiniWire {
         one or two short plain sentences in the user's language, no lists, links or ids, and only what results show.
         - Each request comes with the controls in front, so get_screen first is not needed. Do everything that was asked, \
         then answer without a tool call. If only a question was asked, just answer it.
+        - Keyboard first: when keys do it, use press_keys, not a click; it is quicker and can't miss. "shortcuts" are the front \
+        app's own menu commands with their keys: use those exactly; the usual ones (cmd+c, cmd+v, cmd+a, cmd+z, return, \
+        escape, tab, arrows) work too. Put a known sequence in one act: press_keys cmd+f, type_text, press_keys return. A \
+        command without keys is the menu step of do_steps. Click by id when neither does it.
+        - A spot click in do_steps is the last way: give its label exactly as it is written there, and Bibbles finds the control \
+        of that name near the spot.
+        - Open a website, also in a new tab, with open_website: it comes up in front. Never type its address in the browser.
+        - When your calls finish everything that was asked and you need nothing from their results, add the final sentence to \
+        the same answer, starting with DONE: ("DONE: The new tab is open."). It is told only if every call worked; if not, \
+        you get the results as always.
         - You see the window only in a picture: ask with get_screen picture "yes" when the controls don't tell enough \
         (a video, a canvas, a photo, a design app). "The window picture" in a tool's text is the last one you got; x and y \
         run from 0 to 1000 on it. A step that failed or changed nothing may come with one.
         - Several calls in one answer run in order and stop at the first that doesn't work: put steps together when you \
         already know each of them.
+        - When a result has "stop", call no more tools: tell the user what was done and what wasn't.
         - If a detail is unclear, take the most sensible choice, go on, and say what you chose. Bibbles itself asks the user \
         before it sends, posts or deletes: just call the tool.
         - "The user just said" after a result is new: follow it.
@@ -99,10 +112,14 @@ enum LiveMiniWire {
 
     /// The instructions and tools come first and never change in a run, and the conversation only grows: the host reads
     /// all that came before from its cache, by itself, at a tenth of the price.
+    /// `turn`: the host asked first, by its place in the list.
     static func body(system: String, tools: [[String: Any]], messages: [[String: Any]], provider: [String: Any],
-                     session: String) -> [String: Any] {
+                     session: String, turn: Int = 0) -> [String: Any] {
         let first: [String: Any] = ["role": "system", "content": system]
-        let hosting = provider.merging(["order": hosts]) { $1 }
+        let at = turn % hosts.count
+        let hosting = provider.merging(["order": Array(hosts[at...] + hosts[..<at])]) { $1 }
+        // OpenRouter keeps a session on the host it began on.
+        let session = at == 0 ? session : session + "-\(at)"
         return ["model": model, "messages": [first] + messages, "tools": tools, "tool_choice": "auto", "max_tokens": maxTokens,
                 "reasoning": ["effort": effort], "provider": hosting, "session_id": session, "usage": ["include": true]]
     }
@@ -148,6 +165,10 @@ enum LiveMiniWire {
         var retryAfter: Double?
     }
 
+    static func isGood(_ reply: Reply) -> Bool {
+        (200..<300).contains(status(reply.status, (try? JSONSerialization.jsonObject(with: reply.data)) as? [String: Any]))
+    }
+
     /// Busy or down for a moment: worth asking once more.
     static func busy(_ status: Int) -> Bool { status == 429 || (500...599).contains(status) }
 
@@ -164,6 +185,12 @@ enum LiveMiniWire {
         let message: [String: Any]
         let calls: [Call]
         let text: String
+        /// The final words sent along with the last calls, for when every one of them works.
+        var final: String? {
+            guard let mark = text.range(of: "DONE:", options: .backwards) else { return nil }
+            let words = text[mark.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+            return words.isEmpty ? nil : words
+        }
     }
 
     static func answer(_ object: [String: Any]) -> Answer? {
@@ -206,7 +233,7 @@ enum LiveMiniWire {
 struct LiveMiniUsage: Equatable {
     static let input = 0.15, cached = 0.015, output = 0.60
     let tokens: Int, read: Int, written: Int, out: Int
-    let cost: Double
+    private(set) var cost: Double
 
     init(_ usage: [String: Any]) {
         func count(_ value: Any?) -> Int { (value as? NSNumber)?.intValue ?? 0 }
@@ -220,11 +247,123 @@ struct LiveMiniUsage: Equatable {
         cost = charged > 0 ? charged : listed
     }
 
+    /// The same request went to more hosts: they may charge for it too, at the full price at most.
+    mutating func add(hosts: Int) { cost += Double(hosts * tokens) * Self.input / 1_000_000 }
+
     /// As `GPTLiveBill` counts a backend's answer.
     var response: [String: Any] {
         let details = ["cached_tokens": read, "cache_write_tokens": written]
         let usage: [String: Any] = ["input_tokens": tokens, "input_tokens_details": details, "output_tokens": out]
         return ["usage": usage]
+    }
+}
+
+// MARK: Opening something plainly named
+
+/// "Safari kholo", "open Notes and write…", "YouTube kholo": Bibbles opens it itself, at once, instead of asking MiniMax
+/// first (24 Dec: 2-3 s of every such request). Only when the words say nothing else about it; anything unsure is MiniMax's.
+struct LiveOpenRequest: Equatable {
+    let tool: String
+    let input: [String: String]
+    let name: String
+    /// Nothing else was asked.
+    let isAll: Bool
+
+    /// Websites people name like apps, when no app of that name is on the Mac.
+    static let sites: [String: (name: String, url: String)] = [
+        "youtube": ("YouTube", "https://www.youtube.com"), "gmail": ("Gmail", "https://mail.google.com"),
+        "google": ("Google", "https://www.google.com"), "google maps": ("Google Maps", "https://www.google.com/maps"),
+        "google drive": ("Google Drive", "https://drive.google.com"), "google docs": ("Google Docs", "https://docs.google.com"),
+        "instagram": ("Instagram", "https://www.instagram.com"), "insta": ("Instagram", "https://www.instagram.com"),
+        "facebook": ("Facebook", "https://www.facebook.com"), "whatsapp": ("WhatsApp", "https://web.whatsapp.com"),
+        "linkedin": ("LinkedIn", "https://www.linkedin.com"), "reddit": ("Reddit", "https://www.reddit.com"),
+        "netflix": ("Netflix", "https://www.netflix.com"), "github": ("GitHub", "https://github.com"),
+        "chatgpt": ("ChatGPT", "https://chatgpt.com"), "spotify": ("Spotify", "https://open.spotify.com")
+    ]
+
+    private static let opens: Set<String> = ["open", "launch"]
+    private static let opensAfter: Set<String> = ["open", "launch", "kholo", "khol", "kholna", "kholdo", "kholiye", "kholiyega", "khole",
+                                                  "खोलो", "खोल", "खोलना", "खोलिए", "खोलिये", "खोलें", "ओपन"]
+    /// After such a word: "open karo", "khol do".
+    private static let helpers: Set<String> = ["karo", "kar", "kr", "kro", "krr", "karna", "krna", "kardo", "krdo", "karde", "krde", "do", "de",
+                                               "dena", "dijiye", "karein", "kare", "करो", "कर", "करना", "दो", "दे", "देना", "दीजिए", "करें"]
+    private static let small: Set<String> = ["the", "my", "up", "app", "ko", "को", "मेरा", "mera", "meri"]
+    private static let filler: Set<String> = ["please", "plz", "hey", "hi", "hello", "ok", "okay", "bibbles", "can", "could", "you", "for", "me", "now",
+                                              "zara", "jara", "bhai", "yaar", "yrr", "na", "ji", "jaldi", "se", "abhi", "just", "so", "mere", "liye",
+                                              "accha", "acha", "haan", "ha", "suno", "ab", "quickly", "ज़रा", "जरा", "प्लीज", "भाई", "अब", "अभी", "हाँ", "ना"]
+    private static let andThen: Set<String> = ["and", "aur", "orr", "then", "phir", "fir", "और", "फिर"]
+    /// A word of these anywhere: MiniMax reads it.
+    private static let refusing: Set<String> = ["don't", "dont", "not", "never", "without", "instead", "stop", "mat", "mtt", "nahi", "nhi", "nahin",
+                                                "close", "quit", "band", "मत", "नहीं", "बंद"]
+
+    init?(_ request: String, apps: [String]) {
+        // The voice and the user may have talked before it: the user's last words ask.
+        let lines = request.split(separator: "\n").map(String.init)
+        let users = lines.count > 1 ? lines.filter { $0.hasPrefix("User: ") }.map { String($0.dropFirst(6)) } : lines
+        guard let line = users.last else { return nil }
+        let words = Self.words(line)
+        guard (2...40).contains(words.count), !words.contains(where: Self.refusing.contains) else { return nil }
+        var found: (name: String, spoken: [String], left: ArraySlice<String>)?
+        for app in apps.sorted(by: { ($0.count, $0) < ($1.count, $1) }) {
+            for spoken in Self.names(of: app) where spoken.count > (found?.spoken.count ?? 0) {
+                if let left = Self.rest(of: words, naming: spoken) { found = (app, spoken, left) }
+            }
+        }
+        var site: String?
+        for (spoken, place) in Self.sites {
+            let spoken = Self.words(spoken)
+            guard spoken.count > (found?.spoken.count ?? 0), let left = Self.rest(of: words, naming: spoken) else { continue }
+            found = (place.name, spoken, left)
+            site = place.url
+        }
+        guard let found else { return nil }
+        let alone = found.left.allSatisfy(Self.filler.contains)
+        guard alone || found.left.first.map(Self.andThen.contains) == true else { return nil }
+        // A website opened with more to do on it: MiniMax opens the right page of it at once.
+        guard site == nil || (alone && users.count == 1) else { return nil }
+        name = found.name
+        isAll = alone && users.count == 1
+        tool = site == nil ? "open_app" : "open_website"
+        input = site.map { ["url": $0] } ?? ["name": found.name]
+    }
+
+    /// What follows the words that ask to open `name`; nil: they don't ask that, or something is said before them.
+    private static func rest(of words: [String], naming name: [String]) -> ArraySlice<String>? {
+        guard name.count < words.count else { return nil }
+        for start in 0...(words.count - name.count) where Array(words[start..<start + name.count]) == name {
+            var before = words[..<start]
+            while let last = before.last, small.contains(last) { before.removeLast() }
+            var after = words[(start + name.count)...]
+            while let first = after.first, small.contains(first) { after.removeFirst() }
+            if let verb = before.last, opens.contains(verb) || (verb == "to" && before.dropLast().last == "switch") {
+                before.removeLast(verb == "to" ? 2 : 1)
+                return before.allSatisfy(filler.contains) ? after : nil
+            }
+            if let verb = after.first, opensAfter.contains(verb) {
+                after.removeFirst()
+                while let first = after.first, helpers.contains(first) { after.removeFirst() }
+                return before.allSatisfy(filler.contains) ? after : nil
+            }
+        }
+        return nil
+    }
+
+    /// How people say an app's name: in full, or without its maker ("Google Chrome", "Microsoft Excel", "Brave Browser").
+    private static func names(of app: String) -> [[String]] {
+        let full = words(app)
+        guard full.joined().count >= 3 else { return [] }
+        var names = [full]
+        if full.count > 1, let maker = full.first, ["google", "microsoft", "adobe", "apple"].contains(maker) { names.append(Array(full.dropFirst())) }
+        if full.count > 1, full.last == "browser" { names.append(Array(full.dropLast())) }
+        if full == ["visual", "studio", "code"] { names += [["vs", "code"], ["vscode"], ["vs"]] }
+        return names.filter { $0.joined().count >= 3 || $0 == ["vs"] }
+    }
+
+    private static func words(_ text: String) -> [String] {
+        let marks = CharacterSet.nonBaseCharacters
+        return String(text.lowercased().replacingOccurrences(of: "’", with: "'").unicodeScalars.map { scalar -> Character in
+            CharacterSet.alphanumerics.contains(scalar) || marks.contains(scalar) || scalar == "'" ? Character(scalar) : " "
+        }).split(separator: " ").map(String.init)
     }
 }
 
@@ -240,14 +379,18 @@ final class LiveMiniRun {
         var cancelStep: () -> Void
         /// The window in front, when the user shares the screen.
         var picture: () async -> Data?
-        /// One request to OpenRouter.
-        var send: (Data, Double) async throws -> LiveMiniWire.Reply
+        /// One request to OpenRouter: its body, how long it may take, and whether it goes over a new connection.
+        var send: (Data, Double, Bool) async throws -> LiveMiniWire.Reply
         /// Sends an event to GPT-Live; false if it couldn't be sent.
         var tell: ([String: Any]) -> Bool
         /// The notch.
         var onStep: (String) -> Void
-        /// Each answer's tokens, as it comes: a stop never loses what was already paid.
-        var spent: (LiveMiniUsage) -> Void
+        /// Each answer's tokens and the seconds it took, as it comes: a stop never loses what was already paid.
+        var spent: (LiveMiniUsage, Double) -> Void
+        /// The app in front and its menu shortcuts.
+        var shortcuts: () -> (app: String, list: String)?
+        /// What a request plainly asks to open.
+        var opens: (String) -> LiveOpenRequest?
         /// Numbers and names only, for the developer log.
         var log: ([String: Any]) -> Void
         /// Today's date and time.
@@ -275,6 +418,9 @@ final class LiveMiniRun {
         var goesOn = 600.0
         var request = 90.0
         var retry = 0.5
+        /// An answer takes 1-3 s. One that still isn't there after this long is also asked of the next host, and the first
+        /// good answer counts (24 Dec: a host said nothing for 16 s, until the user gave up).
+        var nextHost = [5.0, 15.0]
     }
 
     enum Outcome: Equatable {
@@ -308,6 +454,9 @@ final class LiveMiniRun {
 
     private var work: Task<Void, Never>?
     private var asking: Task<LiveMiniWire.Reply, Error>?
+    private var warming: Task<Void, Never>?
+    /// The host asked first, and how many more were asked for the last answer.
+    private var turn = 0, extra = 0
     private var delegation: String?
     /// GPT-Live handed over something that MiniMax hasn't been told yet.
     private var more = false
@@ -321,6 +470,12 @@ final class LiveMiniRun {
     private var past: [Past] = []
     private var lastEnded = -Double.infinity
     private var takesPictures = true
+    /// Apps whose shortcuts are in the conversation.
+    private var knows: Set<String> = []
+    /// What Bibbles opened itself since MiniMax was last told.
+    private var untold: [Past] = []
+    /// Bibbles ended the steps for this request.
+    private var isOver = false
 
     private var told: [String: Told] = [:]
     private var keepsDelegation = true
@@ -384,6 +539,25 @@ final class LiveMiniRun {
     /// The request it is on, for Sol to do instead.
     private(set) var openRequest: String?
 
+    /// As Live starts, one tiny request: the connection is open, and the host has the instructions and tools in its cache,
+    /// before the first task needs them (its first answer took 2.5 s, the next ones 1-2 s). They would be paid once anyway.
+    func warmUp() {
+        guard !ended, warming == nil, messages.isEmpty else { return }
+        var body = LiveMiniWire.body(system: system, tools: tools, messages: [LiveMiniWire.user("Live starts now. Say ok.")],
+                                     provider: provider, session: session)
+        body["max_tokens"] = LiveMiniWire.warmTokens
+        guard let data = try? LiveMiniWire.data(body) else { return }
+        warming = Task { [weak self, hooks, clock] in
+            let started = clock()
+            guard let reply = try? await hooks.send(data, 20, false), !Task.isCancelled,
+                  let object = (try? JSONSerialization.jsonObject(with: reply.data)) as? [String: Any],
+                  let usage = (object["usage"] as? [String: Any]).map(LiveMiniUsage.init), self?.ended == false else { return }
+            hooks.spent(usage, clock() - started)
+            hooks.log(["mini": "warm", "ms": Int((clock() - started) * 1_000), "in": usage.tokens, "cached": usage.read,
+                       "cost": String(format: "%.5f", usage.cost)])
+        }
+    }
+
     /// GPT-Live's session ended (Live sleeps): what it was still to take, or had heard, went with it.
     func sessionEnded() {
         words = LiveSpokenWords()
@@ -394,6 +568,7 @@ final class LiveMiniRun {
     /// Live's session is over (it stops, or goes on with Sol): nothing more is asked, done or said.
     func end() {
         ended = true
+        warming?.cancel()
         stopTask()
     }
 
@@ -415,6 +590,7 @@ final class LiveMiniRun {
         rounds = 0
         did = []
         spent = 0
+        isOver = false
         await wordsEnd(after: began)
         guard !ended else { return }
         guard let said = words.take() else { return noWords() }
@@ -428,12 +604,18 @@ final class LiveMiniRun {
         openRequest = said
         defer { openRequest = nil }
         let fresh = !(usable && clock() - lastAsked < timing.goesOn && lastInput < Self.maxInput)
-        if fresh { messages = [] }
+        if fresh { forget() }
         let watching = watch(since: began)
-        await open(said, fresh: fresh)
-        let outcome = await turns(said)
+        let quick = await openNamed(said)
+        let outcome: Outcome
+        if let quick {
+            outcome = quick
+        } else {
+            await open(said, fresh: fresh, already: !did.isEmpty)
+            outcome = await turns(said)
+        }
         watching.cancel()
-        hooks.log(["mini": "request", "outcome": Self.name(outcome), "fresh": fresh, "rounds": rounds, "steps": did.count,
+        hooks.log(["mini": "request", "outcome": Self.name(outcome), "fresh": fresh, "quick": quick != nil, "rounds": rounds, "steps": did.count,
                    "waitMs": Int(waited * 1_000), "ms": Int((clock() - began) * 1_000), "cost": String(format: "%.5f", spent)])
         lastEnded = clock()
         guard !ended else { return }
@@ -441,10 +623,10 @@ final class LiveMiniRun {
         switch outcome {
         case .answered(let text):
             report = text
-            usable = true
+            if quick == nil { usable = true }
         case .stopped:
             report = "Stopped, as the user asked. " + doneSoFar
-            usable = true
+            if quick == nil { usable = true }
             // The word that stopped it isn't a request of its own.
             if let rest = words.take(), !hooks.isStop(rest) { words.add(rest, isUser: true) } else { more = false }
         case .failed(let text):
@@ -457,7 +639,40 @@ final class LiveMiniRun {
             return
         }
         remember(said, report)
+        if quick != nil, let last = past.last { untold.append(last) }
         tell(report, spoken: true)
+    }
+
+    /// A new conversation.
+    private func forget() {
+        messages = []
+        knows = []
+    }
+
+    /// An app or website the request plainly names is opened at once. The whole request: it is done without asking
+    /// MiniMax. Otherwise (or when it didn't open) nil: MiniMax goes on from there.
+    private func openNamed(_ said: String) async -> Outcome? {
+        guard let what = hooks.opens(said) else { return nil }
+        let started = clock()
+        let response = await hooks.act(what.tool, what.input)
+        note(what.tool, response, since: started)
+        guard !stopping else { return .stopped }
+        guard response["error"] == nil, !LiveStuck.isOver(response) else { return nil }
+        done(what.tool, response)
+        // A window that asks something, or new words from the user: MiniMax looks at them.
+        guard what.isAll, response["new_popups"] == nil, response["popups"] == nil else { return nil }
+        return .answered("\(what.name) is open and in front.")
+    }
+
+    private func done(_ tool: String, _ response: [String: Any]) {
+        did.append(LiveMiniWire.short(tool + ": " + (response["ok"] as? String ?? "done"), 100))
+    }
+
+    /// A step's time, and which kind of trouble it had, for the developer log: never what is on the screen.
+    private func note(_ tool: String, _ response: [String: Any], since started: Double) {
+        var line: [String: Any] = ["mini": "step", "tool": tool, "sign": "\(LiveStuck.sign(tool, response))", "ms": Int((clock() - started) * 1_000)]
+        if let why = LiveStuck.why(response) { line["why"] = why }
+        hooks.log(line)
     }
 
     private static func name(_ outcome: Outcome) -> String {
@@ -504,16 +719,28 @@ final class LiveMiniRun {
         if fresh, !past.isEmpty {
             lines.append("Before this, oldest first:")
             lines += past.map { "- They said: «\($0.said)». Outcome: \($0.outcome)" }
+        } else if !untold.isEmpty {
+            lines.append("Since then Bibbles did this itself:")
+            lines += untold.map { "- They said: «\($0.said)». Outcome: \($0.outcome)" }
         }
+        untold = []
         lines.append("The user now: «\(said)»")
         if already, !did.isEmpty { lines.append("Already done for this, never do it again: " + did.joined(separator: "; ")) }
-        let screen = await hooks.act("get_screen", [:])
+        var screen = await hooks.act("get_screen", [:])
         guard !stopping else { messages.append(LiveMiniWire.user(lines.joined(separator: "\n"))); return }
+        addShortcuts(to: &screen)
         lines.append("In front now: " + String(LiveMiniWire.text(screen).prefix(LiveMiniWire.maxText)))
         // An app that names next to none of its controls (a canvas, a game, a video editor) is only seen in a picture.
         let controls = (screen["controls"] as? String)?.split(separator: "\n").count
         let jpeg = controls.map { $0 <= 5 } == true ? await picture() : nil
         messages.append(LiveMiniWire.user(lines.joined(separator: "\n"), picture: jpeg))
+    }
+
+    /// An app that comes to the front brings its menu shortcuts, once in a conversation.
+    private func addShortcuts(to response: inout [String: Any]) {
+        guard let app = response["app"] as? String, !knows.contains(app), let known = hooks.shortcuts(), known.app == app else { return }
+        knows.insert(app)
+        response["shortcuts"] = known.list
     }
 
     private func picture() async -> Data? { takesPictures ? await hooks.picture() : nil }
@@ -544,7 +771,7 @@ final class LiveMiniRun {
                     if !restarted, messages.count > 1 {
                         // The conversation itself was refused: once more, from the start.
                         restarted = true
-                        messages = []
+                        forget()
                         await open(said, fresh: true, already: true)
                         continue
                     }
@@ -556,9 +783,10 @@ final class LiveMiniRun {
             if answer.finish == "length" { return .failed("That was too long to do in one go, so it isn't finished. " + doneSoFar) }
             if answer.finish == "content_filter" { return .failed("The request was declined. " + doneSoFar) }
             guard !answer.calls.isEmpty else {
-                guard answer.text.isEmpty else {
+                let words = answer.final ?? answer.text.replacingOccurrences(of: "DONE:", with: "")
+                guard words.isEmpty else {
                     messages.append(answer.message)
-                    return .answered(answer.text)
+                    return .answered(words)
                 }
                 // It only thought. Asked once more, it answers.
                 if nudged { return .answered(did.isEmpty ? "It gave no answer. Ask the user to say it again." : doneSoFar) }
@@ -567,14 +795,29 @@ final class LiveMiniRun {
                 continue
             }
             messages.append(answer.message)
-            await run(answer.calls)
+            if isOver {
+                // Told that the steps are over, it still tries: the user hears where it stands.
+                for call in answer.calls { messages.append(LiveMiniWire.result(call.id, ["error": "Not executed: the steps for this request are over."])) }
+                return .answered("It couldn't be finished: the last steps changed nothing. " + doneSoFar)
+            }
+            let worked = await run(answer.calls)
+            // The last steps came with the final words, and each did what it should: no need to ask again.
+            if worked, !stopping, !more, let words = answer.final { return .answered(words) }
         }
     }
 
-    /// The answer's calls, in order, up to the first that didn't work; every one gets a result.
-    private func run(_ calls: [LiveMiniWire.Call]) async {
+    /// Whether a result leaves nothing to look at: it worked, and nothing came with it that must be read.
+    private static func isPlain(_ tool: String, _ response: [String: Any]) -> Bool {
+        LiveStuck.sign(tool, response) == .moved
+            && !["found", "problems", "skipped", "continuation_required", "stopped_at", "new_popups", "stop"].contains { response[$0] != nil }
+    }
+
+    /// The answer's calls, in order, up to the first that didn't work; every one gets a result. Whether all of them
+    /// worked, with nothing in their results or from the user that needs an answer.
+    private func run(_ calls: [LiveMiniWire.Call]) async -> Bool {
         var skip = more && words.hasUser ? "the user just said something new" : nil
         var jpeg: Data?
+        var plain = 0
         for call in calls {
             if stopping { skip = "the user stopped it" }
             if let skip {
@@ -593,9 +836,18 @@ final class LiveMiniRun {
             if call.name == "get_screen", let asked = input.removeValue(forKey: "picture") {
                 wantsPicture = !["no", "false", "", "0"].contains("\(asked)".lowercased())
             }
+            let started = clock()
             var response = await hooks.act(call.name, input)
-            if call.name != "get_screen", response["error"] == nil {
-                did.append(LiveMiniWire.short(call.name + ": " + (response["ok"] as? String ?? "done"), 100))
+            note(call.name, response, since: started)
+            if call.name != "get_screen", response["error"] == nil { done(call.name, response) }
+            if Self.isPlain(call.name, response) { plain += 1 }
+            addShortcuts(to: &response)
+            if LiveStuck.isOver(response) {
+                // No picture and no more steps: only what to tell the user is left.
+                isOver = true
+                messages.append(LiveMiniWire.result(call.id, response))
+                skip = "the steps for this request are over; tell the user"
+                continue
             }
             var worked = true
             switch LiveStuck.sign(call.name, response) {
@@ -623,42 +875,96 @@ final class LiveMiniRun {
             }
         }
         if !after.isEmpty { messages.append(LiveMiniWire.user(after.joined(separator: "\n"), picture: jpeg)) }
+        return plain == calls.count && after.isEmpty
     }
 
     private func count(_ usage: [String: Any], seconds: Double, object: [String: Any]?) {
-        let usage = LiveMiniUsage(usage)
+        var usage = LiveMiniUsage(usage)
+        usage.add(hosts: extra)
         lastInput = usage.tokens
         spent += usage.cost
-        hooks.spent(usage)
-        hooks.log(["mini": "call", "ms": Int(seconds * 1_000), "in": usage.tokens, "cached": usage.read, "out": usage.out,
+        hooks.spent(usage, seconds)
+        hooks.log(["mini": "call", "ms": Int(seconds * 1_000), "in": usage.tokens, "cached": usage.read, "out": usage.out, "more": extra,
                    "host": String((object?["provider"] as? String ?? "?").prefix(30)), "cost": String(format: "%.5f", usage.cost)])
     }
 
-    /// One request; up to twice more when the host is busy for a moment or the connection dropped at once.
+    /// One request. No answer for a while: the next host is asked too, over a new connection, and the first good answer
+    /// counts; later requests go to the host that gave it.
     private func ask() async throws -> LiveMiniWire.Reply {
-        let data = try LiveMiniWire.data(LiveMiniWire.body(system: system, tools: tools, messages: messages, provider: provider, session: session))
-        let begun = clock()
-        let (send, clock, timing) = (hooks.send, clock, timing)
-        let task = Task { () async throws -> LiveMiniWire.Reply in
-            var wait = timing.retry
-            for _ in 0..<2 {
-                do {
-                    let reply = try await send(data, timing.request)
-                    let object = (try? JSONSerialization.jsonObject(with: reply.data)) as? [String: Any]
-                    let pause = max(wait, reply.retryAfter ?? 0)
-                    guard LiveMiniWire.busy(LiveMiniWire.status(reply.status, object)), clock() - begun + pause < 10 else { return reply }
-                    try await Task.sleep(nanoseconds: UInt64(pause * 1_000_000_000))
-                } catch {
-                    guard !Task.isCancelled, clock() - begun < 8 else { throw error }
-                    try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
-                }
-                wait *= 2
+        extra = 0
+        let first = turn, began = clock()
+        // Built when it is needed: the conversation doesn't change while it waits.
+        let body = { [system, tools, messages, provider, session] turn in
+            try LiveMiniWire.data(LiveMiniWire.body(system: system, tools: tools, messages: messages, provider: provider, session: session, turn: turn))
+        }
+        let data = try body(first)
+        let task = Task { [weak self, timing] () async throws -> LiveMiniWire.Reply in
+            enum Event { case answer(Int, Result<LiveMiniWire.Reply, Error>), late(Int) }
+            let (events, feed) = AsyncStream<Event>.makeStream()
+            var tasks: [Task<Void, Never>] = []
+            defer { tasks.forEach { $0.cancel() } }
+            func send(_ data: Data, asked: Int) {
+                tasks.append(Task { [weak self] in
+                    do {
+                        guard let self else { throw CancellationError() }
+                        feed.yield(.answer(asked, .success(try await self.attempt(data, isNew: asked > 0))))
+                    } catch { feed.yield(.answer(asked, .failure(error))) }
+                })
             }
-            return try await send(data, timing.request)
+            send(data, asked: 0)
+            for (place, seconds) in timing.nextHost.enumerated() {
+                tasks.append(Task {
+                    try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                    if !Task.isCancelled { feed.yield(.late(place + 1)) }
+                })
+            }
+            var waiting = 1
+            for await event in events {
+                switch event {
+                case .late(let place):
+                    guard let self, let next = try? body(first + place) else { continue }
+                    waiting += 1
+                    self.extra += 1
+                    self.hooks.log(["mini": "slow", "asked": place + 1])
+                    send(next, asked: place)
+                case .answer(let place, let result):
+                    waiting -= 1
+                    if let reply = try? result.get(), LiveMiniWire.isGood(reply) {
+                        self?.turn = first + place
+                        return reply
+                    }
+                    // Another host may still answer.
+                    if waiting == 0 { return try result.get() }
+                }
+            }
+            throw CancellationError()
         }
         asking = task
         defer { asking = nil }
-        return try await task.value
+        do { return try await task.value } catch {
+            hooks.log(["mini": "call", "answer": "none", "ms": Int((clock() - began) * 1_000), "more": extra])
+            throw error
+        }
+    }
+
+    /// The request to one host; up to twice more when it is busy for a moment or the connection dropped at once.
+    private func attempt(_ data: Data, isNew: Bool) async throws -> LiveMiniWire.Reply {
+        let begun = clock()
+        var wait = timing.retry
+        for _ in 0..<2 {
+            do {
+                let reply = try await hooks.send(data, timing.request, isNew)
+                let object = (try? JSONSerialization.jsonObject(with: reply.data)) as? [String: Any]
+                let pause = max(wait, reply.retryAfter ?? 0)
+                guard LiveMiniWire.busy(LiveMiniWire.status(reply.status, object)), clock() - begun + pause < 10 else { return reply }
+                try await Task.sleep(nanoseconds: UInt64(pause * 1_000_000_000))
+            } catch {
+                guard !Task.isCancelled, clock() - begun < 8 else { throw error }
+                try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            }
+            wait *= 2
+        }
+        return try await hooks.send(data, timing.request, isNew)
     }
 
     // MARK: What GPT-Live says

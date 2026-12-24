@@ -59,20 +59,22 @@ final class LiveCascadeTests: XCTestCase {
     }
 
     private func mini(_ answers: [[String: Any]], act: @escaping (String) -> Void = { _ in }, tell: @escaping ([String: Any]) -> Void,
-                      leave: @escaping (String, String?) -> Void = { _, _ in }) -> LiveMiniRun {
+                      leave: @escaping (String, String?) -> Void = { _, _ in }, apps: [String] = [],
+                      result: [String: Any] = ["ok": "Clicked"]) -> LiveMiniRun {
         var answers = answers
         var timing = LiveMiniRun.Timing()
         timing.quiet = 0.02
         timing.retry = 0.01
         return LiveMiniRun(system: "s", tools: LiveMiniWire.tools([["name": "click", "parameters": ["type": "object"]]]), provider: [:], session: "1",
-                           hooks: .init(act: { name, _ in act(name); return name == "get_screen" ? ["controls": "c1"] : ["ok": "Clicked"] },
+                           hooks: .init(act: { name, _ in act(name); return name == "get_screen" ? ["controls": "c1"] : result },
                                         cancelStep: {}, picture: { nil },
-                                        send: { _, _ in
+                                        send: { _, _, _ in
                                             if answers.isEmpty { return .init(status: 402, data: Data()) }
                                             let answer: [String: Any] = ["choices": [["finish_reason": "stop", "message": answers.removeFirst()]]]
                                             return .init(status: 200, data: try JSONSerialization.data(withJSONObject: answer))
                                         },
-                                        tell: { tell($0); return true }, onStep: { _ in }, spent: { _ in }, log: { _ in }, today: { "Today is Friday." },
+                                        tell: { tell($0); return true }, onStep: { _ in }, spent: { _, _ in }, shortcuts: { nil },
+                                        opens: { LiveOpenRequest($0, apps: apps) }, log: { _ in }, today: { "Today is Friday." },
                                         isStop: { $0 == "stop" }, working: { _ in }, leave: leave), timing: timing)
     }
 
@@ -101,7 +103,114 @@ final class LiveCascadeTests: XCTestCase {
         XCTAssertEqual(left, ["http402", "save karo"])
     }
 
+    func testAPlainOpenIsDoneWithoutAskingMiniMax() async {
+        var steps: [String] = [], told: [String] = []
+        let run = mini([], act: { steps.append($0) }, tell: { told.append($0["content"] as? String ?? "") }, apps: ["Safari"])
+        run.heard("Safari kholo")
+        run.delegated("d1")
+        await finish(run)
+        XCTAssertEqual(steps, ["open_app"])
+        XCTAssertEqual(told, ["Safari is open and in front."])
+    }
+
+    func testTheFinalWordsComeWithTheLastStepOnlyIfItWorked() async {
+        let call: [String: Any] = ["id": "a", "type": "function", "function": ["name": "click", "arguments": "{}"]]
+        let answers: [[String: Any]] = [["content": "DONE: Saved.", "tool_calls": [call]], ["content": "It didn't save."]]
+        for (result, said) in [(["ok": "Clicked"], "Saved."), (["error": "couldn't press Save"], "It didn't save."),
+                               (["ok": "Clicked", "new_popups": "sheet"], "It didn't save.")] {
+            var told: [String] = []
+            let run = mini(answers, tell: { told.append($0["content"] as? String ?? "") }, result: result)
+            run.heard("save karo")
+            run.delegated("d1")
+            await finish(run)
+            XCTAssertEqual(told, [said])
+        }
+    }
+
+    // MARK: Opening what is plainly named
+
+    func testOnlyAPlainRequestIsOpenedAtOnce() {
+        let apps = ["Safari", "Notes", "Google Chrome", "Visual Studio Code", "Brave Browser", "Mail", "Music", "Numbers"]
+        func open(_ words: String) -> String? { LiveOpenRequest(words, apps: apps).map { $0.name + ($0.isAll ? "" : "+") } }
+        for (words, name) in [("Safari kholo", "Safari"), ("Open Safari.", "Safari"), ("bhai zara Notes khol do", "Notes"),
+                              ("can you please open the Notes app", "Notes"), ("Chrome open karo", "Google Chrome"), ("switch to Mail", "Mail"),
+                              ("open VS Code", "Visual Studio Code"), ("Safari खोलो", "Safari"), ("brave kholo aur news dikhao", "Brave Browser+"),
+                              ("open Notes and write hello", "Notes+"), ("YouTube kholo", "YouTube"), ("google chrome kholo", "Google Chrome"),
+                              ("google kholo", "Google"), ("User: hello\nBibbles: Hi!\nUser: Safari kholo", "Safari+")] {
+            XCTAssertEqual(open(words), name, words)
+        }
+        for words in ["don't open Safari", "Safari mat kholo", "Safari band karo", "Notes me nayi note kholo", "open Safari settings", "how do I open Safari",
+                      "Chrome me YouTube kholo", "open the Notes folder", "YouTube kholo aur lofi chalao", "start music", "Safari", "kholo", "open",
+                      "open numbers from last week", "मेल मत खोलो", ""] {
+            XCTAssertNil(open(words), words)
+        }
+        XCTAssertEqual(LiveOpenRequest("youtube kholo", apps: ["YouTube"])?.tool, "open_app")
+        XCTAssertEqual(LiveOpenRequest("youtube kholo", apps: [])?.input, ["url": "https://www.youtube.com"])
+    }
+
+    // MARK: Shortcuts
+
+    func testAMenusShortcutIsWhatPressKeysTakes() {
+        func keys(_ character: String?, _ glyph: Int? = nil, _ modifiers: Int? = 0) -> String? {
+            LiveShortcuts.keys(character: character, glyph: glyph, modifiers: modifiers)
+        }
+        XCTAssertEqual(keys("T"), "cmd+t")
+        XCTAssertEqual(keys("N", nil, 1), "shift+cmd+n")
+        XCTAssertEqual(keys("F", nil, 2 | 4), "ctrl+option+cmd+f")
+        XCTAssertEqual(keys("+"), "shift+cmd+=")
+        XCTAssertEqual(keys("", 101, 0), "cmd+right")
+        XCTAssertEqual(keys(nil, 2, 4 | 8), "ctrl+tab")
+        XCTAssertEqual(keys("`", nil, 4 | 8), "ctrl+`")
+        // None, one Bibbles never presses, and the globe key.
+        XCTAssertNil(keys(nil))
+        XCTAssertNil(keys("Q"))
+        XCTAssertNil(keys("F", nil, 24))
+    }
+
+    func testTheShortcutsAreShortAndFoundHoweverTheyAreWritten() {
+        let list = [LiveShortcut(path: ["File", "New Tab"], keys: "cmd+t"), LiveShortcut(path: ["Edit", "Copy"], keys: "cmd+c"),
+                    LiveShortcut(path: ["File", "New Tab Again"], keys: "cmd+t"), LiveShortcut(path: ["Message", "Send"], keys: "shift+cmd+d")]
+        XCTAssertEqual(LiveShortcuts.text(list), "New Tab cmd+t; Send shift+cmd+d")
+        XCTAssertEqual(LiveShortcuts.command("cmd+shift+D", in: list)?.title, "Send")
+        XCTAssertEqual(LiveShortcuts.command("⌘T", in: list)?.title, "New Tab")
+        XCTAssertNil(LiveShortcuts.command("cmd+k", in: list))
+        let many = (0..<500).map { LiveShortcut(path: ["M", "A long command name \($0)"], keys: "cmd+\($0)") }
+        XCTAssertTrue(LiveShortcuts.text(many).count <= LiveShortcuts.mostCharacters)
+    }
+
+    func testAFilledInPageIsReadThoughItNeverRests() {
+        XCTAssertFalse(LivePageReady.isReady(counts: [3], quiet: 5, enough: 0))
+        XCTAssertTrue(LivePageReady.isReady(counts: [40], quiet: 0.5, enough: 0))
+        XCTAssertFalse(LivePageReady.isReady(counts: [10, 40], quiet: 0, enough: 0.6))
+        XCTAssertTrue(LivePageReady.isReady(counts: [10, 40, 42], quiet: 0, enough: 0.9))
+        XCTAssertTrue(LivePageReady.isReady(counts: [10, 40], quiet: 0, enough: 2))
+    }
+
+    func testKeysThatShowNothingAreNoCircle() {
+        var guarding = LiveLoopGuard()
+        for _ in 0..<6 { XCTAssertNil(guarding.record(changedScreen: false, failed: false, saysNothing: true)) }
+        for _ in 0..<2 { XCTAssertNil(guarding.record(changedScreen: false, failed: true, saysNothing: true)) }
+        XCTAssertNotNil(guarding.record(changedScreen: false, failed: false))
+    }
+
+    func testDoStepsReadsTheListInItsWrappers() {
+        for raw in ["[{\"action\":\"wait\"}]", "{\"steps\":[{\"action\":\"wait\"}]}", "{\"action\":\"wait\"}", "[\"{\\\"action\\\":\\\"wait\\\"}\"]",
+                    "{\"steps\":\"[{\\\"action\\\":\\\"wait\\\"}]\"}"] {
+            XCTAssertEqual(LiveAgentSteps.list(raw)?.map { $0["action"] as? String }, ["wait"], raw)
+        }
+        XCTAssertNil(LiveAgentSteps.list("nonsense"))
+        XCTAssertNil(LiveAgentSteps.list("[\"x\"]"))
+    }
+
     // MARK: Is it stuck?
+
+    func testTheLogNamesOnlyAKnownKindOfTrouble() {
+        XCTAssertNil(LiveStuck.why(["ok": "Clicked"]))
+        XCTAssertEqual(LiveStuck.why(["error": "Control c1 is gone. Secret"]), "is gone")
+        XCTAssertEqual(LiveStuck.why(["error": "Secret words"]), "other")
+        XCTAssertTrue(LiveStuck.isOver(["error": "Stopped: 3 steps in a row changed nothing. Tell the user."]))
+        XCTAssertFalse(LiveStuck.isOver(["error": "Stopped before clicking."]))
+    }
 
     func testAResultSaysWhetherTheStepIsStuck() {
         func sign(_ error: String) -> LiveStuck.Sign { LiveStuck.sign("click", ["error": error]) }

@@ -397,6 +397,17 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertTrue(kept.dropped.isEmpty)
     }
 
+    func testARunningAppIsKnownThoughItRunsFromAnotherFolder() {
+        let listed = URL(fileURLWithPath: "/Applications/Safari.app")
+        let running = URL(fileURLWithPath: "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app")
+        XCTAssertTrue(ScreenApps.sameApp(running, id: "com.apple.Safari", as: listed, id: "com.apple.Safari"))
+        XCTAssertTrue(ScreenApps.sameApp(listed, id: nil, as: listed, id: nil))
+        XCTAssertFalse(ScreenApps.sameApp(URL(fileURLWithPath: "/Applications/Xcode-beta.app"), id: "com.apple.dt.Xcode",
+                                          as: URL(fileURLWithPath: "/Applications/Xcode.app"), id: "com.apple.dt.Xcode"))
+        XCTAssertFalse(ScreenApps.sameApp(nil, id: "a", as: listed, id: "a"))
+        XCTAssertFalse(ScreenApps.sameApp(running, id: nil, as: listed, id: nil))
+    }
+
     func testKeysAndShortcuts() {
         XCTAssertEqual(ScreenKeys.parse("return")?.code, 36)
         XCTAssertEqual(ScreenKeys.parse("cmd+L")?.flags, .maskCommand)

@@ -244,6 +244,8 @@ final class GPTLiveAdapter {
     private var miniStep: String?
     var isCascade: Bool { mini != nil }
     private var web: URLSession?
+    /// How long this session's MiniMax answers took, for its own line in the cost log.
+    private var miniSeconds = 0.0, miniCalls = 0
     /// Why the cascade isn't on, for the notch once Live is ready.
     private var cascadeNote: String?
 
@@ -858,9 +860,23 @@ final class GPTLiveAdapter {
         let cost = voice + backendCost + wakeCost
         runCost += cost
         let tokens = bill.backendTokens
-        LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: "live", model: "GPT-Live 1.2 + " + backend,
-                                                      inputTokens: tokens.input, outputTokens: tokens.output, cost: cost,
-                                                      milliseconds: Int(elapsed * 1_000)))
+        if miniSession {
+            // Two companies, two bills: a line for each.
+            LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: "live", model: "GPT-Live 1.2 (voice)",
+                                                          inputTokens: nil, outputTokens: nil, cost: voice + wakeCost,
+                                                          milliseconds: Int(elapsed * 1_000)))
+            if miniCalls > 0 {
+                LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: "live", model: "\(backend) (tasks)",
+                                                              inputTokens: tokens.input, outputTokens: tokens.output, cost: backendCost,
+                                                              milliseconds: Int(miniSeconds * 1_000)))
+            }
+        } else {
+            LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: "live", model: "GPT-Live 1.2 + " + backend,
+                                                          inputTokens: tokens.input, outputTokens: tokens.output, cost: cost,
+                                                          milliseconds: Int(elapsed * 1_000)))
+        }
+        miniSeconds = 0
+        miniCalls = 0
         Diagnostics.log("gptLive", ["session": reason, "cost": String(format: "%.4f", cost),
                                     "voiceCost": String(format: "%.4f", voice), "backendCost": String(format: "%.4f", backendCost),
                                     "wakeCost": String(format: "%.5f", wakeCost),
@@ -888,16 +904,22 @@ final class GPTLiveAdapter {
                 self.actions?.cancel([id])
             },
             picture: { [weak self] in await self?.windowPicture() },
-            send: { [weak self] body, seconds in
+            send: { [weak self] body, seconds, isNew in
                 guard let self, !self.closed else { throw CancellationError() }
                 var request = try LocalBackend.openRouterRequest(path: "chat/completions", json: [:], key: key)
                 request.httpBody = body
                 request.timeoutInterval = seconds
-                return try await self.reply(to: request)
+                return try await self.reply(to: request, isNew: isNew)
             },
             tell: { [weak self] event in self?.peer?.send(event) == true },
             onStep: { [weak self] step in self?.actions?.onStep(step) },
-            spent: { [weak self] usage in self?.bill.backend(usage.response, charged: usage.cost) },
+            spent: { [weak self] usage, seconds in
+                self?.bill.backend(usage.response, charged: usage.cost)
+                self?.miniSeconds += seconds
+                self?.miniCalls += 1
+            },
+            shortcuts: { [weak self] in self?.actions?.shortcuts() },
+            opens: { [weak self] in self?.actions?.whatToOpen(in: $0) },
             log: { Diagnostics.log("gptLive", $0) },
             today: { LiveToday.line(Date()).replacingOccurrences(of: "The time when this session started", with: "The time now") },
             isStop: { AgentVoiceCommand.parse($0) == .stop },
@@ -911,10 +933,17 @@ final class GPTLiveAdapter {
             leave: { [weak self] why, request in self?.leaveCascade(why, request: request) }))
         Diagnostics.log("gptLive", ["cascade": "on", "systemChars": system.count,
                                     "toolsChars": (try? LiveMiniWire.data(tools))?.count ?? 0])
+        actions?.keysFirst = true
+        mini?.warmUp()
     }
 
     /// Requests to MiniMax go over a connection that stays open for the whole run.
-    private func reply(to request: URLRequest) async throws -> LiveMiniWire.Reply {
+    /// `isNew`: the one that is open may be the reason nothing came.
+    private func reply(to request: URLRequest, isNew: Bool) async throws -> LiveMiniWire.Reply {
+        if isNew {
+            web?.finishTasksAndInvalidate()
+            web = nil
+        }
         let session = web ?? URLSession(configuration: .ephemeral)
         web = session
         let (data, response) = try await session.data(for: request)
@@ -959,6 +988,7 @@ final class GPTLiveAdapter {
         guard let run = mini else { return }
         mini = nil
         run.end()
+        actions?.keysFirst = false
         cascadeNote = "Cascade off · GPT Sol 6.2"
         Diagnostics.log("gptLive", ["cascade": "left", "why": String(why.prefix(60))])
     }

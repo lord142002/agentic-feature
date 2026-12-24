@@ -207,6 +207,23 @@ enum LiveSettle {
     }
 }
 
+/// When a page that was just opened can be read (MiniMax's steps). Many pages never get quiet (a video, moving ads):
+/// waiting for that took up to 10 s, and the list was there long before.
+enum LivePageReady {
+    /// How long a step waits on a page that was already changing by itself, unless its window's title changes.
+    static let restless = 1.2
+
+    /// `counts`: what was read on the page each time so far, oldest first. `quiet`: seconds since the last change.
+    /// `enough`: seconds since there was something to read.
+    static func isReady(counts: [Int], quiet: Double, enough: Double) -> Bool {
+        guard let last = counts.last, last >= 8 else { return false }
+        if quiet > 0.4 || enough >= 2 { return true }
+        // As much on it as the time before: it has filled in.
+        guard let before = counts.dropLast().last, before >= 8 else { return false }
+        return enough >= 0.4 && abs(last - before) * 10 <= last
+    }
+}
+
 /// One step of an act batch: a click, type_text, press_keys or scroll with its arguments.
 struct LiveStep: Equatable {
     let tool: String
@@ -477,10 +494,11 @@ struct LiveLoopGuard {
     private var unchanged = 0
     private var actions = 0
 
-    /// After an action (a batch counts its steps). Returns why the task stops, if it does.
-    mutating func record(changedScreen: Bool, failed: Bool, steps: Int = 1) -> String? {
+    /// After an action (a batch counts its steps). Returns why the task stops, if it does. `saysNothing`: it went
+    /// through, and that nothing shows is no sign of trouble (a copy, a save): it counts neither way.
+    mutating func record(changedScreen: Bool, failed: Bool, steps: Int = 1, saysNothing: Bool = false) -> String? {
         actions += max(1, steps)
-        unchanged = changedScreen && !failed ? 0 : unchanged + 1
+        if failed || !saysNothing { unchanged = changedScreen && !failed ? 0 : unchanged + 1 }
         if stopped == nil, unchanged >= Self.quietLimit {
             stopped = "Stopped: \(Self.quietLimit) steps in a row changed nothing. Tell the user you couldn't do it, and ask how to go on."
         } else if stopped == nil, actions >= Self.actionLimit {
@@ -690,14 +708,23 @@ enum LiveAgentSteps {
         }
     }
 
+    private static func json(_ value: Any) -> Any? {
+        guard let text = value as? String else { return nil }
+        return try? JSONSerialization.jsonObject(with: Data(text.utf8))
+    }
+
     /// do_steps' argument: a JSON array (as text, since the schema can't list every step's fields) or an array.
     static func list(_ raw: Any?) -> [[String: Any]]? {
         if let array = raw as? [[String: Any]] { return array }
-        guard let text = raw as? String, let data = text.data(using: .utf8),
-              let parsed = try? JSONSerialization.jsonObject(with: data) else { return nil }
-        if let array = parsed as? [[String: Any]] { return array }
-        if let one = parsed as? [String: Any] { return [one] }
-        return nil
+        var value = raw
+        if let text = raw as? String { value = json(text) }
+        // {"steps":[…]} around the list: the argument's own name, said twice.
+        if let one = value as? [String: Any], one["action"] == nil, let inner = one["steps"] { value = inner as? String == nil ? inner : json(inner) }
+        if let one = value as? [String: Any] { return [one] }
+        guard let items = value as? [Any], !items.isEmpty else { return value as? [[String: Any]] }
+        // Each step as text of its own.
+        let steps = items.compactMap { $0 as? [String: Any] ?? json($0) as? [String: Any] }
+        return steps.count == items.count ? steps : nil
     }
 }
 
