@@ -227,9 +227,10 @@ final class LiveActions {
         Tool(name: "open_settings", description: "Open a System Settings page directly, in one step.",
              fields: [("page", "The page, for example Wi-Fi, Bluetooth, Sound, Displays, General, Privacy & Security.")],
              guide: "For any System Settings page (Wi-Fi, Bluetooth, Sound, Displays…); then act on its controls."),
-        Tool(name: "open_website", description: "Open a web address in the browser and wait for the page. "
+        Tool(name: "open_website", description: "Open a web address in a browser and wait for the page. "
              + "The result lists what is on the page.",
-             fields: [("url", "The full address, for example https://www.makemytrip.com/flight/search?…")],
+             fields: [("url", "The full address, for example https://www.makemytrip.com/flight/search?…"),
+                      ("browser", "Only when the user names a browser, for example Brave. Left out: the browser in front, else the default one.")],
              guide: websiteGuide),
         Tool(name: "create_note", description: "Make a new note in Apple Notes with this text, in one step, and show it.",
              fields: [("title", "The note's title, for example Mumbai → Delhi flights, 11 Jan."),
@@ -355,6 +356,7 @@ final class LiveActions {
             var required = tool.fields.map { $0.0 }
             switch tool.name {
             case "screenshot": required = ["area"]
+            case "open_website": required = ["url"]
             case "screen_recording": required = ["action"]
             case "find_app_action": required = ["app", "query"]
             case "app_action": required = ["tool", "arguments"]
@@ -391,7 +393,9 @@ final class LiveActions {
             "keys": ["type": text, "description": "For press_keys: for example return or cmd+f."],
             "direction": ["type": text, "description": "For scroll: up or down."],
         ]
-        return ["type": gemini ? "ARRAY" : "array", "description": "The steps, in order (at most 8).",
+        return ["type": gemini ? "ARRAY" : "array",
+                "description": "The steps, in order (at most 8), each with its tool and only that tool's field, for example "
+                    + #"[{"tool":"click","id":"c3"},{"tool":"type_text","text":"youtube.com"},{"tool":"press_keys","keys":"return"}]."#,
                 "items": ["type": gemini ? "OBJECT" : "object", "properties": fields, "required": ["tool"]] as [String: Any]]
     }
 
@@ -613,7 +617,7 @@ final class LiveActions {
         if name == "quit_app" { return await quitApp(args["name"] as? String ?? "") }
         if name == "open_settings" { return await openSettings(args["page"] as? String ?? "") }
         if name == "arrange_windows" { return await arrangeWindows(args["windows"]) }
-        if name == "open_website" { return await openWebsite(args["url"] as? String ?? "") }
+        if name == "open_website" { return await openWebsite(args["url"] as? String ?? "", browser: args["browser"] as? String) }
         if name == "create_note" { return createNote(args) }
         if name == "make_table" { return await makeTable(args) }
         if name == "show_desktop" { return await showDesktop(LiveDesktop.mode(args["mode"])) }
@@ -641,6 +645,9 @@ final class LiveActions {
             return screen(of: app)
         case "act":
             guard case .steps(let steps) = LiveBatch.parse(args["steps"]) else {
+                // Field names only, never their values.
+                Diagnostics.log("live", ["actRefused": LiveBatch.fieldNames(args["steps"]),
+                                         "args": args.keys.map { $0 == "steps" ? $0 : "other" }.sorted().joined(separator: ",")])
                 if case .invalid(let problem) = LiveBatch.parse(args["steps"]) { return ["error": problem] }
                 return ["error": "Give steps."]
             }
@@ -663,7 +670,8 @@ final class LiveActions {
             return await changes(report, since: before, started: started)
         default:
             guard LiveBatch.tools.contains(name) else { return ["error": "Unknown tool."] }
-            guard let strings = LiveBatch.validated(name, args) else { return ["error": "Invalid arguments for \(name)."] }
+            let checked = LiveBatch.check(name, args)
+            guard let strings = checked.args else { return ["error": "\(name): " + checked.problem] }
             let before = cache.state(for: app)
             let started = Date()
             let outcome = await execute(name, args: strings, in: app)
@@ -1482,19 +1490,36 @@ final class LiveActions {
         return ["ok": "The note is made and shown in Notes."]
     }
 
-    /// Opens the address in the user's default browser, as the agent does, then waits for the page to
-    /// fill in (10 s at most) so the result can list it.
-    private func openWebsite(_ raw: String) async -> [String: Any] {
+    /// Opens the address in the browser the user named, else the one they are in, else their default browser
+    /// (no setting changed), then waits for the page to fill in (10 s at most) so the result can list it.
+    private func openWebsite(_ raw: String, browser named: String?) async -> [String: Any] {
         guard let url = AppLauncher.websiteURL(from: raw) else {
             return ["error": "Give a full web address, for example https://www.makemytrip.com."]
         }
         let host = url.host ?? "the website"
+        var chosen: URL?
+        var note = ""
+        let named = (named ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let wantsDefault = named.lowercased().contains("default")
+        if !named.isEmpty, !wantsDefault {
+            let target = Self.target(named: named)
+            let appURL = target?.bundleURL ?? target?.processID.flatMap { NSRunningApplication(processIdentifier: $0)?.bundleURL }
+            if let appURL, Self.opensWebPages(appURL, for: url) { chosen = appURL }
+            else { note = target == nil ? " No browser called \(named) was found." : " \(target?.name ?? named) doesn't open web pages." }
+        }
+        if chosen == nil, !wantsDefault, let front = Self.frontApp(), let appURL = front.bundleURL, Self.opensWebPages(appURL, for: url) {
+            chosen = appURL
+        }
         onStep("Opening \(host)…")
         let before = Self.frontApp().map { cache.state(for: $0) }
         let started = Date()
-        let expected = NSWorkspace.shared.urlForApplication(toOpen: url)?.standardizedFileURL
+        let expected = (chosen ?? NSWorkspace.shared.urlForApplication(toOpen: url))?.standardizedFileURL
         let wasOpen = NSWorkspace.shared.runningApplications.contains { $0.bundleURL?.standardizedFileURL == expected }
-        guard NSWorkspace.shared.open(url) else { return ["error": "The browser didn't open."] }
+        if let chosen {
+            NSWorkspace.shared.open([url], withApplicationAt: chosen, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
+        } else {
+            guard NSWorkspace.shared.open(url) else { return ["error": "The browser didn't open."] }
+        }
         var browser = await ScreenApps.waitForFront(timeout: wasOpen ? 4 : 15) { app in
             expected == nil || app.bundleURL?.standardizedFileURL == expected
         }
@@ -1516,7 +1541,13 @@ final class LiveActions {
             cache.refresh()
             if cache.pageItems >= 8, Date().timeIntervalSince(cache.lastChange) > 0.5 { break }
         }
-        return await changes(["ok": "Opened \(host) in \(browser.localizedName ?? "the browser")."], since: before, started: started)
+        return await changes(["ok": "Opened \(host) in \(browser.localizedName ?? "the browser")." + note], since: before, started: started)
+    }
+
+    /// A browser: one Bibbles knows, or an app macOS lists for web addresses.
+    private static func opensWebPages(_ app: URL, for url: URL) -> Bool {
+        if let id = Bundle(url: app)?.bundleIdentifier, ScreenSnapshot.browserIDs.contains(id) { return true }
+        return NSWorkspace.shared.urlsForApplications(toOpen: url).contains { $0.standardizedFileURL == app.standardizedFileURL }
     }
 
     private func openApp(_ name: String) async -> [String: Any] {

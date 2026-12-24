@@ -151,6 +151,31 @@ final class LiveFlowTests: XCTestCase {
         guard case .invalid = LiveBatch.parse([Any]()) else { return XCTFail("empty") }
     }
 
+    func testBatchLeavesOutFieldsThatDoNothing() {
+        let youtube = [LiveStep(tool: "type_text", args: ["text": "youtube.com"]), LiveStep(tool: "press_keys", args: ["keys": "return"])]
+        XCTAssertEqual(LiveBatch.parse(#"[{"tool":"type_text","id":null,"text":"youtube.com","keys":null},{"tool":"press_keys","text":"","keys":"return"}]"#),
+                       .steps(youtube))
+        XCTAssertEqual(LiveBatch.parse(#"[{"type":"type_text","text":"youtube.com","description":"address"},{"action":"press_keys","keys":"return"}]"#),
+                       .steps(youtube))
+        XCTAssertEqual(LiveBatch.parse(#"[{"name":"Search box","tool":"click","id":"c3"}]"#), .steps([LiveStep(tool: "click", args: ["id": "c3"])]))
+    }
+
+    func testBatchSaysWhatToFix() {
+        XCTAssertEqual(LiveBatch.parse(#"[{"tool":"click","id":"c3","text":"Search"}]"#),
+                       .invalid(#"Step 1 (click): it takes only "id"; "text" goes in its own action."#))
+        XCTAssertEqual(LiveBatch.parse(#"[{"tool":"type_text","text":"ok"},{"tool":"click","id":"Search"}]"#),
+                       .invalid(#"Step 2 (click): "id" must be a control id from the list, like c12."#))
+        XCTAssertEqual(LiveBatch.parse(#"[{"id":"c3"}]"#), .invalid(#"Step 1: give "tool": click, type_text, press_keys or scroll."#))
+        XCTAssertEqual(LiveBatch.check("scroll", [:]).problem, #"give "direction"."#)
+        XCTAssertEqual(LiveBatch.check("press_keys", ["keys": "cmd+t", "description": "new tab"]).args, ["keys": "cmd+t"])
+    }
+
+    func testRefusedBatchLogsFieldNamesOnly() {
+        let raw = #"[{"tool":"click","id":"c3","Mumbai to Delhi":"x"},{"type":"type_text","text":"secret"}]"#
+        XCTAssertEqual(LiveBatch.fieldNames(raw), "id,other,text,tool,type")
+        XCTAssertEqual(LiveBatch.fieldNames(nil), "none")
+    }
+
     private func steps(_ tools: [String]) -> [LiveStep] { tools.map { LiveStep(tool: $0, args: [:]) } }
 
     func testBatchRunsEveryStepInOrder() async {

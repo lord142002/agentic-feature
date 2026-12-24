@@ -225,7 +225,14 @@ enum LiveBatch {
         case invalid(String)
     }
 
-    /// The model's steps: a list of objects (or that list as JSON text), each with a "tool".
+    /// The field each step's tool takes.
+    static let fields: [String: String] = ["click": "id", "type_text": "text", "press_keys": "keys", "scroll": "direction"]
+    /// Where a step names its tool.
+    static let toolKeys = ["tool", "name", "action", "type"]
+
+    /// The model's steps: a list of objects (or that list as JSON text), each naming its tool and giving that
+    /// tool's field. What models often add around it (other fields left null or "", a description, a label) is
+    /// left out; another action's field with a value is refused, since that step would do something else.
     static func parse(_ raw: Any?) -> Parsed {
         var value = raw
         if let text = raw as? String {
@@ -236,40 +243,64 @@ enum LiveBatch {
         var steps: [LiveStep] = []
         for (index, item) in list.enumerated() {
             guard let object = item as? [String: Any],
-                  let tool = (object["tool"] ?? object["name"] ?? object["action"]) as? String,
-                  tools.contains(tool) else {
-                return .invalid("Step \(index + 1) must be one of click, type_text, press_keys, scroll.")
+                  let tool = toolKeys.compactMap({ object[$0] as? String }).first(where: { tools.contains($0) }) else {
+                return .invalid("Step \(index + 1): give \"tool\": click, type_text, press_keys or scroll.")
             }
-            let fields = object.filter { !["tool", "name", "action"].contains($0.key) }
-            guard let args = validated(tool, fields) else { return .invalid("Step \(index + 1) has invalid or unexpected arguments.") }
+            let checked = check(tool, object.filter { !toolKeys.contains($0.key) })
+            guard let args = checked.args else { return .invalid("Step \(index + 1) (\(tool)): " + checked.problem) }
             steps.append(LiveStep(tool: tool, args: args))
         }
         return .steps(steps)
     }
 
-    static func validated(_ tool: String, _ args: [String: Any]) -> [String: String]? {
-        let key: String
-        switch tool {
-        case "click": key = "id"
-        case "type_text": key = "text"
-        case "press_keys": key = "keys"
-        case "scroll": key = "direction"
-        default: return nil
+    static func validated(_ tool: String, _ args: [String: Any]) -> [String: String]? { check(tool, args).args }
+
+    /// A step's field, or what is wrong with it, said so the model can fix it at once.
+    static func check(_ tool: String, _ args: [String: Any]) -> (args: [String: String]?, problem: String) {
+        guard let key = fields[tool] else { return (nil, "not a tool here.") }
+        func blank(_ value: Any) -> Bool {
+            value is NSNull || ((value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? false)
         }
-        guard args.count == 1, let value = args[key] as? String, !value.isEmpty else { return nil }
+        if let other = args.first(where: { $0.key != key && fields.values.contains($0.key) && !blank($0.value) }) {
+            return (nil, "it takes only \"\(key)\"; \"\(other.key)\" goes in its own action.")
+        }
+        guard let value = args[key] as? String, !value.isEmpty else { return (nil, "give \"\(key)\".") }
         switch tool {
         case "click":
             guard value.utf8.count <= 64, value.first == "c", value.dropFirst().allSatisfy(\.isASCII),
-                  !value.dropFirst().isEmpty, value.dropFirst().allSatisfy(\.isNumber) else { return nil }
+                  !value.dropFirst().isEmpty, value.dropFirst().allSatisfy(\.isNumber) else {
+                return (nil, "\"id\" must be a control id from the list, like c12.")
+            }
         case "type_text":
             // The most for an app is checked when it types (code and document pages take more).
             guard value.utf8.count <= 80_000, value.count <= 20_000,
-                  !value.unicodeScalars.contains(where: { $0.value < 32 && ![9, 10, 13].contains($0.value) }) else { return nil }
-        case "press_keys": guard value.utf8.count <= 80, ScreenKeys.parse(value) != nil else { return nil }
-        case "scroll": guard ["up", "down"].contains(value.lowercased()) else { return nil }
-        default: return nil
+                  !value.unicodeScalars.contains(where: { $0.value < 32 && ![9, 10, 13].contains($0.value) }) else {
+                return (nil, "the text is too long or has control characters.")
+            }
+        case "press_keys":
+            guard value.utf8.count <= 80, ScreenKeys.parse(value) != nil else {
+                return (nil, "\"keys\" must be one key or shortcut, like return or cmd+l.")
+            }
+        case "scroll":
+            guard ["up", "down"].contains(value.lowercased()) else { return (nil, "\"direction\" must be up or down.") }
+        default:
+            return (nil, "not a tool here.")
         }
-        return [key: value]
+        return ([key: value], "")
+    }
+
+    /// The field names a refused act gave (names only, never values), for the log: the ones its schema has,
+    /// the rest counted as "other".
+    static func fieldNames(_ raw: Any?) -> String {
+        var value = raw
+        if let text = raw as? String { value = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) }
+        guard let list = value as? [Any] else { return raw == nil ? "none" : "notList" }
+        let known = Set(toolKeys + Array(fields.values) + ["description", "label", "reason", "note"])
+        var names = Set<String>()
+        for case let object as [String: Any] in list {
+            for key in object.keys { names.insert(known.contains(key) ? key : "other") }
+        }
+        return names.sorted().joined(separator: ",")
     }
 
     enum Gate: Equatable {
