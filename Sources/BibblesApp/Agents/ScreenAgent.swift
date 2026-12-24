@@ -1213,6 +1213,24 @@ enum ScreenSafety {
                           "excluir", "cadastrar", "assinar", "apagar", "送信", "購入", "削除", "登録", "注文",
                           "भेजें", "खरीदें", "हटाएं", "भुगतान"]
 
+    /// Betting money: asked each time too (24 Dec: Live pressed BET by itself). Only as a button's whole name, with or
+    /// without an amount: "Bet Amount" is a box, and "alphabet" a word.
+    static let bets: Set<String> = ["bet", "bet now", "bet max", "max bet", "place bet", "place a bet", "place bets", "place your bet",
+                                    "place my bet", "place wager", "place a wager", "wager", "wager now", "stake", "stake now",
+                                    "place stake", "place a stake", "cash out", "cash out now", "cashout", "cashout now", "double bet",
+                                    "rebet", "repeat bet", "apostar", "apostar ahora", "apostar agora", "hacer apuesta", "fazer aposta",
+                                    "retirar apuesta", "parier", "placer le pari", "miser", "wetten", "wette platzieren", "wette abgeben",
+                                    "auszahlen", "बेट", "बेट लगाएं", "दांव लगाएं", "दाँव लगाएँ", "शर्त लगाएं", "कैश आउट", "ベットする"]
+    private static let currencies: Set<String> = ["usd", "eur", "gbp", "inr", "rs", "usdt", "usdc", "btc", "eth", "ltc", "aud", "cad", "brl", "jpy"]
+
+    /// "BET", "Bet ₹45.00", "Cash out 58.50 USDT" → the words that make it a bet.
+    static func betWord(in title: String) -> String? {
+        let words = ToolGateText.fold(title).split(separator: " ").map(String.init)
+            .filter { word in !currencies.contains(word) && !word.allSatisfy { $0.isNumber || $0 == "x" } }
+        let name = words.joined(separator: " ")
+        return bets.contains(name) ? name : nil
+    }
+
     static func word(from list: [String], in title: String) -> String? {
         let folded = " " + ToolGateText.fold(title) + " "
         return list.first { word in
@@ -1225,7 +1243,7 @@ enum ScreenSafety {
 
     /// A final action (asks first) or a never-pressed one, if any.
     static func blockedWord(in title: String) -> String? {
-        neverWord(in: title) ?? word(from: blocked, in: title)
+        neverWord(in: title) ?? word(from: blocked, in: title) ?? betWord(in: title)
     }
 
     /// Buttons a menu command usually opens (a save or export sheet).
@@ -1798,7 +1816,8 @@ enum ScreenApps {
     }
 
     /// Brings the app to the front (opening it if needed) and returns it once it is in front.
-    static func activate(_ target: ScreenAppTarget, settle: TimeInterval = 0.6) async -> NSRunningApplication? {
+    /// `leaves`: stop waiting once a started app has quit again by itself (a helper that only does one thing).
+    static func activate(_ target: ScreenAppTarget, settle: TimeInterval = 0.6, leaves: Bool = false) async -> NSRunningApplication? {
         var starting = false
         var opened: pid_t?
         if let pid = target.processID, let running = NSRunningApplication(processIdentifier: pid), !running.isTerminated {
@@ -1810,14 +1829,20 @@ enum ScreenApps {
             opened = (try? await NSWorkspace.shared.openApplication(at: url, configuration: configuration))?.processIdentifier
         }
         // Big apps (Excel, Photoshop, Xcode) can take well over 8 s to start.
+        let mayLeave = leaves ? opened : nil
         return await waitForFront(timeout: starting ? 25 : 8, settle: settle, where: { app in
             if let pid = target.processID { return app.processIdentifier == pid }
             return app.processIdentifier == opened || isApp(app, at: target.bundleURL)
+        }, gone: {
+            guard let mayLeave, NSRunningApplication(processIdentifier: mayLeave)?.isTerminated != false else { return false }
+            // Some apps start themselves again (after an update): another one of it is still coming.
+            return !NSWorkspace.shared.runningApplications.contains { isApp($0, at: target.bundleURL) && !$0.isTerminated }
         })
     }
 
     /// Waits up to 8 s for an app other than Bibbles that matches to be in front.
-    static func waitForFront(timeout: TimeInterval = 8, settle: TimeInterval = 0.6, where match: (NSRunningApplication) -> Bool) async -> NSRunningApplication? {
+    static func waitForFront(timeout: TimeInterval = 8, settle: TimeInterval = 0.6, where match: (NSRunningApplication) -> Bool,
+                             gone: () -> Bool = { false }) async -> NSRunningApplication? {
         let end = Date().addingTimeInterval(timeout)
         repeat {
             if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != ProcessInfo.processInfo.processIdentifier,
@@ -1826,6 +1851,7 @@ enum ScreenApps {
                 if settle > 0 { try? await Task.sleep(nanoseconds: UInt64(settle * 1_000_000_000)) }
                 return front
             }
+            if gone() { return nil }
             try? await Task.sleep(nanoseconds: settle > 0 ? 250_000_000 : 100_000_000)
         } while Date() < end && !Task.isCancelled
         return nil
@@ -4667,6 +4693,8 @@ final class ScreenExecutor {
     /// This round replays clicks that worked before (Conditional Formatting ▸ Highlight Cells Rules ▸ Text that
     /// Contains…): from the second click on, the item must be under the point before Bibbles clicks it.
     var checksReplayedClicks = false
+    /// Live, for a tile known by its place: a page's plain group or picture may take a press and do nothing with it.
+    var usesMouse = false
     /// Clicks begun in this run (the first is on the screenshot the plan was made on; later ones aren't).
     private var clicksThisRun = 0
     /// Menus and their items: always a real click (pressing a menu item that opens a submenu closes the menu).
@@ -5045,7 +5073,7 @@ final class ScreenExecutor {
         await AgentPointerController.shared.fly(to: first)
         guard let point = target() else { return stale }
         let previous = ScreenAX.value(element, kAXValueAttribute) as? NSNumber
-        let useMouse = field || clicksByPlace || role == "AXRow" || role == "AXCell"
+        let useMouse = field || clicksByPlace || usesMouse || role == "AXRow" || role == "AXCell"
             || Self.menuRoles.contains(role) || role == "AXButton" || role == "AXLink"
         guard (ScreenAX.titleAt(point) ?? "") == titles.last else { return stale }
         if useMouse || !ScreenAX.press(element) {

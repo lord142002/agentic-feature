@@ -1280,7 +1280,8 @@ final class RealtimeSession: ObservableObject {
     /// GPT-Live-1.2 listens and talks; GPT Sol (medium effort) does the task with the Live tools.
     /// Microphone and speaker go through WebRTC (the system's default devices).
     private func startGPTLive(key: String) {
-        let brand = "GPT-Live"
+        // The voice in use: GPT-Live, or Realtime Mini in a pair of the cascade that has it.
+        let brand = { [weak self] in self?.gptLive?.voiceName ?? "GPT-Live" }
         let actions = LiveActions()
         replyCaption = ""
         usingManagedGemini = true
@@ -1289,7 +1290,7 @@ final class RealtimeSession: ObservableObject {
         phase = .connecting
         // With deep sleep a Live run can last a working day: nothing is billed or sent while it sleeps.
         armSafetyMonitor(limit: LiveSleepSettings.enabled ? .seconds(8 * 3_600) : .seconds(20 * 60))
-        status = "Connecting to \(brand)…"
+        status = "Connecting to \(brand())…"
         LiveCompanion.shared.thinking()
         let id = UUID()
         generation = id
@@ -1298,10 +1299,10 @@ final class RealtimeSession: ObservableObject {
             switch event {
             case .ready:
                 self.connected = true
-                Diagnostics.log("realtime", ["liveDirectReady": brand])
+                Diagnostics.log("realtime", ["liveDirectReady": brand()])
                 self.phase = .listening
-                self.status = self.desktopVoice ? "\(brand) · Mic only" : "\(brand) · Listening · Say a task"
-                self.privacyStatus = self.desktopVoice ? nil : self.gptLivePrivacy(brand)
+                self.status = self.desktopVoice ? "\(brand()) · Mic only" : "\(brand()) · Listening · Say a task"
+                self.privacyStatus = self.desktopVoice ? nil : self.gptLivePrivacy(brand())
                 // GPT-Live hears the mic itself (WebRTC): no mic frames come here to turn the
                 // "Thinking" shown while connecting into the listening look, so it stayed on screen.
                 LiveCompanion.shared.idle()
@@ -1325,14 +1326,15 @@ final class RealtimeSession: ObservableObject {
         actions.escapeCapture = { [weak self] on in self?.escapeCapture(on) }
         actions.onStep = { [weak self] step in
             guard let self, self.generation == id else { return }
-            self.status = "\(brand) · " + step
+            self.status = "\(brand()) · " + step
         }
         adapter.onRest = { [weak self] rest in
             guard let self, self.generation == id else { return }
-            self.rest(rest, brand: brand)
+            self.rest(rest, brand: brand())
         }
         gptLive = adapter
         adapter.start(key: key, share: managedGeminiShareScreen, actions: actions)
+        if adapter.cascadeWorker != nil { status = "Connecting to \(brand())…" }
         onActivityChanged?()
     }
 
@@ -1361,10 +1363,10 @@ final class RealtimeSession: ObservableObject {
         onActivityChanged?()
     }
 
-    /// Who gets the window in front: GPT-Live all the time, or, in the cascade, MiniMax for a task.
+    /// Who gets the window in front: GPT-Live all the time, or, in the cascade, the model that does the tasks.
     private func gptLivePrivacy(_ brand: String) -> String {
-        gptLive?.isCascade == true ? "MiniMax sees the window in front only during a task · password boxes hidden"
-            : "Sharing the window in front with \(brand) · password boxes hidden"
+        gptLive?.cascadeWorker.map { "\($0) sees the window in front only during a task · password boxes hidden" }
+            ?? "Sharing the window in front with \(brand) · password boxes hidden"
     }
 
     /// Permission revocation has no public notification; a low-rate timer complements

@@ -146,6 +146,11 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertNil(ScreenSafety.blockedWord(in: "Next"))
         XCTAssertNotNil(ScreenSafety.neverWord(in: "Empty Trash"))
         XCTAssertNil(ScreenSafety.neverWord(in: "Send"))
+        for bet in ["BET", "Place Bet", "Bet ₹45.00", "Cash Out 58.50 USDT", "बेट"] {
+            XCTAssertNotNil(ScreenSafety.blockedWord(in: bet), bet)
+            XCTAssertNil(ScreenSafety.neverWord(in: bet), bet)
+        }
+        for other in ["Bet Amount", "Alphabet", "Bets", "My Bets", "Stakeholders", "45"] { XCTAssertNil(ScreenSafety.blockedWord(in: other), other) }
     }
 
     // MARK: Clicks, typing, keys, music

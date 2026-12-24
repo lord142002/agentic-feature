@@ -2162,6 +2162,7 @@ private struct DeveloperPage: View {
     @AppStorage(LiveSleepSettings.enabledKey) private var liveSleep = true
     @AppStorage(LiveSleepSettings.afterKey) private var liveSleepAfter = LiveSleepSettings.defaultAfter
     @AppStorage(LiveCascadeSettings.enabledKey) private var liveCascade = false
+    @AppStorage(LiveCascadeSettings.pairKey) private var liveCascadePair = LiveCascadePair.gptLiveMiniMax
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -2320,19 +2321,34 @@ private struct DeveloperPage: View {
                     }
                     RowDivider()
                     SettingRow(title: "Live cascade (test)",
-                               detail: "Off: Live works as it does now, with GPT Sol 6.2. On: GPT-Live hears and speaks, and MiniMax M3.1 "
-                                   + "Flash does each task, with your OpenRouter key. MiniMax reads the controls in front and, while you "
-                                   + "share the screen, gets a picture of the window when a task needs one. If MiniMax can't be reached, Live goes on with Sol. "
+                               detail: "Off: Live works as it does now, with GPT Sol 6.2. On: one model hears and speaks, and a low-cost one "
+                                   + "does each task. It reads the controls in front and, while you share the screen, gets a picture of the "
+                                   + "window when a task needs one. If it can't be reached, Live goes on with Sol. "
                                    + "Used the next time Live starts.") {
                         Toggle("", isOn: $liveCascade)
                             .toggleStyle(.switch)
                             .labelsHidden()
                             .accessibilityLabel("Live cascade")
                     }
-                    if liveCascade && !controls.hasKey(.openrouter) {
-                        AccountNotice(message: "Add your OpenRouter key above. Until then Live stays on GPT Sol 6.2.", isError: true)
-                            .padding(.horizontal, 22)
-                            .padding(.bottom, 16)
+                    if liveCascade {
+                        RowDivider()
+                        SettingRow(title: "Cascade models",
+                                   detail: "Who hears and speaks + who does the tasks. GPT-Live is billed by the minute; Realtime Mini by what "
+                                       + "is said, so silence costs nothing. MiniMax uses your OpenRouter key, Haiku your Anthropic key, and both "
+                                       + "voices your OpenAI key.") {
+                            Picker("", selection: $liveCascadePair) {
+                                ForEach(LiveCascadePair.allCases) { pair in Text(pair.title).tag(pair) }
+                            }
+                            .labelsHidden()
+                            .frame(width: 280)
+                            .accessibilityLabel("Cascade models")
+                        }
+                        if !controls.hasKey(liveCascadePair.worker == .haiku ? .anthropic : .openrouter) {
+                            AccountNotice(message: "Add your \(liveCascadePair.worker.keyName) key above. Until then Live stays on GPT Sol 6.2.",
+                                          isError: true)
+                                .padding(.horizontal, 22)
+                                .padding(.bottom, 16)
+                        }
                     }
                 }
             }

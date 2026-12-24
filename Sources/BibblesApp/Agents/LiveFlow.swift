@@ -155,7 +155,8 @@ enum LiveScreenDelta {
 
     static func id(of line: String) -> String { String(line.prefix { $0 != " " }) }
 
-    static func make(before: LiveScreenState?, after: LiveScreenState) -> [String: Any] {
+    /// `pageLines`: how many new lines of the same web page (after a scroll) go in a result.
+    static func make(before: LiveScreenState?, after: LiveScreenState, pageLines: Int = limit) -> [String: Any] {
         var delta: [String: Any] = [:]
         if let focused = after.focused { delta["focused"] = focused }
         if !after.popups.isEmpty { delta["popups"] = after.popups.joined(separator: "; ") }
@@ -181,7 +182,7 @@ enum LiveScreenDelta {
             delta["screen"] = capped(after.lines, limit: after.isPage ? pageLimit : limit)
             return delta
         }
-        if !appeared.isEmpty { delta["appeared"] = capped(appeared) }
+        if !appeared.isEmpty { delta["appeared"] = capped(appeared, limit: after.isPage ? pageLines : limit) }
         if !changed.isEmpty { delta["changed"] = capped(changed, limit: max(1, limit - appeared.count)) }
         if !gone.isEmpty { delta["gone"] = gone.prefix(30).joined(separator: ",") + (gone.count > 30 ? ",…" : "") }
         if appeared.isEmpty, changed.isEmpty, gone.isEmpty, opened.isEmpty, closed.isEmpty, after.window == before.window,

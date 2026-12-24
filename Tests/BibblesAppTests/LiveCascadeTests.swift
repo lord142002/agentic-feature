@@ -110,21 +110,53 @@ final class LiveCascadeTests: XCTestCase {
         run.delegated("d1")
         await finish(run)
         XCTAssertEqual(steps, ["open_app"])
-        XCTAssertEqual(told, ["Safari is open and in front."])
+        XCTAssertEqual(told, ["Clicked"], "what the tool says it did, not what was asked for")
     }
 
     func testTheFinalWordsComeWithTheLastStepOnlyIfItWorked() async {
-        let call: [String: Any] = ["id": "a", "type": "function", "function": ["name": "click", "arguments": "{}"]]
-        let answers: [[String: Any]] = [["content": "DONE: Saved.", "tool_calls": [call]], ["content": "It didn't save."]]
-        for (result, said) in [(["ok": "Clicked"], "Saved."), (["error": "couldn't press Save"], "It didn't save."),
-                               (["ok": "Clicked", "new_popups": "sheet"], "It didn't save.")] {
+        let call: [String: Any] = ["id": "a", "type": "function", "function": ["name": "click", "arguments": "{\"last_words\":\"Saved.\"}"]]
+        let answers: [[String: Any]] = [["content": "", "tool_calls": [call]], ["content": "It didn't save."]]
+        for (words, result, said) in [("save karo", ["ok": "Clicked"], "Saved."), ("save karo", ["error": "couldn't press Save"], "It didn't save."),
+                                      ("save karo", ["ok": "Clicked", "new_popups": "sheet"], "It didn't save."),
+                                      ("save karo aur phir band karo", ["ok": "Clicked"], "It didn't save.")] {
             var told: [String] = []
             let run = mini(answers, tell: { told.append($0["content"] as? String ?? "") }, result: result)
-            run.heard("save karo")
+            run.heard(words)
             run.delegated("d1")
             await finish(run)
             XCTAssertEqual(told, [said])
         }
+    }
+
+    // MARK: Haiku
+
+    func testHaikusRequestKeepsItsThinkingAndAnswersEveryCallFirst() throws {
+        let blocks: [[String: Any]] = [["type": "thinking", "thinking": "", "signature": "s"],
+                                       ["type": "tool_use", "id": "a", "name": "click", "input": ["id": "c1", "last_words": "Saved."]]]
+        let answer = try XCTUnwrap(LiveHaikuWire.answer(["content": blocks, "stop_reason": "tool_use"]))
+        XCTAssertEqual(answer.final, "Saved.")
+        XCTAssertEqual(answer.calls.first?.input?["id"] as? String, "c1")
+        XCTAssertNil(answer.calls.first?.input?["last_words"], "the tool never sees them")
+        let body = LiveHaikuWire.body(system: "rules", tools: LiveMiniWire.tools([["name": "click", "parameters": ["type": "object"]]]),
+                                      messages: [LiveMiniWire.user("save karo"), answer.message,
+                                                 ["role": "tool", "tool_call_id": "a", "content": "ok"], LiveMiniWire.user("jaldi")])
+        let messages = try XCTUnwrap(body["messages"] as? [[String: Any]])
+        XCTAssertEqual(messages.map { $0["role"] as? String }, ["user", "assistant", "user"])
+        let sent = try XCTUnwrap(messages[1]["content"] as? [[String: Any]])
+        XCTAssertTrue(NSArray(array: sent).isEqual(to: blocks), "exactly as it came")
+        let last = try XCTUnwrap(messages[2]["content"] as? [[String: Any]])
+        XCTAssertEqual(last.map { $0["type"] as? String }, ["tool_result", "text"])
+        XCTAssertNotNil(last.last?["cache_control"])
+        XCTAssertEqual((body["output_config"] as? [String: Any])?["effort"] as? String, "low")
+        XCTAssertNil(body["temperature"])
+    }
+
+    func testEachWorkersTokensHaveTheirOwnPrice() {
+        let usage = LiveMiniUsage(["input_tokens": 100, "cache_read_input_tokens": 9_000, "cache_creation_input_tokens": 900, "output_tokens": 50],
+                                  worker: .haiku)
+        XCTAssertEqual(usage.cost, 0.000_237_5, accuracy: 0.000_000_1)
+        XCTAssertEqual(LiveCascadePair.allCases.map(\.worker), [.miniMax, .miniMax, .haiku])
+        XCTAssertEqual(LiveCascadePair.allCases.map(\.usesRealtime), [false, true, true])
     }
 
     // MARK: Opening what is plainly named

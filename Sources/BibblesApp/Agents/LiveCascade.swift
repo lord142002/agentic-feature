@@ -1,11 +1,32 @@
 #if BIBBLES_DEVELOPER
 import Foundation
 
-/// Settings → Developer → Live cascade: MiniMax does Live's tasks instead of Sol (`LiveMiniRun`).
+/// Settings → Developer → Live cascade: MiniMax (or Haiku) does Live's tasks instead of Sol (`LiveMiniRun`).
 enum LiveCascadeSettings {
     static let enabledKey = "bibbles.dev.liveCascade"
     /// Off unless turned on: Live then works exactly as it does without the cascade.
     static var enabled: Bool { UserDefaults.standard.bool(forKey: enabledKey) }
+
+    static let pairKey = "bibbles.dev.liveCascadePair"
+    static var pair: LiveCascadePair { LiveCascadePair(rawValue: UserDefaults.standard.string(forKey: pairKey) ?? "") ?? .gptLiveMiniMax }
+}
+
+/// Who hears and speaks, and who does the tasks, in the cascade.
+enum LiveCascadePair: String, CaseIterable, Identifiable {
+    case gptLiveMiniMax, realtimeMiniMax, realtimeHaiku
+
+    var id: String { rawValue }
+    /// Realtime Mini hears and speaks instead of GPT-Live.
+    var usesRealtime: Bool { self != .gptLiveMiniMax }
+    var worker: LiveWorker { self == .realtimeHaiku ? .haiku : .miniMax }
+
+    var title: String {
+        switch self {
+        case .gptLiveMiniMax: return "GPT-Live 1.2 + MiniMax M3.1 Flash"
+        case .realtimeMiniMax: return "GPT Realtime 2.1 Mini + MiniMax M3.1 Flash"
+        case .realtimeHaiku: return "GPT Realtime 2.1 Mini + Haiku 5.5"
+        }
+    }
 }
 
 /// What a tool's result says about the step, from Bibbles' own words in it: no model is asked, so it costs nothing

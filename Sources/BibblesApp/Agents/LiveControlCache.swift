@@ -27,6 +27,9 @@ final class LiveControlCache {
     private var knownShortcuts: [pid_t: [LiveShortcut]] = [:]
     private var shortcutReads: [pid_t: Int] = [:]
 
+    /// Nameless tiles that stand in rows and columns are listed by their place (MiniMax's steps).
+    var namesTiles = false
+
     private var ids = LiveControlIDs<AXUIElement>()
     private var observer: AXObserver?
     private var stale = true
@@ -141,14 +144,16 @@ final class LiveControlCache {
         stale = false
         lastRefresh = Date()
         var webArea: AXUIElement?
-        let found = Self.read(app, deadline: Date().addingTimeInterval(0.4), limit: 120, budget: 8000, webArea: &webArea)
+        let found = Self.read(app, deadline: Date().addingTimeInterval(0.4), limit: 120, budget: 8000, webArea: &webArea,
+                              tiles: namesTiles)
         var listed: [(control: ScreenControl, element: AXUIElement)] = []
         var labels = Set<String>()
         var chromeLimit = Self.limit
         if let webArea {
             // The page first, everything visible on it (repeats too: two "11"s are two days); then the
             // browser's own buttons, a few.
-            let page = Self.readPage(webArea, deadline: Date().addingTimeInterval(0.8), budget: 5000, limit: Self.pageLimit)
+            let page = Self.readPage(webArea, deadline: Date().addingTimeInterval(0.8), budget: 5000, limit: Self.pageLimit,
+                                     tiles: namesTiles)
             listed = page
             pageItems = page.count
             chromeLimit = page.count + Self.browserLimit
@@ -282,12 +287,13 @@ final class LiveControlCache {
     /// sidebars and lists (System Settings' Wi-Fi, Notion's pages, Mail's mailboxes), which the Screen
     /// agent's reader skips. Only rows on screen are read, so long tables stay cheap.
     static func read(_ app: NSRunningApplication, deadline: Date, limit: Int, budget start: Int,
-                     webArea: inout AXUIElement?) -> [(control: ScreenControl, element: AXUIElement)] {
+                     webArea: inout AXUIElement?, tiles: Bool = false) -> [(control: ScreenControl, element: AXUIElement)] {
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         guard let window = ScreenAX.element(appElement, kAXFocusedWindowAttribute) else { return [] }
         let roles = ScreenAX.controlRoles.union(ScreenAX.textRoles)
         var found: [(control: ScreenControl, element: AXUIElement)] = []
+        var cells = LiveTiles<AXUIElement>()
         var budget = start
         var largestPage: CGFloat = 0
         func visit(_ node: AXUIElement, depth: Int) {
@@ -313,8 +319,15 @@ final class LiveControlCache {
                         ? (ScreenAX.value(node, kAXValueAttribute) as? NSNumber).map { $0.intValue == 1 } : nil
                     found.append((ScreenControl(role: role, title: name, isOn: isOn, options: [],
                                                 center: ScreenAX.center(of: node)), node))
+                    if tiles, !ScreenAX.textRoles.contains(role), let frame = ScreenAX.frame(of: node) { cells.named(found.count - 1, frame) }
+                } else if tiles, name.isEmpty, let frame = ScreenAX.frame(of: node) {
+                    cells.nameless(node, role: role, frame, enabled: enabled)
                 }
                 if role != "AXPopUpButton" { return }
+            }
+            if tiles, role == "AXImage", let frame = ScreenAX.frame(of: node), LiveGrid.canBeCell(frame), ScreenAX.title(node).isEmpty {
+                cells.nameless(node, role: role, frame, enabled: enabled)
+                return
             }
             if role == "AXRow" {
                 let title = ScreenAX.title(node)
@@ -335,23 +348,44 @@ final class LiveControlCache {
             for child in next { visit(child, depth: depth + 1) }
         }
         visit(window, depth: 0)
-        return found
+        guard tiles else { return found }
+        let places = cells.places()
+        for (index, words) in places.named {
+            let control = found[index].control
+            found[index].control = ScreenControl(role: control.role, title: words + ": " + control.title, isOn: control.isOn, options: [],
+                                                 center: control.center)
+        }
+        return found + places.nameless.map { tile in
+            (ScreenControl(role: tile.role, title: tile.words, isOn: nil, options: [], center: CGPoint(x: tile.frame.midX, y: tile.frame.midY)), tile.key)
+        }
     }
 
     /// The web page as the user sees it: links, buttons, boxes, tabs, days and options, and the text
     /// (prices, times, names: a text can be clicked too, as sites make anything clickable), only what is
     /// in view, top to bottom. Parts of the page that are off screen aren't walked at all.
-    static func readPage(_ area: AXUIElement, deadline: Date, budget start: Int, limit: Int)
+    static func readPage(_ area: AXUIElement, deadline: Date, budget start: Int, limit: Int, tiles: Bool = false)
         -> [(control: ScreenControl, element: AXUIElement)] {
         guard let view = ScreenAX.frame(of: area), view.width > 0, view.height > 0 else { return [] }
         let roles = ScreenAX.controlRoles.union(ScreenAX.textRoles).union(["AXTab", "AXMenuItem", "AXSwitch", "AXCell"])
         var found: [(control: ScreenControl, element: AXUIElement, top: CGFloat, left: CGFloat)] = []
+        var cells = LiveTiles<AXUIElement>()
+        var peeks = 12
         var budget = start
-        func visit(_ node: AXUIElement, depth: Int) {
+        func visit(_ node: AXUIElement, depth: Int, inTile: Bool = false) {
             guard budget > 0, depth < 80, found.count < limit * 2, Date() < deadline else { return }
             budget -= 1
             let frame = ScreenAX.frame(of: node)
-            if let frame, frame.width > 0, frame.height > 0, !frame.intersects(view) { return }
+            if let frame, frame.width > 0, frame.height > 0, !frame.intersects(view) {
+                if tiles, !inTile {
+                    cells.beyond(frame)
+                    // A row of a board that is just out of view counts too: else the first row in view is taken for the first.
+                    if peeks > 0, (12...260).contains(frame.height), frame.width > frame.height * 2, frame.insetBy(dx: 0, dy: -600).intersects(view) {
+                        peeks -= 1
+                        for child in ScreenAX.children(node).prefix(30) { if let tile = ScreenAX.frame(of: child) { cells.beyond(tile) } }
+                    }
+                }
+                return
+            }
             let visible = frame.map { view.contains(CGPoint(x: $0.midX, y: $0.midY)) } ?? false
             let role = ScreenAX.string(node, kAXRoleAttribute) ?? ""
             if role == "AXStaticText" {
@@ -372,13 +406,41 @@ final class LiveControlCache {
                         ? (ScreenAX.value(node, kAXValueAttribute) as? NSNumber).map { $0.intValue != 0 } : nil
                     found.append((ScreenControl(role: role, title: String(name.prefix(80)), isOn: isOn, options: [],
                                                 center: CGPoint(x: frame.midX, y: frame.midY)), node, frame.minY, frame.minX))
+                    if tiles, !inTile, !isText { cells.named(found.count - 1, frame) }
                     // Its text is its name; a pop-up or box can hold more.
                     if !isText, role != "AXPopUpButton" { return }
                 }
             }
-            for child in ScreenAX.children(node) { visit(child, depth: depth + 1) }
+            let children = ScreenAX.children(node)
+            // A tile of a board or a seat plan: a button, a picture or a small box without a name.
+            guard tiles, !inTile, let frame, LiveGrid.canBeCell(frame), LiveTiles<AXUIElement>.roles.contains(role),
+                  role != "AXGroup" || children.count <= 2 else {
+                for child in children { visit(child, depth: depth + 1, inTile: inTile) }
+                return
+            }
+            let before = found.count
+            for child in children { visit(child, depth: depth + 1, inTile: true) }
+            if !visible {
+                cells.beyond(frame)
+            } else {
+                let enabled = (ScreenAX.value(node, kAXEnabledAttribute) as? Bool) ?? true
+                let named = found.count > before || (role == "AXImage" && !ScreenAX.title(node).isEmpty)
+                cells.nameless(node, role: role, frame, enabled: enabled && !named)
+            }
         }
         visit(area, depth: 0)
+        if tiles {
+            let places = cells.places()
+            for (index, words) in places.named {
+                let control = found[index].control
+                found[index].control = ScreenControl(role: control.role, title: words + ": " + control.title, isOn: control.isOn, options: [],
+                                                     center: control.center)
+            }
+            found += places.nameless.map { tile in
+                (ScreenControl(role: tile.role, title: tile.words, isOn: nil, options: [], center: CGPoint(x: tile.frame.midX, y: tile.frame.midY)),
+                 tile.key, tile.frame.minY, tile.frame.minX)
+            }
+        }
         found.sort { abs($0.top - $1.top) > 6 ? $0.top < $1.top : $0.left < $1.left }
         return found.prefix(limit).map { (control: $0.control, element: $0.element) }
     }

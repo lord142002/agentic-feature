@@ -49,6 +49,7 @@ final class GPTLivePeer {
 
     /// Why OpenAI didn't start the session.
     private(set) var refusedStatus: Int?
+    private(set) var refusedBody = Data()
 
     init(video withVideo: Bool = true) throws {
         let factory = RealtimePeer.factory
@@ -69,7 +70,7 @@ final class GPTLivePeer {
             let track = factory.videoTrack(with: source, trackId: "window")
             guard connection.add(track, streamIds: ["live"]) != nil else { throw RealtimeError.transport }
         }
-        let pair = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingOldest(64))
+        let pair = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingOldest(withVideo ? 64 : 512))
         events = pair.stream
         delegate = GPTLiveChannel(pair.continuation)
         channel.delegate = delegate
@@ -91,13 +92,18 @@ final class GPTLivePeer {
 
     /// Sends the offer with the session settings; nil when it started, otherwise why not.
     func connect(key: String, body: [String: Any]) async throws -> String? {
-        try Task.checkCancellation()
-        guard !closed else { throw RealtimeError.transport }
         var request = URLRequest(url: GPTLive.endpoint, timeoutInterval: 15)
         request.httpMethod = "POST"
         request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try GPTLive.bodyData(body)
+        return try await connect(request, answer: GPTLive.answerSDP, refusal: GPTLive.refusal)
+    }
+
+    /// Sends the offer; nil when the session started, otherwise why not.
+    func connect(_ request: URLRequest, answer read: (Data) -> String?, refusal: (Int, Data) -> String) async throws -> String? {
+        try Task.checkCancellation()
+        guard !closed else { throw RealtimeError.transport }
         let session = URLSession(configuration: .ephemeral)
         defer { session.finishTasksAndInvalidate() }
         var (data, response) = try await session.data(for: request)
@@ -113,9 +119,10 @@ final class GPTLivePeer {
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
             refusedStatus = status
-            return GPTLive.refusal(status: status, body: data)
+            refusedBody = data
+            return refusal(status, data)
         }
-        guard !closed, let answer = GPTLive.answerSDP(data) else { return "GPT-Live sent an answer Bibbles can't read." }
+        guard !closed, let answer = read(data) else { return "GPT-Live sent an answer Bibbles can't read." }
         try await connection.setRemoteDescription(RTCSessionDescription(type: .answer, sdp: answer))
         return nil
     }
@@ -153,7 +160,8 @@ final class GPTLivePeer {
 /// said is written out (any language) and a new session starts with the conversation so far and that request.
 ///
 /// The cascade (Settings → Developer → Live cascade, off by default): MiniMax does the tasks instead of Sol, asked by
-/// Bibbles itself (`LiveMiniRun`).
+/// Bibbles itself (`LiveMiniRun`). Its other pairs have Realtime Mini hear and speak instead of GPT-Live, over the same
+/// kind of connection (`LiveRealtimeFlow`), and Haiku 5.5 may do the tasks instead of MiniMax.
 @MainActor
 final class GPTLiveAdapter {
     /// Live between tasks, for the notch.
@@ -242,7 +250,18 @@ final class GPTLiveAdapter {
     /// Whether this session is the cascade's (it has no picture of the screen, and MiniMax does its tasks).
     private var miniSession = false
     private var miniStep: String?
-    var isCascade: Bool { mini != nil }
+    private var worker = LiveWorker.miniMax
+    /// Who gets the window's pictures in the cascade; nil without it.
+    var cascadeWorker: String? { mini == nil ? nil : worker.shortName }
+    /// Realtime Mini hears and speaks in this run; `realtime` is its session.
+    private var usesRealtime = false
+    private var realtime: LiveRealtimeFlow?
+    private var realtimeForm = LiveRealtime.Form.full
+    /// What a session of it starts with after a sleep, sent once it is open.
+    private var realtimeInput: [[String: Any]]?
+    private var settling: Task<Void, Never>?
+    /// Who the user talks to, for the notch.
+    var voiceName: String { usesRealtime ? "Realtime Mini" : "GPT-Live" }
     private var web: URLSession?
     /// How long this session's MiniMax answers took, for its own line in the cost log.
     private var miniSeconds = 0.0, miniCalls = 0
@@ -302,6 +321,8 @@ final class GPTLiveAdapter {
         captureFailures = 0
         lastSent = .distantPast
         miniSession = mini != nil
+        realtime = miniSession && usesRealtime ? LiveRealtimeFlow() : nil
+        realtimeInput = input
         deadline = Task { [weak self] in
             try? await Task.sleep(for: .seconds(15))
             if !Task.isCancelled, self?.ready == false {
@@ -329,8 +350,23 @@ final class GPTLiveAdapter {
                 let tools = LiveActions.declarations(gemini: false, guided: true, layout: guideLayout)
                 let body = miniSession ? GPTLive.cascadeSessionBody(sdp: sdp, input: input)
                     : GPTLive.sessionBody(sdp: sdp, instructions: instructions, tools: tools, backend: backend, input: input)
-                if let refusal = try await peer.connect(key: key, body: body) {
+                let refused: String?
+                if realtime != nil {
+                    refused = try await peer.connect(LiveRealtime.request(sdp: sdp, form: realtimeForm, key: key),
+                                                     answer: LiveRealtime.answerSDP, refusal: LiveRealtime.refusal)
+                } else {
+                    refused = try await peer.connect(key: key, body: body)
+                }
+                if let refusal = refused {
                     Diagnostics.log("gptLive", ["refused": true])
+                    if realtime != nil, let status = peer.refusedStatus, ![401, 429].contains(status) {
+                        leaveOutOfRealtime(status, peer.refusedBody)
+                        peer.close()
+                        self.peer = nil
+                        deadline?.cancel()
+                        connect(input: input, prepared: nil)
+                        return
+                    }
                     if miniSession, let status = peer.refusedStatus, ![401, 429].contains(status) {
                         // OpenAI didn't take the cascade's session: the same start as without the cascade.
                         dropCascade("start http\(status)")
@@ -344,9 +380,15 @@ final class GPTLiveAdapter {
                     return
                 }
                 sessionStarted = Date()
+                realtime?.writesOut = realtimeForm == .full
+                if realtime != nil, realtimeForm != .full {
+                    // What it refused is left out from now on.
+                    UserDefaults.standard.set(realtimeForm.rawValue, forKey: LiveRealtime.formKey)
+                }
                 if miniSession {
-                    Diagnostics.log("gptLive", ["connected": true, "voice": GPTLive.voiceModel, "backend": LiveMiniWire.model,
-                                                "effort": LiveMiniWire.effort, "woken": input != nil, "cascade": true])
+                    Diagnostics.log("gptLive", ["connected": true, "voice": realtime == nil ? GPTLive.voiceModel : LiveRealtime.model,
+                                                "backend": worker.model, "effort": worker.effort, "woken": input != nil, "cascade": true,
+                                                "form": realtime == nil ? "live" : realtimeForm.rawValue])
                 } else {
                     // The sizes the backend reads on every call: the instructions in full, the tools mostly from its cache.
                     Diagnostics.log("gptLive", ["connected": true, "voice": GPTLive.voiceModel, "backend": backend,
@@ -373,6 +415,7 @@ final class GPTLiveAdapter {
     }
 
     private func handle(_ incoming: [String: Any]) {
+        if realtime != nil, incoming["type"] as? String != "bibbles.channel_open" { return handleRealtime(incoming) }
         var event = incoming
         if event["type"] as? String == "response.event", var backendEvent = event["event"] as? [String: Any] {
             lastWork = Date()
@@ -436,37 +479,11 @@ final class GPTLiveAdapter {
         case .started:
             becomeReady()
         case .heard(let text):
-            guard !text.isEmpty else { return }
-            idle.touch()
-            wokeQuietly = false
-            history.heard(text)
-            // The checks of a task read the user's own words (names, folders, what to type, what may run unasked).
-            actions?.hear(history.recentUserText())
-            actions?.userSpoke()
-            mini?.heard(text)
-            speaking = false
-            // Read the app in front while the user talks, so the first call doesn't wait.
-            if Date().timeIntervalSince(lastPrepare) > 1.5 {
-                lastPrepare = Date()
-                actions?.prepare()
-            }
+            heard(text)
         case .said(let text):
-            guard !text.isEmpty else { return }
-            idle.touch()
-            answered = true
-            history.said(text)
-            mini?.said(text)
-            notify(.caption(speaking ? text : "\n" + text))
-            speaking = true
+            said(text)
         case .delegated(let id):
-            idle.touch()
-            delegations += 1
-            delegationOpen = mini == nil
-            lastWork = Date()
-            actions?.hear(history.recentUserText())
-            actions?.endTurn()
-            actions?.prepare()
-            mini?.delegated(id)
+            delegated(id)
         case .call(let id, let name, let arguments):
             idle.touch()
             run(id: id, name: name, arguments: arguments)
@@ -528,6 +545,123 @@ final class GPTLiveAdapter {
         }
     }
 
+    /// `whole`: all of what the user said, after they stopped.
+    private func heard(_ text: String, whole: Bool = false) {
+        guard !text.isEmpty else { return }
+        idle.touch()
+        wokeQuietly = false
+        history.heard(text)
+        // The checks of a task read the user's own words (names, folders, what to type, what may run unasked).
+        actions?.hear(history.recentUserText())
+        actions?.userSpoke()
+        mini?.heard(text, whole: whole)
+        speaking = false
+        prepareWhileHearing()
+    }
+
+    /// Read the app in front while the user talks, so the first call doesn't wait.
+    private func prepareWhileHearing() {
+        guard Date().timeIntervalSince(lastPrepare) > 1.5 else { return }
+        lastPrepare = Date()
+        actions?.prepare()
+    }
+
+    private func said(_ text: String) {
+        guard !text.isEmpty else { return }
+        idle.touch()
+        answered = true
+        history.said(text)
+        mini?.said(text)
+        notify(.caption(speaking ? text : "\n" + text))
+        speaking = true
+    }
+
+    private func delegated(_ id: String) {
+        idle.touch()
+        delegations += 1
+        delegationOpen = mini == nil
+        lastWork = Date()
+        actions?.hear(history.recentUserText())
+        actions?.endTurn()
+        actions?.prepare()
+        mini?.delegated(id)
+    }
+
+    // MARK: Realtime Mini
+
+    private var now: Double { ProcessInfo.processInfo.systemUptime }
+
+    private func handleRealtime(_ event: [String: Any]) {
+        if event["type"] as? String == "bibbles.channel_closed" {
+            fail("GPT-Live disconnected. Check your internet, then try again.")
+            return
+        }
+        follow(realtime?.take(event, now: now) ?? [])
+    }
+
+    private func follow(_ steps: [LiveRealtimeFlow.Step]) {
+        for step in steps {
+            switch step {
+            case .speech:
+                idle.touch()
+                speaking = false
+                prepareWhileHearing()
+            case .heard(let text): heard(text, whole: true)
+            case .said(let text): said(text)
+            case .task(let id): delegated(id)
+            case .settle: settle()
+            case .expired:
+                // The hour is over. Between tasks Live sleeps, instead of stopping.
+                if sleepEnabled, ready, !isWorking { sleep() } else { fail(Self.ending("expired")) }
+                return
+            case .refused(let code):
+                Diagnostics.log("gptLive", ["providerError": true, "code": String(code.prefix(60))])
+                fail(LiveRealtime.refusal(status: code == "invalid_api_key" ? 401 : 429, body: Data()), permanent: true)
+                return
+            case .trouble(let code):
+                Diagnostics.log("gptLive", ["providerError": true, "code": String(code.prefix(60)), "goesOn": true])
+            }
+        }
+    }
+
+    /// Sends what can go to the voice now, and looks again shortly while something still waits (for the user or the voice to
+    /// finish speaking).
+    private func settle() {
+        settling?.cancel()
+        settling = Task { [weak self] in
+            while let self, !Task.isCancelled, !self.closed, self.ready, self.realtime != nil {
+                self.follow(self.realtime?.late(now: self.now) ?? [])
+                for event in self.realtime?.next(now: self.now) ?? [] { self.peer?.send(event) }
+                guard self.realtime?.isWaiting == true else { return }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
+    }
+
+    /// What the worker has to say goes to the voice: to GPT-Live as it is, to Realtime Mini as the task's result.
+    private func tellVoice(_ event: [String: Any]) -> Bool {
+        guard realtime != nil else { return peer?.send(event) == true }
+        guard ready, let peer, let text = event["content"] as? String else { return false }
+        let sends = realtime?.tell(text, spoken: event["type"] as? String == "session.commentary.append",
+                                   moreComes: mini?.hasNewRequest == true, now: now) ?? []
+        for event in sends { guard peer.send(event) else { return false } }
+        settle()
+        return true
+    }
+
+    /// OpenAI didn't take the session: once more without the setting it names, then with none; then GPT-Live is the voice, as
+    /// in the first pair.
+    private func leaveOutOfRealtime(_ status: Int, _ body: Data) {
+        let next = LiveRealtime.form(after: realtimeForm, status: status, body: body)
+        Diagnostics.log("gptLive", ["realtime": "refused", "status": status, "names": LiveRealtime.refused(body),
+                                    "form": realtimeForm.rawValue, "next": next?.rawValue ?? "GPT-Live"])
+        if let next { realtimeForm = next } else {
+            usesRealtime = false
+            mini?.tellsWhole = false
+            cascadeNote = "Realtime Mini didn't start (\(status)) · GPT-Live 1.2 + \(worker.shortName)"
+        }
+    }
+
     private func becomeReady() {
         guard !ready, !closed else { return }
         ready = true
@@ -535,8 +669,15 @@ final class GPTLiveAdapter {
         failedWakes = 0
         deadline?.cancel()
         sessionStarted = Date()
-        idle = LiveIdleClock(limit: LiveSleepSettings.after)
+        // Realtime Mini's silence costs nothing: it sleeps later.
+        idle = LiveIdleClock(limit: realtime == nil ? LiveSleepSettings.after : max(LiveSleepSettings.after, LiveRealtime.sleepsAfter))
         if !miniSession { sendAnchor() }
+        if realtime != nil, let input = realtimeInput {
+            for item in LiveRealtime.items(input) { peer?.send(item) }
+            realtime?.woke()
+            settle()
+        }
+        realtimeInput = nil
         if announcedReady {
             isResting = false
             setRest(.awake)
@@ -546,7 +687,8 @@ final class GPTLiveAdapter {
         }
         if share && !miniSession { startScreen() }
         if miniSession {
-            actions?.onStep("Cascade (test) · Say a task")
+            let note = usesRealtime ? "Cascade (test) · with \(worker.shortName) · Say a task" : "Cascade (test) · Say a task"
+            actions?.onStep(cascadeNote ?? note)
         } else if let cascadeNote {
             actions?.onStep(cascadeNote)
         }
@@ -635,6 +777,7 @@ final class GPTLiveAdapter {
     /// A task is working, or about to: Live stays awake however long it takes.
     private var isWorking: Bool {
         if calls.pending > 0 || calls.responseActive || actions?.isWorking == true || mini?.isWorking == true { return true }
+        if realtime?.isBusy == true { return true }
         return delegationOpen && Date().timeIntervalSince(lastWork) < Self.silentTaskLimit
     }
 
@@ -837,11 +980,14 @@ final class GPTLiveAdapter {
         screenTask?.cancel()
         screenTask = nil
         feed.stop()
+        settling?.cancel()
+        settling = nil
         mini?.sessionEnded()
         if ready {
-            peer?.send(GPTLive.close())
+            if realtime == nil { peer?.send(GPTLive.close()) }
             logSession(reason: reason)
         }
+        realtime = nil
         peer?.close()
         peer = nil
         ready = false
@@ -854,16 +1000,18 @@ final class GPTLiveAdapter {
     private func logSession(reason: String) {
         let elapsed = Date().timeIntervalSince(sessionStarted)
         let video = share && !miniSession
-        let backend = miniSession ? LiveMiniWire.name : self.backend
-        let voice = bill.voiceCost(video: video, elapsed: elapsed)
+        let backend = miniSession ? worker.name : self.backend
+        let voice = realtime?.bill.cost ?? bill.voiceCost(video: video, elapsed: elapsed)
         let backendCost = bill.backendCost
         let cost = voice + backendCost + wakeCost
         runCost += cost
         let tokens = bill.backendTokens
         if miniSession {
             // Two companies, two bills: a line for each.
-            LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: "live", model: "GPT-Live 1.2 (voice)",
-                                                          inputTokens: nil, outputTokens: nil, cost: voice + wakeCost,
+            LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: "live",
+                                                          model: realtime == nil ? "GPT-Live 1.2 (voice)" : LiveRealtime.name + " (voice)",
+                                                          inputTokens: realtime?.bill.inputTokens, outputTokens: realtime?.bill.outputTokens,
+                                                          cost: voice + wakeCost,
                                                           milliseconds: Int(elapsed * 1_000)))
             if miniCalls > 0 {
                 LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: "live", model: "\(backend) (tasks)",
@@ -882,22 +1030,27 @@ final class GPTLiveAdapter {
                                     "wakeCost": String(format: "%.5f", wakeCost),
                                     "usage": bill.summary(video: video, elapsed: elapsed, backendModel: backend,
                                                           delegations: delegations, tools: toolCalls)])
+        if let realtime { Diagnostics.log("gptLive", ["realtime": realtime.bill.summary]) }
         wakeCost = 0
     }
 
     // MARK: The cascade
 
-    /// Turned on in Settings, with the OpenRouter key saved: MiniMax does this run's tasks. Otherwise nothing changes.
+    /// Turned on in Settings, with the worker's key saved: MiniMax (or Haiku) does this run's tasks. Otherwise nothing changes.
     private func startCascade() {
         guard LiveCascadeSettings.enabled else { return }
-        guard let key = try? LocalBackend.key(.openrouter) else {
-            cascadeNote = "Cascade off: no OpenRouter key · GPT Sol 6.2"
-            Diagnostics.log("gptLive", ["cascade": "off", "why": "noOpenRouterKey"])
+        let pair = LiveCascadeSettings.pair, worker = pair.worker
+        guard let key = try? LocalBackend.key(worker == .haiku ? .anthropic : .openrouter) else {
+            cascadeNote = "Cascade off: no \(worker.keyName) key · GPT Sol 6.2"
+            Diagnostics.log("gptLive", ["cascade": "off", "why": "no\(worker.keyName)Key"])
             return
         }
-        let system = LiveActions.standingInstructions() + LiveMiniWire.part
+        self.worker = worker
+        usesRealtime = pair.usesRealtime
+        realtimeForm = UserDefaults.standard.string(forKey: LiveRealtime.formKey).flatMap(LiveRealtime.Form.init) ?? .full
+        let system = LiveActions.standingInstructions() + worker.part
         let tools = LiveMiniWire.tools(LiveActions.declarations(gemini: false, guided: true, layout: .fields))
-        mini = LiveMiniRun(system: system, tools: tools, provider: LocalBackend.privacy, session: UUID().uuidString, hooks: LiveMiniRun.Hooks(
+        mini = LiveMiniRun(worker: worker, system: system, tools: tools, provider: LocalBackend.privacy, session: UUID().uuidString, hooks: LiveMiniRun.Hooks(
             act: { [weak self] name, input in await self?.miniAct(name, input) ?? ["error": "Live was stopped."] },
             cancelStep: { [weak self] in
                 guard let self, let id = self.miniStep else { return }
@@ -906,12 +1059,13 @@ final class GPTLiveAdapter {
             picture: { [weak self] in await self?.windowPicture() },
             send: { [weak self] body, seconds, isNew in
                 guard let self, !self.closed else { throw CancellationError() }
-                var request = try LocalBackend.openRouterRequest(path: "chat/completions", json: [:], key: key)
+                var request = try worker == .haiku ? LocalBackend.anthropicRequest(body: [:], key: key)
+                    : LocalBackend.openRouterRequest(path: "chat/completions", json: [:], key: key)
                 request.httpBody = body
                 request.timeoutInterval = seconds
                 return try await self.reply(to: request, isNew: isNew)
             },
-            tell: { [weak self] event in self?.peer?.send(event) == true },
+            tell: { [weak self] event in self?.tellVoice(event) == true },
             onStep: { [weak self] step in self?.actions?.onStep(step) },
             spent: { [weak self] usage, seconds in
                 self?.bill.backend(usage.response, charged: usage.cost)
@@ -934,10 +1088,11 @@ final class GPTLiveAdapter {
         Diagnostics.log("gptLive", ["cascade": "on", "systemChars": system.count,
                                     "toolsChars": (try? LiveMiniWire.data(tools))?.count ?? 0])
         actions?.keysFirst = true
+        mini?.tellsWhole = usesRealtime
         mini?.warmUp()
     }
 
-    /// Requests to MiniMax go over a connection that stays open for the whole run.
+    /// Requests to the worker go over a connection that stays open for the whole run.
     /// `isNew`: the one that is open may be the reason nothing came.
     private func reply(to request: URLRequest, isNew: Bool) async throws -> LiveMiniWire.Reply {
         if isNew {
@@ -987,6 +1142,7 @@ final class GPTLiveAdapter {
     private func dropCascade(_ why: String) {
         guard let run = mini else { return }
         mini = nil
+        usesRealtime = false
         run.end()
         actions?.keysFirst = false
         cascadeNote = "Cascade off · GPT Sol 6.2"
@@ -1078,12 +1234,13 @@ final class GPTLiveAdapter {
     /// dropped) sends Live back to sleep instead, twice; a refused key, a broken microphone or model stop it.
     private func fail(_ message: String, permanent: Bool = false) {
         guard !closed else { return }
+        let message = usesRealtime ? message.replacingOccurrences(of: "GPT-Live", with: voiceName) : message
         if !permanent, isResting, connecting, sleeper != nil, failedWakes < 2 {
             failedWakes += 1
             Diagnostics.log("gptLive", ["wake": "sessionFailed", "times": failedWakes])
             endSession(reason: "wakeFailed")
             asleepSince = Date()
-            listenAgain(hint: "Couldn't reach GPT-Live · say it again")
+            listenAgain(hint: "Couldn't reach \(voiceName) · say it again")
             watchOtherAudio()
             return
         }
@@ -1115,7 +1272,7 @@ final class GPTLiveAdapter {
         }
         Diagnostics.log("gptLive", ["ended": true, "seconds": Int(Date().timeIntervalSince(runStarted)),
                                     "asleepSeconds": Int(asleepSeconds), "wakes": wakes, "emptyWakes": emptyWakes,
-                                    "cost": String(format: "%.4f", runCost), "backend": mini == nil ? backend : LiveMiniWire.model])
+                                    "cost": String(format: "%.4f", runCost), "backend": mini == nil ? backend : worker.model])
         actions?.stop()
     }
 }

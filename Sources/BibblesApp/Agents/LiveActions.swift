@@ -757,6 +757,9 @@ final class LiveActions {
             guard let element = cache.entry(id)?.element else { return gone(id, in: app) }
             raiseWindow(of: element, in: app)
             let final = ScreenSafety.blockedWord(in: control.title) != nil
+            // A tile known only by its place: with the mouse, as a page's plain group may take a press and do nothing.
+            executor.usesMouse = ["AXGroup", "AXImage"].contains(control.role)
+            defer { executor.usesMouse = false }
             // The exact element: the executor checks it and what is under it, then clicks, with no search by name.
             return await runAction(.pressElement(element, label: label, final: final), in: app, done: "Clicked \(label)")
         case "type_text":
@@ -798,15 +801,28 @@ final class LiveActions {
         case "scroll":
             let down = args["direction"]?.lowercased() != "up"
             onStep(down ? "Scrolling down…" : "Scrolling up…")
-            return await runAction(.scroll(at: nil, dx: 0, dy: down ? -6 : 6), in: app, done: down ? "Scrolled down" : "Scrolled up")
+            let lines = scrollLines(in: app)
+            return await runAction(.scroll(at: nil, dx: 0, dy: down ? -lines : lines), in: app, done: down ? "Scrolled down" : "Scrolled up")
         default:
             return ["error": "Unknown tool."]
         }
     }
 
+    /// How far one scroll goes. MiniMax's: most of a window, with a little of what was there before (a page of flights took
+    /// a dozen small ones, each with an answer of its own). A line is about 35 points on a web page.
+    private func scrollLines(in app: NSRunningApplication) -> Int32 {
+        guard keysFirst, let window = ScreenAX.element(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedWindowAttribute),
+              let height = ScreenAX.frame(of: window)?.height else { return 6 }
+        return Int32(min(6, max(2, (height * 0.7 / 35 / 4).rounded()))) * 4
+    }
+
     /// Return that sends a message (a chat app) or runs a command (a terminal, or an editor's terminal panel):
     /// the user says OK first.
     private func sends(_ keys: String, in app: NSRunningApplication) -> Bool {
+        // A button that has the keyboard is pressed by these: asked as for a click on it.
+        if ["return", "enter", "space"].contains(keys),
+           let focused = ScreenAX.element(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedUIElementAttribute),
+           ScreenAX.string(focused, kAXRoleAttribute) == "AXButton", ScreenSafety.blockedWord(in: ScreenAX.title(focused)) != nil { return true }
         guard ["return", "enter"].contains(keys) else { return false }
         if Self.chatApps.contains(where: { (app.localizedName ?? "").lowercased().contains($0) }) { return true }
         if Self.terminalApps.contains(app.bundleIdentifier ?? "") { return true }
@@ -900,7 +916,7 @@ final class LiveActions {
         guard let front = Self.frontApp() else { return outcome.merging(["app": "none in front"]) { first, _ in first } }
         cache.attach(front)
         if !isRead || cache.isStale { cache.refresh() }
-        let delta = LiveScreenDelta.make(before: before, after: cache.state(for: front))
+        let delta = LiveScreenDelta.make(before: before, after: cache.state(for: front), pageLines: keysFirst ? 70 : LiveScreenDelta.limit)
         return outcome.merging(delta) { first, _ in first }
     }
 
@@ -955,7 +971,12 @@ final class LiveActions {
 
     /// MiniMax does the steps (Live's cascade): it is given the app's shortcuts and works by keyboard first, and steps wait
     /// only as long as the screen needs. Off: everything is as without the cascade.
-    var keysFirst = false
+    var keysFirst = false {
+        didSet {
+            cache.namesTiles = keysFirst
+            cache.markStale()
+        }
+    }
     /// The shortcut pressed last without anything to see.
     private var quietKeys = ""
 
@@ -1154,7 +1175,11 @@ final class LiveActions {
         let display = CGRect(x: screen.frame.minX, y: primaryHeight - screen.frame.maxY,
                              width: screen.frame.width, height: screen.frame.height)
         _ = cache.current(for: app)
-        let converted = LiveAgentSteps.toDisplay(objects.map(ScreenPlanParser.normalized), window: windowFrame ?? display,
+        let placed: [[String: Any]]
+        do { placed = try objects.map { try LiveGrid.spot(ScreenPlanParser.normalized($0)) } } catch {
+            return ["error": (error as? LiveStepProblem)?.message ?? "The steps couldn't be read."]
+        }
+        let converted = LiveAgentSteps.toDisplay(placed, window: windowFrame ?? display,
                                                  display: display) { id in self.cache.entry(id)?.control.center }
         let objectsOnDisplay: [[String: Any]]
         switch converted {
@@ -1259,21 +1284,60 @@ final class LiveActions {
             Diagnostics.log("live", ["showDesktop": "exitFullScreen", "windows": leftFullScreen])
             return leftFullScreen > 0 ? ["ok": "Left full screen."] : ["error": "Nothing in front is in full screen."]
         }
-        var hidden: [pid_t] = []
-        for app in NSWorkspace.shared.runningApplications
-        where app.activationPolicy == .regular && app.processIdentifier != own && !app.isHidden && !app.isTerminated {
-            if app.hide() { hidden.append(app.processIdentifier) }
+        let shown = NSWorkspace.shared.runningApplications.filter {
+            $0.activationPolicy == .regular && $0.processIdentifier != own && !$0.isHidden && !$0.isTerminated
         }
+        // What an app answers says little (24 Dec: none said it hid, and Safari stayed in front): the screen decides.
+        shown.forEach { _ = $0.hide() }
+        var left = await Self.windowsGone()
+        var way = 1
+        if !left.isEmpty {
+            way = 2
+            for app in left {
+                AXUIElementSetAttributeValue(AXUIElementCreateApplication(app.processIdentifier), kAXHiddenAttribute as CFString, kCFBooleanTrue)
+            }
+            left = await Self.windowsGone()
+        }
+        if !executor.stopRequested, let last = NSWorkspace.shared.frontmostApplication,
+           left.contains(where: { $0.processIdentifier == last.processIdentifier }), LiveSecurity.inputProblem(in: last) == nil {
+            way = 3
+            ScreenAX.postKey(4, flags: .maskCommand) // cmd+h, as a person hides an app
+            left = await Self.windowsGone()
+        }
+        let hidden = shown.map(\.processIdentifier).filter { pid in !left.contains { $0.processIdentifier == pid } }
         if !hidden.isEmpty {
             hiddenForDesktop = (hidden, front.flatMap { $0.processIdentifier == own ? nil : $0.processIdentifier })
         }
-        try? await Task.sleep(nanoseconds: 400_000_000)
         cache.detach()
-        Diagnostics.log("live", ["showDesktop": "desktop", "hidden": hidden.count, "leftFullScreen": leftFullScreen])
+        Diagnostics.log("live", ["showDesktop": "desktop", "hidden": hidden.count, "still": left.count, "way": way, "leftFullScreen": leftFullScreen])
+        guard left.isEmpty else {
+            let names = left.prefix(3).map { $0.localizedName ?? "An app" }.joined(separator: ", ")
+            return ["error": "The desktop isn't showing: \(names) didn't hide, and its window is still on the screen."]
+        }
         var done = hidden.isEmpty ? "The desktop is showing."
             : "Showing the desktop: hid \(hidden.count) app\(hidden.count == 1 ? "" : "s") (nothing was closed; restore brings them back)."
         if leftFullScreen > 0 { done = "Left full screen. " + done }
         return ["ok": done]
+    }
+
+    /// The ordinary apps with a window on the screen now, as the window server shows it.
+    private static func appsOnScreen() -> [NSRunningApplication] {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        let own = ProcessInfo.processInfo.processIdentifier
+        return LiveWindows.owners(list).compactMap { pid -> NSRunningApplication? in
+            guard pid != own, let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy == .regular, !app.isTerminated else { return nil }
+            return app
+        }
+    }
+
+    /// Waits for every app's windows to leave the screen; the apps that still have one after a second.
+    private static func windowsGone() async -> [NSRunningApplication] {
+        let deadline = Date().addingTimeInterval(1)
+        while true {
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            let left = appsOnScreen()
+            if left.isEmpty || Date() >= deadline || Task.isCancelled { return left }
+        }
     }
 
     /// The apps show_desktop hid come back, and the one that was in front comes to the front again.
@@ -1584,12 +1648,23 @@ final class LiveActions {
     /// Opens the address in the browser the user named, else the one they are in, else their default browser
     /// (no setting changed), then waits for the page to fill in (10 s at most) so the result can list it.
     private func openWebsite(_ raw: String, browser named: String?) async -> [String: Any] {
-        guard let url = AppLauncher.websiteURL(from: raw) else {
+        guard var url = AppLauncher.websiteURL(from: raw) ?? LiveSpokenAddress.written(raw).flatMap(AppLauncher.websiteURL(from:)) else {
             return ["error": "Give a full web address, for example https://www.makemytrip.com."]
         }
-        let host = url.host ?? "the website"
         var chosen: URL?
         var note = ""
+        if keysFirst, let given = url.host, await Self.siteExists(given) == false {
+            // An address that was heard: the same one with "9" for "nine", if there is a site at it.
+            for other in LiveSpokenAddress.spellings(given) where await Self.siteExists(other) == true {
+                guard let moved = LiveSpokenAddress.moved(url, to: other) else { continue }
+                url = moved
+                note = " There is no site at \(given), so this is \(other): tell the user."
+                break
+            }
+            if note.isEmpty { note = " No site was found at \(given): check the page. If it isn't there, search the web for the name." }
+            Diagnostics.log("live", ["website": "notFound", "respelled": url.host != given])
+        }
+        let host = url.host ?? "the website"
         let named = (named ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let wantsDefault = named.lowercased().contains("default")
         if !named.isEmpty, !wantsDefault {
@@ -1649,15 +1724,68 @@ final class LiveActions {
                              started: keysFirst ? .distantPast : started, isRead: keysFirst && !cache.isStale)
     }
 
+    /// Whether there is an address of that name, asked as the browser would. nil: the Mac can't tell now (offline, slow).
+    nonisolated private static func siteExists(_ host: String) async -> Bool? {
+        let (answers, feed) = AsyncStream<Bool?>.makeStream()
+        Task.detached {
+            var found: UnsafeMutablePointer<addrinfo>?
+            let status = getaddrinfo(host, "443", nil, &found)
+            if let found { freeaddrinfo(found) }
+            feed.yield(status == 0 ? true : status == EAI_NONAME ? false : nil)
+        }
+        let limit = Task {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            feed.yield(nil)
+        }
+        defer { limit.cancel(); feed.finish() }
+        for await answer in answers { return answer }
+        return nil
+    }
+
     /// A browser: one Bibbles knows, or an app macOS lists for web addresses.
     private static func opensWebPages(_ app: URL, for url: URL) -> Bool {
         if let id = Bundle(url: app)?.bundleIdentifier, ScreenSnapshot.browserIDs.contains(id) { return true }
         return NSWorkspace.shared.urlsForApplications(toOpen: url).contains { $0.standardizedFileURL == app.standardizedFileURL }
     }
 
+    /// Whether the app has a window a person can see. A running one shows it at once; one that starts may take a while
+    /// (5 s after it says it has started, 20 s at most).
+    private func showsWindow(_ app: NSRunningApplication, starting: Bool, within limit: TimeInterval = 0.9) async -> Bool {
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        let began = Date()
+        var ready = began
+        while !executor.stopRequested, !Task.isCancelled {
+            // (The Finder's desktop is no window.)
+            if let window = ScreenAX.element(appElement, kAXFocusedWindowAttribute), ScreenAX.string(window, kAXRoleAttribute) != "AXScrollArea",
+               ScreenAX.value(window, kAXMinimizedAttribute) as? Bool != true { return true }
+            if Self.appsOnScreen().contains(where: { $0.processIdentifier == app.processIdentifier }) { return true }
+            let now = Date()
+            if starting, !app.isFinishedLaunching { ready = now }
+            if now.timeIntervalSince(ready) >= (starting ? 5 : limit) || now.timeIntervalSince(began) >= 20 { return false }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return false
+    }
+
+    /// An app of the menu bar, or one that works unseen: opened, and not waited for to be in front.
+    private func openHelper(_ name: String, _ url: URL) async -> [String: Any] {
+        let before = Self.frontApp().map { cache.state(for: $0) }
+        let started = Date()
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        guard (try? await NSWorkspace.shared.openApplication(at: url, configuration: configuration)) != nil else {
+            return ["error": "\(name) didn't open."]
+        }
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        Diagnostics.log("live", ["helperOpened": true])
+        return await changes(["ok": "Opened \(name). It works from the menu bar or in the background, so it may show no window."],
+                             since: before, started: started)
+    }
+
     private func openApp(_ name: String) async -> [String: Any] {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, !ScreenApps.isNeverSwitch(name) else { return ["error": "Bibbles doesn't open that app."] }
+        if let view = LiveWindows.view(named: name) { return await showDesktop(view) }
         let target = Self.target(named: name)
         guard let target else {
             return ["error": "No app called \(name) was found by name. If it exists under another name, try open_app " +
@@ -1670,16 +1798,27 @@ final class LiveActions {
         if let early, early.name == target.name {
             opening = await early.task.value
         } else {
-            opening = await ScreenApps.activate(target, settle: keysFirst ? 0 : 0.6)
+            if let url = target.bundleURL, LiveWindows.isHelper(Bundle(url: url)?.infoDictionary) { return await openHelper(target.name, url) }
+            opening = await ScreenApps.activate(target, settle: keysFirst ? 0 : 0.6, leaves: true)
         }
         guard let app = opening else {
             return ["error": "\(target.name) didn't come to the front. Try open_app once more."]
         }
-        // A starting app can be in front before its window is: wait for the window (5 s at most).
-        let appElement = AXUIElementCreateApplication(app.processIdentifier)
-        let windowDeadline = Date().addingTimeInterval(5)
-        while ScreenAX.element(appElement, kAXFocusedWindowAttribute) == nil, Date() < windowDeadline, !executor.stopRequested {
-            try? await Task.sleep(nanoseconds: 100_000_000)
+        if !(await showsWindow(app, starting: target.processID == nil)), !executor.stopRequested {
+            // In front, but nothing to see (its last window was closed, or is in the Dock): open it again, as a click on its
+            // Dock icon does, and it makes or brings back one.
+            if let url = app.bundleURL ?? target.bundleURL {
+                let configuration = NSWorkspace.OpenConfiguration()
+                configuration.activates = true
+                _ = try? await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
+            }
+            let shows = await showsWindow(app, starting: false, within: 4)
+            Diagnostics.log("live", ["openedAgain": true, "window": shows])
+            if !shows {
+                cache.turn(to: app)
+                return ["error": "\(app.localizedName ?? target.name) is in front but shows no window. Make one (press_keys cmd+n) "
+                        + "or look at the screen before going on."]
+            }
         }
         // An app that just started still fills its window: its list is read once that has settled (1 s at most).
         if keysFirst { cache.turn(to: app) }
