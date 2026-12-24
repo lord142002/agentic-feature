@@ -1301,7 +1301,7 @@ final class RealtimeSession: ObservableObject {
                 Diagnostics.log("realtime", ["liveDirectReady": brand])
                 self.phase = .listening
                 self.status = self.desktopVoice ? "\(brand) · Mic only" : "\(brand) · Listening · Say a task"
-                self.privacyStatus = self.desktopVoice ? nil : "Sharing the window in front with \(brand) · password boxes hidden"
+                self.privacyStatus = self.desktopVoice ? nil : self.gptLivePrivacy(brand)
                 // GPT-Live hears the mic itself (WebRTC): no mic frames come here to turn the
                 // "Thinking" shown while connecting into the listening look, so it stayed on screen.
                 LiveCompanion.shared.idle()
@@ -1354,11 +1354,17 @@ final class RealtimeSession: ObservableObject {
             LiveCompanion.shared.thinking()
         case .awake:
             restStatus = nil
-            privacyStatus = desktopVoice ? nil : "Sharing the window in front with \(brand) · password boxes hidden"
+            privacyStatus = desktopVoice ? nil : gptLivePrivacy(brand)
             status = desktopVoice ? "\(brand) · Mic only" : "\(brand) · Listening · Say a task"
             LiveCompanion.shared.idle()
         }
         onActivityChanged?()
+    }
+
+    /// Who gets the window in front: GPT-Live all the time, or, in the cascade, MiniMax and its helper for a task.
+    private func gptLivePrivacy(_ brand: String) -> String {
+        gptLive?.isCascade == true ? "MiniMax sees the window in front only during a task · password boxes hidden"
+            : "Sharing the window in front with \(brand) · password boxes hidden"
     }
 
     /// Permission revocation has no public notification; a low-rate timer complements

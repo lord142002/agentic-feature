@@ -389,18 +389,6 @@ struct GPTLiveBill: Equatable {
         static let input = 2.00, cached = 0.10, cacheWrite = 2.50, output = 10.00
     }
 
-    /// A backend model's prices per million tokens.
-    struct Rates: Hashable {
-        var input, cached, cacheWrite, output: Double
-        static let sol = Rates(input: Price.input, cached: Price.cached, cacheWrite: Price.cacheWrite, output: Price.output)
-        /// The cascade's backend (OpenAI's price list, 24 Dec).
-        static let terra = Rates(input: 1.00, cached: 0.05, cacheWrite: 1.25, output: 5.00)
-    }
-
-    /// The prices of the responses counted from now on: Sol's, unless the cascade's Terra answers.
-    var rates = Rates.sol
-    private var ratesByResponse: [String: Rates] = [:]
-
     /// The latest totals GPT-Live sent (each update replaces the last; they are not added up).
     private(set) var seconds = 0.0
     private(set) var activeSeconds: Double?
@@ -409,6 +397,8 @@ struct GPTLiveBill: Equatable {
     private(set) var usageRatio: Double?
     /// Each backend response once, by its id.
     private(set) var responses: [String: Tokens] = [:]
+    /// What an answer cost, when its price isn't Sol's (the cascade's).
+    private var charged: [String: Double] = [:]
     /// The response counted last.
     private(set) var last: Tokens?
 
@@ -440,9 +430,14 @@ struct GPTLiveBill: Equatable {
                             output: Self.count(usage["output_tokens"]), reasoning: Self.count(outputDetails["reasoning_tokens"]))
         guard tokens.input + tokens.output > 0 else { return false }
         responses[id] = tokens
-        ratesByResponse[id] = rates
         last = tokens
         return true
+    }
+
+    /// An answer from another model than Sol, with what it cost.
+    mutating func backend(_ response: [String: Any], charged cost: Double) {
+        let id = "charged-\(responses.count)"
+        if backend(response.merging(["id": id]) { $1 }) { charged[id] = cost }
     }
 
     var backendTokens: Tokens { responses.values.reduce(Tokens(), +) }
@@ -466,13 +461,10 @@ struct GPTLiveBill: Equatable {
     }
 
     var backendCost: Double {
-        Dictionary(grouping: responses.keys) { ratesByResponse[$0] ?? .sol }.reduce(0) { cost, group in
-            let (rates, ids) = group
-            let tokens = ids.compactMap { responses[$0] }.reduce(Tokens(), +)
-            let plain = max(0, tokens.input - tokens.cached - tokens.cacheWrite)
-            return cost + (Double(plain) * rates.input + Double(tokens.cached) * rates.cached
-                           + Double(tokens.cacheWrite) * rates.cacheWrite + Double(tokens.output) * rates.output) / 1_000_000
-        }
+        let tokens = responses.filter { charged[$0.key] == nil }.values.reduce(Tokens(), +)
+        let plain = max(0, tokens.input - tokens.cached - tokens.cacheWrite)
+        return charged.values.reduce(0, +) + (Double(plain) * Price.input + Double(tokens.cached) * Price.cached + Double(tokens.cacheWrite) * Price.cacheWrite
+                + Double(tokens.output) * Price.output) / 1_000_000
     }
 
     /// The cost log's line for one awake session.

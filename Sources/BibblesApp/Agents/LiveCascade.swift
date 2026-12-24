@@ -1,14 +1,14 @@
 #if BIBBLES_DEVELOPER
 import Foundation
 
-// Live's cascade (Settings → Developer → Live cascade; off unless turned on). Terra does each task as GPT-Live's
-// backend, at half Sol's price. Where it gets stuck, Sonnet does the stuck step: Bibbles calls it while Terra's tool
-// call waits, runs its steps with the same Live tools and checks, and answers Terra's call with how it went. Terra
-// then goes on. GPT-Live's session never changes model during a task, so Terra keeps reading its cache.
+// Live's cascade (Settings → Developer → Live cascade; off unless turned on). MiniMax does each task (`LiveMiniRun`).
+// Where it gets stuck, Sonnet does the stuck step: Bibbles calls it while MiniMax's tool call waits, runs its steps with
+// the same Live tools and checks, and answers MiniMax's call with how it went. MiniMax then goes on in the same
+// conversation, so it keeps reading its cache.
 //
 // Why help comes on a sign of trouble and then hands back (research, 24 Dec): small models that called a large one
 // only where they were stuck did 58 to 59 percent of OSWorld's tasks against the large model's 60, 41 to 61 percent
-// cheaper, and sooner. Anything that goes wrong in the cascade leaves Live as it is without it, on Sol.
+// cheaper, and sooner. Without Sonnet (no key, no answer) MiniMax goes on alone.
 //
 // Kept free of AppKit and WebRTC so it can be tested on its own.
 
@@ -19,15 +19,12 @@ enum LiveCascadeSettings {
     static var enabled: Bool { UserDefaults.standard.bool(forKey: enabledKey) }
 }
 
-// MARK: What Terra gets
+// MARK: What the cascade's model gets
 
 enum LiveCascade {
-    static let backendModel = "gpt-6.1-terra"
-    /// The cascade's own memory of OpenAI refusing the cache anchor, so a test of it never changes Live without it.
-    static let anchorRefusedKey = "bibbles.dev.liveCascadeAnchorRefused"
     static let helpTool = "get_help"
 
-    /// Terra asks for help itself: a step it would have given up on ("I can't do that") gets one more way.
+    /// The model asks for help itself: a step it would have given up on ("I can't do that") gets one more way.
     static var helpDeclaration: [String: Any] {
         let problem: [String: Any] = ["type": "string",
                                       "description": "What is stuck and what was tried, in one or two short English sentences."]
@@ -40,59 +37,16 @@ enum LiveCascade {
                 "parameters": parameters]
     }
 
-    static func tools(_ live: [[String: Any]]) -> [[String: Any]] { live + [helpDeclaration] }
-
     /// The one rule that reads differently here (`LiveActions.rules` has the first).
     static let usualRule = "If a step fails, try another way once, then tell the user."
     static let cascadeRule = "If a step fails, fix what its result names or try another way once; if that fails too, call get_help."
 
-    /// Terra's instructions. Unlike Sol's, they come before the conversation in its prompt, where they are cached with
-    /// the tools as long as they never change: so no date here (`dateItem` has it).
-    static func instructions(_ standing: String) -> String {
-        standing.replacingOccurrences(of: usualRule, with: cascadeRule)
+    /// Live's own rules, with the helper in them when there is one.
+    static func instructions(_ standing: String, helper: Bool) -> String {
+        guard helper else { return standing }
+        return standing.replacingOccurrences(of: usualRule, with: cascadeRule)
             + "When a result has \"helper\", a stronger helper did what it says there: never do that again; go on with what is "
             + "left of the request from the controls in that result."
-    }
-
-    /// Today's date, as an item of its own right after the cache anchor: it changes with every session, so before the
-    /// anchor's cache mark it would keep the tools and instructions from ever being read from the cache.
-    static func dateItem(_ line: String) -> [String: Any] {
-        let content: [[String: Any]] = [["type": "input_text", "text": line]]
-        let item: [String: Any] = ["type": "message", "role": "developer", "content": content]
-        return ["type": "response.item.create", "event_id": GPTLive.eventID(), "item": item]
-    }
-
-    /// A few words for GPT-Live to say (in its own words, in the user's language) while the helper takes longer.
-    static let stillWorking = "Still working on it, trying another way. It isn't finished yet."
-    static func commentary(_ text: String) -> [String: Any] {
-        ["type": "session.commentary.append", "event_id": GPTLive.eventID(), "content": text, "delegation_id": NSNull()]
-    }
-
-    /// The event of Bibbles' that an error is about, when it says so.
-    static func about(_ event: [String: Any]) -> String? {
-        let error = event["error"] as? [String: Any] ?? [:]
-        return [event["client_event_id"], error["client_event_id"], error["event_id"]]
-            .compactMap { $0 as? String }.first { !$0.isEmpty }
-    }
-
-    /// Whether an error is OpenAI refusing the words for GPT-Live to say: it names their event; or, naming none, it
-    /// names that kind of event, or refuses a request while they were the last thing sent (`waiting`).
-    static func refusesCommentary(_ event: [String: Any], id: String?, waiting: Bool) -> Bool {
-        guard let id else { return false }
-        if let about = about(event) { return about == id }
-        let error = event["error"] as? [String: Any] ?? [:]
-        let text = ["message", "param", "code", "type"].compactMap { error[$0] as? String }.joined(separator: " ").lowercased()
-        if text.contains("commentary") || text.contains("delegation_id") { return true }
-        return waiting && ["invalid", "unknown", "unsupported", "not_allowed"].contains { text.contains($0) }
-    }
-
-    /// The cascade was left, and nothing was asked of Sol yet: whether an error is about the change to Sol (`update`,
-    /// its event). Any other is about what the cascade had sent before.
-    static func isAboutSol(_ event: [String: Any], update: String?) -> Bool {
-        if let about = about(event) { return about == update }
-        let error = event["error"] as? [String: Any] ?? [:]
-        return error["code"] as? String == "responses_validation_failed"
-            && !(error["message"] as? String ?? "").lowercased().contains("terra")
     }
 }
 
@@ -111,7 +65,7 @@ enum LiveStuck {
         case repeated
         /// Three steps in a row changed nothing (`LiveLoopGuard`).
         case loop
-        /// Terra asked.
+        /// MiniMax asked.
         case asked
     }
 
@@ -122,9 +76,9 @@ enum LiveStuck {
         case read
         /// Nothing to tell from it: a key or a scroll with no visible effect.
         case neutral
-        /// A click that changed nothing visible: often fine (a copy button), so Terra goes on once.
+        /// A click that changed nothing visible: often fine (a copy button), so MiniMax goes on once.
         case quiet
-        /// The result names what to fix (a wrong field, an id that is gone): Terra gets one go at it.
+        /// The result names what to fix (a wrong field, an id that is gone): MiniMax gets one go at it.
         case fixable
         case stuck(Reason)
         /// The user stopped it, said no, or is the only one who may go on: help never comes.
@@ -167,7 +121,7 @@ enum LiveStuck {
             if let text, text.hasPrefix("stopped: "), text.contains("changed nothing") { return .stuck(.loop) }
         }
         if let problem {
-            // An act stops before a step the user is asked about: Terra calls it on its own next.
+            // An act stops before a step the user is asked about: MiniMax calls it on its own next.
             if problem.contains("needs the user's confirmation") { return .neutral }
             if has(usersOwn, in: problem) { return .usersOwn }
             if problem.contains("no visible result") { return .quiet }
@@ -196,8 +150,8 @@ enum LiveStuck {
 ///   a row changed nothing;
 /// - after a second try in a row that came to nothing (a click with no visible effect, a result that named what to
 ///   fix, the same screen read again);
-/// - when Terra asks for it, once something was tried.
-/// The first help does the stuck step and Terra goes on; the second does all that is left. Never more, never after the
+/// - when MiniMax asks for it, once something was tried.
+/// The first help does the stuck step and MiniMax goes on; the second does all that is left. Never more, never after the
 /// helper couldn't either, and never where only the user can go on.
 struct LiveHelpPolicy: Equatable {
     /// What the helper does.
@@ -219,7 +173,7 @@ struct LiveHelpPolicy: Equatable {
 
     enum Asked: Equatable {
         case help(Help)
-        /// Why not: Terra's result.
+        /// Why not: MiniMax's result.
         case no(String)
     }
 
@@ -245,7 +199,7 @@ struct LiveHelpPolicy: Equatable {
         request = next
     }
 
-    /// A tool ran for Terra: the help it needs now, if any.
+    /// A tool ran for MiniMax: the help it needs now, if any.
     mutating func ran(_ tool: String, input: [String: Any], response: [String: Any]) -> Help? {
         let sign = LiveStuck.sign(tool, response)
         let call = tool + " " + LiveHelpWire.text(input)
@@ -276,7 +230,7 @@ struct LiveHelpPolicy: Equatable {
         return signs >= Self.signsForHelp ? help(.again) : nil
     }
 
-    /// Terra called get_help.
+    /// MiniMax called get_help.
     mutating func asked() -> Asked {
         if usersOwn { return .no("Only the user can go on from here: tell them what to do.") }
         if tried == 0 { return .no("Nothing has been tried yet. Do it yourself with your tools; call get_help only if that doesn't work.") }
@@ -396,7 +350,7 @@ enum LiveHelpWire {
         /// The user's last words.
         var said: String
         var steps: [LiveHelpPolicy.Step]
-        /// The stuck call with its result, or what Terra said is stuck.
+        /// The stuck call with its result, or what MiniMax said is stuck.
         var stuck: String
         var scope: LiveHelpPolicy.Scope
         var today: String
@@ -506,6 +460,14 @@ struct LiveHelpBill: Equatable {
         output += count("output_tokens")
     }
 
+    mutating func add(_ other: LiveHelpBill) {
+        calls += other.calls
+        input += other.input
+        read += other.read
+        written += other.written
+        output += other.output
+    }
+
     var allInput: Int { input + read + written }
 }
 
@@ -581,6 +543,7 @@ final class LiveHelper {
     private let act: (String, [String: Any]) async -> [String: Any]
     private let picture: () async -> Data?
     private let isStop: (String) -> Bool
+    private let onAnswer: (LiveHelpBill) -> Void
     private let clock: () -> Double
 
     private(set) var bill = LiveHelpBill()
@@ -591,7 +554,6 @@ final class LiveHelper {
     private var request: Task<Reply, Error>?
     private var stopping = false
     private var yielding = false
-    private var leaving = false
     private var words = ""
     private var phrase = ""
     private var lastWord = -Double.infinity
@@ -599,7 +561,8 @@ final class LiveHelper {
 
     init(model: String, effort: String, tools: [[String: Any]], send: @escaping (Data, Double) async throws -> Reply,
          act: @escaping (String, [String: Any]) async -> [String: Any], picture: @escaping () async -> Data?,
-         isStop: @escaping (String) -> Bool, clock: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime }) {
+         isStop: @escaping (String) -> Bool, spent onAnswer: @escaping (LiveHelpBill) -> Void = { _ in },
+         clock: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime }) {
         self.model = model
         self.effort = effort
         self.tools = tools
@@ -607,6 +570,7 @@ final class LiveHelper {
         self.act = act
         self.picture = picture
         self.isStop = isStop
+        self.onAnswer = onAnswer
         self.clock = clock
     }
 
@@ -620,12 +584,6 @@ final class LiveHelper {
     /// The user asked for something new: the step it is on ends, then it hands back.
     func yield() {
         yielding = true
-        request?.cancel()
-    }
-
-    /// The cascade is left while it works: the step it is on ends, then it hands back what it did.
-    func handBack() {
-        leaving = true
         request?.cancel()
     }
 
@@ -672,12 +630,14 @@ final class LiveHelper {
                 return ended ?? gaveOut("noAnswer")
             }
             spent += clock() - started
+            let answer = LiveHelpWire.answer(reply.data)
+            // Counted first: an answer that came is paid for, whatever happens next.
+            if let answer { count(answer.usage) }
             if let ended { return ended }
             guard (200..<300).contains(reply.status) else {
                 return gaveOut("http\(reply.status)", lasting: LiveHelpWire.lasting(reply.status, reply.data))
             }
-            guard let answer = LiveHelpWire.answer(reply.data) else { return gaveOut("unreadable") }
-            bill.add(answer.usage)
+            guard let answer else { return gaveOut("unreadable") }
             if ["end_turn", "stop_sequence"].contains(answer.stop) {
                 return LiveHelpWire.verdict(answer.text, didSomething: !did.isEmpty)
             }
@@ -714,11 +674,16 @@ final class LiveHelper {
         }
     }
 
+    private func count(_ usage: [String: Any]) {
+        bill.add(usage)
+        var one = LiveHelpBill()
+        one.add(usage)
+        onAnswer(one)
+    }
+
     private var ended: Outcome? {
         if stopping { return .stopped }
-        if yielding { return .yielded(doneSoFar) }
-        guard leaving else { return nil }
-        return did.isEmpty ? .failed : .part("It had to stop. " + doneSoFar)
+        return yielding ? .yielded(doneSoFar) : nil
     }
 
     private var doneSoFar: String { did.isEmpty ? "Nothing was done yet." : "It had used: " + did.joined(separator: ", ") + "." }
@@ -753,10 +718,10 @@ final class LiveHelper {
     }
 }
 
-// MARK: What Terra reads after a help
+// MARK: What MiniMax reads after a help
 
 enum LiveHelpAnswer {
-    /// Whether Terra goes on with the screen, so its result has the controls in front (the ids may have changed).
+    /// Whether MiniMax goes on with the screen, so its result has the controls in front (the ids may have changed).
     static func needsScreen(_ outcome: LiveHelper.Outcome, scope: LiveHelpPolicy.Scope) -> Bool {
         switch outcome {
         case .done: return scope == .step
@@ -765,7 +730,7 @@ enum LiveHelpAnswer {
         }
     }
 
-    /// The result of Terra's waiting call. `first`: what it was before the help. `screen`: get_screen's result now.
+    /// The result of MiniMax's waiting call. `first`: what it was before the help. `screen`: get_screen's result now.
     static func response(_ outcome: LiveHelper.Outcome, first: [String: Any], scope: LiveHelpPolicy.Scope,
                          screen: [String: Any]) -> [String: Any] {
         // A screen that couldn't be read says why, without making the result read as a failure.
@@ -798,8 +763,8 @@ enum LiveHelpAnswer {
 
 // MARK: One Live run
 
-/// The cascade in one Live run. The adapter tells it what happens and gives it each tool's result; it gives back the
-/// result Terra gets, after a help where one was needed. All it does goes through `Hooks`.
+/// The help in one Live run. It gets each tool's result and gives back the one MiniMax reads, after a help where one was
+/// needed. All it does goes through `Hooks`.
 @MainActor
 final class LiveCascadeRun {
     struct Hooks {
@@ -815,21 +780,17 @@ final class LiveCascadeRun {
         var said: () -> String
         var today: () -> String
         var isStop: (String) -> Bool
-        /// Sends an event to GPT-Live; false if it couldn't be sent.
-        var tell: ([String: Any]) -> Bool
         /// The notch.
         var onStep: (String) -> Void
-        /// A help's tokens and milliseconds, for the cost log. Returns what it cost.
-        var spent: (LiveHelpBill, Int) -> Double
+        /// One answer's tokens, as it comes (a stop never loses what was already paid). Returns what it cost.
+        var spent: (LiveHelpBill) -> Double
+        /// A help is over, after so many milliseconds: its line in the cost log.
+        var ended: (Int) -> Void
         /// Numbers and names only, for the developer log.
         var log: ([String: Any]) -> Void
-        /// Sonnet can't be reached: Live goes on without the cascade.
-        var leave: (String) -> Void
     }
 
-    /// GPT-Live says a few words after this many seconds of a help.
-    var saysAfter = [6.0, 24.0]
-    /// Helps in a row that came to nothing for want of an answer, before the cascade is left.
+    /// Helps in a row that came to nothing for want of an answer, before Sonnet isn't asked again in this run.
     static let troublesToLeave = 2
 
     private let model: String
@@ -839,20 +800,11 @@ final class LiveCascadeRun {
     private(set) var policy = LiveHelpPolicy()
     private var running: LiveHelper?
     private var troubles = 0
-    /// The words for GPT-Live to say that were sent last; never sent again once OpenAI refused them.
-    private var commentaryID: String?
-    private var commentaryWaiting = false
-    private var commentaryAllowed = true
-
-    // One request's numbers, to compare with Live without the cascade.
-    private var requestStarted: Date?
-    private var baseline = (calls: 0, cost: 0.0)
-    private var ran = 0
-    private var why: [String] = []
-    private var requestHelpCost = 0.0
-    /// The run's.
-    private(set) var helps = 0
-    private(set) var helpCost = 0.0
+    /// Sonnet can't be reached: MiniMax goes on alone.
+    private(set) var isOff = false
+    /// Why help came in this request, and what it cost.
+    private(set) var why: [String] = []
+    private(set) var cost = 0.0
 
     init(model: String, effort: String, tools: [[String: Any]], hooks: Hooks) {
         self.model = model
@@ -861,48 +813,30 @@ final class LiveCascadeRun {
         self.hooks = hooks
     }
 
-    /// The user asked for something: a help still at the last request hands back.
-    func newRequest(calls: Int, cost: Double) {
-        running?.yield()
-        requestEnded(calls: calls, cost: cost)
+    func newRequest() {
         policy.newRequest()
-        requestStarted = Date()
-        baseline = (calls, cost)
-        ran = 0
         why = []
-        requestHelpCost = 0
-    }
-
-    /// The backend gave its last answer to the request, or a new one came: its numbers go in the log, once.
-    func requestEnded(calls: Int, cost: Double) {
-        guard let started = requestStarted else { return }
-        requestStarted = nil
-        hooks.log(["cascade": "request", "ms": Int(Date().timeIntervalSince(started) * 1_000), "calls": calls - baseline.calls,
-                   "tools": ran, "helps": why.count, "why": why.isEmpty ? "none" : why.joined(separator: ","),
-                   "backendCost": String(format: "%.4f", cost - baseline.cost), "helpCost": String(format: "%.4f", requestHelpCost)])
+        cost = 0
     }
 
     func heard(_ text: String) { running?.heard(text) }
 
-    /// Live's session ends (it stops, or sleeps).
-    func sessionEnded(calls: Int, cost: Double) {
-        running?.stop()
-        requestEnded(calls: calls, cost: cost)
-    }
+    /// The user asked for something new: a help at work hands back.
+    func yield() { running?.yield() }
 
-    /// Live goes on without the cascade: a help at work hands back.
-    func leave() { running?.handBack() }
+    /// The user stopped the task, or Live ends.
+    func stop() { running?.stop() }
 
-    /// A tool ran for Terra: its result as it was, or, where Terra is stuck, the one after the helper's work.
+    /// A tool ran for MiniMax: its result as it was, or, where it is stuck, the one after the helper's work.
     func result(_ tool: String, input: [String: Any], response: [String: Any]) async -> [String: Any] {
-        ran += 1
-        guard running == nil, let help = policy.ran(tool, input: input, response: response) else { return response }
+        guard running == nil, !isOff, let help = policy.ran(tool, input: input, response: response) else { return response }
         return await self.help(help, stuck: LiveHelpWire.stuck(tool, input, response), first: response)
     }
 
-    /// Terra asked for help.
+    /// MiniMax asked for help.
     func asked(_ problem: String) async -> [String: Any] {
         guard running == nil else { return ["error": "The helper is already on it."] }
+        guard !isOff else { return ["error": "There is no helper now. Try another way yourself, or tell the user plainly what didn't work."] }
         switch policy.asked() {
         case .no(let reason):
             hooks.log(["cascade": "askedInVain"])
@@ -916,81 +850,48 @@ final class LiveCascadeRun {
     private func help(_ help: LiveHelpPolicy.Help, stuck: String, first: [String: Any]) async -> [String: Any] {
         let request = policy.request
         why.append(help.reason.rawValue)
-        helps += 1
         hooks.onStep("Trying another way…")
         var fresh = false
         let hooks = hooks
+        let before = cost
         let helper = LiveHelper(model: model, effort: effort, tools: tools, send: hooks.send, act: { name, input in
             // The helper starts with a clean count, once it does something: until then the task stays stopped.
             if name != "get_screen", !fresh { fresh = true; hooks.freshStart() }
             return await hooks.act(name, input)
-        }, picture: hooks.picture, isStop: hooks.isStop)
+        }, picture: hooks.picture, isStop: hooks.isStop, spent: { [weak self] answer in
+            let cost = hooks.spent(answer)
+            self?.cost += cost
+        })
         running = helper
         let started = Date()
-        let talk = Task { [weak self] in
-            var said = 0.0
-            for seconds in self?.saysAfter ?? [] {
-                try? await Task.sleep(nanoseconds: UInt64((seconds - said) * 1_000_000_000))
-                said = seconds
-                guard let self, !Task.isCancelled, self.running === helper else { return }
-                self.say(LiveCascade.stillWorking)
-            }
-        }
         let briefing = LiveHelpWire.Briefing(said: hooks.said(), steps: policy.steps, stuck: stuck, scope: help.scope, today: hooks.today())
         let outcome = await helper.run(briefing, screenGiven: first["controls"] != nil)
-        talk.cancel()
         running = nil
 
         let ms = Int(Date().timeIntervalSince(started) * 1_000)
         let bill = helper.bill
-        let cost = bill.calls > 0 ? hooks.spent(bill, ms) : 0
-        helpCost += cost
-        if request == policy.request { requestHelpCost += cost }
+        hooks.ended(ms)
         hooks.log(["cascade": "help", "why": help.reason.rawValue, "scope": help.scope.rawValue, "outcome": outcome.name,
                    "rounds": helper.rounds, "steps": helper.did.count, "ms": ms, "in": bill.allInput, "cached": bill.read,
-                   "write": bill.written, "out": bill.output, "cost": String(format: "%.4f", cost),
+                   "write": bill.written, "out": bill.output, "cost": String(format: "%.4f", cost - before),
                    "trouble": helper.trouble?.what ?? "none"])
         policy.ended(outcome, request: request)
         var screen: [String: Any] = [:]
         if LiveHelpAnswer.needsScreen(outcome, scope: help.scope) {
-            // Terra goes on with a clean count, from the controls as they are now.
+            // MiniMax goes on with a clean count, from the controls as they are now.
             hooks.freshStart()
             screen = await hooks.act("get_screen", [:])
         }
         if let trouble = helper.trouble {
             troubles += 1
-            if trouble.lasting || troubles >= Self.troublesToLeave { hooks.leave("help " + trouble.what) }
+            if trouble.lasting || troubles >= Self.troublesToLeave {
+                isOff = true
+                hooks.log(["cascade": "helpOff", "why": trouble.what])
+            }
         } else if outcome != .stopped {
             troubles = 0
         }
         return LiveHelpAnswer.response(outcome, first: first, scope: help.scope, screen: screen)
-    }
-
-    // MARK: Words while the helper works
-
-    private func say(_ text: String) {
-        guard commentaryAllowed else { return }
-        let event = LiveCascade.commentary(text)
-        guard hooks.tell(event) else { return }
-        commentaryID = event["event_id"] as? String
-        commentaryWaiting = true
-    }
-
-    /// Whether an event is only about those words: taken, or refused (then none are sent again; the task goes on).
-    func isAboutWords(_ event: [String: Any]) -> Bool {
-        switch event["type"] as? String {
-        case "session.commentary.appended":
-            commentaryWaiting = false
-            return true
-        case "error":
-            guard LiveCascade.refusesCommentary(event, id: commentaryID, waiting: commentaryWaiting) else { return false }
-            commentaryAllowed = false
-            commentaryWaiting = false
-            hooks.log(["cascade": "wordsRefused"])
-            return true
-        default:
-            return false
-        }
     }
 }
 #endif

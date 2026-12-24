@@ -2320,17 +2320,21 @@ private struct DeveloperPage: View {
                     }
                     RowDivider()
                     SettingRow(title: "Live cascade (test)",
-                               detail: "Off: Live works as it does now, with GPT Sol 6.2. On: GPT Terra 6.1 does each task at half "
-                                   + "Sol's price; where it gets stuck, Claude Sonnet 5.6 does that step and Terra goes on. Sonnet uses "
-                                   + "your Anthropic key and, while you share the screen, gets a picture of the window in front. If the "
-                                   + "cascade fails, Live goes on with Sol. Used the next time Live starts.") {
+                               detail: "Off: Live works as it does now, with GPT Sol 6.2. On: MiniMax M3.1 Flash does each task, with your "
+                                   + "OpenRouter key; where it gets stuck, Claude Sonnet 5.6 does that step, with your Anthropic key. "
+                                   + "Both read the controls in front and, while you share the screen, get a picture of the window when a "
+                                   + "task needs one. GPT-Live only hears and speaks. If MiniMax can't be reached, Live goes on with Sol. "
+                                   + "Used the next time Live starts.") {
                         Toggle("", isOn: $liveCascade)
                             .toggleStyle(.switch)
                             .labelsHidden()
                             .accessibilityLabel("Live cascade")
                     }
-                    if liveCascade && !controls.hasKey(.anthropic) {
-                        AccountNotice(message: "Add your Anthropic key above. Until then Live stays on GPT Sol 6.2.", isError: true)
+                    if liveCascade, !controls.hasKey(.openrouter) || !controls.hasKey(.anthropic) {
+                        AccountNotice(message: controls.hasKey(.openrouter)
+                                      ? "Add your Anthropic key above for Sonnet's help. Until then MiniMax works alone."
+                                      : "Add your OpenRouter key above. Until then Live stays on GPT Sol 6.2.",
+                                      isError: !controls.hasKey(.openrouter))
                             .padding(.horizontal, 22)
                             .padding(.bottom, 16)
                     }

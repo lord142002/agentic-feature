@@ -40,14 +40,17 @@ private final class GPTLiveChannel: NSObject, RTCDataChannelDelegate {
 final class GPTLivePeer {
     private let connection: RTCPeerConnection
     private let channel: RTCDataChannel
-    private let source: RTCVideoSource
-    private let capturer: RTCVideoCapturer
+    /// None in a session that never shows the screen (the cascade's).
+    private var video: (source: RTCVideoSource, capturer: RTCVideoCapturer)?
     private let delegate: GPTLiveChannel
     private var closed = false
     let events: AsyncStream<Data>
     var hasFailed: Bool { delegate.hasFailed }
 
-    init() throws {
+    /// Why OpenAI didn't start the session.
+    private(set) var refusedStatus: Int?
+
+    init(video withVideo: Bool = true) throws {
         let factory = RealtimePeer.factory
         let config = RTCConfiguration()
         config.sdpSemantics = .unifiedPlan
@@ -60,10 +63,12 @@ final class GPTLivePeer {
         self.channel = channel
         let audio = factory.audioTrack(with: factory.audioSource(with: constraints), trackId: "microphone")
         guard connection.add(audio, streamIds: ["live"]) != nil else { throw RealtimeError.transport }
-        source = factory.videoSource(forScreenCast: true)
-        capturer = RTCVideoCapturer(delegate: source)
-        let video = factory.videoTrack(with: source, trackId: "window")
-        guard connection.add(video, streamIds: ["live"]) != nil else { throw RealtimeError.transport }
+        if withVideo {
+            let source = factory.videoSource(forScreenCast: true)
+            video = (source, RTCVideoCapturer(delegate: source))
+            let track = factory.videoTrack(with: source, trackId: "window")
+            guard connection.add(track, streamIds: ["live"]) != nil else { throw RealtimeError.transport }
+        }
         let pair = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingOldest(64))
         events = pair.stream
         delegate = GPTLiveChannel(pair.continuation)
@@ -84,12 +89,8 @@ final class GPTLivePeer {
         return sdp
     }
 
-    /// The status OpenAI refused the last start with. The offer can still be sent again.
-    private(set) var refusedStatus = 0
-
     /// Sends the offer with the session settings; nil when it started, otherwise why not.
     func connect(key: String, body: [String: Any]) async throws -> String? {
-        refusedStatus = 0
         try Task.checkCancellation()
         guard !closed else { throw RealtimeError.transport }
         var request = URLRequest(url: GPTLive.endpoint, timeoutInterval: 15)
@@ -120,10 +121,10 @@ final class GPTLivePeer {
     }
 
     func sendVideo(_ pixels: CVPixelBuffer) {
-        guard !closed else { return }
+        guard !closed, let video else { return }
         let frame = RTCVideoFrame(buffer: RTCCVPixelBuffer(pixelBuffer: pixels), rotation: ._0,
                                   timeStampNs: Int64(DispatchTime.now().uptimeNanoseconds))
-        source.capturer(capturer, didCapture: frame)
+        video.source.capturer(video.capturer, didCapture: frame)
     }
 
     @discardableResult
@@ -150,6 +151,9 @@ final class GPTLivePeer {
 /// Deep sleep (Settings → Developer → Live): after a quiet spell with no task working, the session is
 /// closed, so nothing is billed or sent, and Silero VAD listens on the Mac. When the user speaks, what they
 /// said is written out (any language) and a new session starts with the conversation so far and that request.
+///
+/// The cascade (Settings → Developer → Live cascade, off by default): MiniMax does the tasks instead of Sol, asked by
+/// Bibbles itself (`LiveMiniRun`), with Sonnet's help where it is stuck (`LiveCascadeRun`).
 @MainActor
 final class GPTLiveAdapter {
     /// Live between tasks, for the notch.
@@ -232,24 +236,21 @@ final class GPTLiveAdapter {
     private var wakes = 0
     private var emptyWakes = 0
     private var runCost = 0.0
+
+    // The cascade; all nil or false without it.
+    private var mini: LiveMiniRun?
+    /// Whether this session is the cascade's (it has no picture of the screen, and MiniMax does its tasks).
+    private var miniSession = false
+    private var miniStep: String?
+    var isCascade: Bool { mini != nil }
+    /// Sonnet's tokens until its line in the cost log.
+    private var helpSpent = (bill: LiveHelpBill(), cost: 0.0)
+    private var web: URLSession?
+    /// Why the cascade isn't on, for the notch once Live is ready.
+    private var cascadeNote: String?
+
     /// Writing out the words heard while asleep, until the next session's cost line takes it.
     private var wakeCost = 0.0
-
-    // The cascade (`LiveCascade`): Terra as the backend, Sonnet where it gets stuck. nil: Live as it always is.
-    private var cascade: LiveCascadeRun?
-    /// For the notch when it is turned on but doesn't run: why not.
-    private var cascadeNote: String?
-    /// It was left during this session.
-    private var cascadeLeft = false
-    /// The change to Sol as sent when it was left (its event id).
-    private var solUpdateID: String?
-    /// The backend is Terra: with the cascade, and once it is left until the next request.
-    private var onTerra: Bool { bill.rates == .terra }
-    /// Today's date as sent to Terra on its own (its event id); OpenAI refused that: the instructions have it.
-    private var dateID: String?
-    private var dateInInstructions = false
-    private var helpKey = ""
-    private var helpSession: URLSession?
 
     /// A woken session that nobody speaks in, and that answers nothing, sleeps again after this.
     static let quietWakeLimit: TimeInterval = 15
@@ -266,6 +267,7 @@ final class GPTLiveAdapter {
         self.actions = actions
         self.share = share
         runStarted = Date()
+        startCascade()
         sleepEnabled = LiveSleepSettings.enabled
         if sleepEnabled {
             sleeper = LiveSleeper { [weak self] event in self?.heardWhileAsleep(event) }
@@ -275,7 +277,6 @@ final class GPTLiveAdapter {
                 Diagnostics.log("gptLive", ["sleep": "unavailable"])
             }
         }
-        startCascade()
         connect(input: nil, prepared: nil)
     }
 
@@ -288,10 +289,6 @@ final class GPTLiveAdapter {
         calls = GPTLiveCalls()
         argumentFragments = LiveToolFragments()
         bill = GPTLiveBill()
-        if cascade != nil { bill.rates = .terra }
-        cascadeLeft = false
-        solUpdateID = nil
-        dateID = nil
         anchorID = nil
         delegations = 0
         toolCalls = 0
@@ -304,6 +301,7 @@ final class GPTLiveAdapter {
         lastFrame = 0
         captureFailures = 0
         lastSent = .distantPast
+        miniSession = mini != nil
         deadline = Task { [weak self] in
             try? await Task.sleep(for: .seconds(15))
             if !Task.isCancelled, self?.ready == false {
@@ -323,36 +321,40 @@ final class GPTLiveAdapter {
                 }
             }
             do {
-                let peer = try prepared?.peer ?? GPTLivePeer()
+                let peer = try prepared?.peer ?? GPTLivePeer(video: !miniSession)
                 self.peer = peer
                 let sdp: String
                 if let prepared { sdp = try await prepared.offer.value } else { sdp = try await peer.offer() }
-                var (instructions, tools) = backendSetup()
-                var body = GPTLive.sessionBody(sdp: sdp, instructions: instructions, tools: tools,
-                                               backend: backend, input: input)
-                var refusal = try await peer.connect(key: key, body: body)
-                if refusal != nil, cascade != nil, ![0, 401].contains(peer.refusedStatus) {
-                    // Refused with Terra behind it: the same offer again, as Live is without the cascade.
-                    leaveCascade("start\(peer.refusedStatus)")
-                    (instructions, tools) = backendSetup()
-                    body = GPTLive.sessionBody(sdp: sdp, instructions: instructions, tools: tools,
-                                               backend: backend, input: input)
-                    refusal = try await peer.connect(key: key, body: body)
-                }
-                if let refusal {
+                let instructions = LiveActions.backendInstructions(layout: guideLayout)
+                let tools = LiveActions.declarations(gemini: false, guided: true, layout: guideLayout)
+                let body = miniSession ? GPTLive.cascadeSessionBody(sdp: sdp, input: input)
+                    : GPTLive.sessionBody(sdp: sdp, instructions: instructions, tools: tools, backend: backend, input: input)
+                if let refusal = try await peer.connect(key: key, body: body) {
                     Diagnostics.log("gptLive", ["refused": true])
+                    if miniSession, let status = peer.refusedStatus, ![401, 429].contains(status) {
+                        // OpenAI didn't take the cascade's session: the same start as without the cascade.
+                        dropCascade("start http\(status)")
+                        peer.close()
+                        self.peer = nil
+                        deadline?.cancel()
+                        connect(input: input, prepared: nil)
+                        return
+                    }
                     fail(refusal, permanent: true)
                     return
                 }
                 sessionStarted = Date()
-                // The sizes the backend reads on every call: the instructions in full, the tools mostly from its cache.
-                var connected: [String: Any] = ["connected": true, "voice": GPTLive.voiceModel, "backend": backend,
+                if miniSession {
+                    Diagnostics.log("gptLive", ["connected": true, "voice": GPTLive.voiceModel, "backend": LiveMiniWire.model,
+                                                "effort": LiveMiniWire.effort, "woken": input != nil, "cascade": true])
+                } else {
+                    // The sizes the backend reads on every call: the instructions in full, the tools mostly from its cache.
+                    Diagnostics.log("gptLive", ["connected": true, "voice": GPTLive.voiceModel, "backend": backend,
                                                 "effort": GPTLive.effort, "woken": input != nil, "guides": guideLayout.rawValue,
                                                 "anchor": anchorAllowed,
                                                 "instructionsChars": instructions.count,
-                                                "toolsChars": (try? GPTLive.bodyData(["tools": tools]))?.count ?? 0]
-                if cascade != nil { connected["cascade"] = true }
-                Diagnostics.log("gptLive", connected)
+                                                "toolsChars": (try? GPTLive.bodyData(["tools": tools]))?.count ?? 0])
+                }
                 for await data in peer.events {
                     guard !Task.isCancelled, !closed else { break }
                     guard !peer.hasFailed else { fail("GPT-Live's event queue overflowed or disconnected."); break }
@@ -410,12 +412,18 @@ final class GPTLiveAdapter {
             return
         case "session.usage.updated", "session.closed":
             bill.session(event)
-        case "session.commentary.appended":
-            _ = cascade?.isAboutWords(event)
+        case "session.commentary.appended", "session.thinking.appended":
+            if mini?.isAboutWords(event) == true { return }
         case "error":
-            if onTerra {
-                if cascadeRefused(event) { return }
-            } else if let anchorID, GPTLive.refusesAnchor(event, anchorID: anchorID, early: delegations == 0) {
+            if let mini {
+                if mini.isAboutWords(event) { return }
+                // Nothing the cascade sends may end Live, as without it nothing of it would have been sent.
+                let code = (event["error"] as? [String: Any])?["code"] as? String ?? ""
+                Diagnostics.log("gptLive", ["providerError": true, "code": String(code.prefix(60))])
+                leaveCascade("error " + code, request: mini.openRequest)
+                return
+            }
+            if let anchorID, GPTLive.refusesAnchor(event, anchorID: anchorID, early: delegations == 0) {
                 // OpenAI didn't take the cache anchor: Live goes on without it (each session writes the tools to
                 // the cache, as before).
                 anchorRefused(code: (event["error"] as? [String: Any])?["code"] as? String ?? "", lasting: false)
@@ -435,7 +443,7 @@ final class GPTLiveAdapter {
             // The checks of a task read the user's own words (names, folders, what to type, what may run unasked).
             actions?.hear(history.recentUserText())
             actions?.userSpoke()
-            cascade?.heard(text)
+            mini?.heard(text)
             speaking = false
             // Read the app in front while the user talks, so the first call doesn't wait.
             if Date().timeIntervalSince(lastPrepare) > 1.5 {
@@ -447,18 +455,18 @@ final class GPTLiveAdapter {
             idle.touch()
             answered = true
             history.said(text)
+            mini?.said(text)
             notify(.caption(speaking ? text : "\n" + text))
             speaking = true
-        case .delegated:
+        case .delegated(let id):
             idle.touch()
             delegations += 1
-            delegationOpen = true
+            delegationOpen = mini == nil
             lastWork = Date()
-            bill.rates = cascade == nil ? .sol : .terra
-            cascade?.newRequest(calls: bill.responses.count, cost: bill.backendCost)
             actions?.hear(history.recentUserText())
             actions?.endTurn()
             actions?.prepare()
+            mini?.delegated(id)
         case .call(let id, let name, let arguments):
             idle.touch()
             run(id: id, name: name, arguments: arguments)
@@ -466,17 +474,10 @@ final class GPTLiveAdapter {
             idle.touch()
             let sends = calls.backendDone()
             // The backend's last answer (no tool runs, none to wait for): the task is over.
-            if !sends.contains(.continueBackend), calls.pending == 0, !calls.responseActive {
-                delegationOpen = false
-                cascade?.requestEnded(calls: bill.responses.count, cost: bill.backendCost)
-            }
+            if !sends.contains(.continueBackend), calls.pending == 0, !calls.responseActive { delegationOpen = false }
             deliver(sends)
         case .backendFailed(let message):
             Diagnostics.log("gptLive", ["backendFailed": true])
-            if onTerra {
-                cascadeFailed(message)
-                return
-            }
             if anchorID != nil, delegations == 0 {
                 // A failure before any task can only be the anchor's: nothing is lost, Live goes on without it.
                 anchorRefused(code: "backend", lasting: false)
@@ -535,8 +536,7 @@ final class GPTLiveAdapter {
         deadline?.cancel()
         sessionStarted = Date()
         idle = LiveIdleClock(limit: LiveSleepSettings.after)
-        sendAnchor()
-        sendDate()
+        if !miniSession { sendAnchor() }
         if announcedReady {
             isResting = false
             setRest(.awake)
@@ -544,8 +544,12 @@ final class GPTLiveAdapter {
             announcedReady = true
             notify(.ready)
         }
-        showCascade()
-        if share { startScreen() }
+        if share && !miniSession { startScreen() }
+        if miniSession {
+            actions?.onStep("Cascade (test) · Say a task")
+        } else if let cascadeNote {
+            actions?.onStep(cascadeNote)
+        }
         watchIdle()
     }
 
@@ -556,8 +560,7 @@ final class GPTLiveAdapter {
         guard calls.called(id) else { return }
         toolCalls += 1
         lastWork = Date()
-        let asksForHelp = cascade != nil && name == LiveCascade.helpTool
-        guard asksForHelp || LiveActions.names.contains(name) else {
+        guard LiveActions.names.contains(name) else {
             deliver(calls.result(id, output: #"{"error":"Tool not allowed."}"#))
             return
         }
@@ -567,22 +570,12 @@ final class GPTLiveAdapter {
             deliver(calls.result(id, output: #"{"error":"Malformed or incomplete tool arguments."}"#))
             return
         }
-        if !asksForHelp { actions.admit(id, name: name) }
+        actions.admit(id, name: name)
         let session = peer
         Task { [weak self] in
-            var response: [String: Any]
-            if asksForHelp {
-                response = await self?.cascade?.asked(args["problem"] as? String ?? "") ?? ["error": "There is no helper now. Go on yourself."]
-            } else {
-                response = await actions.run(name, args: args, id: id)
-            }
+            let response = await actions.run(name, args: args, id: id)
             // A result for a session that has ended (Live stopped) goes nowhere.
             guard let self, !self.closed, self.peer === session, session != nil else { return }
-            if !asksForHelp, let cascade = self.cascade {
-                // Where Terra is stuck, Sonnet does the step before Terra gets its result.
-                response = await cascade.result(name, input: args, response: response)
-                guard !self.closed, self.peer === session else { return }
-            }
             self.idle.touch()
             self.lastWork = Date()
             // The new picture goes out with the result.
@@ -614,10 +607,9 @@ final class GPTLiveAdapter {
 
     /// OpenAI refused the cache anchor: not sent again in this run (`lasting`: nor in any run after it).
     private func anchorRefused(code: String, lasting: Bool) {
-        // Refused by Terra: Sol, which has its own memory of it, may still take it.
-        if !onTerra || cascade != nil { anchorAllowed = false }
+        anchorAllowed = false
         anchorID = nil
-        if lasting { UserDefaults.standard.set(true, forKey: onTerra ? LiveCascade.anchorRefusedKey : GPTLive.anchorRefusedKey) }
+        if lasting { UserDefaults.standard.set(true, forKey: GPTLive.anchorRefusedKey) }
         Diagnostics.log("gptLive", ["anchor": "refused", "code": String(code.prefix(60)), "lasting": lasting])
     }
 
@@ -642,7 +634,7 @@ final class GPTLiveAdapter {
 
     /// A task is working, or about to: Live stays awake however long it takes.
     private var isWorking: Bool {
-        if calls.pending > 0 || calls.responseActive || actions?.isWorking == true { return true }
+        if calls.pending > 0 || calls.responseActive || actions?.isWorking == true || mini?.isWorking == true { return true }
         return delegationOpen && Date().timeIntervalSince(lastWork) < Self.silentTaskLimit
     }
 
@@ -739,7 +731,7 @@ final class GPTLiveAdapter {
 
     /// The next session's connection, made while what the user said is written out.
     private func prewarmPeer() {
-        guard prewarm == nil, let peer = try? GPTLivePeer() else { return }
+        guard prewarm == nil, let peer = try? GPTLivePeer(video: mini == nil) else { return }
         prewarm = (peer, Task { try await peer.offer() })
     }
 
@@ -827,10 +819,8 @@ final class GPTLiveAdapter {
         history.add(.user, text)
         actions?.hear(history.recentUserText())
         actions?.userSpoke()
-        var message = LiveWakeAudio.wakeMessage(text)
-        // Terra's instructions have no date, and this request may reach it before the date does.
-        if cascade != nil { message += " " + LiveToday.line(Date()) }
-        let input = history.sessionInput(developer: message)
+        mini?.woke(with: text)
+        let input = history.sessionInput(developer: LiveWakeAudio.wakeMessage(text))
         let prepared = prewarm
         prewarm = nil
         Diagnostics.log("gptLive", ["wake": "connecting", "history": input.count - 1])
@@ -839,7 +829,6 @@ final class GPTLiveAdapter {
 
     /// Ends the awake session: its cost goes in the log and the screen stops going out. The run goes on.
     private func endSession(reason: String) {
-        cascade?.sessionEnded(calls: bill.responses.count, cost: bill.backendCost)
         idleTask?.cancel()
         idleTask = nil
         deadline?.cancel()
@@ -848,6 +837,7 @@ final class GPTLiveAdapter {
         screenTask?.cancel()
         screenTask = nil
         feed.stop()
+        mini?.sessionEnded()
         if ready {
             peer?.send(GPTLive.close())
             logSession(reason: reason)
@@ -863,190 +853,174 @@ final class GPTLiveAdapter {
     /// (cached and written to the cache apart) and writing out the words that woke it. Never what was said.
     private func logSession(reason: String) {
         let elapsed = Date().timeIntervalSince(sessionStarted)
-        let voice = bill.voiceCost(video: share, elapsed: elapsed)
+        let video = share && !miniSession
+        let backend = miniSession ? LiveMiniWire.name : self.backend
+        let voice = bill.voiceCost(video: video, elapsed: elapsed)
         let backendCost = bill.backendCost
         let cost = voice + backendCost + wakeCost
         runCost += cost
         let tokens = bill.backendTokens
-        let backend = cascadeLeft ? LiveCascade.backendModel + " → " + self.backend : self.backend
         LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: "live", model: "GPT-Live 1.2 + " + backend,
                                                       inputTokens: tokens.input, outputTokens: tokens.output, cost: cost,
                                                       milliseconds: Int(elapsed * 1_000)))
         Diagnostics.log("gptLive", ["session": reason, "cost": String(format: "%.4f", cost),
                                     "voiceCost": String(format: "%.4f", voice), "backendCost": String(format: "%.4f", backendCost),
                                     "wakeCost": String(format: "%.5f", wakeCost),
-                                    "usage": bill.summary(video: share, elapsed: elapsed, backendModel: backend,
+                                    "usage": bill.summary(video: video, elapsed: elapsed, backendModel: backend,
                                                           delegations: delegations, tools: toolCalls)])
         wakeCost = 0
     }
 
     // MARK: The cascade
 
-    /// Turned on in Settings, with Sonnet's key saved: this run has Terra as its backend. Otherwise nothing changes.
+    /// Turned on in Settings, with the OpenRouter key saved: MiniMax does this run's tasks. Otherwise nothing changes.
     private func startCascade() {
         guard LiveCascadeSettings.enabled else { return }
-        guard let key = try? LocalBackend.key(.anthropic) else {
-            cascadeNote = "Cascade off: no Anthropic key · GPT Sol 6.2"
-            Diagnostics.log("gptLive", ["cascade": "off", "why": "noAnthropicKey"])
+        guard let key = try? LocalBackend.key(.openrouter) else {
+            cascadeNote = "Cascade off: no OpenRouter key · GPT Sol 6.2"
+            Diagnostics.log("gptLive", ["cascade": "off", "why": "noOpenRouterKey"])
             return
         }
-        helpKey = key
-        backend = LiveCascade.backendModel
-        anchorAllowed = !UserDefaults.standard.bool(forKey: LiveCascade.anchorRefusedKey)
-        let helper = ModelCatalog.sonnet56.id
-        let tools = LiveHelpWire.tools(LiveActions.declarations(gemini: false, guided: true, layout: .fields))
-        cascade = LiveCascadeRun(model: helper, effort: "medium", tools: tools, hooks: LiveCascadeRun.Hooks(
-            act: { [weak self] name, input in await self?.helperStep(name, input) ?? ["error": "Live was stopped."] },
+        let live = LiveActions.declarations(gemini: false, guided: true, layout: .fields)
+        let help = helpRun(live)
+        let system = LiveCascade.instructions(LiveActions.standingInstructions(), helper: help != nil) + LiveMiniWire.part
+        let tools = LiveMiniWire.tools(live + (help == nil ? [] : [LiveCascade.helpDeclaration]))
+        mini = LiveMiniRun(system: system, tools: tools, provider: LocalBackend.privacy, session: UUID().uuidString, hooks: LiveMiniRun.Hooks(
+            act: { [weak self] name, input in await self?.miniAct(name, input) ?? ["error": "Live was stopped."] },
+            cancelStep: { [weak self] in
+                guard let self, let id = self.miniStep else { return }
+                self.actions?.cancel([id])
+            },
+            picture: { [weak self] in await self?.windowPicture() },
+            send: { [weak self] body, seconds in
+                guard let self, !self.closed else { throw CancellationError() }
+                var request = try LocalBackend.openRouterRequest(path: "chat/completions", json: [:], key: key)
+                request.httpBody = body
+                request.timeoutInterval = seconds
+                return try await self.reply(to: request)
+            },
+            tell: { [weak self] event in self?.peer?.send(event) == true },
+            onStep: { [weak self] step in self?.actions?.onStep(step) },
+            spent: { [weak self] usage in self?.bill.backend(usage.response, charged: usage.cost) },
+            log: { Diagnostics.log("gptLive", $0) },
+            today: { LiveToday.line(Date()).replacingOccurrences(of: "The time when this session started", with: "The time now") },
+            isStop: { AgentVoiceCommand.parse($0) == .stop },
+            working: { [weak self] working in
+                guard let self, !self.closed else { return }
+                self.idle.touch()
+                self.lastWork = Date()
+                // The window's pictures are only taken while a task needs them.
+                if !working, self.miniSession { self.feed.stop() }
+            },
+            leave: { [weak self] why, request in self?.leaveCascade(why, request: request) }), help: help)
+        Diagnostics.log("gptLive", ["cascade": "on", "help": help != nil, "systemChars": system.count,
+                                    "toolsChars": (try? LiveHelpWire.data(tools))?.count ?? 0])
+    }
+
+    /// Sonnet for the steps MiniMax gets stuck at; nil without the Anthropic key: MiniMax then works alone.
+    private func helpRun(_ live: [[String: Any]]) -> LiveCascadeRun? {
+        guard let key = try? LocalBackend.key(.anthropic) else { return nil }
+        let model = ModelCatalog.sonnet56.id
+        return LiveCascadeRun(model: model, effort: "medium", tools: LiveHelpWire.tools(live), hooks: LiveCascadeRun.Hooks(
+            act: { [weak self] name, input in await self?.miniAct(name, input) ?? ["error": "Live was stopped."] },
             freshStart: { [weak self] in self?.actions?.freshStart() },
-            picture: { [weak self] in await self?.helperPicture() },
-            send: { [weak self] data, seconds in
-                guard let self else { throw CancellationError() }
-                return try await self.askHelper(data, seconds: seconds)
+            picture: { [weak self] in await self?.windowPicture() },
+            send: { [weak self] body, seconds in
+                guard let self, !self.closed else { throw CancellationError() }
+                var request = try LocalBackend.anthropicRequest(body: [:], key: key)
+                request.httpBody = body
+                request.timeoutInterval = seconds
+                // A request its safety check stops is answered by another Claude model.
+                request.setValue(AgentPlanner.refusalFallbackBeta, forHTTPHeaderField: "anthropic-beta")
+                return try await self.reply(to: request)
             },
             said: { [weak self] in self?.history.recentUserText() ?? "" },
             today: { LiveToday.line(Date()) },
             isStop: { AgentVoiceCommand.parse($0) == .stop },
-            tell: { [weak self] event in self?.peer?.send(event) == true },
             onStep: { [weak self] step in self?.actions?.onStep(step) },
-            spent: { [weak self] bill, ms in self?.helperSpent(bill, model: helper, milliseconds: ms) ?? 0 },
-            log: { Diagnostics.log("gptLive", $0) },
-            leave: { [weak self] why in self?.leaveCascade(why) }))
+            spent: { [weak self] bill in
+                let cost = ModelCatalog.estimatedAnthropicCost(model: model, uncached: bill.input, read: bill.read,
+                                                               written: bill.written, outputTokens: bill.output) ?? 0
+                self?.helpSpent.bill.add(bill)
+                self?.helpSpent.cost += cost
+                return cost
+            },
+            ended: { [weak self] ms in self?.logHelp(milliseconds: ms) },
+            log: { Diagnostics.log("gptLive", $0) }))
     }
 
-    /// What the backend is told and given: Live's own, or the cascade's.
-    private func backendSetup() -> (instructions: String, tools: [[String: Any]]) {
-        let tools = LiveActions.declarations(gemini: false, guided: true, layout: guideLayout)
-        guard cascade != nil else { return (LiveActions.backendInstructions(layout: guideLayout), tools) }
-        let instructions = LiveCascade.instructions(LiveActions.standingInstructions(layout: guideLayout))
-        return (instructions + (dateInInstructions ? "\n" + LiveToday.line(Date()) : ""), LiveCascade.tools(tools))
-    }
-
-    /// Today's date for Terra, right after the cache anchor (`LiveCascade.dateItem`).
-    private func sendDate() {
-        guard cascade != nil, !dateInInstructions else { return }
-        let item = LiveCascade.dateItem(LiveToday.line(Date()))
-        guard peer?.send(item) == true else { return }
-        dateID = item["event_id"] as? String
-    }
-
-    private func showCascade() {
-        if cascade != nil { actions?.onStep("Cascade (test) · Say a task") }
-        else if let cascadeNote { actions?.onStep(cascadeNote) }
-    }
-
-    /// Live goes on exactly as without the cascade, on Sol from the next request, for the rest of this run.
-    private func leaveCascade(_ why: String) {
-        guard let run = cascade else { return }
-        cascade = nil
-        cascadeLeft = ready
-        cascadeNote = "Cascade off · GPT Sol 6.2"
-        backend = GPTLive.backendModel
-        anchorAllowed = !UserDefaults.standard.bool(forKey: GPTLive.anchorRefusedKey)
-        run.leave()
-        Diagnostics.log("gptLive", ["cascade": "left", "why": String(why.prefix(60))])
-        guard ready, !closed else {
-            // Terra never started: the session is Sol's from the first word.
-            bill.rates = .sol
-            return
-        }
-        let (instructions, tools) = backendSetup()
-        let update = GPTLive.backendUpdate(model: backend, instructions: instructions, tools: tools)
-        guard peer?.send(update) == true else {
-            fail("GPT-Live could not update the backend.")
-            return
-        }
-        solUpdateID = update["event_id"] as? String
-        showCascade()
-    }
-
-    /// OpenAI refused something while the backend is Terra: never the end of Live, as without the cascade it would have
-    /// started. An extra (the cache anchor, the date on its own, words to say) is left out; anything else ends the
-    /// cascade. False: the change to Sol itself was refused, and that is handled as Live's own errors are.
-    private func cascadeRefused(_ event: [String: Any]) -> Bool {
-        let code = (event["error"] as? [String: Any])?["code"] as? String ?? ""
-        guard let cascade else {
-            // It was left at the first refusal, and this is the next one: Sol wasn't asked for anything yet.
-            if LiveCascade.isAboutSol(event, update: solUpdateID) { return false }
-            Diagnostics.log("gptLive", ["cascade": "late", "code": String(code.prefix(60))])
-            return true
-        }
-        if cascade.isAboutWords(event) { return true }
-        let about = LiveCascade.about(event)
-        if let dateID, about == dateID {
-            self.dateID = nil
-            dateInInstructions = true
-            Diagnostics.log("gptLive", ["cascade": "dateRefused", "code": String(code.prefix(60))])
-            let (instructions, tools) = backendSetup()
-            if peer?.send(GPTLive.backendUpdate(instructions: instructions, tools: tools)) != true { leaveCascade("date") }
-            return true
-        }
-        if let anchorID, about == anchorID || (about == nil && code != "responses_validation_failed"
-            && GPTLive.refusesAnchor(event, anchorID: anchorID, early: delegations == 0)) {
-            anchorRefused(code: code, lasting: false)
-            return true
-        }
-        Diagnostics.log("gptLive", ["providerError": true, "code": String(code.prefix(60))])
-        leaveCascade("error " + code)
-        return true
-    }
-
-    /// Terra failed: this task is lost, Live isn't. The next one runs on Sol.
-    private func cascadeFailed(_ message: String) {
-        if anchorID != nil, GPTLive.namesCacheMark(message) { anchorRefused(code: "backend", lasting: true) }
-        let working = delegationOpen
-        calls = GPTLiveCalls()
-        delegationOpen = false
-        leaveCascade("backendFailed")
-        if working, !closed { actions?.onStep("Cascade off · say that again for GPT Sol 6.2") }
-    }
-
-    /// One of the helper's steps: the same tools, checks and limits as the backend's.
-    private func helperStep(_ name: String, _ input: [String: Any]) async -> [String: Any] {
-        guard let actions, !closed, ready else { return ["error": "Live was stopped."] }
-        let id = "help-" + UUID().uuidString
-        actions.admit(id, name: name)
-        let response = await actions.run(name, args: input, id: id)
-        lastWork = Date()
-        if screenTask != nil { screenTick() }
-        return response
-    }
-
-    /// The window in front as the helper sees it, only while the user shares the screen. After a step that brought
-    /// another window, its first picture takes a moment.
-    private func helperPicture() async -> Data? {
-        for round in 0..<8 {
-            guard share, ready, !closed, screenTask != nil else { return nil }
-            if round > 0 { screenTick() }
-            if let picture = await feed.picture() { return picture }
-            try? await Task.sleep(for: .milliseconds(100))
-        }
-        return nil
-    }
-
-    /// One request to Sonnet, straight to Anthropic, over one connection for the whole run.
-    private func askHelper(_ body: Data, seconds: Double) async throws -> LiveHelper.Reply {
-        guard !closed else { throw CancellationError() }
-        var request = try LocalBackend.anthropicRequest(body: [:], key: helpKey)
-        request.httpBody = body
-        request.timeoutInterval = seconds
-        // A request its safety check stops is answered by another Claude model.
-        request.setValue(AgentPlanner.refusalFallbackBeta, forHTTPHeaderField: "anthropic-beta")
-        let session = helpSession ?? URLSession(configuration: .ephemeral)
-        helpSession = session
+    /// Requests to MiniMax and Sonnet go over connections that stay open for the whole run.
+    private func reply(to request: URLRequest) async throws -> LiveHelper.Reply {
+        let session = web ?? URLSession(configuration: .ephemeral)
+        web = session
         let (data, response) = try await session.data(for: request)
         let http = response as? HTTPURLResponse
         return LiveHelper.Reply(status: http?.statusCode ?? 0, data: data,
                                 retryAfter: http?.value(forHTTPHeaderField: "retry-after").flatMap(Double.init))
     }
 
+    /// One step of MiniMax's or Sonnet's: the same tools, checks and limits as Sol's.
+    private func miniAct(_ name: String, _ input: [String: Any]) async -> [String: Any] {
+        guard let actions, !closed, ready else { return ["error": "Live was stopped."] }
+        let id = "mini-" + UUID().uuidString
+        if name != "get_screen" {
+            toolCalls += 1
+            Diagnostics.log("gptLive", ["tool": name])
+        }
+        miniStep = id
+        actions.admit(id, name: name)
+        let response = await actions.run(name, args: input, id: id)
+        if miniStep == id { miniStep = nil }
+        idle.touch()
+        lastWork = Date()
+        return response
+    }
+
+    /// The window in front, with password boxes hidden, only while the user shares the screen. The first one of a
+    /// window takes a moment.
+    private func windowPicture() async -> Data? {
+        for round in 0..<15 {
+            if round > 0 { try? await Task.sleep(for: .milliseconds(100)) }
+            guard share, ready, !closed, !Task.isCancelled, AXIsProcessTrusted(), !LiveSecurity.secureInput(),
+                  CGPreflightScreenCaptureAccess(), let front = ScreenTaskWindow.capture(),
+                  let app = NSRunningApplication(processIdentifier: front.pid), LiveSecurity.captureAllowed(app) else { return nil }
+            feed.begin(front, protectingVideo: true)
+            if let picture = await feed.picture() { return picture }
+        }
+        return nil
+    }
+
     /// A help's own line in the cost log.
-    private func helperSpent(_ bill: LiveHelpBill, model: String, milliseconds: Int) -> Double {
-        let cost = ModelCatalog.estimatedAnthropicCost(model: model, uncached: bill.input, read: bill.read, written: bill.written,
-                                                       outputTokens: bill.output) ?? 0
+    private func logHelp(milliseconds: Int) {
+        let (bill, cost) = helpSpent
+        guard bill.calls > 0 else { return }
+        helpSpent = (LiveHelpBill(), 0)
         runCost += cost
-        LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: "live help", model: model, inputTokens: bill.allInput,
-                                                      outputTokens: bill.output, cost: cost, milliseconds: milliseconds))
-        return cost
+        LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: "live help", model: ModelCatalog.sonnet56.id,
+                                                      inputTokens: bill.allInput, outputTokens: bill.output, cost: cost,
+                                                      milliseconds: milliseconds))
+    }
+
+    /// The rest of this run is as without the cascade.
+    private func dropCascade(_ why: String) {
+        guard let run = mini else { return }
+        mini = nil
+        run.end()
+        cascadeNote = "Cascade off · GPT Sol 6.2"
+        Diagnostics.log("gptLive", ["cascade": "left", "why": String(why.prefix(60))])
+    }
+
+    /// Live goes on with Sol, in a new session with the conversation so far and the request that is still open.
+    private func leaveCascade(_ why: String, request: String?) {
+        guard mini != nil, !closed else { return }
+        dropCascade(why)
+        // Its session never started: the start's own error ends or repeats it.
+        guard ready else { return }
+        let input = history.sessionInput(developer: request.map(GPTLive.handover))
+        endSession(reason: "cascadeLeft")
+        isResting = true
+        setRest(.waking)
+        connect(input: input, prepared: nil)
     }
 
     // MARK: The window picture
@@ -1142,12 +1116,14 @@ final class GPTLiveAdapter {
         audioWatch = nil
         dropPrewarm()
         sleeper?.stop()
+        mini?.end()
         endSession(reason: "stop")
+        logHelp(milliseconds: 0)
+        web?.invalidateAndCancel()
+        web = nil
         closed = true
         if let asleepSince { asleepSeconds += Date().timeIntervalSince(asleepSince) }
         asleepSince = nil
-        helpSession?.invalidateAndCancel()
-        helpSession = nil
         if wakeCost > 0 {
             // Words written out after the last session: their own line.
             runCost += wakeCost
@@ -1157,7 +1133,7 @@ final class GPTLiveAdapter {
         }
         Diagnostics.log("gptLive", ["ended": true, "seconds": Int(Date().timeIntervalSince(runStarted)),
                                     "asleepSeconds": Int(asleepSeconds), "wakes": wakes, "emptyWakes": emptyWakes,
-                                    "cost": String(format: "%.4f", runCost), "backend": backend])
+                                    "cost": String(format: "%.4f", runCost), "backend": mini == nil ? backend : LiveMiniWire.model])
         actions?.stop()
     }
 }
