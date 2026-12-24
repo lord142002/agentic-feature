@@ -660,7 +660,7 @@ final class LiveActions {
             let started = Date()
             let report = await LiveBatch.run(steps, isStopped: { executor.stopRequested },
                                              gate: { gate($0, in: app) }) { step in
-                let prior = step.tool == "click" ? cache.state(for: app) : nil
+                let prior = step.tool == "click" && !isTextBox(step.args["id"]) ? cache.state(for: app) : nil
                 let stepStarted = Date()
                 let outcome = await execute(step.tool, args: step.args, in: app)
                 // The next step's id must find the screen as it is now.
@@ -679,14 +679,25 @@ final class LiveActions {
             guard let strings = checked.args else { return ["error": "\(name): " + checked.problem] }
             let before = cache.state(for: app)
             let started = Date()
+            let intoBox = name == "click" && isTextBox(strings["id"])
             let outcome = await execute(name, args: strings, in: app)
             var response = await changes(outcome, since: before, started: started)
             if name == "click", response["ok"] != nil, response["changes"] as? String == "none visible" {
-                response["ok"] = "Click sent. No visible change yet. Inspect before continuing or repeating."
-                response["verified"] = false
+                if intoBox {
+                    response["ok"] = "Clicked the text box: the cursor is in it, and type_text writes there."
+                } else {
+                    response["ok"] = "Click sent. No visible change yet. Inspect before continuing or repeating."
+                    response["verified"] = false
+                }
             }
             return response
         }
+    }
+
+    /// A click on this control goes into a text box. What it changes is where the keyboard is, which some apps never
+    /// report (`ScreenBoxFocus`): that nothing else changed says nothing about it.
+    private func isTextBox(_ id: String?) -> Bool {
+        id.flatMap { cache.entry($0)?.control.role }.map(ScreenAX.textRoles.contains) ?? false
     }
 
     /// Whether a batch step may run now. Single actions need no gate: the executor asks the user
@@ -843,7 +854,16 @@ final class LiveActions {
         let result = await executor.run([action], in: app) { _, _ in }
         if escape { escapeCapture(true) }
         if result.stopped && result.firstError == nil { return ["error": "Stopped. Tell the user."] }
-        return result.firstError.map { ["error": $0] } ?? ["ok": done]
+        if let error = result.firstError { return ["error": error] }
+        // Typed into the box clicked before, in an app that doesn't say where the keyboard is: what the box shows.
+        switch result.typedUnsaid {
+        case .typed?: return ["ok": done + ": the box shows it"]
+        case .different?:
+            // Nothing goes on from here by itself: a Return now would confirm what the box had before.
+            return ["error": done + ", but the box doesn't show it. Click the box again and type, or look before going on."]
+        case .unread?: return ["ok": done + " into the box clicked before (this app doesn't say whether it took it)", "verified": false]
+        case nil: return ["ok": done]
+        }
     }
 
     /// Adds what changed on screen once it settles: focus, new popups, controls that came and went.

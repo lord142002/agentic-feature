@@ -67,6 +67,14 @@ enum LiveSecurity {
         return nil
     }
 
+    /// Why only the user may type into this box (a password, a code), for a box the app itself doesn't name as having
+    /// the keyboard, so `inputProblem` can't see it.
+    @MainActor static func handoff(for box: AXUIElement) -> String? {
+        let label = [ScreenAX.title(box), ScreenAX.string(box, kAXPlaceholderValueAttribute) ?? ""].joined(separator: " ")
+        return LiveHandoff.reason(role: ScreenAX.string(box, kAXRoleAttribute) ?? "",
+                                  subrole: ScreenAX.string(box, kAXSubroleAttribute), label: label)
+    }
+
     @MainActor static func onDisplay(_ point: CGPoint) -> Bool {
         guard point.x.isFinite, point.y.isFinite else { return false }
         let top = ScreenGeometry.primaryHeight

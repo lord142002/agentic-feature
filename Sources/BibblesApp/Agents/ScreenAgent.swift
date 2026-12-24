@@ -2842,6 +2842,44 @@ enum ScreenAX {
             || list.contains("AXSelectedTextMarkerRange")
     }
 
+    /// The kind of element the app names as having the keyboard, for the log.
+    static func keyboardRole(in app: NSRunningApplication) -> String? {
+        element(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedUIElementAttribute)
+            .flatMap { string($0, kAXRoleAttribute) }
+    }
+
+    /// Lists and tables: a text box in one of their rows is an item's name.
+    nonisolated static let listRoles: Set<String> = ["AXRow", "AXCell", "AXTable", "AXOutline", "AXList", "AXBrowser", "AXGrid"]
+
+    /// What the app names as having the keyboard, seen from a text box just clicked at `point` (`ScreenBoxFocus`).
+    static func keyboard(besides box: AXUIElement, clickedAt point: CGPoint, in app: NSRunningApplication) -> ScreenBoxFocus.Named {
+        let named = element(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedUIElementAttribute)
+        // The box, or the editor inside it (web pages and combo boxes wrap one in the other).
+        var item = named
+        for _ in 0..<12 {
+            guard let current = item else { break }
+            if CFEqual(current, box) { return .theBox }
+            item = element(current, kAXParentAttribute)
+        }
+        // A name in a list (a file in Finder) is a text box too, and a click on it only selects its row.
+        item = element(box, kAXParentAttribute)
+        for _ in 0..<6 {
+            guard let current = item else { break }
+            if listRoles.contains(string(current, kAXRoleAttribute) ?? "") { return .other(sameWindow: true) }
+            item = element(current, kAXParentAttribute)
+        }
+        guard let named else { return .nothing }
+        let role = string(named, kAXRoleAttribute) ?? ""
+        let isBox = textRoles.contains(role)
+        if isBox, frame(of: named)?.contains(point) == true { return .theBox }
+        guard isBox || keyboardSurfaceRoles.contains(role) else { return .nothing }
+        // Another window's box is what a Qt app may name while a dialog in front has the keyboard.
+        if let one = element(named, kAXWindowAttribute), let two = element(box, kAXWindowAttribute) {
+            return .other(sameWindow: CFEqual(one, two))
+        }
+        return .other(sameWindow: true)
+    }
+
     /// The text box of this app under a screen point, if what is there is one. Some apps never report which box the
     /// keyboard is in (Qt ones, such as DaVinci Resolve): 22 Dec, a click into the project name box, then "the cursor
     /// isn't in a text box" twice, three more paid looks, and only a fill got the name in.
@@ -4481,8 +4519,59 @@ enum ScreenVerifyResult {
     case unverifiable
 }
 
+/// A click into a text box, and an app that says the box doesn't have the keyboard. Some apps never say which box has
+/// it (Qt ones, such as DaVinci Resolve): 24 Dec, the cursor blinked in the new project's name box while the box said
+/// "not focused", and Live gave the task up there, twice. So the click counts, unless the app names another place in
+/// the same window that takes the typing.
+enum ScreenBoxFocus {
+    /// What the app names as having the keyboard.
+    enum Named: Equatable {
+        /// Nothing, or something that takes no typing: the window, a group, a button.
+        case nothing
+        /// The box itself or something in it.
+        case theBox
+        /// Another text box, a table, a cell or a page; or the box is a name in a list, where a click selects the row.
+        case other(sameWindow: Bool)
+    }
+
+    enum Answer: Equatable {
+        /// The box has the keyboard.
+        case ready
+        /// The app doesn't say: typing goes into the box that was clicked.
+        case unsaid
+        /// The keyboard is somewhere else: nothing may be typed.
+        case elsewhere
+    }
+
+    /// `boxSays`: the box's own answer. Only a "no" is looked into; without an answer the typing asks the app itself.
+    static func answer(boxSays: Bool?, named: @autoclosure () -> Named) -> Answer {
+        guard boxSays == false else { return .ready }
+        switch named() {
+        case .theBox: return .ready
+        case .nothing: return .unsaid
+        case .other(let sameWindow): return sameWindow ? .elsewhere : .unsaid
+        }
+    }
+
+    /// What such a box shows after the typing.
+    enum Shown: String { case typed, different, unread }
+
+    static func shown(typed: String, value: String?) -> Shown {
+        guard let value else { return .unread }
+        func plain(_ text: String) -> String { text.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased() }
+        let wanted = plain(typed)
+        guard !wanted.isEmpty, !plain(value).contains(wanted) else { return .typed }
+        // A number the box writes its own way ("5000" as "5,000.00") is the same number.
+        if let number = ScreenTypedCheck.number(wanted), ScreenTypedCheck.number(plain(value)) == number { return .typed }
+        return .different
+    }
+}
+
 struct ScreenRunResult {
     var done = 0
+    /// The last text went into a clicked box whose app doesn't say where the keyboard is (`ScreenBoxFocus`): what the
+    /// box shows now. Live tells its model, which may have no picture to see it on.
+    var typedUnsaid: ScreenBoxFocus.Shown?
     /// Pauses among `done`: they are not steps.
     var waits = 0
     /// What look_up and file steps found (a search, a folder's files, a file's text, a sum), for the next look.
@@ -4542,7 +4631,8 @@ final class ScreenExecutor {
     private var lastTextElement: AXUIElement?
     /// The text box the step just before clicked into: typing right after it goes there when the app doesn't say
     /// which box has the keyboard. Every other step forgets it, but a select all (cmd+a) keeps it for the typing after.
-    private var clickedTextBox: AXUIElement?
+    /// `unsaid`: the app was asked already and doesn't say (`ScreenBoxFocus`), so the typing needn't wait for it to.
+    private var clickedTextBox: (element: AXUIElement, unsaid: Bool)?
     /// The one-line box the step just before typed into: read back after a Return (or Tab) right after it.
     private var typedBox: (text: String, element: AXUIElement)?
     /// What the step just before typed, and into which one-line box (nil: the app didn't say where the keyboard
@@ -4948,13 +5038,34 @@ final class ScreenExecutor {
             guard delivered else { return stale }
         }
         try? await Task.sleep(nanoseconds: 180_000_000)
-        if field, ScreenAX.value(element, kAXFocusedAttribute) as? Bool == false {
-            return "The requested field did not receive focus. Check the screen before typing."
-        }
+        if field, let problem = await keyboardProblem(after: element, clickedAt: point, in: app) { return problem }
         if ["AXCheckBox", "AXSwitch"].contains(role), let previous,
            ScreenAX.value(element, kAXValueAttribute) as? NSNumber == previous {
             return "The control value has not changed. Check the screen before trying again."
         }
+        return nil
+    }
+
+    /// After a click into a text box: nil when typing may follow, and the box is remembered for it (`ScreenBoxFocus`);
+    /// otherwise why not.
+    private func keyboardProblem(after box: AXUIElement, clickedAt point: CGPoint, in app: NSRunningApplication) async -> String? {
+        func answer() -> ScreenBoxFocus.Answer {
+            ScreenBoxFocus.answer(boxSays: ScreenAX.value(box, kAXFocusedAttribute) as? Bool,
+                                  named: ScreenAX.keyboard(besides: box, clickedAt: point, in: app))
+        }
+        var found = answer()
+        if found == .elsewhere {
+            // Some apps are slow to say it.
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            found = answer()
+        }
+        if found != .ready {
+            // Kinds only: which apps don't say, and what they name instead.
+            Diagnostics.log("screen", ["boxFocus": "\(found)", "named": ScreenAX.keyboardRole(in: app) ?? "nothing",
+                                       "app": app.bundleIdentifier ?? "?"])
+        }
+        guard found != .elsewhere else { return "The requested field did not receive focus. Check the screen before typing." }
+        clickedTextBox = (box, found == .unsaid)
         return nil
     }
 
@@ -5142,7 +5253,7 @@ final class ScreenExecutor {
                     + "screen before trying again."
             }
             try? await Task.sleep(nanoseconds: 300_000_000)
-            clickedTextBox = ScreenAX.textBox(at: point, pid: app.processIdentifier)
+            clickedTextBox = ScreenAX.textBox(at: point, pid: app.processIdentifier).map { ($0, false) }
             return nil
         case .click(let point, let label, let isFinalStep):
             clicksThisRun += 1
@@ -5155,7 +5266,7 @@ final class ScreenExecutor {
                 if let error = await activateControl(found.element, label: name, final: isFinalStep, in: app) {
                     return error
                 }
-                if ScreenAX.isTextBox(found.element) { clickedTextBox = found.element }
+                if clickedTextBox == nil, ScreenAX.isTextBox(found.element) { clickedTextBox = (found.element, false) }
                 try? await Task.sleep(nanoseconds: 420_000_000)
                 // Verify the click landed.
                 switch await verifyPress(name, in: app) {
@@ -5242,20 +5353,25 @@ final class ScreenExecutor {
             }
             guard delivered else { return "The click target changed. Inspect the current screen." }
             try? await Task.sleep(nanoseconds: 450_000_000)
-            clickedTextBox = ScreenAX.textBox(at: target, pid: app.processIdentifier)
+            clickedTextBox = ScreenAX.textBox(at: target, pid: app.processIdentifier).map { ($0, false) }
         case .type(let text):
             // Only into a text box: never type into nothing (a box that didn't open).
             var target: AXUIElement?
-            for _ in 0..<5 {
+            // An app that was just asked and doesn't say (`ScreenBoxFocus`) won't: no waiting for it.
+            for _ in 0..<(clickedBox?.unsaid == true ? 0 : 5) {
                 target = ScreenAX.focusedEditable(in: app)
                 if target != nil { break }
                 try? await Task.sleep(nanoseconds: 300_000_000)
             }
             // The app doesn't say where the keyboard is, but the step before clicked into a text box: that box.
-            if target == nil, let clickedBox, ScreenAX.isTextBox(clickedBox) {
-                AXUIElementSetAttributeValue(clickedBox, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            var unsaid = false
+            if target == nil, let box = clickedBox?.element, ScreenAX.isTextBox(box) {
+                // The checks for passwords and codes read the box the app names, and this one it doesn't name.
+                if let handoff = LiveSecurity.handoff(for: box) { return handoff }
+                AXUIElementSetAttributeValue(box, kAXFocusedAttribute as CFString, kCFBooleanTrue)
                 try? await Task.sleep(nanoseconds: 250_000_000)
-                target = clickedBox
+                target = box
+                unsaid = true
                 Diagnostics.log("screen", ["typedIntoClickedBox": true, "app": app.bundleIdentifier ?? "?"])
             }
             guard let target else {
@@ -5304,6 +5420,11 @@ final class ScreenExecutor {
             guard !stopRequested, !Task.isCancelled, LiveSecurity.inputProblem(in: app) == nil else { return "Input context changed before typing." }
             do { try inserter.paste(text, restoringClipboard: true) } catch { return "couldn't type the text" }
             try? await Task.sleep(nanoseconds: 450_000_000)
+            if unsaid {
+                let shown = ScreenBoxFocus.shown(typed: text, value: ScreenAX.string(target, kAXValueAttribute))
+                result.typedUnsaid = shown
+                Diagnostics.log("screen", ["typedUnsaid": shown.rawValue])
+            }
             // Read the box back, like a person glancing at it: a short value that didn't take is fixed next look.
             if !isSearchBox, let shown = ScreenAX.string(target, kAXValueAttribute),
                let problem = ScreenTypedCheck.problem(typed: text, shown: shown) {

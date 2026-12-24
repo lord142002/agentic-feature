@@ -2732,6 +2732,24 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("one for each thing the user named"))
     }
 
+    /// A text box that says "not focused" after a click on it: typing may follow, unless the app names another place in
+    /// the same window (DaVinci Resolve's new project window said no while the cursor was in the box).
+    func testAClickedBoxIsTypedIntoWhenTheAppDoesNotSayWhereTheKeyboardIs() {
+        XCTAssertEqual(ScreenBoxFocus.answer(boxSays: true, named: .other(sameWindow: true)), .ready)
+        XCTAssertEqual(ScreenBoxFocus.answer(boxSays: nil, named: .other(sameWindow: true)), .ready, "no answer: the typing asks the app")
+        XCTAssertEqual(ScreenBoxFocus.answer(boxSays: false, named: .theBox), .ready)
+        XCTAssertEqual(ScreenBoxFocus.answer(boxSays: false, named: .nothing), .unsaid)
+        XCTAssertEqual(ScreenBoxFocus.answer(boxSays: false, named: .other(sameWindow: false)), .unsaid)
+        XCTAssertEqual(ScreenBoxFocus.answer(boxSays: false, named: .other(sameWindow: true)), .elsewhere, "nothing is typed")
+        XCTAssertTrue(ScreenAX.listRoles.isSuperset(of: ["AXRow", "AXCell", "AXOutline"]), "a file's name in a list isn't a box to type in")
+        // What the box shows after the typing.
+        XCTAssertEqual(ScreenBoxFocus.shown(typed: "My  Film", value: "my film"), .typed)
+        XCTAssertEqual(ScreenBoxFocus.shown(typed: "5000", value: "5,000.00"), .typed)
+        XCTAssertEqual(ScreenBoxFocus.shown(typed: "My Film", value: "Untitled Project 1"), .different)
+        XCTAssertEqual(ScreenBoxFocus.shown(typed: "My Film", value: ""), .different)
+        XCTAssertEqual(ScreenBoxFocus.shown(typed: "My Film", value: nil), .unread)
+    }
+
     func testAMenuWayThatWorkedRunsAgainInOneLook() {
         let conditional = ScreenStep.click(x: 0.598, y: 0.072, label: "Conditional Formatting", final: false)
         let highlight = ScreenStep.click(x: 0.61, y: 0.14, label: "Highlight Cells Rules", final: false)
