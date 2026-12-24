@@ -2741,7 +2741,7 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(ScreenBoxFocus.answer(boxSays: false, named: .nothing), .unsaid)
         XCTAssertEqual(ScreenBoxFocus.answer(boxSays: false, named: .other(sameWindow: false)), .unsaid)
         XCTAssertEqual(ScreenBoxFocus.answer(boxSays: false, named: .other(sameWindow: true)), .elsewhere, "nothing is typed")
-        XCTAssertTrue(ScreenAX.listRoles.isSuperset(of: ["AXRow", "AXCell", "AXOutline"]), "a file's name in a list isn't a box to type in")
+        XCTAssertTrue(ScreenAX.itemRowRoles.isSuperset(of: ["AXRow", "AXCell", "AXOutline"]), "a file's name in a list isn't a box to type in")
         // What the box shows after the typing.
         XCTAssertEqual(ScreenBoxFocus.shown(typed: "My  Film", value: "my film"), .typed)
         XCTAssertEqual(ScreenBoxFocus.shown(typed: "5000", value: "5,000.00"), .typed)

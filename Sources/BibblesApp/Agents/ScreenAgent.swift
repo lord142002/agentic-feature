@@ -2849,7 +2849,7 @@ enum ScreenAX {
     }
 
     /// Lists and tables: a text box in one of their rows is an item's name.
-    nonisolated static let listRoles: Set<String> = ["AXRow", "AXCell", "AXTable", "AXOutline", "AXList", "AXBrowser", "AXGrid"]
+    nonisolated static let itemRowRoles: Set<String> = ["AXRow", "AXCell", "AXTable", "AXOutline", "AXList", "AXBrowser", "AXGrid"]
 
     /// What the app names as having the keyboard, seen from a text box just clicked at `point` (`ScreenBoxFocus`).
     static func keyboard(besides box: AXUIElement, clickedAt point: CGPoint, in app: NSRunningApplication) -> ScreenBoxFocus.Named {
@@ -2865,7 +2865,7 @@ enum ScreenAX {
         item = element(box, kAXParentAttribute)
         for _ in 0..<6 {
             guard let current = item else { break }
-            if listRoles.contains(string(current, kAXRoleAttribute) ?? "") { return .other(sameWindow: true) }
+            if itemRowRoles.contains(string(current, kAXRoleAttribute) ?? "") { return .other(sameWindow: true) }
             item = element(current, kAXParentAttribute)
         }
         guard let named else { return .nothing }
