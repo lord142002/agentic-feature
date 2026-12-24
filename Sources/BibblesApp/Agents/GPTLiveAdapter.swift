@@ -488,6 +488,12 @@ final class GPTLiveAdapter {
         }
     }
 
+    /// A display was added, removed, rearranged or set to another size: the controls Live read have moved, so the
+    /// next step reads them afresh. The window picture follows by itself (it checks the window in front 4 times a second).
+    func displaysChanged() {
+        actions?.displaysChanged()
+    }
+
     // MARK: Sleep
 
     /// A task is working, or about to: Live stays awake however long it takes.

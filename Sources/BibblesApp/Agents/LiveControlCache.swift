@@ -71,6 +71,11 @@ final class LiveControlCache {
         observer = created
     }
 
+    /// The next read takes the controls afresh (their places moved: a display changed), keeping their ids.
+    func markStale() {
+        stale = true
+    }
+
     func detach() {
         refreshTask?.cancel()
         refreshTask = nil

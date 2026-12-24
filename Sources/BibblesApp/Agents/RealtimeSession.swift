@@ -142,6 +142,10 @@ final class RealtimeSession: ObservableObject {
     private let audioIngress = LiveAudioIngress()
     private var sleepObserver: NSObjectProtocol?
     private var displayObserver: NSObjectProtocol?
+    /// The displays when Live started (or last really changed), and the check that waits for a burst of notices to end.
+    private var displayLayout = LiveDisplayLayout(screens: [])
+    private var displayCheck: Task<Void, Never>?
+    private var displayNoted = Date.distantPast
     private var lookup: Task<Void, Never>?
     private var warmControls: Task<Void, Never>?
     private var initialControls: WindowGuideObservation?
@@ -1376,14 +1380,51 @@ final class RealtimeSession: ObservableObject {
         sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in if self?.active == true { self?.stop("Live stopped before Mac sleep. Start Live again after waking.") } }
         }
+        displayLayout = Self.currentDisplays()
         displayObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                // Asleep there are no coordinates to refresh: the next session reads the screen afresh.
-                if self?.active == true, self?.gptLive?.isResting != true {
-                    self?.stop("Display configuration changed. Restart Live to refresh coordinates.")
+            Task { @MainActor in self?.screensChanged() }
+        }
+    }
+
+    /// macOS says the screens changed. Most often only the Dock or the menu bar did: opening an app adds its icon
+    /// and the Dock shrinks a point. That moves nothing Live uses, so Live goes on. Checked once the notices settle.
+    /// When a display really changed, GPT-Live (which reads the window in front and the screens afresh for every
+    /// picture and every step) goes on too, with its controls read again; the other Live voices stop, as before.
+    private func screensChanged() {
+        displayCheck?.cancel()
+        displayCheck = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard let self, !Task.isCancelled, self.active else { return }
+            let now = Self.currentDisplays()
+            let change = self.displayLayout.change(to: now)
+            let before = self.displayLayout.screens.count
+            self.displayLayout = now
+            guard change == .displays else {
+                // Kinds and counts only, at most every 10 s.
+                if Date().timeIntervalSince(self.displayNoted) >= 10 {
+                    self.displayNoted = Date()
+                    Diagnostics.log("realtime", ["displayChange": change.rawValue, "action": "ignored", "displays": now.screens.count])
                 }
+                return
+            }
+            if let gptLive = self.gptLive {
+                Diagnostics.log("realtime", ["displayChange": "displays", "action": "followed",
+                                             "displays": now.screens.count, "before": before])
+                gptLive.displaysChanged()
+            } else {
+                Diagnostics.log("realtime", ["displayChange": "displays", "action": "stopped",
+                                             "displays": now.screens.count, "before": before])
+                self.stop("Display configuration changed. Restart Live to refresh coordinates.")
             }
         }
+    }
+
+    private static func currentDisplays() -> LiveDisplayLayout {
+        LiveDisplayLayout(screens: NSScreen.screens.map { screen in
+            LiveDisplayLayout.Screen(
+                id: (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0,
+                frame: screen.frame, visible: screen.visibleFrame, scale: Double(screen.backingScaleFactor))
+        })
     }
 
     private func disarmSafetyMonitor() {
@@ -1393,6 +1434,8 @@ final class RealtimeSession: ObservableObject {
         if let displayObserver { NotificationCenter.default.removeObserver(displayObserver) }
         sleepObserver = nil
         displayObserver = nil
+        displayCheck?.cancel()
+        displayCheck = nil
     }
 
     private func stop(_ message: String, keepWords: Bool = false) {

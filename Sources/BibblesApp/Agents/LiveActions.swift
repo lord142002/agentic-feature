@@ -430,6 +430,11 @@ final class LiveActions {
         loop.reset()
     }
 
+    /// The displays changed: the controls' places are read again before the next step uses them.
+    func displaysChanged() {
+        cache.markStale()
+    }
+
     /// A call is running or waiting its turn.
     var isWorking: Bool { !calls.isIdle || !admitted.isEmpty }
 

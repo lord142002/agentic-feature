@@ -1028,6 +1028,40 @@ enum LiveShot {
     }
 }
 
+/// The Mac's displays as Live's coordinates see them. macOS sends the same "screen parameters changed" notice for
+/// any change: the Dock shrinking a point when an app opens (its icon is added), the Dock or the menu bar hiding or
+/// showing, an app going full screen, as well as a display added, removed, rearranged or set to another size. Only
+/// the last kind moves Live's coordinates.
+struct LiveDisplayLayout: Equatable {
+    struct Screen: Equatable {
+        var id: UInt32
+        /// The whole display, in AppKit points.
+        var frame: CGRect
+        /// Without the Dock and the menu bar.
+        var visible: CGRect
+        var scale: Double
+    }
+
+    enum Change: String, Equatable {
+        /// Nothing Live can see.
+        case none
+        /// Only the Dock or the menu bar: the displays are where they were.
+        case visibleArea
+        /// A display came, went, moved, or changed its size or scale.
+        case displays
+    }
+
+    var screens: [Screen]
+
+    func change(to now: LiveDisplayLayout) -> Change {
+        guard screens.count == now.screens.count,
+              zip(screens, now.screens).allSatisfy({ $0.id == $1.id && $0.frame == $1.frame && $0.scale == $1.scale }) else {
+            return .displays
+        }
+        return zip(screens, now.screens).allSatisfy { $0.visible == $1.visible } ? .none : .visibleArea
+    }
+}
+
 /// Today's date for the Live model, which doesn't know it: "on 11 Jan" means the next 11 January.
 enum LiveToday {
     static func line(_ date: Date, calendar: Calendar = .current) -> String {
