@@ -223,6 +223,11 @@ final class LiveCascadeTests: XCTestCase {
         XCTAssertFalse(LivePageReady.isReady(counts: [10, 40], quiet: 0, enough: 0.6))
         XCTAssertTrue(LivePageReady.isReady(counts: [10, 40, 42], quiet: 0, enough: 0.9))
         XCTAssertTrue(LivePageReady.isReady(counts: [10, 40], quiet: 0, enough: 2))
+        // Next to nothing on it (a game, a check of the browser): ready once it stands still.
+        XCTAssertTrue(LivePageReady.isReady(counts: [3, 3], quiet: 1, enough: 0, waited: 3.1))
+        XCTAssertFalse(LivePageReady.isReady(counts: [3, 3], quiet: 1, enough: 0, waited: 2))
+        XCTAssertFalse(LivePageReady.isReady(counts: [1, 3], quiet: 1, enough: 0, waited: 4), "it is still filling in")
+        XCTAssertFalse(LivePageReady.isReady(counts: [0, 0], quiet: 5, enough: 0, waited: 5), "nothing came yet")
     }
 
     func testKeysThatShowNothingAreNoCircle() {
@@ -297,6 +302,29 @@ final class LiveCascadeTests: XCTestCase {
         XCTAssertEqual(bill.backendCost, 0.0004, accuracy: 0.000_001)
         XCTAssertEqual(bill.backendTokens.input, 20_000)
         XCTAssertEqual(bill.backendTokens.cached, 16_000)
+    }
+
+    /// 25 Dec: a hand resting on the trackpad moved the pointer by a point or two, and three clicks in a row were given up.
+    func testAHandRestingOnTheMouseIsNoMovement() {
+        var hand = LiveMouseHand()
+        for index in 0..<20 { hand.moved(index % 2 == 0 ? 1 : 2, at: Double(index) * 0.1) }
+        XCTAssertFalse(hand.isMoving(at: 1.9))
+        // The pointer put back after a click: one event with the whole way.
+        hand.moved(900, at: 10)
+        hand.moved(1, at: 10.1)
+        XCTAssertFalse(hand.isMoving(at: 10.1))
+        // A real movement, and how long after it a click waits.
+        for index in 0..<5 { hand.moved(6, at: 20 + Double(index) * 0.02) }
+        XCTAssertTrue(hand.isMoving(at: 20.1))
+        XCTAssertFalse(hand.isMoving(at: 20.08 + LiveMouseHand.rests))
+    }
+
+    func testTheUserTakingOverIsNoFailedStep() {
+        XCTAssertEqual(LiveStuck.sign("do_steps", ["error": LiveMouseHand.tookOver]), .fixable)
+        XCTAssertEqual(LiveStuck.why(["error": LiveMouseHand.tookOver]), "while this ran")
+        XCTAssertEqual(LiveStuck.sign("do_steps", ["error": LiveMouseHand.inUse]), .usersOwn)
+        var guarding = LiveLoopGuard()
+        for _ in 0..<5 { XCTAssertNil(guarding.record(changedScreen: false, failed: false, saysNothing: true)) }
     }
 }
 #endif

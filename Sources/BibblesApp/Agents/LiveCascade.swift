@@ -82,7 +82,7 @@ enum LiveStuck {
     static func why(_ response: [String: Any]) -> String? {
         guard let problem = (problem(response) ?? response["stop"] as? String)?.lowercased() else { return nil }
         let more = ["changed nothing", "no visible result", "needs the user's confirmation", "json array", "couldn't read", "is gone",
-                    "at most", "arguments", "not a tool", "give "]
+                    "at most", "arguments", "not a tool", "while this ran", "give "]
         return (more + usersOwn + fixable + failed).first { problem.contains($0) }?.trimmingCharacters(in: .whitespaces) ?? "other"
     }
 

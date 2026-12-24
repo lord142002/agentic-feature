@@ -119,32 +119,189 @@ enum LiveGrid {
         lines.indices.min { abs(lines[$0] - middle) < abs(lines[$1] - middle) } ?? 0
     }
 
-    /// A click by its place in a grid that is only seen in the picture: {"grid":{"x":…,"y":…,"to_x":…,"to_y":…,"rows":5,
-    /// "columns":5},"row":4,"column":4}. The model gives the grid's edges and counts; Bibbles works out the middle of the tile,
-    /// which a model gets wrong (24 Dec). Any other step comes back as it is.
-    static func spot(_ step: [String: Any]) throws -> [String: Any] {
-        func number(_ value: Any?) -> Double? {
-            let number = (value as? NSNumber)?.doubleValue ?? (value as? String).flatMap { Double($0.trimmingCharacters(in: .whitespaces)) }
-            return number.flatMap { $0.isFinite ? $0 : nil }
+    /// Rows or columns as the model gives them: how many there are, or the labels at the grid's edge in the order the picture
+    /// shows them ("1 2 3 4", ["h","g","f"], "a-h").
+    enum Lines: Equatable {
+        case count(Int), labels([String])
+
+        var count: Int { switch self { case .count(let count): return count; case .labels(let labels): return labels.count } }
+
+        init?(_ value: Any?) {
+            if let list = value as? [Any] {
+                let labels = list.map { "\($0)".trimmingCharacters(in: .whitespaces) }
+                guard !labels.isEmpty, !labels.contains("") else { return nil }
+                self = .labels(labels)
+                return
+            }
+            // "123" is three labels in one word: no picture shows that many rows apart.
+            if let number = LiveGrid.number(value), (1...200).contains(number), number < 100 || !(value is String) {
+                self = .count(Int(number))
+                return
+            }
+            guard let text = value as? String else { return nil }
+            let parts = text.split { $0.isWhitespace || $0 == "," || $0 == "|" }.map(String.init)
+            if parts.count > 1 { self = .labels(parts); return }
+            guard let labels = parts.first.flatMap(Self.range) else { return nil }
+            self = .labels(labels)
         }
+
+        /// "a-h", "8-1"; or the labels in one word, as they stand on a board's edge ("hgfedcba").
+        private static func range(_ text: String) -> [String]? {
+            let ends = text.split(whereSeparator: { "-–—:".contains($0) }).map(String.init)
+            if ends.count == 2 {
+                if let from = Int(ends[0]), let to = Int(ends[1]), abs(to - from) < 200 {
+                    return stride(from: from, through: to, by: from <= to ? 1 : -1).map(String.init)
+                }
+                guard ends[0].count == 1, ends[1].count == 1, let from = ends[0].lowercased().unicodeScalars.first?.value,
+                      let to = ends[1].lowercased().unicodeScalars.first?.value, abs(Int(to) - Int(from)) < 40 else { return nil }
+                let labels = stride(from: Int(from), through: Int(to), by: from <= to ? 1 : -1).compactMap { UnicodeScalar(UInt32($0)).map { String(Character($0)) } }
+                return labels.count > 1 ? labels : nil
+            }
+            let letters = text.map(String.init)
+            return letters.count > 1 && (text.allSatisfy(\.isLetter) || text.allSatisfy(\.isNumber)) && Set(letters).count == letters.count ? letters : nil
+        }
+
+        /// Which one is meant, from 1. A label that is there is that one, also when it is a number ("row 5" of a board turned
+        /// round is the one marked 5, not the fifth).
+        func place(of value: Any?) -> Int? {
+            if case .labels(let labels) = self {
+                let wanted = LiveGrid.number(value).map { $0 == $0.rounded() ? "\(Int($0))" : "\($0)" }
+                    ?? (value as? String)?.trimmingCharacters(in: .whitespaces) ?? ""
+                return labels.firstIndex { $0.caseInsensitiveCompare(wanted) == .orderedSame }.map { $0 + 1 }
+            }
+            return LiveGrid.number(value).flatMap { $0 >= 1 && $0 <= Double(count) ? Int($0) : nil }
+        }
+
+        func says(_ kind: String) -> String {
+            switch self {
+            case .count(let count): return "\(count) \(kind)s"
+            case .labels(let labels): return "the \(kind)s " + labels.prefix(40).joined(separator: " ")
+            }
+        }
+    }
+
+    static func number(_ value: Any?) -> Double? {
+        let number = (value as? NSNumber)?.doubleValue ?? (value as? String).flatMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+        return number.flatMap { $0.isFinite ? $0 : nil }
+    }
+
+    /// The steps with every click by its place in a grid turned into a spot. A step after one with a grid may give only its row and
+    /// column: the same grid is meant.
+    static func spots(_ steps: [[String: Any]]) throws -> [[String: Any]] {
+        var last: [String: Any]?
+        return try steps.map { step in
+            var step = step
+            if let grid = step["grid"] as? [String: Any] ?? (step["rows"] != nil && step["to_x"] != nil ? step : nil) { last = grid } else if
+                let last, step["row"] != nil, step["column"] != nil, step["id"] == nil, step["x"] == nil { step["grid"] = last }
+            return try spot(step)
+        }
+    }
+
+    /// A click by its place in a grid that is only seen in the picture: {"grid":{"x":…,"y":…,"to_x":…,"to_y":…,"rows":5,
+    /// "columns":5},"row":4,"column":4}, or with the labels at its edges. The model gives the grid's edges and its lines; Bibbles
+    /// works out the middle of the tile, which a model gets wrong (24 Dec; 25 Dec a chess square one off, twice). Any other step
+    /// comes back as it is.
+    static func spot(_ step: [String: Any]) throws -> [String: Any] {
         let grid = step["grid"] as? [String: Any] ?? step
-        guard step["grid"] != nil || (step["row"] != nil && step["rows"] != nil) else { return step }
+        let isCell = step["row"] != nil && step["column"] != nil && step["action"] as? String == "click" && step["id"] == nil && step["x"] == nil
+        guard step["grid"] != nil || isCell || (step["row"] != nil && step["rows"] != nil) else { return step }
         guard let x = number(grid["x"]), let y = number(grid["y"]), let toX = number(grid["to_x"]), let toY = number(grid["to_y"]),
-              let rows = number(grid["rows"]).map({ Int($0) }), let columns = number(grid["columns"]).map({ Int($0) }),
-              let row = number(step["row"] ?? grid["row"]).map({ Int($0) }), let column = number(step["column"] ?? grid["column"]).map({ Int($0) }),
-              toX > x, toY > y, (1...200).contains(rows), (1...200).contains(columns) else {
+              let rows = Lines(grid["rows"]), let columns = Lines(grid["columns"]),
+              let givenRow = step["row"] ?? grid["row"], let givenColumn = step["column"] ?? grid["column"],
+              toX > x, toY > y, rows.count <= 200, columns.count <= 200 else {
             throw LiveStepProblem("For a grid give x, y, to_x, to_y (its outer edges, 0-1000 on the picture), rows, columns, row and column.")
         }
-        guard (1...rows).contains(row), (1...columns).contains(column) else {
-            throw LiveStepProblem("There is no row \(row), column \(column): this grid has \(rows) rows and \(columns) columns. "
+        guard let row = rows.place(of: givenRow), let column = columns.place(of: givenColumn) else {
+            throw LiveStepProblem("There is no row \(givenRow), column \(givenColumn): this grid has \(rows.says("row")) and \(columns.says("column")). "
                                   + "Nothing was clicked: tell the user, and ask which one they mean.")
         }
         var spot = step
         // A label would have Bibbles look for a control of that name instead.
         for key in ["grid", "rows", "columns", "row", "column", "to_x", "to_y", "label"] { spot[key] = nil }
-        spot["x"] = x + (toX - x) * (Double(column) - 0.5) / Double(columns)
-        spot["y"] = y + (toY - y) * (Double(row) - 0.5) / Double(rows)
+        spot["x"] = x + (toX - x) * (Double(column) - 0.5) / Double(columns.count)
+        spot["y"] = y + (toY - y) * (Double(row) - 0.5) / Double(rows.count)
         return spot
+    }
+
+    /// How a step says where it clicks, for the developer log.
+    static func way(_ step: [String: Any]) -> String? {
+        if step["grid"] != nil || step["row"] != nil { return "grid" }
+        if step["id"] != nil { return "id" }
+        guard step["x"] != nil else { return nil }
+        return (step["label"] as? String)?.isEmpty == false ? "xyName" : "xy"
+    }
+}
+
+/// What Bibbles writes on the window's picture for the worker: the ids of buttons on the buttons themselves (the user's idea,
+/// 25 Dec), and where its last clicks by place landed, so one that missed is seen and put right.
+struct LivePictureMarks: Equatable {
+    struct Tag: Equatable {
+        let id: String
+        /// The button on the picture, from 0 to 1, from the top left.
+        let frame: CGRect
+    }
+
+    var tags: [Tag] = []
+    /// From 0 to 1, from the top left, in the order they were made.
+    var clicks: [CGPoint] = []
+    /// The middles of all listed controls, which no number may cover.
+    var middles: [CGPoint] = []
+    /// The buttons near the numbered ones that get no number: one written on them would be taken for theirs.
+    var others: [CGRect] = []
+
+    static let most = 45
+    /// With so few controls, each one gets its number.
+    static let few = 30
+
+    /// Which of the listed ones get their number: first those that a name alone doesn't tell apart (a picture without a name, a
+    /// tile, the same name twice), and the others only where they are few: numbers all over a page would hide it.
+    static func numbered(_ items: [(id: String, title: String, role: String)]) -> [String] {
+        let items = items.filter { $0.role != "AXStaticText" }
+        var times: [String: Int] = [:]
+        for item in items { times[item.title.lowercased(), default: 0] += 1 }
+        let unclear = items.filter { LiveIcons.isUnnamed($0.title) || $0.title.isEmpty || $0.title.contains(", column ") || times[$0.title.lowercased(), default: 0] > 1 }
+        let ids = Set(unclear.map(\.id))
+        let rest = items.count <= few ? items.filter { !ids.contains($0.id) } : []
+        return (unclear + rest).prefix(most).map(\.id)
+    }
+
+    /// The clicks as rings to draw: those on the same spot share one.
+    static func rings(_ clicks: [CGPoint], in picture: CGSize) -> [(middle: CGPoint, name: String)] {
+        var rings: [(middle: CGPoint, name: String)] = []
+        for (index, click) in clicks.suffix(6).enumerated() where (0...1).contains(click.x) && (0...1).contains(click.y) {
+            let middle = CGPoint(x: click.x * picture.width, y: click.y * picture.height)
+            if let same = rings.firstIndex(where: { hypot($0.middle.x - middle.x, $0.middle.y - middle.y) < 8 }) { rings[same].name += ",\(index + 1)" }
+            else { rings.append((middle, "\(index + 1)")) }
+        }
+        return rings
+    }
+
+    /// Where each number is written, in pixels from the top left: beside its button, or in its corner when it is a big one; never
+    /// over another number, another button or its own middle. One that finds no room is left out: the list still has it.
+    func places(in picture: CGSize, size: (String) -> CGSize) -> [(id: String, box: CGRect)] {
+        let whole = CGRect(origin: .zero, size: picture)
+        func pixels(_ frame: CGRect) -> CGRect {
+            CGRect(x: frame.minX * picture.width, y: frame.minY * picture.height, width: frame.width * picture.width, height: frame.height * picture.height)
+        }
+        let frames = tags.map { pixels($0.frame) } + others.map(pixels)
+        let centers = middles.map { CGPoint(x: $0.x * picture.width, y: $0.y * picture.height) }
+        var taken: [(id: String, box: CGRect)] = []
+        for (index, tag) in tags.enumerated() {
+            let own = frames[index], size = size(tag.id)
+            guard whole.intersects(own) else { continue }
+            let beside = [CGPoint(x: own.minX, y: own.minY - size.height), CGPoint(x: own.minX, y: own.maxY),
+                          CGPoint(x: own.minX - size.width, y: own.midY - size.height / 2),
+                          CGPoint(x: own.maxX, y: own.midY - size.height / 2)].map { CGRect(origin: $0, size: size) }
+            let corner = own.width >= size.width * 2 && own.height >= size.height * 2 ? [CGRect(origin: own.origin, size: size)] : []
+            // A row or a card around it is no other button.
+            let near = frames.enumerated().filter { $0.offset != index && !$0.element.contains(CGPoint(x: own.midX, y: own.midY)) }.map(\.element)
+            let free = (corner + beside).first { box in
+                whole.contains(box) && !taken.contains { $0.box.intersects(box) } && !centers.contains(where: box.contains)
+                    && !near.contains { $0.intersects(box.insetBy(dx: 1, dy: 1)) }
+            }
+            if let free { taken.append((tag.id, free)) }
+        }
+        return taken
     }
 }
 

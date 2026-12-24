@@ -77,6 +77,97 @@ final class LiveScreenChecksTests: XCTestCase {
 
     // MARK: Places on the picture
 
+    /// 25 Dec: a chess board turned round (1 on top, h on the left). a5 was clicked one square off, twice, by an x and y.
+    func testABoardIsClickedByTheLabelsAtItsEdge() throws {
+        func square(_ rows: Any, _ columns: Any, _ row: Any, _ column: Any) throws -> [Double] {
+            let grid: [String: Any] = ["x": 100, "y": 200, "to_x": 900, "to_y": 1000, "rows": rows, "columns": columns]
+            let spot = try LiveGrid.spot(["action": "click", "label": "a5", "grid": grid, "row": row, "column": column])
+            XCTAssertNil(spot["label"])
+            return [spot["x"] as? Double ?? -1, spot["y"] as? Double ?? -1]
+        }
+        let a5 = [850.0, 650.0]
+        XCTAssertEqual(try square("1 2 3 4 5 6 7 8", "h g f e d c b a", "5", "a"), a5)
+        XCTAssertEqual(try square("1,2,3,4,5,6,7,8", "h, g, f, e, d, c, b, a", 5, "A"), a5)
+        XCTAssertEqual(try square([1, 2, 3, 4, 5, 6, 7, 8], ["h", "g", "f", "e", "d", "c", "b", "a"], 5, "a"), a5)
+        XCTAssertEqual(try square("1-8", "h-a", "5", "a"), a5)
+        XCTAssertEqual(try square("12345678", "hgfedcba", "5", "a"), a5)
+        XCTAssertEqual(try square(8, 8, 5, 8), a5)
+        XCTAssertEqual(try square("8", "8", "5", "8"), a5)
+        XCTAssertEqual(try square("123", "8", "2", "3"), [350, 600])
+        // Not turned: the row marked 5 is the fourth from the top.
+        XCTAssertEqual(try square("8 7 6 5 4 3 2 1", "a b c d e f g h", 5, "a"), [150, 550])
+        // Seats: a row by its letter, a gap in the numbers.
+        XCTAssertEqual(try square("A B C D", "1 2 5 6", "C", "5"), [600, 700])
+        XCTAssertThrowsError(try square("1 2 3 4", "a b c d", "5", "a")) { error in
+            XCTAssertTrue((error as? LiveStepProblem)?.message.contains("the rows 1 2 3 4 and the columns a b c d") == true)
+        }
+        XCTAssertThrowsError(try square("", "a b", "1", "a"))
+        XCTAssertThrowsError(try square(500, 8, 1, 1))
+    }
+
+    func testTheNextStepsMeanTheSameGrid() throws {
+        let grid: [String: Any] = ["x": 0, "y": 0, "to_x": 800, "to_y": 800, "rows": "1 2 3 4 5 6 7 8", "columns": "h g f e d c b a"]
+        let steps: [[String: Any]] = [["action": "click", "grid": grid, "row": "7", "column": "a"], ["action": "wait", "ms": 200],
+                                      ["action": "click", "row": "5", "column": "a"], ["action": "click", "id": "c4"], ["action": "click", "x": 5, "y": 6]]
+        let spots = try LiveGrid.spots(steps)
+        XCTAssertEqual(spots[0]["y"] as? Double, 650)
+        XCTAssertEqual(spots[2]["x"] as? Double, 750)
+        XCTAssertEqual(spots[2]["y"] as? Double, 450)
+        XCTAssertEqual(spots[3]["id"] as? String, "c4")
+        XCTAssertNil(spots[3]["x"])
+        XCTAssertEqual(spots[4]["x"] as? Int, 5)
+        // Without any grid it says what to give, and does nothing.
+        XCTAssertThrowsError(try LiveGrid.spots([["action": "click", "row": "5", "column": "a"]]))
+        XCTAssertEqual(steps.compactMap(LiveGrid.way), ["grid", "grid", "id", "xy"])
+        XCTAssertEqual(LiveGrid.way(["action": "click", "x": 1, "y": 2, "label": "Save"]), "xyName")
+    }
+
+    /// The buttons' own numbers on the picture (the user's idea, 25 Dec).
+    func testTheButtonsANameDoesNotTellApartGetTheirNumber() {
+        let few = [(id: "c1", title: "Reply", role: "AXButton"), (id: "c2", title: "(no name)", role: "AXButton"), (id: "c3", title: "Total", role: "AXStaticText")]
+        XCTAssertEqual(LivePictureMarks.numbered(few), ["c2", "c1"])
+        var many = (1...60).map { (id: "c\($0)", title: "Item \($0)", role: "AXLink") }
+        XCTAssertEqual(LivePictureMarks.numbered(many), [], "a page full of names isn't covered with numbers")
+        many[3].title = "Add"; many[9].title = "add"; many[20].title = "close (icon)"; many[30].title = "row 2, column 1 of 4x4"
+        XCTAssertEqual(LivePictureMarks.numbered(many), ["c4", "c10", "c21", "c31"])
+        many = (1...90).map { (id: "c\($0)", title: "Add", role: "AXButton") }
+        XCTAssertEqual(LivePictureMarks.numbered(many).count, LivePictureMarks.most)
+    }
+
+    func testANumberCoversNoButton() {
+        let picture = CGSize(width: 1000, height: 500)
+        func tag(_ id: String, _ x: Double, _ y: Double, _ width: Double, _ height: Double) -> LivePictureMarks.Tag {
+            LivePictureMarks.Tag(id: id, frame: CGRect(x: x / 1000, y: y / 500, width: width / 1000, height: height / 500))
+        }
+        // A row of small icons close together, one at the very top, a big tile, and a grid of tiles without a gap.
+        var tags = (0..<8).map { tag("c\($0)", 100 + Double($0) * 26, 60, 20, 20) }
+        tags += [tag("c8", 500, 0, 20, 20), tag("c9", 600, 100, 200, 120), tag("c10", 990, 300, 40, 20), tag("c11", 1200, 10, 20, 20)]
+        tags += (0..<9).map { tag("c\(20 + $0)", 100 + Double($0 % 3) * 70, 250 + Double($0 / 3) * 70, 70, 70) }
+        let middles = tags.map { CGPoint(x: $0.frame.midX, y: $0.frame.midY) }
+        let size: (String) -> CGSize = { CGSize(width: CGFloat($0.count) * 7 + 4, height: 15) }
+        let places = LivePictureMarks(tags: tags, middles: middles).places(in: picture, size: size)
+        let found = Dictionary(uniqueKeysWithValues: places.map { ($0.id, $0.box) })
+        XCTAssertNil(found["c11"], "out of the window")
+        XCTAssertTrue(found.count >= 19, "\(found.count)")
+        XCTAssertEqual(found["c9"]?.origin, CGPoint(x: 600, y: 100))
+        for (id, box) in found {
+            XCTAssertTrue(CGRect(origin: .zero, size: picture).contains(box), id)
+            XCTAssertFalse(middles.contains { box.contains(CGPoint(x: $0.x * 1000, y: $0.y * 500)) }, id)
+            XCTAssertFalse(found.contains { $0.key != id && $0.value.intersects(box) }, id)
+        }
+        // "…" at the top, and right beside it a button that has a name and so no number: not on that one. The row around both is
+        // no button beside it.
+        let more = tag("c1", 594, 2, 30, 21), signIn = tag("", 630, 2, 56, 21).frame, row = tag("", 500, 0, 300, 60).frame
+        XCTAssertEqual(LivePictureMarks(tags: [more], middles: [], others: [signIn, row]).places(in: picture, size: size).map(\.box.origin), [CGPoint(x: 594, y: 23)])
+    }
+
+    func testTheLastClicksAreShownWhereTheyLanded() {
+        let rings = LivePictureMarks.rings([CGPoint(x: 0.5, y: 0.25), CGPoint(x: 0.501, y: 0.25), CGPoint(x: 0.9, y: 0.9), CGPoint(x: 1.4, y: 0.1)],
+                                           in: CGSize(width: 1000, height: 800))
+        XCTAssertEqual(rings.map(\.name), ["1,2", "3"])
+        XCTAssertEqual(rings[0].middle, CGPoint(x: 500, y: 200))
+    }
+
     func testAControlsPlaceIsItsMiddleOnTheWindowsPicture() {
         let window = CGRect(x: 100, y: 50, width: 1_000, height: 500)
         let spots = LiveSpots.make([("c1", CGPoint(x: 600, y: 175)), ("c2", CGPoint(x: 100, y: 550)), ("c3", CGPoint(x: 90, y: 60)),

@@ -134,7 +134,8 @@ final class LiveControlCache {
     }
 
     func entry(_ id: String) -> Entry? {
-        guard let element = ids.key(for: id) else { return nil }
+        // As it is written on the picture, or its number alone.
+        guard let element = ids.key(for: id) ?? (namesTiles && !id.isEmpty && id.allSatisfy(\.isNumber) ? ids.key(for: "c" + id) : nil) else { return nil }
         return entries.first { CFEqual($0.element, element) }
     }
 

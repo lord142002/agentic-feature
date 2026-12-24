@@ -83,6 +83,47 @@ private final class WindowSamples: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 }
 
+/// Writes the buttons' ids and the rings of the last clicks on the window's picture.
+enum LivePictureInk {
+    static func draw(_ marks: LivePictureMarks, on image: CGImage) -> CGImage? {
+        guard !marks.tags.isEmpty || !marks.clicks.isEmpty else { return image }
+        let size = CGSize(width: image.width, height: image.height)
+        guard let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        context.draw(image, in: CGRect(origin: .zero, size: size))
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+        // Drawing starts at the bottom left; the marks count from the top left.
+        func write(_ text: NSAttributedString, in box: CGRect, on color: NSColor) {
+            let box = CGRect(x: box.minX, y: size.height - box.maxY, width: box.width, height: box.height)
+            context.setFillColor(color.cgColor)
+            context.fill(box)
+            text.draw(at: CGPoint(x: box.minX + 2, y: box.minY))
+        }
+        func words(_ text: String) -> NSAttributedString {
+            NSAttributedString(string: text, attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .bold), .foregroundColor: NSColor.white])
+        }
+        func room(_ text: String) -> CGSize {
+            let size = words(text).size()
+            return CGSize(width: size.width.rounded(.up) + 4, height: size.height.rounded(.up))
+        }
+        let ink = NSColor(srgbRed: 0.07, green: 0.10, blue: 0.36, alpha: 0.92), ring = NSColor(srgbRed: 0, green: 0.55, blue: 0.75, alpha: 1)
+        for click in LivePictureMarks.rings(marks.clicks, in: size) {
+            let round = CGRect(x: click.middle.x - 11, y: size.height - click.middle.y - 11, width: 22, height: 22)
+            // Seen on dark and on light.
+            for (color, width) in [(NSColor.white, 5.0), (ring, 2.5)] {
+                context.setStrokeColor(color.cgColor)
+                context.setLineWidth(width)
+                context.strokeEllipse(in: round)
+            }
+            write(words(click.name), in: CGRect(origin: CGPoint(x: click.middle.x + 11, y: click.middle.y - 20), size: room(click.name)), on: ring)
+        }
+        for tag in marks.places(in: size, size: room) { write(words(tag.id), in: tag.box, on: ink) }
+        return context.makeImage()
+    }
+}
+
 /// Overlap window capture with AX discovery. ScreenCaptureKit can emit idle
 /// frames on static windows, so a miss always uses the existing still path.
 @MainActor
@@ -189,13 +230,15 @@ final class LiveWindowFeed {
     ///
     /// A window that stands still sends no new frame, so its last one is how it is now however old: every feed is one window's
     /// at one size. (Asking for one newer than the last `begin` never gave a picture: 25 Dec.)
-    func picture(longestEdge: CGFloat = 1_280, quality: CGFloat = 0.6) async -> (jpeg: Data?, why: PictureProblem) {
+    /// `marks`: asked for once there is a frame, so they fit the picture that goes out.
+    func picture(longestEdge: CGFloat = 1_280, quality: CGFloat = 0.6, marks: () -> LivePictureMarks) async -> (jpeg: Data?, why: PictureProblem) {
         guard let window, let bounds, let samples, samples.protectingVideo,
               CGPreflightScreenCaptureAccess(), AXIsProcessTrusted(), !LiveSecurity.secureInput(),
               let app = NSRunningApplication(processIdentifier: window.pid), LiveSecurity.captureAllowed(app),
               NSWorkspace.shared.frontmostApplication?.processIdentifier == window.pid, window.bounds() == bounds,
               let frame = samples.still() else { return (nil, .noFrame) }
         guard !frame.hidden else { return (nil, .hidden) }
+        let marks = marks()
         let source = CIImage(cvPixelBuffer: frame.value)
         let context = Self.context
         let jpeg = await Task.detached(priority: .userInitiated) { () -> Data? in
@@ -204,7 +247,7 @@ final class LiveWindowFeed {
             guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
             let whole = CGRect(x: small.extent.minX, y: small.extent.minY, width: small.extent.width.rounded(.down), height: small.extent.height.rounded(.down))
             if let image = context.createCGImage(small, from: whole, format: .RGBA8, colorSpace: space), let guided = ScreenGrid.overlay(image, digits: 13),
-               let jpeg = NSBitmapImageRep(cgImage: guided).representation(using: .jpeg, properties: [.compressionFactor: quality]) { return jpeg }
+               let jpeg = NSBitmapImageRep(cgImage: LivePictureInk.draw(marks, on: guided) ?? guided).representation(using: .jpeg, properties: [.compressionFactor: quality]) { return jpeg }
             let options = [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): quality]
             return context.jpegRepresentation(of: small, colorSpace: space, options: options)
         }.value

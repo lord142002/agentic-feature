@@ -80,9 +80,7 @@ enum LiveRealtime {
         var audio: [String: Any] = ["output": ["voice": voice]]
         var session: [String: Any] = ["type": "realtime", "model": model, "instructions": instructions, "tools": tools, "tool_choice": "auto"]
         if form != .plain {
-            // It answers when the sentence sounds finished, not after a fixed silence, and stops talking when the user talks.
-            let turns: [String: Any] = ["type": "semantic_vad", "eagerness": "high", "create_response": true, "interrupt_response": true]
-            var input: [String: Any] = ["noise_reduction": ["type": "far_field"], "turn_detection": turns]
+            var input: [String: Any] = ["noise_reduction": ["type": "far_field"], "turn_detection": turns(answers: true)]
             if form == .full { input["transcription"] = ["model": transcriber] }
             audio["input"] = input
             // All that was said is read again for every answer: the oldest goes once it gets long.
@@ -91,6 +89,17 @@ enum LiveRealtime {
         }
         session["audio"] = audio
         return session
+    }
+
+    /// It answers when the sentence sounds finished, not after a fixed silence, and stops talking when the user talks.
+    /// `answers`: by itself, each time somebody stops speaking.
+    static func turns(answers: Bool) -> [String: Any] {
+        ["type": "semantic_vad", "eagerness": "high", "create_response": answers, "interrupt_response": true]
+    }
+
+    static func answering(_ answers: Bool) -> [String: Any] {
+        let input: [String: Any] = ["turn_detection": turns(answers: answers)]
+        return ["type": "session.update", "event_id": GPTLive.eventID(), "session": ["type": "realtime", "audio": ["input": input]] as [String: Any]]
     }
 
     /// The offer and the settings. The key goes in the Authorization header only, to api.openai.com.
@@ -186,8 +195,12 @@ struct LiveRealtimeFlow {
     /// How long the written words are waited for, once a task has come.
     static let writtenWithin = 0.6
 
+    /// How long it may take until a turn of the user's is written out, or answered, before the voice is asked to answer it.
+    static let wordsWithin = 3.0, answerWithin = 2.5
+
     /// The session writes out the user's words; without that, a task starts with the words as the voice understood them.
     var writesOut = true
+    var isStop: (String) -> Bool = { _ in false }
     private(set) var bill = LiveRealtimeBill()
     /// Tasks without a result yet, oldest first.
     private(set) var pending: [String] = []
@@ -203,14 +216,22 @@ struct LiveRealtimeFlow {
     private var answering = false, spoke = false, acted = false, knows = false
     private var speechBegan: Double?, speechEnded: Double?
     private var soundBegan: Double?
-    /// A result was sent and hasn't been told to the user yet; or the session's start hasn't been answered.
-    private var owes = false, owesStart = false
+    /// A result was sent and hasn't been told to the user yet; or the session's start hasn't been answered; or only the user's
+    /// own words, or that it still works: after one answer to those, also a silent one, nothing is owed.
+    private var owes = false, owesStart = false, owesWords = false
+    /// While a task runs, the voice doesn't answer every sound by itself (25 Dec: "it's still processing" seven times in three
+    /// minutes, each paid for): only what turns out to be words. `mayRest`: the session takes the setting, and does write out.
+    private(set) var rests = false
+    private var mayRest = true, wrote = false, rested = false
+    private var resting: String?
+    /// A turn of the user's that nothing answered yet, since it rested for the first time.
+    private var unanswered: (id: String, since: Double)?
     private var asked: (id: String, at: Double)?
     private var tries = 0, notBefore = 0.0
 
     var isBusy: Bool { owes || answering || understood != nil }
     /// Something is still to be sent: `next` is asked again soon.
-    var isWaiting: Bool { owes || understood != nil || !silent.isEmpty }
+    var isWaiting: Bool { owes || understood != nil || !silent.isEmpty || unanswered != nil }
 
     mutating func take(_ event: [String: Any], now: Double) -> [Step] {
         switch event["type"] as? String {
@@ -221,27 +242,40 @@ struct LiveRealtimeFlow {
             return [.speech]
         case "input_audio_buffer.speech_stopped":
             speechBegan = nil
-            speechEnded = now
+            speechEnded = rests ? nil : now
             return []
         case "input_audio_buffer.committed":
-            if let id = event["item_id"] as? String { turns.append(id) }
+            let id = event["item_id"] as? String ?? ""
+            if !id.isEmpty { turns.append(id) }
             isNew = true
-            return []
+            guard rested else { return [] }
+            unanswered = (id, now)
+            return [.settle]
         case "conversation.item.input_audio_transcription.completed":
             bill.transcribed((event["usage"] as? [String: Any])?["seconds"])
             let id = event["item_id"] as? String ?? ""
             let text = (event["transcript"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             // The task that came of these words may have them already, as the voice understood them.
+            let isOpen = unanswered?.id == id && rests
+            if isOpen { unanswered = nil }
             guard !taken.contains(id), !text.isEmpty else { return [] }
+            wrote = true
             written.insert(id)
-            guard let waiting = understood, id == turns.last else { return [.heard(text + " ")] }
+            guard let waiting = understood, id == turns.last else {
+                guard isOpen, text.contains(where: \.isLetter) else { return [.heard(text + " ")] }
+                // The task stops at once, and its result says so: there is nothing to answer.
+                if isStop(text) { handedOver(); return [.heard(text + " ")] }
+                askAboutWords()
+                return [.heard(text + " "), .settle]
+            }
             understood = nil
             handedOver()
-            return [.heard(text + " "), .task(id: waiting.id)]
+            return [.heard(text + " ")] + begin(waiting.id)
         case "conversation.item.input_audio_transcription.failed":
             guard understood != nil, event["item_id"] as? String == turns.last else { return [] }
             return asUnderstood()
         case "response.created":
+            unanswered = nil
             answering = true
             spoke = false
             acted = false
@@ -267,7 +301,7 @@ struct LiveRealtimeFlow {
             answering = false
             bill.response(response)
             // With a new task in it, it spoke of that one: the result is still to be told.
-            if knows, acted ? owesStart : spoke { owes = false }
+            if knows, owesWords || (acted ? owesStart : spoke) { owes = false }
             knows = false
             let error = (response["status_details"] as? [String: Any])?["error"] as? [String: Any]
             if response["status"] as? String == "failed" {
@@ -282,6 +316,13 @@ struct LiveRealtimeFlow {
             let code = (error["code"] ?? error["type"]) as? String ?? "unknown"
             if code == "session_expired" { return [.expired] }
             if Self.isFinal(code) { return [.refused(code: code)] }
+            if let resting, (error["event_id"] ?? event["event_id"]) as? String == resting {
+                // It doesn't take the setting: it answers by itself, as it began.
+                self.resting = nil
+                mayRest = false
+                rests = false
+                return [.trouble(code: code)]
+            }
             if let asked, (error["event_id"] ?? event["event_id"]) as? String == asked.id {
                 // Refused: another answer was being made. Once more when that is over.
                 self.asked = nil
@@ -325,10 +366,33 @@ struct LiveRealtimeFlow {
             return [.settle]
         }
         handedOver()
-        return [.task(id: id)]
+        return begin(id)
     }
 
-    /// Results nobody is told about.
+    /// The task runs from now on.
+    private mutating func begin(_ id: String) -> [Step] {
+        guard writesOut, wrote, mayRest, !rests else { return [.task(id: id)] }
+        answers(false)
+        return [.task(id: id), .settle]
+    }
+
+    private mutating func answers(_ itself: Bool) {
+        rests = !itself
+        rested = true
+        let event = LiveRealtime.answering(itself)
+        resting = event["event_id"] as? String
+        silent.append(event)
+    }
+
+    /// Someone said something while the task runs: the voice hears it, and what to make of it.
+    private mutating func askAboutWords() {
+        guard !owes else { return }
+        silent.append(LiveRealtime.note("The task still runs. If these last words ask for nothing new, call wait_for_user and say nothing."))
+        owe()
+        owesWords = true
+    }
+
+    /// Results nobody is told about, and settings.
     private var silent: [[String: Any]] = []
 
     private mutating func handedOver() {
@@ -348,7 +412,7 @@ struct LiveRealtimeFlow {
         understood = nil
         handedOver()
         let words = waiting.requests.filter { !$0.isEmpty }.joined(separator: ". ")
-        return (words.isEmpty ? [] : [.heard(words + " ")]) + [.task(id: waiting.id)]
+        return (words.isEmpty ? [] : [.heard(words + " ")]) + begin(waiting.id)
     }
 
     /// The session starts with the conversation so far and new words of the user's: they are answered at once.
@@ -364,12 +428,15 @@ struct LiveRealtimeFlow {
             // Out of date by the time it could be said.
             guard !owes, !answering, speechBegan == nil, soundBegan == nil else { return [] }
             owe()
+            owesWords = true
             return [LiveRealtime.note("Not a result: it still works on the task. Tell the user that in a few words.")]
         }
         var done = pending
         let next = moreComes && done.count > 1 ? done.removeLast() : nil
         pending = next.map { [$0] } ?? []
-        var sends = done.dropLast().map { LiveRealtime.output($0, "Done together with the next one: see its result.") }
+        if rests, pending.isEmpty { answers(true) }
+        var sends = silent + done.dropLast().map { LiveRealtime.output($0, "Done together with the next one: see its result.") }
+        silent = []
         if let last = done.last { sends.append(LiveRealtime.output(last, text)) } else { sends.append(LiveRealtime.note("A result to tell the user: " + text)) }
         if spoken { owe() }
         return sends
@@ -378,6 +445,7 @@ struct LiveRealtimeFlow {
     private mutating func owe() {
         owes = true
         owesStart = false
+        owesWords = false
         tries = 0
         // An answer that is being made now doesn't know it.
         knows = false
@@ -385,6 +453,13 @@ struct LiveRealtimeFlow {
 
     /// What can be sent now: a result is told once nobody speaks.
     mutating func next(now: Double) -> [[String: Any]] {
+        if let open = unanswered, now - open.since >= (rests ? Self.wordsWithin : Self.answerWithin) {
+            unanswered = nil
+            if rests { askAboutWords() } else if !answering, !owes {
+                owe()
+                owesWords = true
+            }
+        }
         var sends = silent
         silent = []
         guard owes, !answering, now >= notBefore else { return sends }

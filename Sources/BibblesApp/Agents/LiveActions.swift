@@ -433,6 +433,10 @@ final class LiveActions {
     private var busy: Bool { calls.screenBusy }
 
     private var activity = LiveUserActivity()
+    /// The user's hand on the mouse (the cascade).
+    private var hand = LiveMouseHand()
+    /// Where the last steps' clicks landed, and on which window: shown on its next picture.
+    private var landed: (pid: pid_t, window: CGRect, points: [CGPoint], at: Date)?
     /// The last type_text opened a suggestion menu.
     private var menuOpenedByTyping = false
     /// Turns Bibbles' Escape-stops-Live hotkey off (false) and back on (true), so Live's own
@@ -495,8 +499,13 @@ final class LiveActions {
                cg.getIntegerValueField(.eventSourceUserData) == ScreenAX.postedMarker
                 || cg.getIntegerValueField(.eventSourceUnixProcessID) == Int64(ProcessInfo.processInfo.processIdentifier) { return }
             let time = Date()
+            let moves = event.type == .mouseMoved || event.type == .leftMouseDragged
+            let isMove = event.type == .mouseMoved, far = moves ? Double(hypot(event.deltaX, event.deltaY)) : 0
+            // Two fingers that only rest on the trackpad come as a scroll of nothing.
+            let isRest = event.type == .scrollWheel && event.scrollingDeltaX == 0 && event.scrollingDeltaY == 0
             Task { @MainActor in
                 guard let self, !self.closed else { return }
+                guard !self.keysFirst else { return self.userTouched(moved: isMove || (moves && self.executor.holdsMouse) ? far : nil, isRest: isRest, at: time) }
                 self.activity.physicalInput(at: time)
                 if self.activity.isActing {
                     self.executor.stop()
@@ -504,6 +513,58 @@ final class LiveActions {
                 }
             }
         }
+    }
+
+    /// The cascade: a hand that moves the mouse makes a click wait (`untilMouseRests`), and one that only rests on it does
+    /// nothing. A click, a scroll or a key of the user's stops the steps, and the worker is told that it was the user.
+    private func userTouched(moved far: Double?, isRest: Bool, at time: Date) {
+        if isRest { return }
+        if let far {
+            let now = ProcessInfo.processInfo.systemUptime
+            hand.moved(far, at: now)
+            // With a button held down on the way, it does get in between.
+            guard executor.holdsMouse, hand.isMoving(at: now) else { return }
+        } else {
+            activity.physicalInput(at: time)
+        }
+        guard activity.isActing else { return }
+        executor.stop(because: LiveMouseHand.tookOver)
+        stoppedForCancel = true
+    }
+
+    /// nil once the user's hand has left the mouse alone; otherwise why no click may follow.
+    private func untilMouseRests() async -> String? {
+        guard hand.isMoving(at: ProcessInfo.processInfo.systemUptime) else { return nil }
+        onStep("Waiting for your mouse to rest…")
+        let end = Date().addingTimeInterval(LiveUserActivity.longestPause)
+        while hand.isMoving(at: ProcessInfo.processInfo.systemUptime) {
+            if closed || executor.stopRequested || Task.isCancelled { return "Stopped by the user." }
+            if Date() > end { return LiveMouseHand.inUse }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        Diagnostics.log("live", ["waitedForMouse": true])
+        return nil
+    }
+
+    /// The control of this name nearest to a spot, from the list the worker read. A step before may have opened something new:
+    /// then the list is read once more.
+    private func known(_ label: String, near point: CGPoint) -> (name: String, element: AXUIElement)? {
+        guard let app = Self.frontApp(), app.processIdentifier == cache.app?.processIdentifier else { return nil }
+        let wanted = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        func named() -> LiveControlCache.Entry? {
+            cache.entries.filter { $0.control.title.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(wanted) == .orderedSame }
+                .min { far($0) < far($1) }
+        }
+        func far(_ entry: LiveControlCache.Entry) -> CGFloat {
+            entry.control.center.map { hypot($0.x - point.x, $0.y - point.y) } ?? .greatestFiniteMagnitude
+        }
+        var found = named()
+        if found == nil, cache.isStale, !executor.clickedAt.isEmpty {
+            cache.refresh()
+            found = named()
+        }
+        guard let found, ScreenAX.frame(of: found.element) != nil else { return nil }
+        return (found.control.title, found.element)
     }
 
     /// Waits while the user is using the Mac. nil to go ahead; otherwise why not.
@@ -598,6 +659,13 @@ final class LiveActions {
             if let error = budget.reserve(count) { return ["error": error] }
         }
         var response = await perform(name, args: args)
+        let tookOver = keysFirst && lane == .screen && executor.wasTakenOver
+        if tookOver {
+            // What the steps made of it ("stopped", "the target changed") isn't what happened.
+            if response["error"] != nil { response["error"] = LiveMouseHand.tookOver }
+            if response["stopped_at"] != nil { response["reason"] = LiveMouseHand.tookOver }
+            Diagnostics.log("live", ["userTookOver": true, "tool": name])
+        }
         if name != "get_screen" {
             // Typed text doesn't show in the control list: typing that worked is progress.
             let unchanged = response["changes"] as? String == "none visible" && name != "type_text"
@@ -610,7 +678,8 @@ final class LiveActions {
             } else {
                 quietKeys = ""
             }
-            if let stopped = loop.record(changedScreen: !unchanged, failed: response["error"] != nil, steps: steps, saysNothing: saysNothing) {
+            if let stopped = loop.record(changedScreen: !unchanged, failed: response["error"] != nil && !tookOver, steps: steps,
+                                         saysNothing: saysNothing || tookOver) {
                 response["stop"] = stopped
                 Diagnostics.log("live", ["loopGuard": true])
             }
@@ -619,6 +688,10 @@ final class LiveActions {
         // Names and outcomes only: never screen text or what was typed.
         var line: [String: Any] = ["tool": name, "ok": response["error"] == nil,
                                    "controls": (response["controls"] as? String).map { $0.split(separator: "\n").count } ?? -1]
+        if keysFirst, name == "do_steps" {
+            let ways = (LiveAgentSteps.list(args["steps"]) ?? []).compactMap(LiveGrid.way)
+            if !ways.isEmpty { line["spots"] = ways.prefix(6).joined(separator: ",") }
+        }
         if let why = LiveStuck.why(response) {
             line["why"] = why
             if name == "do_steps" {
@@ -639,6 +712,7 @@ final class LiveActions {
         watchUser()
         if keysFirst { cache.stepBegins() }
         if name != "get_screen", let reason = await waitForUser() { return ["error": reason] }
+        if name != "get_screen" { landed = nil }
         if name == "open_app" { return await openApp(args["name"] as? String ?? "") }
         if name == "quit_app" { return await quitApp(args["name"] as? String ?? "") }
         if name == "open_settings" { return await openSettings(args["page"] as? String ?? "") }
@@ -911,6 +985,36 @@ final class LiveActions {
         return LiveSpots.make(cache.entries.map { ($0.id, $0.control.center) }, in: window)
     }
 
+    /// What is written on the window's next picture (the cascade): the buttons' ids, and where the last steps' clicks landed.
+    func marks() -> LivePictureMarks {
+        guard keysFirst, let app = Self.frontApp(), app.processIdentifier == cache.app?.processIdentifier, let window = pictured(app),
+              window.width > 0, window.height > 0 else { return LivePictureMarks() }
+        func onPicture(_ point: CGPoint) -> CGPoint {
+            CGPoint(x: (point.x - window.minX) / window.width, y: (point.y - window.minY) / window.height)
+        }
+        var marks = LivePictureMarks()
+        if let landed, landed.pid == app.processIdentifier, landed.window == window, Date().timeIntervalSince(landed.at) < 60 {
+            marks.clicks = landed.points.map(onPicture)
+        }
+        let numbered = LivePictureMarks.numbered(cache.entries.map { ($0.id, $0.control.title, $0.control.role) })
+        let deadline = Date().addingTimeInterval(0.15)
+        // Where it is now: the page may have scrolled since the list was read.
+        func now(_ entry: LiveControlCache.Entry) -> CGRect? {
+            guard Date() < deadline, let frame = ScreenAX.frame(of: entry.element), frame.width > 0, frame.height > 0 else { return nil }
+            return CGRect(origin: onPicture(frame.origin), size: CGSize(width: frame.width / window.width, height: frame.height / window.height))
+        }
+        for id in numbered {
+            if let entry = cache.entry(id), let frame = now(entry) { marks.tags.append(LivePictureMarks.Tag(id: id, frame: frame)) }
+        }
+        let known = Set(numbered), middles = numbered.compactMap { cache.entry($0)?.control.center }
+        marks.others = cache.entries.filter { entry in
+            guard !known.contains(entry.id), entry.control.role != "AXStaticText", let center = entry.control.center else { return false }
+            return middles.contains { abs($0.x - center.x) < 160 && abs($0.y - center.y) < 60 }
+        }.compactMap(now)
+        marks.middles = cache.entries.compactMap { $0.control.center.map(onPicture) }
+        return marks
+    }
+
     /// A stale id never clicks a guess: say so and give the current list.
     private func gone(_ id: String, in app: NSRunningApplication) -> [String: Any] {
         var result = screen(of: app)
@@ -1005,6 +1109,13 @@ final class LiveActions {
         didSet {
             cache.namesTiles = keysFirst
             executor.clicksUnasked = keysFirst
+            if keysFirst {
+                executor.untilMouseRests = { [weak self] in await self?.untilMouseRests() }
+                executor.known = { [weak self] label, point in self?.known(label, near: point) }
+            } else {
+                executor.untilMouseRests = nil
+                executor.known = nil
+            }
             cache.markStale()
         }
     }
@@ -1206,7 +1317,7 @@ final class LiveActions {
                              width: screen.frame.width, height: screen.frame.height)
         _ = cache.current(for: app)
         let placed: [[String: Any]]
-        do { placed = try objects.map { try LiveGrid.spot(ScreenPlanParser.normalized($0)) } } catch {
+        do { placed = try LiveGrid.spots(objects.map(ScreenPlanParser.normalized)) } catch {
             return ["error": (error as? LiveStepProblem)?.message ?? "The steps couldn't be read."]
         }
         let converted = LiveAgentSteps.toDisplay(placed, window: windowFrame ?? display,
@@ -1253,6 +1364,7 @@ final class LiveActions {
         activity.beginActing()
         let result = await executor.run(preview.actions, in: app) { _, _ in }
         activity.endActing(at: Date())
+        if keysFirst, let windowFrame, !executor.clickedAt.isEmpty { landed = (app.processIdentifier, windowFrame, executor.clickedAt, Date()) }
         var response: [String: Any] = ["ok": "Done: " + told.joined(separator: "; ")]
         if preview.looksAgain || result.looksAgain {
             response["continuation_required"] = true
@@ -1732,7 +1844,8 @@ final class LiveActions {
         cache.attach(browser)
         let appElement = AXUIElementCreateApplication(browser.processIdentifier)
         let oldTitle = before?.app == browser.localizedName ? before?.window : nil
-        let deadline = Date().addingTimeInterval(10)
+        // The cascade looks for itself at a page that is still filling in by then.
+        let deadline = Date().addingTimeInterval(keysFirst ? 7 : 10)
         let waiting = Date()
         var counts: [Int] = []
         var readable: Date?
@@ -1746,7 +1859,8 @@ final class LiveActions {
                 counts.append(cache.pageItems)
                 if cache.pageItems >= 8, readable == nil { readable = Date() }
                 if LivePageReady.isReady(counts: counts, quiet: Date().timeIntervalSince(cache.lastChange),
-                                         enough: readable.map { Date().timeIntervalSince($0) } ?? 0) { break }
+                                         enough: readable.map { Date().timeIntervalSince($0) } ?? 0,
+                                         waited: Date().timeIntervalSince(waiting)) { break }
                 continue
             }
             if cache.pageItems >= 8, Date().timeIntervalSince(cache.lastChange) > 0.5 { break }

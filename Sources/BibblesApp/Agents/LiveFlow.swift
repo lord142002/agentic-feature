@@ -216,8 +216,12 @@ enum LivePageReady {
 
     /// `counts`: what was read on the page each time so far, oldest first. `quiet`: seconds since the last change.
     /// `enough`: seconds since there was something to read.
-    static func isReady(counts: [Int], quiet: Double, enough: Double) -> Bool {
-        guard let last = counts.last, last >= 8 else { return false }
+    /// `waited`: seconds since it was asked for. A page with next to nothing on it (a game, a sign-in, "checking your browser")
+    /// is as ready as it gets once it stands still.
+    static func isReady(counts: [Int], quiet: Double, enough: Double, waited: Double = 0) -> Bool {
+        guard let last = counts.last, last >= 8 else {
+            return waited >= 3 && quiet > 0.8 && (counts.last ?? 0) > 0 && counts.dropLast().last == counts.last
+        }
         if quiet > 0.4 || enough >= 2 { return true }
         // As much on it as the time before: it has filled in.
         guard let before = counts.dropLast().last, before >= 8 else { return false }
@@ -403,6 +407,34 @@ struct LiveUserActivity {
 
     func mustPause(now: Date) -> Bool { now.timeIntervalSince(lastInput) < Self.pauseWithin }
     func mayResume(now: Date) -> Bool { now.timeIntervalSince(lastInput) >= Self.resumeAfter }
+}
+
+/// The user's hand on the mouse while Live's cascade works. A hand resting on a trackpad moves the pointer by a point now and
+/// then, and that says nothing (25 Dec: three clicks in a row were given up for it). A real movement makes the next click
+/// wait until it is over; only a click, a scroll or a key of the user's stops the steps.
+struct LiveMouseHand {
+    /// This far (points) within this long is a real movement.
+    static let least = 12.0, within = 0.5
+    /// The most one event counts: the first one after Bibbles put the pointer back counts that whole way too.
+    static let mostAtOnce = 8.0
+    /// It is over after this long without one.
+    static let rests = 0.35
+
+    /// What the worker is told. Neither counts as a step that failed.
+    static let tookOver = "The user clicked, scrolled or typed on the Mac while this ran, so not all of it was done. Look at the screen, then "
+        + "do what is left."
+    static let inUse = "Nothing was clicked: the user is using the Mac. Ask whether to go on."
+
+    private var moves: [(time: Double, far: Double)] = []
+    private var lastReal = -Double.infinity
+
+    mutating func moved(_ far: Double, at time: Double) {
+        moves.removeAll { time - $0.time > Self.within }
+        moves.append((time, min(far, Self.mostAtOnce)))
+        if moves.reduce(0, { $0 + $1.far }) >= Self.least { lastReal = time }
+    }
+
+    func isMoving(at time: Double) -> Bool { time - lastReal < Self.rests }
 }
 
 /// When to send the model a screen frame: when the picture changed, and (for Qwen) a keep-alive

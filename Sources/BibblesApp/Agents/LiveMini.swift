@@ -87,18 +87,25 @@ enum LiveMiniWire {
         bet nine dot com" is cloudbet9.com. Never search the web for an address, and never type it in the browser.
         - When a call finishes everything that was asked, give it last_words: the final sentence for the user. It is told only if \
         the call works; if not, you get the result as always. Leave it out when more is to do or you must read the result.
-        - Tiles without a name are listed by their place ("row 4, column 4 of 5x5"): click that id. A grid you only see in the \
-        picture is clicked by its place too, in do_steps: {"action":"click","grid":{"x":250,"y":200,"to_x":750,"to_y":900,"rows":5,\
-        "columns":5},"row":4,"column":4}, with the grid's outer edges and all its rows and columns counted. If they name one that \
-        isn't there (the sixth column of five), click nothing: say how many there are and ask which one.
+        - Tiles without a name are listed by their place ("row 4, column 4 of 5x5"): click that id. Anything in rows and columns \
+        that you only see in the picture (a board, seats, a keypad, a calendar, a sheet, a game) is clicked by its place too, never \
+        by an x and y of your own: in do_steps {"action":"click","grid":{"x":250,"y":200,"to_x":750,"to_y":900,"rows":5,\
+        "columns":5},"row":4,"column":4}, with the grid's outer edges and all its rows and columns counted. If its edge has \
+        labels, give them instead of the counts, as the picture shows them from the top down and from the left, and name the one you \
+        mean: "rows":"1 2 3 4 5 6 7 8","columns":"h g f e d c b a" with "row":"5","column":"a". A board may be turned round: read \
+        its labels, don't assume them. The next steps of the same do_steps need only row and column. Clicks that belong together \
+        (a piece, then its square) go in one do_steps. If they name one that isn't there (the sixth column of five), click \
+        nothing: say how many there are and ask which one.
         - To read a page (flights, prices, mails), use the text in the results: each scroll brings the new lines. Keep what you \
         need from each, and answer as soon as you have enough; a few good ones do unless they want all. screenshot only saves a \
         file for the user: never use it to look.
         - You see the window only in a picture: ask with get_screen picture "yes" when the controls don't tell enough \
         (a video, a canvas, a photo, a design app). "The window picture" in a tool's text is the last one you got; x and y \
         run from 0 to 1000 on it. The faint pink lines on it, numbered every 100 along the top and left edges, are drawn by \
-        Bibbles so that you read x and y exactly: they aren't in the window, so never mention them. A step that failed or \
-        changed nothing may come with one.
+        Bibbles so that you read x and y exactly: they aren't in the window, so never mention them. Neither are the small dark labels such as \
+        c12, each beside a button or in its corner: that is the button's id, so click it by that id. Rings numbered 1, 2 show where \
+        the clicks of your last do_steps landed: when one is beside what you meant, click again, moved by that much. A step that \
+        failed or changed nothing may come with a picture.
         - "@512,300" after a control is where its middle is on that picture. Use it to tell which one is meant: the left or \
         the right one, the top or the last one, or the Delete beside a name. Then click its id: that never misses. Give x and y \
         only for what has no id. "(icon)" is a small button known only by its picture; "(no name)" says nothing about itself, so \
@@ -512,7 +519,7 @@ final class LiveMiniRun {
         /// "Stop" stops the task once nothing follows it for this long ("stop the music" doesn't).
         var stopSettles = 0.7
         /// GPT-Live says it is still working.
-        var stillWorking = [10.0, 35.0, 75.0]
+        var stillWorking = [20.0, 50.0, 90.0]
         /// A second delegation without new words, this soon after an answer, is about the same request.
         var repeats = 15.0
         /// The conversation goes on for requests this close together; after a longer pause it starts afresh.
@@ -587,6 +594,11 @@ final class LiveMiniRun {
     private var looked = false
     /// What the user has asked for in this request so far.
     private var asked = ""
+    /// The app in front, as the results name it; and the one whose picture the last request needed: the next one there gets it at
+    /// once, instead of asking for it first (25 Dec: a second for every move on a board).
+    private var app = ""
+    private var looksAt: String?
+    private var needsPicture = false
 
     private var told: [String: Told] = [:]
     private var keepsDelegation = true
@@ -610,6 +622,8 @@ final class LiveMiniRun {
     }
 
     var isWorking: Bool { work != nil }
+    /// The next request will most likely begin with a picture.
+    var willLook: Bool { looksAt != nil && takesPictures }
     /// Something new was asked that this request's answer says nothing about.
     var hasNewRequest: Bool { more }
 
@@ -708,6 +722,7 @@ final class LiveMiniRun {
         spent = 0
         overBecause = nil
         looked = false
+        needsPicture = false
         await wordsEnd(after: began)
         guard !ended else { return }
         guard let said = words.take() else { return noWords() }
@@ -734,6 +749,7 @@ final class LiveMiniRun {
             outcome = await turns(said)
         }
         watching.cancel()
+        if quick == nil { looksAt = needsPicture ? app : nil }
         hooks.log(["mini": "request", "outcome": Self.name(outcome), "fresh": fresh, "quick": quick != nil, "rounds": rounds, "steps": did.count,
                    "waitMs": Int(waited * 1_000), "ms": Int((clock() - began) * 1_000), "cost": String(format: "%.5f", spent)])
         lastEnded = clock()
@@ -854,6 +870,7 @@ final class LiveMiniRun {
         var screen = await hooks.act("get_screen", [:])
         guard !stopping else { messages.append(LiveMiniWire.user(lines.joined(separator: "\n"))); return }
         addShortcuts(to: &screen)
+        app = screen["app"] as? String ?? ""
         lines.append("In front now: " + String(LiveMiniWire.text(screen).prefix(LiveMiniWire.maxText)))
         // An app that names next to none of its controls (a canvas, a game, a video editor) is only seen in a picture.
         // And so are tiles that the list doesn't have, when the user names one by its place.
@@ -864,6 +881,8 @@ final class LiveMiniRun {
                 jpeg = await picture("few controls")
             } else if LiveMiniWords.areAboutPlaces(said), !controls.contains(", column ") {
                 jpeg = await picture("a place")
+            } else if app == looksAt {
+                jpeg = await picture("as before")
             }
         }
         messages.append(LiveMiniWire.user(lines.joined(separator: "\n"), picture: jpeg))
@@ -1001,6 +1020,10 @@ final class LiveMiniRun {
             let started = clock()
             var response = await hooks.act(call.name, input)
             note(call.name, response, since: started)
+            if let front = response["app"] as? String { app = front }
+            if wantsPicture || (call.name == "do_steps" && LiveAgentSteps.list(input["steps"])?.contains { ["grid", "xy"].contains(LiveGrid.way($0) ?? "") } == true) {
+                needsPicture = true
+            }
             if call.name != "get_screen", response["error"] == nil { done(call.name, response) }
             if Self.isPlain(call.name, response) { plain += 1 }
             addShortcuts(to: &response)

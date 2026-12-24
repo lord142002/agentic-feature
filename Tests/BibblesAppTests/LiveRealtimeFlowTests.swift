@@ -25,6 +25,23 @@ final class LiveRealtimeFlowTests: XCTestCase {
 
     private func isCreate(_ event: [String: Any]) -> Bool { event["type"] as? String == "response.create" }
 
+    /// Whether this tells the session to answer by itself or not; nil: it is something else.
+    private func answers(_ event: [String: Any]) -> Bool? {
+        guard event["type"] as? String == "session.update", let session = event["session"] as? [String: Any], session["type"] as? String == "realtime",
+              let turns = ((session["audio"] as? [String: Any])?["input"] as? [String: Any])?["turn_detection"] as? [String: Any],
+              turns["type"] as? String == "semantic_vad", turns["interrupt_response"] as? Bool == true else { return nil }
+        return turns["create_response"] as? Bool
+    }
+
+    /// Someone makes a sound while a task runs. `text`: what was written out of it; nil: nothing came.
+    private func sound(_ flow: inout LiveRealtimeFlow, _ id: String, _ text: String?, at time: Double) -> [LiveRealtimeFlow.Step] {
+        _ = flow.take(["type": "input_audio_buffer.speech_started"], now: time)
+        _ = flow.take(["type": "input_audio_buffer.speech_stopped"], now: time + 0.5)
+        let steps = flow.take(["type": "input_audio_buffer.committed", "item_id": id], now: time + 0.5)
+        guard let text else { return steps }
+        return flow.take(["type": "conversation.item.input_audio_transcription.completed", "item_id": id, "transcript": text], now: time + 0.9)
+    }
+
     func testTheRequestCarriesTheOfferTheSettingsAndTheKeyInItsHeader() throws {
         let request = try LiveRealtime.request(sdp: "v=0", form: .full, key: "k", boundary: "b")
         XCTAssertEqual(request.url?.host, "api.openai.com")
@@ -50,10 +67,12 @@ final class LiveRealtimeFlowTests: XCTestCase {
 
     func testAResultAnswersItsCallAndIsToldOnceNobodySpeaks() {
         var flow = LiveRealtimeFlow()
-        XCTAssertEqual(asked(&flow, "a"), [.task(id: "a")])
+        XCTAssertEqual(asked(&flow, "a"), [.task(id: "a"), .settle])
+        XCTAssertEqual(flow.next(now: 2).count, 1, "it rests while the task runs")
         _ = flow.take(["type": "input_audio_buffer.speech_started"], now: 3)
         let sends = flow.tell("Saved.", spoken: true, moreComes: false, now: 4)
-        XCTAssertEqual((sends.first?["item"] as? [String: Any])?["call_id"] as? String, "a")
+        XCTAssertEqual(answers(sends[0]), true, "it answers by itself again")
+        XCTAssertEqual((sends.last?["item"] as? [String: Any])?["call_id"] as? String, "a")
         XCTAssertTrue(flow.next(now: 4).isEmpty, "the user is speaking")
         _ = flow.take(["type": "input_audio_buffer.speech_stopped"], now: 5)
         XCTAssertTrue(flow.next(now: 5.5).isEmpty, "the voice answers that by itself")
@@ -72,9 +91,84 @@ final class LiveRealtimeFlowTests: XCTestCase {
         XCTAssertEqual(flow.next(now: 63).filter(isCreate).count, 1)
     }
 
+    /// 25 Dec: "it's still processing" seven times in three minutes, each one paid for.
+    func testItKeepsStillWhileATaskRuns() {
+        var flow = LiveRealtimeFlow()
+        flow.isStop = { $0 == "Ruko" }
+        XCTAssertEqual(asked(&flow, "a"), [.task(id: "a"), .settle])
+        XCTAssertTrue(flow.rests)
+        XCTAssertEqual(flow.next(now: 2).map(answers), [false])
+        // A cough, a chair: nothing is written out of it, and nothing is said.
+        XCTAssertEqual(sound(&flow, "s1", "", at: 3), [])
+        XCTAssertTrue(flow.next(now: 9).isEmpty)
+        XCTAssertEqual(sound(&flow, "s2", "...", at: 10), [.heard("... ")])
+        XCTAssertTrue(flow.next(now: 19).isEmpty)
+        // "Stop" is the task's: its result says so.
+        XCTAssertEqual(sound(&flow, "s3", "Ruko", at: 20), [.heard("Ruko ")])
+        XCTAssertTrue(flow.next(now: 29).isEmpty)
+        // Words: it is asked at once, with a word on what runs. One answer settles it, also a silent one.
+        XCTAssertEqual(sound(&flow, "s4", "Aur Safari bhi kholo", at: 30), [.heard("Aur Safari bhi kholo "), .settle])
+        let sends = flow.next(now: 31)
+        XCTAssertEqual(sends.count, 2)
+        XCTAssertEqual(sends.filter(isCreate).count, 1)
+        _ = flow.take(["type": "response.created"], now: 31.2)
+        _ = flow.take(["type": "response.output_item.done", "item": ["type": "function_call", "call_id": "w", "name": LiveRealtime.quiet, "arguments": "{}"]], now: 31.4)
+        _ = flow.take(["type": "response.done", "response": ["status": "completed"]], now: 31.5)
+        XCTAssertEqual(flow.next(now: 32).filter(isCreate).count, 0)
+        XCTAssertFalse(flow.isBusy)
+        // Its result: it answers by itself again, and tells it.
+        XCTAssertEqual(flow.tell("Done.", spoken: true, moreComes: false, now: 40).compactMap(answers), [true])
+        XCTAssertFalse(flow.rests)
+        XCTAssertEqual(flow.next(now: 40).filter(isCreate).count, 1)
+    }
+
+    func testItNeverStaysSilentToWords() {
+        // Nothing is written out of it in time: it is asked, to be safe.
+        var flow = LiveRealtimeFlow()
+        _ = asked(&flow, "a")
+        _ = flow.next(now: 2)
+        XCTAssertEqual(sound(&flow, "s", nil, at: 3), [.settle])
+        XCTAssertTrue(flow.isWaiting)
+        XCTAssertTrue(flow.next(now: 5).isEmpty)
+        XCTAssertEqual(flow.next(now: 6.6).filter(isCreate).count, 1)
+        // The task is over, but the session doesn't answer by itself (the setting came late, or was lost): it is asked.
+        flow = LiveRealtimeFlow()
+        _ = asked(&flow, "a")
+        _ = flow.next(now: 2)
+        _ = flow.tell("Done.", spoken: false, moreComes: false, now: 3)
+        _ = sound(&flow, "s", "Time kya hua hai", at: 4)
+        XCTAssertTrue(flow.next(now: 5).isEmpty, "it answers by itself")
+        XCTAssertEqual(flow.next(now: 7.1).filter(isCreate).count, 1)
+        // It does: nothing is asked for.
+        _ = flow.take(["type": "response.created"], now: 7.2)
+        _ = flow.take(["type": "response.done", "response": ["status": "completed"]], now: 8)
+        _ = sound(&flow, "t", "Aur", at: 10)
+        _ = flow.take(["type": "response.created"], now: 10.6)
+        _ = flow.take(["type": "response.done", "response": ["status": "completed"]], now: 11)
+        XCTAssertTrue(flow.next(now: 30).isEmpty)
+    }
+
+    func testASessionThatDoesNotTakeTheSettingGoesOnAsItBegan() {
+        var flow = LiveRealtimeFlow()
+        _ = asked(&flow, "a")
+        let update = flow.next(now: 2)[0]
+        XCTAssertEqual(flow.take(["type": "error", "error": ["code": "invalid_value", "event_id": update["event_id"] ?? ""]], now: 2.2), [.trouble(code: "invalid_value")])
+        XCTAssertFalse(flow.rests)
+        XCTAssertTrue(flow.tell("Done.", spoken: true, moreComes: false, now: 3).compactMap(answers).isEmpty)
+        _ = flow.next(now: 3)
+        XCTAssertEqual(asked(&flow, "b"), [.task(id: "b")], "not tried again")
+        // One that writes nothing out can't tell words from noise: it isn't told to rest.
+        flow = LiveRealtimeFlow()
+        flow.writesOut = false
+        _ = asked(&flow, "a", written: false)
+        XCTAssertEqual(flow.late(now: 1.5).last, .task(id: "a"))
+        XCTAssertFalse(flow.rests)
+    }
+
     func testTheSameWordsAreNotDoneTwice() {
         var flow = LiveRealtimeFlow()
         _ = asked(&flow, "a")
+        _ = flow.next(now: 2)
         _ = flow.take(["type": "response.created"], now: 3)
         XCTAssertEqual(flow.take(call("b"), now: 3), [.settle])
         XCTAssertEqual(flow.pending, ["a"])

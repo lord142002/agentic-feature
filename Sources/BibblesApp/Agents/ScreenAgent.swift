@@ -4728,6 +4728,23 @@ final class ScreenExecutor {
         return true
     }
 
+    /// Live's cascade: returns once the user's hand has left the mouse alone, so a click waits a moment instead of being given
+    /// up. nil: go ahead; otherwise why not.
+    var untilMouseRests: (@MainActor () async -> String?)?
+    /// Live's cascade: the control of this name at a place, from the list that was read a moment ago. Without it, a click by
+    /// place first searches the whole app for its label, up to 2 s for each one that nothing is called (25 Dec: a chess
+    /// piece).
+    var known: (@MainActor (_ label: String, _ point: CGPoint) -> (name: String, element: AXUIElement)?)?
+    /// Where this run's clicks landed (top-left origin).
+    private(set) var clickedAt: [CGPoint] = []
+    /// A button is held down on the way (a drag, played notes): there, a real movement of the user's does get in between.
+    private(set) var holdsMouse = false
+    /// Why a click wasn't sent, when it wasn't the target.
+    private var refusal: String?
+    /// The user took the mouse or the keyboard: why the steps were stopped, in place of what that looked like to the step.
+    private var stopReason: String?
+    var wasTakenOver: Bool { stopFlag && stopReason != nil }
+
     /// Said just before `confirm` for an action in a connected app: the files it sends (shown as
     /// thumbnails so the user sees what goes out) and that it isn't in the app on screen.
     var aboutNextConfirm: @MainActor (_ files: [URL], _ connectedApp: String?) -> Void = { _, _ in }
@@ -4789,10 +4806,17 @@ final class ScreenExecutor {
         return await mayClick("\(verb) “\(title)”", in: app) ? nil : "you stopped before “\(title)”"
     }
 
-    func stop() { stopFlag = true }
+    /// `reason`: what the steps say, when it wasn't the user's "stop".
+    func stop(because reason: String? = nil) {
+        stopReason = stopFlag ? stopReason : reason
+        stopFlag = true
+    }
 
     /// Live: a cancelled call was stopped; the next call may run.
-    func clearStop() { stopFlag = false }
+    func clearStop() {
+        stopFlag = false
+        stopReason = nil
+    }
 
     static var isDarkMode: Bool { UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark" }
 
@@ -4917,8 +4941,10 @@ final class ScreenExecutor {
         escapesAtStart = outerEscapes ?? EscapeTap.shared.taken
         defer { escapesAtStart = outerEscapes }
         clicksThisRun = 0
+        clickedAt = []
         consecutiveFailures = 0
         lastFailedActionKind = nil
+        var last = ""
         documentFolder = ScreenAX.documentURL(of: app)?.deletingLastPathComponent()
         // Work on files and the web needs no screen: the user keeps whatever they are doing.
         var inFront = false
@@ -4953,6 +4979,7 @@ final class ScreenExecutor {
                 if result.firstError == nil { result.firstError = "reached the \(ScreenAgentSession.maxTotalSteps)-step limit" }
                 break
             }
+            last = action.kindName
             if let problem = await perform(action, in: app, result: &result) {
                 result.failed += 1
                 recordOutcome(actionKind: action.kindName, failed: true)
@@ -4978,6 +5005,12 @@ final class ScreenExecutor {
         // Stopped during the last step (its wait), or while a streamed round waited for the next one (Stop closes the
         // stream): stopped all the same, so the task ends rather than looking again.
         if stopRequested || Task.isCancelled { result.stopped = true }
+        if wasTakenOver {
+            // The user came in between. Every click was made before that: they are done.
+            if result.failed == 0, result.done >= result.total, ["click", "wait"].contains(last) { result.stopped = false } else {
+                result.firstError = stopReason
+            }
+        }
         if let mark = escapesAtStart, mark != EscapeTap.shared.taken {
             result.escaped = true
             result.stopped = true
@@ -5030,6 +5063,11 @@ final class ScreenExecutor {
     /// nil when it worked, otherwise the problem in plain words.
     /// Hover can open a different menu. Validate after hover and always pair down with up.
     private func physicalClick(at point: CGPoint, count: Int = 1, valid: () -> Bool) async -> Bool {
+        refusal = nil
+        if let untilMouseRests, let why = await untilMouseRests() {
+            refusal = why
+            return false
+        }
         guard LiveSecurity.onDisplay(point), !LiveSecurity.secureInput(), AXIsProcessTrusted(), !stopRequested, !Task.isCancelled else { return false }
         let saved = ScreenAX.userPointer
         defer { ScreenAX.restoreUserPointer(saved) }
@@ -5065,6 +5103,7 @@ final class ScreenExecutor {
             secondUp.post(tap: .cghidEventTap)
         }
         AgentPointerController.shared.tap()
+        clickedAt.append(point)
         return true
     }
 
@@ -5105,7 +5144,7 @@ final class ScreenExecutor {
             let delivered = await physicalClick(at: point) {
                 target() == point && (ScreenAX.titleAt(point) ?? "") == titles.last
             }
-            guard delivered else { return stale }
+            guard delivered else { return refusal ?? stale }
         }
         try? await Task.sleep(nanoseconds: 180_000_000)
         if field, let problem = await keyboardProblem(after: element, clickedAt: point, in: app) { return problem }
@@ -5319,6 +5358,7 @@ final class ScreenExecutor {
             }
             await AgentPointerController.shared.fly(to: point)
             guard await physicalClick(at: point, count: 2, valid: { app.isActive }) else {
+                if let refusal { return refusal }
                 return "the double-click on \(label.isEmpty ? "the spot shown" : "“\(label)”") didn't go through. Look at the "
                     + "screen before trying again."
             }
@@ -5328,7 +5368,18 @@ final class ScreenExecutor {
         case .click(let point, let label, let isFinalStep):
             clicksThisRun += 1
             // By name first: a real "Reply" button or "Message body" box is exact.
-            if !label.isEmpty, !clicksByPlace,
+            if !label.isEmpty, !clicksByPlace, let known {
+                if let found = known(label, point) {
+                    if let problem = await leaveTypedBox(typedBefore, before: found.element, in: app) { return problem }
+                    // With the mouse: a page's plain group or picture may take a press and do nothing with it.
+                    usesMouse = ["AXGroup", "AXImage"].contains(ScreenAX.string(found.element, kAXRoleAttribute) ?? "")
+                    defer { usesMouse = false }
+                    if let error = await activateControl(found.element, label: found.name, final: isFinalStep, in: app) { return error }
+                    if clickedTextBox == nil, ScreenAX.isTextBox(found.element) { clickedTextBox = (found.element, false) }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    return nil
+                }
+            } else if !label.isEmpty, !clicksByPlace,
                let found = await ScreenAX.findControl(label, roles: ScreenAX.controlRoles.union(ScreenAX.textRoles), in: app,
                                                       timeout: 1.5, near: point) {
                 let name = found.control.title
@@ -5421,8 +5472,9 @@ final class ScreenExecutor {
                     Diagnostics.log("screen_agent", ["event": "clickRetried", "delivered": delivered])
                 }
             }
-            guard delivered else { return "The click target changed. Inspect the current screen." }
-            try? await Task.sleep(nanoseconds: 450_000_000)
+            guard delivered else { return refusal ?? "The click target changed. Inspect the current screen." }
+            // Live's cascade waits for the screen to settle after its last step.
+            try? await Task.sleep(nanoseconds: known == nil ? 450_000_000 : 250_000_000)
             clickedTextBox = ScreenAX.textBox(at: target, pid: app.processIdentifier).map { ($0, false) }
         case .type(let text):
             // Only into a text box: never type into nothing (a box that didn't open).
@@ -5545,6 +5597,8 @@ final class ScreenExecutor {
                 }
             }
         case .play(let notes):
+            holdsMouse = true
+            defer { holdsMouse = false }
             await play(ScreenPlayback.timeline(notes), in: app)
             if stopRequested || Task.isCancelled { return "Playback stopped." }
         case .drag(let from, let to, let label, let isFinalStep):
@@ -5557,6 +5611,7 @@ final class ScreenExecutor {
                 let name = names.first { !$0.isEmpty } ?? "this"
                 guard await confirm("Drag “\(name)”", app) else { return "you stopped before dragging “\(name)”" }
             }
+            if let untilMouseRests, let why = await untilMouseRests() { return why }
             guard LiveSecurity.onDisplay(from), LiveSecurity.onDisplay(to), LiveSecurity.inputProblem(in: app) == nil,
                   !stopRequested, !Task.isCancelled else { return "Drag target or input context changed." }
             let savedPointer = ScreenAX.userPointer
@@ -5564,6 +5619,8 @@ final class ScreenExecutor {
             ScreenAX.letThrough(at: to)
             // Slowly, as a person drags (`ScreenDragPath`): the model said where from and where to, the code moves.
             let startedDrag = Date()
+            holdsMouse = true
+            defer { holdsMouse = false }
             ScreenAX.mouse(at: from, down: true)
             try? await Task.sleep(nanoseconds: ScreenDragPath.holdNanoseconds)
             for (point, pause) in ScreenDragPath.points(from: from, to: to) {

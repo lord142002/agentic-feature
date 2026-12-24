@@ -322,6 +322,7 @@ final class GPTLiveAdapter {
         lastSent = .distantPast
         miniSession = mini != nil
         realtime = miniSession && usesRealtime ? LiveRealtimeFlow() : nil
+        realtime?.isStop = { AgentVoiceCommand.parse($0) == .stop }
         realtimeInput = input
         deadline = Task { [weak self] in
             try? await Task.sleep(for: .seconds(15))
@@ -1082,8 +1083,10 @@ final class GPTLiveAdapter {
                 guard let self, !self.closed else { return }
                 self.idle.touch()
                 self.lastWork = Date()
-                // The window's pictures are only taken while a task needs them.
+                // The window's pictures are only taken while a task needs them. The first one takes a moment to come, so one that
+                // will be wanted is begun with the task.
                 if !working, self.miniSession { self.feed.stop() }
+                if working, self.mini?.willLook == true { self.openFeed() }
             },
             leave: { [weak self] why, request in self?.leaveCascade(why, request: request) }))
         Diagnostics.log("gptLive", ["cascade": "on", "systemChars": system.count,
@@ -1125,6 +1128,12 @@ final class GPTLiveAdapter {
         return response
     }
 
+    private func openFeed() {
+        guard share, ready, !closed, AXIsProcessTrusted(), !LiveSecurity.secureInput(), CGPreflightScreenCaptureAccess(),
+              let front = ScreenTaskWindow.capture(), let app = NSRunningApplication(processIdentifier: front.pid), LiveSecurity.captureAllowed(app) else { return }
+        feed.begin(front, protectingVideo: true, patience: 4)
+    }
+
     /// The window in front, with password boxes hidden, only while the user shares the screen. The first one of a
     /// window takes a moment.
     private func windowPicture() async -> Data? {
@@ -1138,8 +1147,15 @@ final class GPTLiveAdapter {
                 break
             }
             feed.begin(front, protectingVideo: true, patience: 4)
-            let picture = await feed.picture()
-            if let jpeg = picture.jpeg { return jpeg }
+            var marks = LivePictureMarks()
+            let picture = await feed.picture {
+                marks = actions?.marks() ?? marks
+                return marks
+            }
+            if let jpeg = picture.jpeg {
+                Diagnostics.log("gptLive", ["picture": "marks", "buttons": marks.tags.count, "clicks": marks.clicks.count])
+                return jpeg
+            }
             why = picture.why.rawValue
             guard picture.why == .hidden else { continue }
             // The app was too busy to say where its password boxes are, and a window that stands still sends no other frame.
