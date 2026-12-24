@@ -178,7 +178,7 @@ final class LiveWindowFeed {
         return frame
     }
 
-    /// The latest frame as a JPEG, for the cascade's helper: only from a feed that hides password boxes, and only of the
+    /// The latest frame as a JPEG, for the cascade's MiniMax: only from a feed that hides password boxes, and only of the
     /// window in front. nil when there is none yet; unlike `currentFrame`, it never ends the feed.
     func picture(longestEdge: CGFloat = 1_280, quality: CGFloat = 0.6) async -> Data? {
         guard let window, let bounds, let samples, samples.protectingVideo,

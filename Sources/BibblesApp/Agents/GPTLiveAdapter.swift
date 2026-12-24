@@ -153,7 +153,7 @@ final class GPTLivePeer {
 /// said is written out (any language) and a new session starts with the conversation so far and that request.
 ///
 /// The cascade (Settings → Developer → Live cascade, off by default): MiniMax does the tasks instead of Sol, asked by
-/// Bibbles itself (`LiveMiniRun`), with Sonnet's help where it is stuck (`LiveCascadeRun`).
+/// Bibbles itself (`LiveMiniRun`).
 @MainActor
 final class GPTLiveAdapter {
     /// Live between tasks, for the notch.
@@ -243,8 +243,6 @@ final class GPTLiveAdapter {
     private var miniSession = false
     private var miniStep: String?
     var isCascade: Bool { mini != nil }
-    /// Sonnet's tokens until its line in the cost log.
-    private var helpSpent = (bill: LiveHelpBill(), cost: 0.0)
     private var web: URLSession?
     /// Why the cascade isn't on, for the notch once Live is ready.
     private var cascadeNote: String?
@@ -881,10 +879,8 @@ final class GPTLiveAdapter {
             Diagnostics.log("gptLive", ["cascade": "off", "why": "noOpenRouterKey"])
             return
         }
-        let live = LiveActions.declarations(gemini: false, guided: true, layout: .fields)
-        let help = helpRun(live)
-        let system = LiveCascade.instructions(LiveActions.standingInstructions(), helper: help != nil) + LiveMiniWire.part
-        let tools = LiveMiniWire.tools(live + (help == nil ? [] : [LiveCascade.helpDeclaration]))
+        let system = LiveActions.standingInstructions() + LiveMiniWire.part
+        let tools = LiveMiniWire.tools(LiveActions.declarations(gemini: false, guided: true, layout: .fields))
         mini = LiveMiniRun(system: system, tools: tools, provider: LocalBackend.privacy, session: UUID().uuidString, hooks: LiveMiniRun.Hooks(
             act: { [weak self] name, input in await self?.miniAct(name, input) ?? ["error": "Live was stopped."] },
             cancelStep: { [weak self] in
@@ -912,54 +908,22 @@ final class GPTLiveAdapter {
                 // The window's pictures are only taken while a task needs them.
                 if !working, self.miniSession { self.feed.stop() }
             },
-            leave: { [weak self] why, request in self?.leaveCascade(why, request: request) }), help: help)
-        Diagnostics.log("gptLive", ["cascade": "on", "help": help != nil, "systemChars": system.count,
-                                    "toolsChars": (try? LiveHelpWire.data(tools))?.count ?? 0])
+            leave: { [weak self] why, request in self?.leaveCascade(why, request: request) }))
+        Diagnostics.log("gptLive", ["cascade": "on", "systemChars": system.count,
+                                    "toolsChars": (try? LiveMiniWire.data(tools))?.count ?? 0])
     }
 
-    /// Sonnet for the steps MiniMax gets stuck at; nil without the Anthropic key: MiniMax then works alone.
-    private func helpRun(_ live: [[String: Any]]) -> LiveCascadeRun? {
-        guard let key = try? LocalBackend.key(.anthropic) else { return nil }
-        let model = ModelCatalog.sonnet56.id
-        return LiveCascadeRun(model: model, effort: "medium", tools: LiveHelpWire.tools(live), hooks: LiveCascadeRun.Hooks(
-            act: { [weak self] name, input in await self?.miniAct(name, input) ?? ["error": "Live was stopped."] },
-            freshStart: { [weak self] in self?.actions?.freshStart() },
-            picture: { [weak self] in await self?.windowPicture() },
-            send: { [weak self] body, seconds in
-                guard let self, !self.closed else { throw CancellationError() }
-                var request = try LocalBackend.anthropicRequest(body: [:], key: key)
-                request.httpBody = body
-                request.timeoutInterval = seconds
-                // A request its safety check stops is answered by another Claude model.
-                request.setValue(AgentPlanner.refusalFallbackBeta, forHTTPHeaderField: "anthropic-beta")
-                return try await self.reply(to: request)
-            },
-            said: { [weak self] in self?.history.recentUserText() ?? "" },
-            today: { LiveToday.line(Date()) },
-            isStop: { AgentVoiceCommand.parse($0) == .stop },
-            onStep: { [weak self] step in self?.actions?.onStep(step) },
-            spent: { [weak self] bill in
-                let cost = ModelCatalog.estimatedAnthropicCost(model: model, uncached: bill.input, read: bill.read,
-                                                               written: bill.written, outputTokens: bill.output) ?? 0
-                self?.helpSpent.bill.add(bill)
-                self?.helpSpent.cost += cost
-                return cost
-            },
-            ended: { [weak self] ms in self?.logHelp(milliseconds: ms) },
-            log: { Diagnostics.log("gptLive", $0) }))
-    }
-
-    /// Requests to MiniMax and Sonnet go over connections that stay open for the whole run.
-    private func reply(to request: URLRequest) async throws -> LiveHelper.Reply {
+    /// Requests to MiniMax go over a connection that stays open for the whole run.
+    private func reply(to request: URLRequest) async throws -> LiveMiniWire.Reply {
         let session = web ?? URLSession(configuration: .ephemeral)
         web = session
         let (data, response) = try await session.data(for: request)
         let http = response as? HTTPURLResponse
-        return LiveHelper.Reply(status: http?.statusCode ?? 0, data: data,
+        return LiveMiniWire.Reply(status: http?.statusCode ?? 0, data: data,
                                 retryAfter: http?.value(forHTTPHeaderField: "retry-after").flatMap(Double.init))
     }
 
-    /// One step of MiniMax's or Sonnet's: the same tools, checks and limits as Sol's.
+    /// One step of MiniMax's: the same tools, checks and limits as Sol's.
     private func miniAct(_ name: String, _ input: [String: Any]) async -> [String: Any] {
         guard let actions, !closed, ready else { return ["error": "Live was stopped."] }
         let id = "mini-" + UUID().uuidString
@@ -988,17 +952,6 @@ final class GPTLiveAdapter {
             if let picture = await feed.picture() { return picture }
         }
         return nil
-    }
-
-    /// A help's own line in the cost log.
-    private func logHelp(milliseconds: Int) {
-        let (bill, cost) = helpSpent
-        guard bill.calls > 0 else { return }
-        helpSpent = (LiveHelpBill(), 0)
-        runCost += cost
-        LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: "live help", model: ModelCatalog.sonnet56.id,
-                                                      inputTokens: bill.allInput, outputTokens: bill.output, cost: cost,
-                                                      milliseconds: milliseconds))
     }
 
     /// The rest of this run is as without the cascade.
@@ -1118,7 +1071,6 @@ final class GPTLiveAdapter {
         sleeper?.stop()
         mini?.end()
         endSession(reason: "stop")
-        logHelp(milliseconds: 0)
         web?.invalidateAndCancel()
         web = nil
         closed = true

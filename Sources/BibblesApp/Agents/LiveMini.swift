@@ -3,8 +3,8 @@ import Foundation
 
 // Live's cascade (Settings → Developer → Live cascade; off unless turned on). GPT-Live only hears and speaks; Bibbles
 // itself is its backend: it asks MiniMax M3.1 Flash (through OpenRouter) what to do, runs each step with the same Live
-// tools and checks, and gives GPT-Live the answer to say. Where MiniMax gets stuck, Sonnet does the step
-// (`LiveCascadeRun`). When MiniMax can't be reached, Live goes on with Sol, as without the cascade.
+// tools and checks, and gives GPT-Live the answer to say. No other model works on a task. When MiniMax can't be
+// reached, Live goes on with Sol, as without the cascade.
 //
 // Kept free of AppKit and WebRTC so it can be tested on its own.
 
@@ -56,6 +56,8 @@ enum LiveMiniWire {
     static let effort = "low"
     /// Thinking counts towards it, and a step may type a whole block of code.
     static let maxTokens = 16_000
+    /// The most of one result it reads.
+    static let maxText = 24_000
 
     /// The same hosts in the same order on every request: each keeps its own cache, so a request that went elsewhere
     /// would pay in full. All three cache by themselves, at the list price; the first was the quickest one measured. When
@@ -112,7 +114,7 @@ enum LiveMiniWire {
     }
 
     static func result(_ id: String, _ response: [String: Any]) -> [String: Any] {
-        ["role": "tool", "tool_call_id": id, "content": String(LiveHelpWire.text(response).prefix(LiveHelpWire.maxText))]
+        ["role": "tool", "tool_call_id": id, "content": String(text(response).prefix(maxText))]
     }
 
     /// The conversation without its pictures, for a host that takes none.
@@ -126,6 +128,28 @@ enum LiveMiniWire {
     static func hasPictures(_ messages: [[String: Any]]) -> Bool {
         messages.contains { ($0["content"] as? [[String: Any]])?.contains { $0["type"] as? String == "image_url" } == true }
     }
+
+    /// The keys in one fixed order: the cache reads only a start that is the same, byte for byte.
+    static func data(_ object: Any) throws -> Data { try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) }
+
+    static func text(_ object: [String: Any]) -> String {
+        guard JSONSerialization.isValidJSONObject(object), let data = try? data(object) else { return "{}" }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    static func short(_ text: String, _ limit: Int) -> String {
+        let line = text.split(whereSeparator: \.isNewline).joined(separator: " ")
+        return line.count > limit ? String(line.prefix(limit)) + "…" : line
+    }
+
+    struct Reply {
+        let status: Int
+        let data: Data
+        var retryAfter: Double?
+    }
+
+    /// Busy or down for a moment: worth asking once more.
+    static func busy(_ status: Int) -> Bool { status == 429 || (500...599).contains(status) }
 
     struct Call {
         let id: String
@@ -217,7 +241,7 @@ final class LiveMiniRun {
         /// The window in front, when the user shares the screen.
         var picture: () async -> Data?
         /// One request to OpenRouter.
-        var send: (Data, Double) async throws -> LiveHelper.Reply
+        var send: (Data, Double) async throws -> LiveMiniWire.Reply
         /// Sends an event to GPT-Live; false if it couldn't be sent.
         var tell: ([String: Any]) -> Bool
         /// The notch.
@@ -274,7 +298,6 @@ final class LiveMiniRun {
     private let provider: [String: Any]
     private let session: String
     private let hooks: Hooks
-    private let help: LiveCascadeRun?
     private let timing: Timing
     private let clock: () -> Double
 
@@ -284,7 +307,7 @@ final class LiveMiniRun {
     private var settling: Task<Void, Never>?
 
     private var work: Task<Void, Never>?
-    private var asking: Task<LiveHelper.Reply, Error>?
+    private var asking: Task<LiveMiniWire.Reply, Error>?
     private var delegation: String?
     /// GPT-Live handed over something that MiniMax hasn't been told yet.
     private var more = false
@@ -307,7 +330,7 @@ final class LiveMiniRun {
     private var did: [String] = []
     private var spent = 0.0
 
-    init(system: String, tools: [[String: Any]], provider: [String: Any], session: String, hooks: Hooks, help: LiveCascadeRun?,
+    init(system: String, tools: [[String: Any]], provider: [String: Any], session: String, hooks: Hooks,
          timing: Timing = Timing(), clock: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime }) {
         self.system = system
         self.tools = tools
@@ -315,7 +338,6 @@ final class LiveMiniRun {
         self.provider = provider
         self.session = session
         self.hooks = hooks
-        self.help = help
         self.timing = timing
         self.clock = clock
     }
@@ -331,7 +353,6 @@ final class LiveMiniRun {
         lastWord = now
         phrase += text
         words.add(text, isUser: true)
-        help?.heard(text)
         settling?.cancel()
         guard isWorking, hooks.isStop(phrase) else { return }
         settling = Task { [weak self, timing] in
@@ -350,10 +371,7 @@ final class LiveMiniRun {
         guard !ended else { return }
         delegation = id.isEmpty ? nil : id
         more = true
-        guard work == nil else {
-            if words.hasUser { help?.yield() }
-            return
-        }
+        guard work == nil else { return }
         hooks.working(true)
         work = Task { [weak self] in
             while let self, self.more, !self.ended { await self.request() }
@@ -385,7 +403,6 @@ final class LiveMiniRun {
         stopping = true
         settling?.cancel()
         asking?.cancel()
-        help?.stop()
         hooks.cancelStep()
     }
 
@@ -410,7 +427,6 @@ final class LiveMiniRun {
         phrase = ""
         openRequest = said
         defer { openRequest = nil }
-        help?.newRequest()
         let fresh = !(usable && clock() - lastAsked < timing.goesOn && lastInput < Self.maxInput)
         if fresh { messages = [] }
         let watching = watch(since: began)
@@ -418,8 +434,7 @@ final class LiveMiniRun {
         let outcome = await turns(said)
         watching.cancel()
         hooks.log(["mini": "request", "outcome": Self.name(outcome), "fresh": fresh, "rounds": rounds, "steps": did.count,
-                   "helps": (help?.why ?? []).isEmpty ? "none" : help?.why.joined(separator: ",") ?? "none",
-                   "helpCost": String(format: "%.4f", help?.cost ?? 0), "waitMs": Int(waited * 1_000), "ms": Int((clock() - began) * 1_000), "cost": String(format: "%.5f", spent)])
+                   "waitMs": Int(waited * 1_000), "ms": Int((clock() - began) * 1_000), "cost": String(format: "%.5f", spent)])
         lastEnded = clock()
         guard !ended else { return }
         var report: String
@@ -475,7 +490,7 @@ final class LiveMiniRun {
     }
 
     private func remember(_ said: String, _ outcome: String) {
-        past.append(Past(said: LiveHelpPolicy.short(said, 300), outcome: LiveHelpPolicy.short(outcome, 300)))
+        past.append(Past(said: LiveMiniWire.short(said, 300), outcome: LiveMiniWire.short(outcome, 300)))
         if past.count > 3 { past.removeFirst() }
     }
 
@@ -494,7 +509,7 @@ final class LiveMiniRun {
         if already, !did.isEmpty { lines.append("Already done for this, never do it again: " + did.joined(separator: "; ")) }
         let screen = await hooks.act("get_screen", [:])
         guard !stopping else { messages.append(LiveMiniWire.user(lines.joined(separator: "\n"))); return }
-        lines.append("In front now: " + String(LiveHelpWire.text(screen).prefix(LiveHelpWire.maxText)))
+        lines.append("In front now: " + String(LiveMiniWire.text(screen).prefix(LiveMiniWire.maxText)))
         // An app that names next to none of its controls (a canvas, a game, a video editor) is only seen in a picture.
         let controls = (screen["controls"] as? String)?.split(separator: "\n").count
         let jpeg = controls.map { $0 <= 5 } == true ? await picture() : nil
@@ -511,7 +526,7 @@ final class LiveMiniRun {
             rounds += 1
             let started = clock()
             lastAsked = started
-            let reply: LiveHelper.Reply
+            let reply: LiveMiniWire.Reply
             do { reply = try await ask() } catch { return stopping ? .stopped : .left("noAnswer") }
             let object = (try? JSONSerialization.jsonObject(with: reply.data)) as? [String: Any]
             if let usage = object?["usage"] as? [String: Any] { count(usage, seconds: clock() - started, object: object) }
@@ -578,19 +593,11 @@ final class LiveMiniRun {
             if call.name == "get_screen", let asked = input.removeValue(forKey: "picture") {
                 wantsPicture = !["no", "false", "", "0"].contains("\(asked)".lowercased())
             }
-            var response: [String: Any]
-            if call.name == LiveCascade.helpTool {
-                response = await help?.asked(input["problem"] as? String ?? "") ?? ["error": "There is no helper now."]
-            } else {
-                let first = await hooks.act(call.name, input)
-                if call.name != "get_screen", first["error"] == nil {
-                    did.append(LiveHelpPolicy.short(call.name + ": " + (first["ok"] as? String ?? "done"), 100))
-                }
-                response = first
-                if !stopping, let help { response = await help.result(call.name, input: input, response: first) }
+            var response = await hooks.act(call.name, input)
+            if call.name != "get_screen", response["error"] == nil {
+                did.append(LiveMiniWire.short(call.name + ": " + (response["ok"] as? String ?? "done"), 100))
             }
-            if let report = response["helper"] as? String { did.append(LiveHelpPolicy.short("helper: " + report, 160)) }
-            var worked = response["helper"] == nil
+            var worked = true
             switch LiveStuck.sign(call.name, response) {
             case .quiet, .stuck:
                 worked = false
@@ -628,18 +635,18 @@ final class LiveMiniRun {
     }
 
     /// One request; up to twice more when the host is busy for a moment or the connection dropped at once.
-    private func ask() async throws -> LiveHelper.Reply {
-        let data = try LiveHelpWire.data(LiveMiniWire.body(system: system, tools: tools, messages: messages, provider: provider, session: session))
+    private func ask() async throws -> LiveMiniWire.Reply {
+        let data = try LiveMiniWire.data(LiveMiniWire.body(system: system, tools: tools, messages: messages, provider: provider, session: session))
         let begun = clock()
         let (send, clock, timing) = (hooks.send, clock, timing)
-        let task = Task { () async throws -> LiveHelper.Reply in
+        let task = Task { () async throws -> LiveMiniWire.Reply in
             var wait = timing.retry
             for _ in 0..<2 {
                 do {
                     let reply = try await send(data, timing.request)
                     let object = (try? JSONSerialization.jsonObject(with: reply.data)) as? [String: Any]
                     let pause = max(wait, reply.retryAfter ?? 0)
-                    guard LiveHelpWire.busy(LiveMiniWire.status(reply.status, object)), clock() - begun + pause < 10 else { return reply }
+                    guard LiveMiniWire.busy(LiveMiniWire.status(reply.status, object)), clock() - begun + pause < 10 else { return reply }
                     try await Task.sleep(nanoseconds: UInt64(pause * 1_000_000_000))
                 } catch {
                     guard !Task.isCancelled, clock() - begun < 8 else { throw error }

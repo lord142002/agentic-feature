@@ -931,12 +931,6 @@ final class LiveActions {
         early = nil
     }
 
-    /// Another model takes the task over, or hands it back (the cascade): the steps in a row that changed nothing are
-    /// counted afresh. The 40 steps a spoken request may take are not.
-    func freshStart() {
-        loop.reset()
-    }
-
     private static func target(named name: String) -> ScreenAppTarget? {
         guard !name.isEmpty, !ScreenApps.isNeverSwitch(name) else { return nil }
         var target = ScreenApps.find(name)

@@ -1361,7 +1361,7 @@ final class RealtimeSession: ObservableObject {
         onActivityChanged?()
     }
 
-    /// Who gets the window in front: GPT-Live all the time, or, in the cascade, MiniMax and its helper for a task.
+    /// Who gets the window in front: GPT-Live all the time, or, in the cascade, MiniMax for a task.
     private func gptLivePrivacy(_ brand: String) -> String {
         gptLive?.isCascade == true ? "MiniMax sees the window in front only during a task · password boxes hidden"
             : "Sharing the window in front with \(brand) · password boxes hidden"
