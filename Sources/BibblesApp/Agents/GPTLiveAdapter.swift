@@ -196,12 +196,16 @@ final class GPTLiveAdapter {
     /// This session started from words heard while asleep, and nobody has spoken or answered in it yet.
     private var wokeQuietly = false
     private var answered = false
+    /// The cache anchor this session sent (its event id), until OpenAI refuses it.
+    private var anchorID: String?
 
     // The whole run.
     private var backend = GPTLive.backendModel
     private var fellBack = false
     /// Where the backend reads the long tool guides: in the tools (cached), unless OpenAI refused them there.
     private var guideLayout = LiveActions.GuideLayout.fields
+    /// Each session starts the backend's input with the cache anchor, unless OpenAI refused it.
+    private var anchorAllowed = !UserDefaults.standard.bool(forKey: GPTLive.anchorRefusedKey)
     private var history = LiveHistory()
     private var idle = LiveIdleClock(limit: LiveSleepSettings.after)
     private var strictness = LiveWakeStrictness()
@@ -260,6 +264,7 @@ final class GPTLiveAdapter {
         calls = GPTLiveCalls()
         argumentFragments = LiveToolFragments()
         bill = GPTLiveBill()
+        anchorID = nil
         delegations = 0
         toolCalls = 0
         delegationOpen = false
@@ -307,6 +312,7 @@ final class GPTLiveAdapter {
                 // The sizes the backend reads on every call: the instructions in full, the tools mostly from its cache.
                 Diagnostics.log("gptLive", ["connected": true, "voice": GPTLive.voiceModel, "backend": backend,
                                             "effort": GPTLive.effort, "woken": input != nil, "guides": guideLayout.rawValue,
+                                            "anchor": anchorAllowed,
                                             "instructionsChars": instructions.count,
                                             "toolsChars": (try? GPTLive.bodyData(["tools": tools]))?.count ?? 0])
                 for await data in peer.events {
@@ -366,6 +372,13 @@ final class GPTLiveAdapter {
             return
         case "session.usage.updated", "session.closed":
             bill.session(event)
+        case "error":
+            if let anchorID, GPTLive.refusesAnchor(event, anchorID: anchorID, early: delegations == 0) {
+                // OpenAI didn't take the cache anchor: Live goes on without it (each session writes the tools to
+                // the cache, as before).
+                anchorRefused(code: (event["error"] as? [String: Any])?["code"] as? String ?? "", lasting: false)
+                return
+            }
         default:
             break
         }
@@ -412,6 +425,18 @@ final class GPTLiveAdapter {
             deliver(sends)
         case .backendFailed(let message):
             Diagnostics.log("gptLive", ["backendFailed": true])
+            if anchorID != nil, delegations == 0 {
+                // A failure before any task can only be the anchor's: nothing is lost, Live goes on without it.
+                anchorRefused(code: "backend", lasting: false)
+                return
+            }
+            if anchorID != nil, GPTLive.namesCacheMark(message) {
+                // The backend refused the anchor during a task: it stays in this session's input, so the session
+                // ends as before, and the anchor is never sent again.
+                anchorRefused(code: "backend", lasting: true)
+                fail("GPT-Live's backend failed. Start Live again.")
+                return
+            }
             if guideLayout == .fields, GPTLive.refusesTools(code: "", message: message) {
                 // OpenAI refused the tools as they were: this task is lost, but Live goes on, and the next one
                 // reads the long guides from the instructions.
@@ -458,6 +483,7 @@ final class GPTLiveAdapter {
         deadline?.cancel()
         sessionStarted = Date()
         idle = LiveIdleClock(limit: LiveSleepSettings.after)
+        sendAnchor()
         if announcedReady {
             isResting = false
             setRest(.awake)
@@ -510,6 +536,23 @@ final class GPTLiveAdapter {
             }
             guard sent else { fail("GPT-Live could not deliver a tool result. Restart Live."); return }
         }
+    }
+
+    /// The cache anchor (`GPTLive.cacheAnchor`) as the backend's first input item: sent as soon as the session is
+    /// ready, before anything else and before the user's words reach the backend.
+    private func sendAnchor() {
+        guard anchorAllowed, delegations == 0 else { return }
+        let anchor = GPTLive.cacheAnchor()
+        guard peer?.send(anchor) == true else { return }
+        anchorID = anchor["event_id"] as? String
+    }
+
+    /// OpenAI refused the cache anchor: not sent again in this run (`lasting`: nor in any run after it).
+    private func anchorRefused(code: String, lasting: Bool) {
+        anchorAllowed = false
+        anchorID = nil
+        if lasting { UserDefaults.standard.set(true, forKey: GPTLive.anchorRefusedKey) }
+        Diagnostics.log("gptLive", ["anchor": "refused", "code": String(code.prefix(60)), "lasting": lasting])
     }
 
     /// The long tool guides go back in the backend's instructions (the layout that always worked), for this

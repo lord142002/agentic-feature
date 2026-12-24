@@ -51,8 +51,8 @@ enum GPTLive {
         return ["session": session, "transport": ["type": "webrtc", "sdp": sdp]]
     }
 
-    /// The body as bytes, its keys in one fixed order: the tools read the same in every session, so the backend's
-    /// cache of them (its prompt's first part) is used again after each sleep instead of being paid for again.
+    /// The body as bytes, its keys in one fixed order: the tools read the same in every session, so the next
+    /// session can read them from the backend's cache (with the cache anchor, `cacheAnchor`) instead of paying again.
     static func bodyData(_ body: [String: Any]) throws -> Data {
         try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
     }
@@ -77,6 +77,20 @@ enum GPTLive {
     static func continueBackend() -> [String: Any] { ["type": "response.create", "event_id": eventID()] }
 
     static func close() -> [String: Any] { ["type": "session.close", "event_id": eventID()] }
+
+    /// The backend's first input item, the same in every session. Its prompt is cached only up to the user's
+    /// latest words, which differ from session to session, so each new session (a start, a wake after a sleep)
+    /// wrote the tools to the cache again. This item's cache mark caches the tools on their own, for 30 minutes
+    /// from each read: the next session reads them instead. It goes to the backend only, not to the voice.
+    static let anchorText = "Bibbles Live: the user's requests follow."
+    static func cacheAnchor() -> [String: Any] {
+        ["type": "response.item.create", "event_id": eventID(),
+         "item": ["type": "message", "role": "developer",
+                  "content": [["type": "input_text", "text": anchorText,
+                               "prompt_cache_breakpoint": ["mode": "explicit", "ttl": "30m"]]]]]
+    }
+    /// Set once the backend itself failed on the anchor: it isn't sent again.
+    static let anchorRefusedKey = "bibbles.dev.liveCacheAnchorRefused"
 
     static func eventID() -> String { "evt_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(24) }
 
@@ -189,6 +203,23 @@ enum GPTLive {
         let text = message.lowercased()
         return text.contains("tools[")
             || (text.contains("description") && (text.contains("too long") || text.contains("maximum length")))
+    }
+
+    /// Whether an error event is OpenAI refusing the cache anchor: it names the anchor's event; or, naming no
+    /// event, it names the cache mark, or it refuses a request before any task (`early`), while the anchor was all
+    /// Bibbles had sent. Quota, rate and server errors are never the anchor's.
+    static func refusesAnchor(_ event: [String: Any], anchorID: String, early: Bool) -> Bool {
+        let error = event["error"] as? [String: Any] ?? [:]
+        if let id = error["event_id"] as? String, !id.isEmpty { return id == anchorID }
+        if namesCacheMark((error["param"] as? String ?? "") + " " + (error["message"] as? String ?? "")) { return true }
+        let kind = ((error["type"] as? String ?? "") + " " + (error["code"] as? String ?? "")).lowercased()
+        return early && ["invalid", "unknown", "unsupported", "validation", "not_allowed"].contains { kind.contains($0) }
+    }
+
+    /// Whether an error's words name the cache mark.
+    static func namesCacheMark(_ text: String) -> Bool {
+        let text = text.lowercased()
+        return text.contains("prompt_cache_breakpoint") || text.contains("cache_breakpoint") || text.contains("cache breakpoint")
     }
 }
 

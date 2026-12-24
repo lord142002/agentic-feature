@@ -437,12 +437,14 @@ struct GPTLiveBill: Equatable {
     /// Every session is billed 15 s at least (the 15 s billed when it starts count towards its time).
     static let minimumSeconds = 15.0
 
-    /// Seconds billed as active audio, in standby, and with video.
+    /// Seconds billed as active audio, in standby, and with video. GPT-Live sends its totals now and then, so by
+    /// the close they are seconds old: Bibbles' own clock counts the session to its end (Live has no standby, so the
+    /// rest is active, and with the screen shared, video too).
     func split(video: Bool, elapsed: Double) -> (active: Double, paused: Double, video: Double) {
         let total = max(seconds, elapsed)
         let paused = pausedSeconds ?? 0
-        let active = max(activeSeconds ?? max(0, total - paused), Self.minimumSeconds - paused)
-        return (active, paused, videoSeconds ?? (video ? active : 0))
+        let active = max(activeSeconds ?? 0, total - paused, Self.minimumSeconds - paused)
+        return (active, paused, video ? max(videoSeconds ?? 0, active) : (videoSeconds ?? 0))
     }
 
     func voiceCost(video: Bool, elapsed: Double) -> Double {
