@@ -69,6 +69,13 @@ enum GPTLive {
          "session": ["delegation": ["type": "responses", "responses": ["instructions": instructions, "tools": tools]]]]
     }
 
+    /// Changes the backend model with its instructions and tools (the cascade is left).
+    static func backendUpdate(model: String, instructions: String, tools: [[String: Any]]) -> [String: Any] {
+        let responses: [String: Any] = ["model": model, "instructions": instructions, "tools": tools]
+        return ["type": "session.update", "event_id": eventID(),
+                "session": ["delegation": ["type": "responses", "responses": responses]]]
+    }
+
     static func output(callID: String, output: String) -> [String: Any] {
         ["type": "response.item.create", "event_id": eventID(),
          "item": ["type": "function_call_output", "call_id": callID, "output": output]]

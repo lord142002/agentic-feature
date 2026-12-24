@@ -2161,6 +2161,7 @@ private struct DeveloperPage: View {
     @AppStorage(LiveVoiceModel.key) private var liveVoiceModel = LiveVoiceModel.gemini
     @AppStorage(LiveSleepSettings.enabledKey) private var liveSleep = true
     @AppStorage(LiveSleepSettings.afterKey) private var liveSleepAfter = LiveSleepSettings.defaultAfter
+    @AppStorage(LiveCascadeSettings.enabledKey) private var liveCascade = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -2316,6 +2317,22 @@ private struct DeveloperPage: View {
                             .frame(width: 110)
                             .accessibilityLabel("Sleep after")
                         }
+                    }
+                    RowDivider()
+                    SettingRow(title: "Live cascade (test)",
+                               detail: "Off: Live works as it does now, with GPT Sol 6.2. On: GPT Terra 6.1 does each task at half "
+                                   + "Sol's price; where it gets stuck, Claude Sonnet 5.6 does that step and Terra goes on. Sonnet uses "
+                                   + "your Anthropic key and, while you share the screen, gets a picture of the window in front. If the "
+                                   + "cascade fails, Live goes on with Sol. Used the next time Live starts.") {
+                        Toggle("", isOn: $liveCascade)
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                            .accessibilityLabel("Live cascade")
+                    }
+                    if liveCascade && !controls.hasKey(.anthropic) {
+                        AccountNotice(message: "Add your Anthropic key above. Until then Live stays on GPT Sol 6.2.", isError: true)
+                            .padding(.horizontal, 22)
+                            .padding(.bottom, 16)
                     }
                 }
             }

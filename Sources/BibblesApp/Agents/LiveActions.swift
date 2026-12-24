@@ -37,12 +37,17 @@ final class LiveActions {
     /// tool (`declarations(guided: true)`), and the instructions hold only what applies to everything: the rules,
     /// the connected apps and today's date (and the long guides, in the `instructions` layout).
     static func backendInstructions(layout: GuideLayout = .fields) -> String {
+        standingInstructions(layout: layout) + LiveToday.line(Date())
+    }
+
+    /// The part of them that is the same in every session (the cascade's backend reads them from its cache).
+    static func standingInstructions(layout: GuideLayout = .fields) -> String {
         let long = tools.compactMap { tool -> String? in
             if !fitsDescription(tool) { return guideLine(tool) }
             guard layout == .instructions, let detail = tool.detail else { return nil }
             return "- \(tool.name): " + detail.text
         }
-        return rules + "\n" + (long.isEmpty ? "" : long.joined(separator: "\n") + "\n") + connectedAppsLine + LiveToday.line(Date())
+        return rules + "\n" + (long.isEmpty ? "" : long.joined(separator: "\n") + "\n") + connectedAppsLine
     }
 
     /// The longest description a tool is given with its guide.
@@ -904,6 +909,12 @@ final class LiveActions {
 
     func endTurn() {
         early = nil
+    }
+
+    /// Another model takes the task over, or hands it back (the cascade): the steps in a row that changed nothing are
+    /// counted afresh. The 40 steps a spoken request may take are not.
+    func freshStart() {
+        loop.reset()
     }
 
     private static func target(named name: String) -> ScreenAppTarget? {

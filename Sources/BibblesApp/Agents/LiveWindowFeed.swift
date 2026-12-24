@@ -2,6 +2,7 @@
 import AppKit
 import CoreImage
 import CoreMedia
+import ImageIO
 import ScreenCaptureKit
 
 /// One retained sample. Only the consumer converts a requested frame to an image.
@@ -175,6 +176,25 @@ final class LiveWindowFeed {
         }
         guard let frame = try samples?.current(), frame.time >= boundary else { return nil }
         return frame
+    }
+
+    /// The latest frame as a JPEG, for the cascade's helper: only from a feed that hides password boxes, and only of the
+    /// window in front. nil when there is none yet; unlike `currentFrame`, it never ends the feed.
+    func picture(longestEdge: CGFloat = 1_280, quality: CGFloat = 0.6) async -> Data? {
+        guard let window, let bounds, let samples, samples.protectingVideo,
+              CGPreflightScreenCaptureAccess(), AXIsProcessTrusted(), !LiveSecurity.secureInput(),
+              let app = NSRunningApplication(processIdentifier: window.pid), LiveSecurity.captureAllowed(app),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == window.pid, window.bounds() == bounds,
+              let frame = try? samples.current(), frame.time >= boundary else { return nil }
+        let source = CIImage(cvPixelBuffer: frame.value)
+        let context = Self.context
+        return await Task.detached(priority: .userInitiated) { () -> Data? in
+            let scale = min(1, longestEdge / max(source.extent.width, source.extent.height, 1))
+            let small = scale < 1 ? source.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : source
+            guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+            let options = [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): quality]
+            return context.jpegRepresentation(of: small, colorSpace: space, options: options)
+        }.value
     }
 
     func stop() {

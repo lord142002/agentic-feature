@@ -22,6 +22,16 @@ final class GPTLiveFlowTests: XCTestCase {
         XCTAssertEqual(transport["sdp"] as? String, "v=0")
     }
 
+    func testTheBackendChangesWithItsInstructionsAndToolsInOneEvent() throws {
+        let update = GPTLive.backendUpdate(model: "m", instructions: "rules", tools: [["name": "click"]])
+        XCTAssertEqual(update["type"] as? String, "session.update")
+        let delegation = try XCTUnwrap((update["session"] as? [String: Any])?["delegation"] as? [String: Any])
+        XCTAssertEqual(delegation["type"] as? String, "responses")
+        let responses = try XCTUnwrap(delegation["responses"] as? [String: Any])
+        XCTAssertEqual(Set(responses.keys), ["model", "instructions", "tools"])
+        XCTAssertEqual(responses["model"] as? String, "m")
+    }
+
     func testTheAnswerSDPIsReadFromTheReply() {
         let reply = Data(#"{"session":{"id":"live_1"},"transport":{"type":"webrtc","sdp":"v=0\r\no=- 1"}}"#.utf8)
         XCTAssertEqual(GPTLive.answerSDP(reply), "v=0\r\no=- 1")
