@@ -200,6 +200,8 @@ final class GPTLiveAdapter {
     // The whole run.
     private var backend = GPTLive.backendModel
     private var fellBack = false
+    /// Where the backend reads the long tool guides: in the tools (cached), unless OpenAI refused them there.
+    private var guideLayout = LiveActions.GuideLayout.fields
     private var history = LiveHistory()
     private var idle = LiveIdleClock(limit: LiveSleepSettings.after)
     private var strictness = LiveWakeStrictness()
@@ -292,8 +294,9 @@ final class GPTLiveAdapter {
                 self.peer = peer
                 let sdp: String
                 if let prepared { sdp = try await prepared.offer.value } else { sdp = try await peer.offer() }
-                let body = GPTLive.sessionBody(sdp: sdp, instructions: LiveActions.backendInstructions,
-                                               tools: LiveActions.declarations(gemini: false, guided: true),
+                let instructions = LiveActions.backendInstructions(layout: guideLayout)
+                let tools = LiveActions.declarations(gemini: false, guided: true, layout: guideLayout)
+                let body = GPTLive.sessionBody(sdp: sdp, instructions: instructions, tools: tools,
                                                backend: backend, input: input)
                 if let refusal = try await peer.connect(key: key, body: body) {
                     Diagnostics.log("gptLive", ["refused": true])
@@ -301,8 +304,11 @@ final class GPTLiveAdapter {
                     return
                 }
                 sessionStarted = Date()
+                // The sizes the backend reads on every call: the instructions in full, the tools mostly from its cache.
                 Diagnostics.log("gptLive", ["connected": true, "voice": GPTLive.voiceModel, "backend": backend,
-                                            "effort": GPTLive.effort, "woken": input != nil])
+                                            "effort": GPTLive.effort, "woken": input != nil, "guides": guideLayout.rawValue,
+                                            "instructionsChars": instructions.count,
+                                            "toolsChars": (try? GPTLive.bodyData(["tools": tools]))?.count ?? 0])
                 for await data in peer.events {
                     guard !Task.isCancelled, !closed else { break }
                     guard !peer.hasFailed else { fail("GPT-Live's event queue overflowed or disconnected."); break }
@@ -340,8 +346,14 @@ final class GPTLiveAdapter {
                     event["event"] = backendEvent
                 }
             case "response.completed", "response.done", "response.incomplete":
-                // Its tokens, once per response.
-                if let response = backendEvent["response"] as? [String: Any] { bill.backend(response) }
+                // Its tokens, once per response; each call's own line shows how much came from the cache.
+                if let response = backendEvent["response"] as? [String: Any] {
+                    let counted = bill.responses.count
+                    if bill.backend(response), bill.responses.count > counted, let tokens = bill.last {
+                        Diagnostics.log("gptLive", ["call": counted + 1, "in": tokens.input, "cached": tokens.cached,
+                                                    "write": tokens.cacheWrite, "out": tokens.output])
+                    }
+                }
             default: break
             }
         }
@@ -398,11 +410,18 @@ final class GPTLiveAdapter {
             // The backend's last answer (no tool runs, none to wait for): the task is over.
             if !sends.contains(.continueBackend), calls.pending == 0, !calls.responseActive { delegationOpen = false }
             deliver(sends)
-        case .backendFailed:
+        case .backendFailed(let message):
             Diagnostics.log("gptLive", ["backendFailed": true])
+            if guideLayout == .fields, GPTLive.refusesTools(code: "", message: message) {
+                // OpenAI refused the tools as they were: this task is lost, but Live goes on, and the next one
+                // reads the long guides from the instructions.
+                calls = GPTLiveCalls()
+                delegationOpen = false
+                if moveGuidesToInstructions() { return }
+            }
             fail("GPT-Live's backend failed. Start Live again.")
         case .error(let code, let message):
-            Diagnostics.log("gptLive", ["providerError": true])
+            Diagnostics.log("gptLive", ["providerError": true, "code": String(code.prefix(60))])
             if !fellBack, GPTLive.refusesBackendModel(code: code, message: message) {
                 // OpenAI doesn't take this backend name: switch to the one its docs name, and say so.
                 fellBack = true
@@ -411,6 +430,11 @@ final class GPTLiveAdapter {
                     fail("GPT-Live could not update the backend."); return
                 }
                 actions?.onStep("GPT Sol 6.2 isn't available as GPT-Live's backend · using \(backend)")
+            } else if guideLayout == .fields, GPTLive.refusesTools(code: code, message: message) {
+                // OpenAI didn't take the backend's settings: the long guides go back in its instructions.
+                guard moveGuidesToInstructions() else {
+                    fail("GPT-Live could not update the backend."); return
+                }
             } else {
                 fail("GPT-Live reported an API error. Restart Live.")
             }
@@ -486,6 +510,17 @@ final class GPTLiveAdapter {
             }
             guard sent else { fail("GPT-Live could not deliver a tool result. Restart Live."); return }
         }
+    }
+
+    /// The long tool guides go back in the backend's instructions (the layout that always worked), for this
+    /// session and the ones after a sleep. False if the change couldn't be sent.
+    private func moveGuidesToInstructions() -> Bool {
+        guideLayout = .instructions
+        let update = GPTLive.backendUpdate(instructions: LiveActions.backendInstructions(layout: .instructions),
+                                           tools: LiveActions.declarations(gemini: false, guided: true, layout: .instructions))
+        guard peer?.send(update) == true else { return false }
+        Diagnostics.log("gptLive", ["guides": "instructions"])
+        return true
     }
 
     /// A display was added, removed, rearranged or set to another size: the controls Live read have moved, so the

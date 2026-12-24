@@ -57,10 +57,16 @@ enum GPTLive {
         try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
     }
 
-    /// Changes only the backend model (the one setting a session may change).
+    /// Changes only the backend model.
     static func backendUpdate(model: String) -> [String: Any] {
         ["type": "session.update", "event_id": eventID(),
          "session": ["delegation": ["type": "responses", "responses": ["model": model]]]]
+    }
+
+    /// Changes the backend's instructions and tools together (where the long guides are).
+    static func backendUpdate(instructions: String, tools: [[String: Any]]) -> [String: Any] {
+        ["type": "session.update", "event_id": eventID(),
+         "session": ["delegation": ["type": "responses", "responses": ["instructions": instructions, "tools": tools]]]]
     }
 
     static func output(callID: String, output: String) -> [String: Any] {
@@ -174,6 +180,15 @@ enum GPTLive {
     static func refusesBackendModel(code: String, message: String) -> Bool {
         let text = message.lowercased()
         return code == "responses_validation_failed" && (text.contains("model") || text.contains(backendModel))
+    }
+
+    /// Whether an error may be OpenAI refusing the backend's tools (a description it finds too long, say): any
+    /// refused backend setting but the model, or a failed response that names the tools or a long description.
+    static func refusesTools(code: String, message: String) -> Bool {
+        if code == "responses_validation_failed" { return !refusesBackendModel(code: code, message: message) }
+        let text = message.lowercased()
+        return text.contains("tools[")
+            || (text.contains("description") && (text.contains("too long") || text.contains("maximum length")))
     }
 }
 

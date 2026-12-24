@@ -13,9 +13,10 @@ import FoundationNetworking
 enum LiveSleepSettings {
     static let enabledKey = "bibbles.dev.liveSleep"
     static let afterKey = "bibbles.dev.liveSleepAfter"
-    /// Seconds of quiet before an awake session closes.
+    /// Seconds of quiet before an awake session closes. Awake costs about 7 cents a minute with the screen shared
+    /// (asleep costs nothing), and waking again only takes a moment, so the default is the shortest choice.
     static let choices = [20, 30, 45, 60, 120]
-    static let defaultAfter = 45
+    static let defaultAfter = 20
 
     static var enabled: Bool { UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true }
 
@@ -396,6 +397,8 @@ struct GPTLiveBill: Equatable {
     private(set) var usageRatio: Double?
     /// Each backend response once, by its id.
     private(set) var responses: [String: Tokens] = [:]
+    /// The response counted last.
+    private(set) var last: Tokens?
 
     private static func number(_ value: Any?) -> Double? { (value as? NSNumber)?.doubleValue }
     private static func count(_ value: Any?) -> Int { (value as? NSNumber)?.intValue ?? 0 }
@@ -425,6 +428,7 @@ struct GPTLiveBill: Equatable {
                             output: Self.count(usage["output_tokens"]), reasoning: Self.count(outputDetails["reasoning_tokens"]))
         guard tokens.input + tokens.output > 0 else { return false }
         responses[id] = tokens
+        last = tokens
         return true
     }
 

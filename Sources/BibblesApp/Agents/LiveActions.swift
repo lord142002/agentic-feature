@@ -15,6 +15,16 @@ final class LiveActions {
         /// How and when to use it. In GPT-Live's tools it goes in the description, which its backend caches with
         /// the tools; Gemini and Qwen get it in their instructions.
         var guide = ""
+        /// The rest of a guide too long for a description: the field whose description it joins in GPT-Live's
+        /// tools (cached with them too), and the text. Gemini and Qwen get it in their instructions, after the guide.
+        var detail: (field: String, text: String)? = nil
+    }
+
+    /// Where GPT-Live's backend reads the long guides (`Tool.detail`). `fields`: in the tools, which it caches, so
+    /// they cost a twentieth of the price after the first call. `instructions`: in its instructions, which it reads
+    /// after the conversation and pays in full on every call; only used if OpenAI won't take them in the tools.
+    enum GuideLayout: String {
+        case fields, instructions
     }
 
     /// Sent when a Gemini or Qwen Live session starts: the rules, each tool's guide, the connected apps, today's date.
@@ -22,12 +32,16 @@ final class LiveActions {
         rules + "\n" + tools.compactMap(guideLine).joined(separator: "\n") + "\n" + connectedAppsLine + LiveToday.line(Date())
     }
 
-    /// GPT-Live's backend (GPT Sol). Its tools come first in its prompt and are cached from call to call, at a
-    /// tenth of the price; its instructions are paid in full on every call. So each tool's guide is in the tool's
-    /// description (`declarations(guided: true)`), and the instructions hold only what applies to everything, plus
-    /// any guide too long for a description.
-    static var backendInstructions: String {
-        let long = tools.filter { !fitsDescription($0) }.compactMap(guideLine)
+    /// GPT-Live's backend (GPT Sol). Its tools come first in its prompt and are cached from call to call; its
+    /// instructions come after the conversation and are paid in full on every call. So each tool's guide is in the
+    /// tool (`declarations(guided: true)`), and the instructions hold only what applies to everything: the rules,
+    /// the connected apps and today's date (and the long guides, in the `instructions` layout).
+    static func backendInstructions(layout: GuideLayout = .fields) -> String {
+        let long = tools.compactMap { tool -> String? in
+            if !fitsDescription(tool) { return guideLine(tool) }
+            guard layout == .instructions, let detail = tool.detail else { return nil }
+            return "- \(tool.name): " + detail.text
+        }
         return rules + "\n" + (long.isEmpty ? "" : long.joined(separator: "\n") + "\n") + connectedAppsLine + LiveToday.line(Date())
     }
 
@@ -39,7 +53,18 @@ final class LiveActions {
     }
 
     private static func guideLine(_ tool: Tool) -> String? {
-        tool.guide.isEmpty ? nil : "- \(tool.name): " + tool.guide
+        let text = [tool.guide, tool.detail?.text ?? ""].filter { !$0.isEmpty }.joined(separator: " ")
+        return text.isEmpty ? nil : "- \(tool.name): " + text
+    }
+
+    /// A tool's description and its fields' descriptions as a Live model reads them. `guided` (GPT-Live's backend):
+    /// the guide joins the description, and in the `fields` layout the detail joins its field's description.
+    /// A guide too long for the description stays out of the tool (the backend's instructions have it).
+    static func texts(_ tool: Tool, guided: Bool, layout: GuideLayout = .fields) -> (description: String, fields: [(String, String)]) {
+        guard guided, !tool.guide.isEmpty || tool.detail != nil, fitsDescription(tool) else { return (tool.description, tool.fields) }
+        let description = tool.guide.isEmpty ? tool.description : tool.description + " " + tool.guide
+        guard layout == .fields, let detail = tool.detail else { return (description, tool.fields) }
+        return (description, tool.fields.map { field in field.0 == detail.field ? (field.0, field.1 + " " + detail.text) : field })
     }
 
     /// The user's connected apps, by name (none: no line).
@@ -89,7 +114,7 @@ final class LiveActions {
         Never log in, book or pay: stop and tell the user.
         """
 
-    /// app_script: scriptable apps like an expert, and Office on screen.
+    /// app_script: scriptable apps like an expert.
     private static let scriptGuide = """
         In an app with AppleScript (Excel, Numbers, Pages, Keynote, Word, PowerPoint, Notes, Reminders, Calendar, \
         Mail, Music, Photos…), do its work with app_script, like an expert, never by clicking through its menus: \
@@ -98,8 +123,12 @@ final class LiveActions {
         script_terms when you're not sure of the app's exact words, or after an error. Click only for what \
         scripting can't do, or after a script failed twice or says Automation is off. Don't save or close \
         documents unless asked. Then say the result with counts and any edge case, for example "Done: 12 green, \
-        7 red; the cell at exactly 50 is left as it is." \
-        When you work an Office app on screen instead: select cells by clicking the Name Box (left of the \
+        7 red; the cell at exactly 50 is left as it is."
+        """
+
+    /// click: Office apps on screen, when app_script isn't used.
+    private static let officeGuide = """
+        When you work an Office app on screen instead of app_script: select cells by clicking the Name Box (left of the \
         formula bar), typing the range (D6:D24, never the header) and pressing return. For conditional formatting \
         use Conditional Formatting ▸ Highlight Cells Rules ▸ Greater Than… / Less Than… (its window already says \
         "greater than": select all in the value box, type the number, pick the "Format with" colour, OK), one \
@@ -107,9 +136,9 @@ final class LiveActions {
         first (the screenshot toolbar, a tooltip). At the end click an empty cell outside the range.
         """
 
-    /// do_steps: the agent's own steps.
-    private static let stepsGuide = """
-        Use it for anything your other tools can't do. A spot is "id" (from the list) or x,y from 0 to 1000 on the window picture you see. Steps: \
+    /// do_steps: the agent's own steps (in the steps field's description).
+    private static let stepsDetail = """
+        A spot is "id" (from the list) or x,y from 0 to 1000 on the window picture you see. Steps: \
         play {"notes":[{"id":"c40","ms":300},{"key":"a","ms":300},{"keys":["a","d"],"ms":400,"hold":600}]} \
         (music on a piano, drums or any instrument on screen: compose an original tune of 16-64 notes; "ms" is the \
         time to the next note, "keys" are pressed together; prefer keyboard keys when the page shows a key per \
@@ -124,39 +153,43 @@ final class LiveActions {
         text, search results, sums) and what changed.
         """
 
-    /// draw: explaining the interface and composing illustrations.
+    /// draw: explaining the interface and composing illustrations (the description).
     private static let drawGuide = """
-        To explain the interface, use get_screen then draw with current control ids. Use highlight for emphasis,
-        underline for text, arrow for a precise pointer and callout with short numbered labels for steps.
-        Example [{"shape":"callout","id":"c3","label":"1. Choose Export"},{"shape":"highlight","id":"c7"}].
-        Refresh and redraw after navigation. If a click has no visible effect, inspect before continuing. Never repeat blindly.
-        For every requested illustration, compose a fresh vector scene using your own knowledge and reasoning.
-        Use draw once with over "screen" and a JSON array containing {"shape":"scene","viewBox":[1000,600],"items":[…]}.
-        Author all geometry in that logical canvas, in drawing order (background first, then objects, details, text).
-        The engine fits it proportionally and displays all pieces immediately. Example for a smooth custom outline:
-        {"shape":"path","commands":[["M",100,200],["C",100,80,400,80,400,200],["Q",250,380,100,200],["Z"]],"fill":"#BADBFF","color":"navy","width":2}.
-        M moves, L is a line, Q is a quadratic curve, C is a cubic Bézier curve, Z closes a contour; more M commands
-        make separate contours. For cutouts, use closed subpaths with even_odd true. Layer paths to depict precise
-        curved anatomy, plants, instruments and complex objects. Use exact geometry (circle x,y,r, ellipse x,y,rx,ry,
-        rect x,y,w,h, line/arrow from/to, arc start/end, triangle/polygon/star). All coordinates and radii in the
-        scene use its viewBox units. width is stroke thickness in screen points. Fill and color accept hex or names,
-        stroke false omits outlines, opacity and fill_opacity set independent transparency, dashed true adds guides.
-        Put text in {"shape":"text_box","x":30,"y":25,"w":940,"h":40,"text":"Title","color":"navy"}; use fitted
-        text boxes for titles, formulas, captions and intentional labels. The label property adds an automatic callout.
-        For tables and structured diagrams supply actual data, e.g. {"shape":"grid","x":40,"y":100,"w":920,"h":440,
-        "rows":[[{"text":"A","note":"1","fill":"#DDEEFF"},null,"B"],["C","D","E"]]}; null leaves a gap and columns
-        align automatically. For repeated marks use {"shape":"repeat","count":6,"step":[0,12],"item":{"shape":"line",
-        "from":[200,240],"to":[850,240]}} or replace step with radius and optional start degrees to arrange copies
-        around the item's original center. Use these to build electron shells, strings, scales and other repetition.
-        For science, choose accurate components and relationships, label precisely, and use your knowledge or verified
-        data for the actual subject. For a periodic table give all 118 elements in their correct rows/columns, with
-        detached groups as needed; for an atom calculate the requested element's electron configuration; for an eye
-        or guitar compose true curves, components and labels. Never request an image by a stored subject name.
-        Plan the composition before emitting it, use curves for organic outlines, add titles and readable labels,
-        and draw the requested variant. Use the plain array drawing format (0–1000 on the picture) for
-        annotations on existing screen content; over "window" to align to the front window. Explain the drawing
-        while it appears. To revise, clear the previous drawing and draw the updated scene. clear_drawing removes
-        the last drawing or all of them.
+        To explain the interface, use get_screen then draw with current control ids. Use highlight for emphasis, \
+        underline for text, arrow for a precise pointer and callout with short numbered labels for steps. \
+        Example [{"shape":"callout","id":"c3","label":"1. Choose Export"},{"shape":"highlight","id":"c7"}]. \
+        Refresh and redraw after navigation. If a click has no visible effect, inspect before continuing. Never repeat blindly. \
+        Use the plain array drawing format (0–1000 on the picture) for \
+        annotations on existing screen content; over "window" to align to the front window. \
+        For every requested illustration, compose a fresh vector scene using your own knowledge and reasoning. \
+        Use draw once with over "screen" and a JSON array containing {"shape":"scene","viewBox":[1000,600],"items":[…]}. \
+        Explain the drawing while it appears. To revise, clear the previous drawing and draw the updated scene.
+        """
+
+    /// draw: composing a scene (in the strokes field's description).
+    private static let drawDetail = """
+        Author all geometry in that logical canvas, in drawing order (background first, then objects, details, text). \
+        The engine fits it proportionally and displays all pieces immediately. Example for a smooth custom outline: \
+        {"shape":"path","commands":[["M",100,200],["C",100,80,400,80,400,200],["Q",250,380,100,200],["Z"]],"fill":"#BADBFF","color":"navy","width":2}. \
+        M moves, L is a line, Q is a quadratic curve, C is a cubic Bézier curve, Z closes a contour; more M commands \
+        make separate contours. For cutouts, use closed subpaths with even_odd true. Layer paths to depict precise \
+        curved anatomy, plants, instruments and complex objects. Use exact geometry (circle x,y,r, ellipse x,y,rx,ry, \
+        rect x,y,w,h, line/arrow from/to, arc start/end, triangle/polygon/star). All coordinates and radii in the \
+        scene use its viewBox units. width is stroke thickness in screen points. Fill and color accept hex or names, \
+        stroke false omits outlines, opacity and fill_opacity set independent transparency, dashed true adds guides. \
+        Put text in {"shape":"text_box","x":30,"y":25,"w":940,"h":40,"text":"Title","color":"navy"}; use fitted \
+        text boxes for titles, formulas, captions and intentional labels. The label property adds an automatic callout. \
+        For tables and structured diagrams supply actual data, e.g. {"shape":"grid","x":40,"y":100,"w":920,"h":440, \
+        "rows":[[{"text":"A","note":"1","fill":"#DDEEFF"},null,"B"],["C","D","E"]]}; null leaves a gap and columns \
+        align automatically. For repeated marks use {"shape":"repeat","count":6,"step":[0,12],"item":{"shape":"line", \
+        "from":[200,240],"to":[850,240]}} or replace step with radius and optional start degrees to arrange copies \
+        around the item's original center. Use these to build electron shells, strings, scales and other repetition. \
+        For science, choose accurate components and relationships, label precisely, and use your knowledge or verified \
+        data for the actual subject. For a periodic table give all 118 elements in their correct rows/columns, with \
+        detached groups as needed; for an atom calculate the requested element's electron configuration; for an eye \
+        or guitar compose true curves, components and labels. Never request an image by a stored subject name. \
+        Plan the composition before emitting it, use curves for organic outlines, add titles and readable labels, \
+        and draw the requested variant. clear_drawing removes the last drawing or all of them.
         """
 
     /// type_text: boxes, and code in an editor or IDE.
@@ -176,7 +209,7 @@ final class LiveActions {
         Tool(name: "get_screen", description: "List the front app's clickable controls and text boxes. Use before clicking, typing or anchoring UI annotations.", fields: [],
              guide: "Call it only when you need a control you have no id for. It lists the front app's controls, one per line: id, kind, label."),
         Tool(name: "click", description: "Click a control from the latest get_screen by its id.",
-             fields: [("id", "The control id from get_screen, for example c12.")]),
+             fields: [("id", "The control id from get_screen, for example c12.")], guide: officeGuide),
         Tool(name: "type_text", description: "Type text into the text box that has focus. Click the box first.",
              fields: [("text", "The exact text to type.")], guide: codeGuide),
         Tool(name: "press_keys", description: "Press a key or shortcut in the front app.",
@@ -218,7 +251,7 @@ final class LiveActions {
         Tool(name: "do_steps", description: "Run the Bibbles agent's own steps (play, drag, click at a spot, menu, "
              + "compose_email, make_table, look_up, calculate, file steps…), with its safety checks.",
              fields: [("steps", "A JSON array of steps, for example [{\"action\":\"menu\",\"path\":[\"File\",\"Export as PDF…\"]}].")],
-             guide: stepsGuide),
+             guide: "Use it for anything your other tools can't do.", detail: ("steps", stepsDetail)),
         Tool(name: "draw", description: "Compose an original vector illustration, diagram, chart, or annotation on the screen.",
              fields: [("strokes", "JSON array of vector pieces. For a complete illustration, send a scene: {\"shape\":\"scene\",\"viewBox\":[1000,600],\"items\":[...]}. "
                        + "Items use logical viewBox units; the scene fits and renders immediately. Native path commands M,L,Q,C,Z; multiple subpaths, even_odd for holes. "
@@ -227,7 +260,7 @@ final class LiveActions {
                        + "Styles color,fill,stroke false,width,opacity,fill_opacity,dashed,flat,label. For screen annotations use top-level shapes with id from get_screen, "
                        + "or x,y,w,h in 0–1000 picture coordinates. Use highlight, underline, callout, ellipse or arrow. Free points [[x,y],…] also work."),
                       ("over", "screen for original illustrations, window for annotations tied to the visible app.")],
-             guide: drawGuide),
+             guide: drawGuide, detail: ("strokes", drawDetail)),
         Tool(name: "clear_drawing", description: "Take away Live's drawing on the screen.",
              fields: [("which", "last or all.")]),
         Tool(name: "show_desktop", description: "Go to the desktop (the home screen: apps are hidden, never closed), "
@@ -309,12 +342,13 @@ final class LiveActions {
     static let names = Set(tools.map(\.name)).union(LiveMacTools.names)
 
     /// Tool declarations. Gemini spells types in capitals ("STRING"); OpenAI-style APIs (Qwen) in lower case
-    /// and add "type": "function". `guided`: each tool's guide is in its description (GPT-Live's backend).
-    static func declarations(gemini: Bool, guided: Bool = false) -> [[String: Any]] {
+    /// and add "type": "function". `guided`: each tool's guide is in the tool (GPT-Live's backend; `texts`).
+    static func declarations(gemini: Bool, guided: Bool = false, layout: GuideLayout = .fields) -> [[String: Any]] {
         var result: [[String: Any]] = []
         for tool in tools {
+            let parts = Self.texts(tool, guided: guided, layout: layout)
             var properties: [String: Any] = [:]
-            for (field, about) in tool.fields {
+            for (field, about) in parts.fields {
                 let property: [String: Any] = ["type": gemini ? "STRING" : "string", "description": about]
                 properties[field] = property
             }
@@ -338,8 +372,7 @@ final class LiveActions {
                 required = ["windows"]
             }
             let parameters: [String: Any] = ["type": gemini ? "OBJECT" : "object", "properties": properties, "required": required]
-            let description = guided && !tool.guide.isEmpty && fitsDescription(tool) ? tool.description + " " + tool.guide : tool.description
-            var declaration: [String: Any] = ["name": tool.name, "description": description, "parameters": parameters]
+            var declaration: [String: Any] = ["name": tool.name, "description": parts.description, "parameters": parameters]
             if gemini { declaration["behavior"] = "BLOCKING" } else { declaration["type"] = "function" }
             result.append(declaration)
         }
