@@ -241,5 +241,62 @@ final class LivePicturePlacesTests: XCTestCase {
         XCTAssertFalse(LivePointer.useThePicture([["shape": "arrow", "to": "c1"]]))
         XCTAssertFalse(LivePointer.useThePicture([["shape": "highlight", "id": "c1"]]))
     }
+
+    func testADragsEndsInEveryForm() throws {
+        func drag(_ step: [String: Any]) throws -> [String: Any] {
+            try LiveGrid.spots([LiveGrid.plain(step)])[0]
+        }
+        var step = try drag(["action": "drag_and_drop", "from": "c12", "to": "c30"])
+        XCTAssertEqual(step["action"] as? String, "drag")
+        XCTAssertEqual(step["id"] as? String, "c12")
+        XCTAssertEqual(step["to_id"] as? String, "c30")
+        step = try drag(["action": "drag", "from": ["id": "c12"], "to": ["x": 500, "y": 800]])
+        XCTAssertEqual(step["id"] as? String, "c12")
+        XCTAssertEqual(LiveGrid.number(step["to_x"]), 500)
+        XCTAssertEqual(LiveGrid.number(step["to_y"]), 800)
+        XCTAssertNil(step["to"])
+        step = try drag(["action": "drag", "from": [10, 20], "to": "30, 40"])
+        XCTAssertEqual(LiveGrid.number(step["x"]), 10)
+        XCTAssertEqual(LiveGrid.number(step["to_y"]), 40)
+        // As it was always written.
+        step = try drag(["action": "drag", "x": 1, "y": 2, "to_x": 3, "to_y": 4])
+        XCTAssertEqual(LiveGrid.number(step["x"]), 1)
+        XCTAssertEqual(LiveGrid.number(step["to_x"]), 3)
+    }
+
+    func testADragFromOneSquareToAnother() throws {
+        let grid: [String: Any] = ["x": 0, "y": 0, "to_x": 800, "to_y": 800, "rows": 8, "columns": 8]
+        let given = LiveGrid.plain(["action": "drag", "grid": grid, "from": ["row": 7, "column": 5], "to": ["row": 5, "column": 5]])
+        XCTAssertEqual(LiveGrid.way(given), "grid")
+        let step = try LiveGrid.spots([given])[0]
+        XCTAssertEqual(LiveGrid.number(step["x"]), 450)
+        XCTAssertEqual(LiveGrid.number(step["y"]), 650)
+        XCTAssertEqual(LiveGrid.number(step["to_y"]), 450)
+        XCTAssertNil(step["grid"])
+        XCTAssertThrowsError(try LiveGrid.spots([["action": "drag", "from": ["row": 1, "column": 1], "to_x": 1, "to_y": 1]]))
+    }
+
+    func testAToolsNameAsAStep() {
+        XCTAssertEqual(LiveGrid.plain(["action": "press_keys", "keys": "cmd+a"])["action"] as? String, "key")
+        XCTAssertEqual(LiveGrid.plain(["action": "click", "id": "c1", "from": "x"])["from"] as? String, "x")
+    }
+
+    func testAClickIntoABoxNeedsNoLook() {
+        XCTAssertEqual(LiveStuck.sign("click", ["ok": "Clicked Name", "changes": "none visible"]), .quiet)
+        XCTAssertEqual(LiveStuck.sign("click", ["ok": "Clicked Name", "changes": "none visible", "cursor": "in it"]), .neutral)
+        XCTAssertEqual(LiveStuck.sign("click", ["error": "couldn't press Name", "cursor": "in it"]), .stuck)
+    }
+
+    func testHowAndWhereAreShown() {
+        for text in ["Fade in kaise karu?", "where is the inspector", "Inspector kahan hai", "फेड कैसे करूं", "どこにある"] {
+            XCTAssertTrue(LiveMiniWords.howOrWhere(text), text)
+        }
+        for text in ["how many tabs are open", "Safari kholo", "Delhi select karo", "how much is it"] {
+            XCTAssertFalse(LiveMiniWords.howOrWhere(text), text)
+        }
+        XCTAssertTrue(LiveMiniWords.wantsOpen("open meet my trip"))
+        XCTAssertFalse(LiveMiniWords.wantsOpen("what is open here"))
+        XCTAssertFalse(LiveMiniWords.wantsOpen("woh wala dabao"))
+    }
 }
 #endif

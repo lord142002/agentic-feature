@@ -185,12 +185,63 @@ enum LiveGrid {
         return number.flatMap { $0.isFinite ? $0 : nil }
     }
 
+    /// The names of Live's own tools and other plain words for a step, as do_steps has them.
+    private static let names = ["press_keys": "key", "keys": "key", "send_keys": "key", "press_shortcut": "key", "drag_and_drop": "drag",
+                                "drag_to": "drag", "dragdrop": "drag", "click_id": "click", "click_at": "click", "open_file_here": "attach",
+                                "choose_file": "attach", "select_file": "attach", "wait_for": "wait"]
+
+    /// A step in the words the steps are read in. A drag's two ends may be an id, a pair of numbers or a place of their own, in
+    /// "from" and "to" (25 Dec: three tries for one drag). An end given by row and column is worked out in `spots`.
+    static func plain(_ step: [String: Any]) -> [String: Any] {
+        var step = step
+        if let name = (step["action"] as? String)?.lowercased(), let known = names[name] { step["action"] = known }
+        guard (step["action"] as? String)?.lowercased() == "drag" else { return step }
+        for (ends, id, x, y) in [(["from", "start", "source"], "id", "x", "y"), (["to", "end", "destination", "target"], "to_id", "to_x", "to_y")] {
+            if id == "id", let given = step.removeValue(forKey: "from_id") { step["id"] = given }
+            if id == "id", let fromX = step["from_x"], let fromY = step["from_y"] { (step["x"], step["y"]) = (fromX, fromY) }
+            for end in ends {
+                guard let value = step[end] else { continue }
+                if let text = value as? String {
+                    let pair = text.split(separator: ",").compactMap { number(String($0)) }
+                    if pair.count == 2 { (step[x], step[y]) = (pair[0], pair[1]) } else { step[id] = text.trimmingCharacters(in: .whitespaces) }
+                } else if let pair = value as? [Any], pair.count == 2, let first = number(pair[0]), let second = number(pair[1]) {
+                    (step[x], step[y]) = (first, second)
+                } else if let place = value as? [String: Any] {
+                    if place["row"] != nil {
+                        step[end] = nil
+                        step[id == "id" ? "from" : "to"] = place
+                        continue
+                    }
+                    if let given = place["id"] { step[id] = given } else { (step[x], step[y]) = (place["x"], place["y"]) }
+                } else { continue }
+                step[end] = nil
+            }
+        }
+        return step
+    }
+
+    /// A drag with an end given by its row and column: that end's middle.
+    private static func drag(_ step: [String: Any]) throws -> [String: Any] {
+        var step = step
+        for (end, x, y) in [("from", "x", "y"), ("to", "to_x", "to_y")] {
+            guard let place = step[end] as? [String: Any], let row = place["row"], let column = place["column"] else { continue }
+            guard let grid = place["grid"] as? [String: Any] ?? step["grid"] as? [String: Any] else { throw incomplete }
+            let tile = try cell(grid, row: row, column: column, nothing: "dragged")
+            step[x] = Double(tile.midX)
+            step[y] = Double(tile.midY)
+            step[end] = nil
+        }
+        step["grid"] = nil
+        return step
+    }
+
     /// The steps with every click by its place in a grid turned into a spot. A step after one with a grid may give only its row and
     /// column: the same grid is meant.
     static func spots(_ steps: [[String: Any]]) throws -> [[String: Any]] {
         var last: [String: Any]?
         return try steps.map { step in
             var step = step
+            if step["action"] as? String == "drag" { return try drag(step) }
             if let grid = step["grid"] as? [String: Any] ?? (step["rows"] != nil && step["to_x"] != nil ? step : nil) { last = grid } else if
                 let last, step["row"] != nil, step["column"] != nil, step["id"] == nil, step["x"] == nil { step["grid"] = last }
             return try spot(step)
@@ -233,6 +284,7 @@ enum LiveGrid {
     /// How a step says where it clicks, for the developer log.
     static func way(_ step: [String: Any]) -> String? {
         if step["grid"] != nil || step["row"] != nil { return "grid" }
+        if ["from", "to"].contains(where: { (step[$0] as? [String: Any])?["row"] != nil }) { return "grid" }
         if step["id"] != nil { return "id" }
         guard step["x"] != nil else { return nil }
         return (step["label"] as? String)?.isEmpty == false ? "xyName" : "xy"

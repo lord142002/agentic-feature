@@ -4708,6 +4708,8 @@ final class ScreenExecutor {
     /// which box has the keyboard. Every other step forgets it, but a select all (cmd+a) keeps it for the typing after.
     /// `unsaid`: the app was asked already and doesn't say (`ScreenBoxFocus`), so the typing needn't wait for it to.
     private var clickedTextBox: (element: AXUIElement, unsaid: Bool)?
+    /// The last step was a click into a text box: typing goes there.
+    var isInClickedBox: Bool { clickedTextBox != nil }
     /// The one-line box the step just before typed into: read back after a Return (or Tab) right after it.
     private var typedBox: (text: String, element: AXUIElement)?
     /// What the step just before typed, and into which one-line box (nil: the app didn't say where the keyboard
@@ -5077,9 +5079,13 @@ final class ScreenExecutor {
     private func pickSuggestion(for text: String, box: AXUIElement, before: Set<String>) async -> SuggestionOutcome {
         guard ScreenSuggestion.worthPicking(text) else { return .noList }
         var sawList = false
+        let started = Date()
         for attempt in 0..<5 {
             if attempt > 0 { try? await Task.sleep(nanoseconds: 350_000_000) }
             if stopRequested || Task.isCancelled { return .noList }
+            // Reading a big window takes long each time: Live's cascade doesn't wait five times for a list that didn't come
+            // (25 Dec: 6 to 8 s for a few words).
+            if clicksUnasked, attempt > 1, Date().timeIntervalSince(started) > 2 { break }
             let items = ScreenAX.suggestions(near: box)
             sawList = sawList || items.contains { !before.contains($0.key) } || items.contains { $0.inList }
             var best: (item: ScreenAX.Suggestion, rank: Int)?
@@ -5170,10 +5176,18 @@ final class ScreenExecutor {
                   ScreenAX.title(element) == originalName,
                   let frame = ScreenAX.frame(of: element) else { return nil }
             return LiveTargeting.point(in: frame) { ScreenWebElements.isOnTop(element, at: $0) }
+                ?? (clicksUnasked ? LiveTargeting.point(in: frame) { ScreenWebElements.isAsGoodAsOnTop(element, at: $0) } : nil)
         }
         ScreenAX.scrollIntoView(element)
         try? await Task.sleep(nanoseconds: 65_000_000)
-        guard let first = target() else { return stale }
+        guard let first = target() else {
+            guard clicksUnasked else { return stale }
+            let isOff = ScreenAX.value(element, kAXEnabledAttribute) as? Bool == false
+            // Which check it was: kinds only, never a name.
+            Diagnostics.log("screen_agent", ["event": "clickNotPossible", "role": role, "off": isOff,
+                                             "renamed": ScreenAX.title(element) != originalName, "frame": ScreenAX.frame(of: element) != nil])
+            return isOff ? "“\(label)” is greyed out right now, so it takes no click. Do first what it needs, or choose something else." : stale
+        }
         let titles = [originalName, label, ScreenAX.titleAt(first) ?? ""]
         if let denied = titles.first(where: { ScreenSafety.neverWord(in: $0) != nil }) {
             return "Bibbles never presses “\(denied)”"

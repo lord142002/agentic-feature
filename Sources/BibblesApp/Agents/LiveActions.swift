@@ -699,7 +699,9 @@ final class LiveActions {
             if name == "do_steps" {
                 line["steps"] = (LiveAgentSteps.list(args["steps"]) ?? []).prefix(6).map { step -> String in
                     let action = ScreenPlanParser.normalized(step)["action"] as? String ?? ""
-                    return ScreenPlanParser.actions.contains(action) ? action : "other"
+                    if ScreenPlanParser.actions.contains(action) { return action }
+                    // The model's own word for a step (one plain word), so it can be learned.
+                    return keysFirst && action.count <= 24 && action.allSatisfy { $0 == "_" || ("a"..."z").contains($0) } ? "other(\(action))" : "other"
                 }.joined(separator: ",")
             }
         }
@@ -795,6 +797,10 @@ final class LiveActions {
 
     /// A click on this control goes into a text box. What it changes is where the keyboard is, which some apps never
     /// report (`ScreenBoxFocus`): that nothing else changed says nothing about it.
+    /// After a click into a text box, which often shows no change (25 Dec: clicked twice, and then "the box takes no text",
+    /// with nothing typed).
+    static let inBox = "in this text box now, also when nothing looks different. If something is to be written there, type_text now: it takes the place of a short box's old text."
+
     private func isTextBox(_ id: String?) -> Bool {
         id.flatMap { cache.entry($0)?.control.role }.map(ScreenAX.textRoles.contains) ?? false
     }
@@ -840,7 +846,9 @@ final class LiveActions {
             executor.usesMouse = ["AXGroup", "AXImage"].contains(control.role)
             defer { executor.usesMouse = false }
             // The exact element: the executor checks it and what is under it, then clicks, with no search by name.
-            return await runAction(.pressElement(element, label: label, final: final), in: app, done: "Clicked \(label)")
+            var outcome = await runAction(.pressElement(element, label: label, final: final), in: app, done: "Clicked \(label)")
+            if keysFirst, outcome["error"] == nil, isTextBox(id) { outcome["cursor"] = Self.inBox }
+            return outcome
         case "type_text":
             guard let text = args["text"], !text.isEmpty else { return ["error": "Give the text to type."] }
             let limit = Self.typingLimit(in: app)
@@ -980,7 +988,7 @@ final class LiveActions {
     /// The window whose picture the model sees: x and y from 0 to 1000 are on it. For MiniMax's steps exactly the one that is
     /// photographed; an app that names no window to Accessibility (a game, a canvas) is known by that too.
     private func pictured(_ app: NSRunningApplication) -> CGRect? {
-        if keysFirst, let window = ScreenTaskWindow.capture(), window.pid == app.processIdentifier, let bounds = window.bounds() { return bounds }
+        if keysFirst, let window = ScreenTaskWindow.capture(panels: true), window.pid == app.processIdentifier, let bounds = window.bounds() { return bounds }
         return ScreenAX.element(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedWindowAttribute).flatMap { ScreenAX.frame(of: $0) }
             ?? ScreenTaskWindow.capture()?.bounds()
     }
@@ -1342,7 +1350,7 @@ final class LiveActions {
         _ = cache.current(for: app)
         let placed: [[String: Any]]
         do {
-            let given = objects.map(ScreenPlanParser.normalized)
+            let given = objects.map { ScreenPlanParser.normalized(keysFirst ? LiveGrid.plain($0) : $0) }
             let ways = given.compactMap(LiveGrid.way)
             if ways.contains(where: { $0 == "grid" || $0 == "xy" }), let old = outOfDate(app, listed: !ways.contains("grid")) { return ["error": old] }
             placed = try LiveGrid.spots(unit.steps(given, window: (windowFrame ?? display).size))
@@ -1364,7 +1372,10 @@ final class LiveActions {
                 unread.append("step \(index + 1) (\(object["action"] as? String ?? "no action"))")
             }
         }
-        guard !steps.isEmpty, unread.isEmpty else { return ["error": "Couldn't read " + unread.joined(separator: ", ") + ". No steps executed."] }
+        guard !steps.isEmpty, unread.isEmpty else {
+            let known = keysFirst ? " A click needs an id, or x and y; a drag needs from and to, each an id or {\"x\":…,\"y\":…}; keys are {\"action\":\"key\",\"keys\":…}." : ""
+            return ["error": "Couldn't read " + unread.joined(separator: ", ") + ". No steps executed." + known]
+        }
         // The screen's controls, menus and fields only for the steps that name them (reading them takes a moment).
         let namesControls = steps.contains { step in
             switch step {
@@ -1379,7 +1390,7 @@ final class LiveActions {
         snapshot.primaryHeight = primaryHeight
         snapshot.isBrowser = ScreenSnapshot.browserIDs.contains(app.bundleIdentifier ?? "")
         let preview = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: steps), snapshot: snapshot, request: heard,
-                                                  details: MyDetailsStore.load())
+                                                  details: MyDetailsStore.load(), knownFiles: foundFiles)
         var skipped = preview.dropped.map { "step \($0.index + 1): \($0.reason)" }
         if !unread.isEmpty { skipped.append("couldn't read " + unread.joined(separator: ", ")) }
         guard !preview.actions.isEmpty, skipped.isEmpty else {
@@ -1402,10 +1413,12 @@ final class LiveActions {
         if !result.foundOnWeb.isEmpty { response["found"] = String(result.foundOnWeb.joined(separator: "\n").prefix(4000)) }
         if let saved = result.savedFile { response["saved"] = saved.lastPathComponent }
         if !skipped.isEmpty { response["skipped"] = skipped.joined(separator: "; ") }
+        if keysFirst, executor.isInClickedBox { response["cursor"] = Self.inBox }
         if result.stopped || result.firstError != nil {
             response.removeValue(forKey: "ok")
             response["error"] = result.firstError ?? "Stopped before completing the plan."
             response["completed_steps"] = max(0, result.done - result.failed)
+            response["cursor"] = nil
         }
         Diagnostics.log("live", ["doSteps": steps.count, "ran": result.done, "skipped": skipped.count])
         return await changes(response, since: before, started: started)
@@ -1814,6 +1827,7 @@ final class LiveActions {
         onStep(about + "…")
         activity.beginActing()
         defer { activity.endActing(at: Date()) }
+        if keysFirst, name == "find_files", let app = Self.frontApp(), ScreenAX.openPanel(in: app) != nil { return await findForPanel(call) }
         do {
             let result = try await CommandAgent.run(call) { old, new, place in
                 Self.confirm("Rename “\(old)” to “\(new)” in \(place)?", button: "Rename")
@@ -1822,6 +1836,28 @@ final class LiveActions {
             return ["ok": String(result.message.prefix(1500))]
         } catch {
             Diagnostics.log("live", ["macTool": name, "ok": false])
+            return ["error": error.localizedDescription]
+        }
+    }
+
+    /// Files found for a file-choosing window (`findForPanel`): the attach step takes them by name.
+    private var foundFiles: [URL] = []
+
+    /// find_files while a file-choosing window is open: found without going to Finder, which would leave that window behind
+    /// (25 Dec: the file was shown in Finder, and the keys meant for the window went there). The attach step chooses it there.
+    private func findForPanel(_ call: AgentToolCall) async -> [String: Any] {
+        do {
+            let found = try await FileFinder.find(name: call.string("name"), kind: FileFinder.Kind(rawValue: (call.string("file_type") ?? "any").lowercased()) ?? .anyKind,
+                                                  modifiedWithinDays: call.int("modified_within_days"),
+                                                  in: call.string("location").flatMap { FileLocation(rawValue: $0.lowercased()) })
+            Diagnostics.log("live", ["macTool": "find_files", "ok": !found.isEmpty, "panel": true])
+            guard !found.isEmpty else { return ["error": "No file of that name was found. Look at what the file window shows, or search with fewer words."] }
+            // The newest of a name last: that one is taken when two have the same.
+            foundFiles = found.reversed()
+            return ["ok": "Newest first:\n" + String(FileFinder.describe(found).prefix(1500)),
+                    "next": "The file window is still open. Choose the file in it with do_steps [{\"action\":\"attach\",\"name\":\"its exact name\"}]: that presses Open too."]
+        } catch {
+            Diagnostics.log("live", ["macTool": "find_files", "ok": false, "panel": true])
             return ["error": error.localizedDescription]
         }
     }

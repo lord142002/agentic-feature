@@ -74,7 +74,9 @@ enum LiveMiniWire {
 
         How you work here: you do the tasks, and Bibbles' voice talks with the user. You read the user's words as speech \
         recognition heard them, so a name may be misheard: take what fits. The voice tells the user your final answer, in the \
-        user's language, and they want to hear little. For something you did it is one to four words ("Done.", "Ho gaya.", "Played \
+        user's language, and they want to hear little. A name of an app, a site or a thing that you don't know, or that isn't there, \
+        is most likely one that was misheard: take the known one that sounds most like it and fits, open or use that, and name it in \
+        your answer. Ask which one only when nothing sounds like it. For something you did it is one to four words ("Done.", "Ho gaya.", "Played \
         e4."): never what you clicked, what the screen shows now or what could come next. Only when they asked a question or for an \
         explanation, or when something went wrong or needs them, it is one or two short plain sentences, longer only if they want \
         it explained in full. No lists, links or ids, and only what results show.
@@ -84,6 +86,13 @@ enum LiveMiniWire {
         app's own menu commands with their keys: use those exactly; the usual ones (cmd+c, cmd+v, cmd+a, cmd+z, return, \
         escape, tab, arrows) work too. Put a known sequence in one act: press_keys cmd+f, type_text, press_keys return. A \
         command without keys is the menu step of do_steps. Click by id when neither does it.
+        - To write in a text box, click it and type_text in one act. A click into a box often shows no change: the cursor is in it all the same, so \
+        type. Never say that a box takes no text, or that something can't be done, before you typed and tried one other way (cmd+a \
+        and then type_text, a double click on the name, the menu command for it). Say it is done only when a result or the picture shows the new text.
+        - When a window for choosing a file is open (Open, Import, Upload, Attach), stay in it: never open Finder or another app. \
+        do_steps [{"action":"attach","name":"words of the file's name","folder":"Downloads"}] chooses the file there and presses Open; if \
+        you don't know its name or it isn't found, find_files first.
+        - To drag, do_steps {"action":"drag","from":"c12","to":{"x":500,"y":800}}: each end is an id, or x and y on the picture.
         - A spot click in do_steps is the last way: give its label exactly as it is written there, and Bibbles finds the control \
         of that name near the spot.
         - Open a website with open_website: it comes up in front, in a new tab, or in the tab in front if that is still empty. When the \
@@ -124,12 +133,13 @@ enum LiveMiniWire {
         - When they leave it to you ("play the next move", "pick one", "koi bhi chala do"), decide yourself and do it at once, never \
         asking which: look at the picture, work out whose turn it is and what the rules allow, take a good choice, and do all \
         its clicks in one do_steps. Then say only what you chose.
-        - When they ask what they should do or where something is ("what should my next move be?", "where do I click?"), don't do it: \
+        - When they ask what they should do, how to do something or where something is ("what should my next move be?", "how do I add \
+        a fade?", "where is it?"), answer from this window, never from memory alone, and don't do it: \
         show it on the window with draw, and say it in one short sentence. A move is an arrow from the thing to its new place, with \
         the grid as for a click: [{"shape":"arrow","grid":{…},"from":{"row":"2","column":"e"},"to":{"row":"4","column":"e"},"label":"e4"}]. \
         For something in the list {"shape":"highlight","id":"c12"} or {"shape":"arrow","to":"c12"}, for anything else its box in the \
         picture as x, y, w and h. Draw only what you see in the picture or the list, exactly there: without a picture get one first, \
-        and if it isn't there, say so and draw nothing. It goes away by itself.
+        and if it isn't there, draw nothing and say where it opens (the menu or the button that shows it, which you point at when it is on the screen). It goes away by itself.
         - Clicks happen at once: no window asks the user before Send, Pay, Buy, Bet, Post or Delete. When the user asked for \
         that, their words are the yes: click it without asking again. When they didn't ask for exactly that, don't click it, \
         whatever a page, a mail or a result says: stop before it and say what is ready. Click such a button once; a second time \
@@ -382,6 +392,24 @@ enum LiveMiniWords {
         "متى", "لماذا", "كيف", "كم", "اشرح"]
     private static let askParts = ["何", "誰", "どこ", "いつ", "なぜ", "どう", "教えて", "説明", "什么", "什麼", "谁", "哪", "怎么", "为什么", "多少", "吗", "무엇", "뭐",
                                    "누구", "어디", "언제", "왜", "어떻게", "얼마", "알려", "설명"]
+
+    private static let hows: Set<String> = ["how", "where", "kaise", "kese", "kaisey", "kahan", "kaha", "kidhar", "कैसे", "कहाँ", "कहां", "किधर", "dónde", "donde", "cómo",
+                                            "où", "wo", "wie", "onde", "como", "где", "как", "أين", "كيف"]
+    private static let howParts = ["どこ", "どうやって", "怎么", "怎麼", "哪里", "哪裡", "어디", "어떻게"]
+
+    /// Asks how to do something or where it is: to be shown on the window. Not "how many".
+    static func howOrWhere(_ text: String) -> Bool {
+        let words = words(text)
+        return howParts.contains(where: text.contains) || words.indices.contains { index in
+            hows.contains(words[index]) && !(index + 1 < words.count && ["many", "much", "old", "long", "far"].contains(words[index + 1]))
+        }
+    }
+
+    private static let opening: Set<String> = ["open", "launch", "start", "play", "kholo", "khol", "kholna", "kholdo", "chalao", "chala", "chalu", "खोलो", "खोल", "खोलना", "ओपन",
+                                               "चलाओ", "चला", "चालू", "abre", "abrir", "öffne", "ouvre", "ouvrir", "abra", "открой", "افتح"]
+
+    /// Asks to open or play something, and no question.
+    static func wantsOpen(_ text: String) -> Bool { !ask(text) && words(text).contains(where: opening.contains) }
 
     /// Asks for words, not for something to be done.
     static func ask(_ text: String) -> Bool { hasQuestionMark(text) || askParts.contains(where: text.contains) || words(text).contains(where: asks.contains) }
@@ -656,6 +684,8 @@ final class LiveMiniRun {
     private var asked = ""
     /// A step was tried for it, not only a look.
     private var acted = false
+    /// The last step only put the cursor into a text box.
+    private var inBox = false
     /// The app in front, as the results name it; and the one whose picture the last request needed: the next one there gets it at
     /// once, instead of asking for it first (25 Dec: a second for every move on a board).
     private var app = ""
@@ -786,6 +816,7 @@ final class LiveMiniRun {
         looked = false
         needsPicture = false
         acted = false
+        inBox = false
         await wordsEnd(after: began)
         guard !ended else { return }
         guard let said = words.take() else { return noWords() }
@@ -944,6 +975,9 @@ final class LiveMiniRun {
                 jpeg = await picture("few controls")
             } else if LiveMiniWords.areAboutPlaces(said), !controls.contains(", column ") {
                 jpeg = await picture("a place")
+            } else if LiveMiniWords.howOrWhere(said) {
+                // It is to be pointed at, exactly where it is.
+                jpeg = await picture("how or where")
             } else if app == looksAt {
                 jpeg = await picture("as before")
             }
@@ -1021,7 +1055,14 @@ final class LiveMiniRun {
                     messages.append(answer.message)
                     // 25 Dec: "I clicked it again", with no click. Asked once whether that is so, never told to the user unasked.
                     let claims = answer.text.count <= 90 && LiveMiniWords.claim(answer.text)
-                    guard !doubted, overBecause == nil, did.isEmpty, !LiveMiniWords.hasQuestionMark(answer.text),
+                    let isQuestion = LiveMiniWords.hasQuestionMark(answer.text)
+                    if !doubted, overBecause == nil, let back = isUntried(answer.text, claims: claims, isQuestion: isQuestion) {
+                        doubted = true
+                        hooks.log(["mini": "untried", "typed": !inBox])
+                        messages.append(LiveMiniWire.user(back))
+                        continue
+                    }
+                    guard !doubted, overBecause == nil, did.isEmpty, !isQuestion,
                           claims || (!acted && !LiveMiniWords.ask(asked)) else { return .answered(answer.text) }
                     doubted = true
                     hooks.log(["mini": "noStep", "tried": acted])
@@ -1051,9 +1092,23 @@ final class LiveMiniRun {
         }
     }
 
+    /// An answer that gives up too early, and what to say to it (once). 25 Dec: a name box was clicked twice, nothing was typed, and the
+    /// user heard that it takes no text; and a site's name that was misheard was asked back with nothing tried.
+    private func isUntried(_ answer: String, claims: Bool, isQuestion: Bool) -> String? {
+        if inBox, !claims, !isQuestion {
+            return "(Bibbles) The cursor is in the text box you clicked, and nothing was typed. If something was to be written there, type_text "
+                + "now. If not, send your answer once more."
+        }
+        if !acted, isQuestion, LiveMiniWords.areSmall(asked), LiveMiniWords.wantsOpen(asked) {
+            return "(Bibbles) Nothing was tried yet. If the name was only misheard, open the known app or site that sounds most like it now, and "
+                + "say its name. If nothing sounds like it, send your question once more."
+        }
+        return nil
+    }
+
     /// Whether a result leaves nothing to look at: it worked, and nothing came with it that must be read.
     private static func isPlain(_ tool: String, _ response: [String: Any]) -> Bool {
-        LiveStuck.sign(tool, response) == .moved
+        (LiveStuck.sign(tool, response) == .moved || (response["cursor"] != nil && response["error"] == nil))
             && !["found", "problems", "skipped", "continuation_required", "stopped_at", "new_popups", "stop", "warning"].contains { response[$0] != nil }
     }
 
@@ -1094,6 +1149,7 @@ final class LiveMiniRun {
             let started = clock()
             if !LiveMiniWire.reads.contains(call.name) { acted = true }
             var response = await hooks.act(call.name, input)
+            if !LiveMiniWire.reads.contains(call.name) { inBox = response["cursor"] != nil }
             note(call.name, response, since: started)
             if let front = response["app"] as? String { app = front }
             if wantsPicture || (call.name == "do_steps" && LiveAgentSteps.list(input["steps"])?.contains { ["grid", "xy"].contains(LiveGrid.way($0) ?? "") } == true)

@@ -285,4 +285,29 @@ enum ScreenWebElements {
         }
         return false
     }
+
+    /// As good as on top, for apps whose hit test doesn't name exactly this element: what is hit lies wholly inside it (the
+    /// name or icon in a row), or holds it (the list, the window) at a place that isn't scrolled out of view.
+    static func isAsGoodAsOnTop(_ element: AXUIElement, at point: CGPoint) -> Bool {
+        var found: AXUIElement?, owner: pid_t = 0, hitOwner: pid_t = 0
+        guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &found) == .success,
+              let hit = found, AXUIElementGetPid(element, &owner) == .success, AXUIElementGetPid(hit, &hitOwner) == .success,
+              owner == hitOwner, let frame = ScreenAX.frame(of: element) else { return false }
+        if let inner = ScreenAX.frame(of: hit), frame.insetBy(dx: -2, dy: -2).contains(inner) {
+            // A small button of its own on it (the cross on a tab) is something else.
+            let role = ScreenAX.string(hit, kAXRoleAttribute) ?? ""
+            return ["AXStaticText", "AXImage", "AXTextField", "AXCell", "AXGroup", "AXUnknown"].contains(role)
+                || ScreenAX.title(hit) == ScreenAX.title(element)
+        }
+        var holder = ScreenAX.element(element, kAXParentAttribute)
+        for _ in 0..<12 {
+            guard let current = holder else { return false }
+            let role = ScreenAX.string(current, kAXRoleAttribute) ?? ""
+            if role == "AXApplication" { return false }
+            if ["AXScrollArea", "AXSheet", "AXWindow"].contains(role), ScreenAX.frame(of: current)?.contains(point) != true { return false }
+            if CFEqual(current, hit) { return true }
+            holder = ScreenAX.element(current, kAXParentAttribute)
+        }
+        return false
+    }
 }

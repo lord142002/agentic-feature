@@ -1131,7 +1131,7 @@ final class GPTLiveAdapter {
 
     private func openFeed() {
         guard share, ready, !closed, AXIsProcessTrusted(), !LiveSecurity.secureInput(), CGPreflightScreenCaptureAccess(),
-              let front = ScreenTaskWindow.capture(), let app = NSRunningApplication(processIdentifier: front.pid), LiveSecurity.captureAllowed(app) else { return }
+              let front = ScreenTaskWindow.capture(panels: true), let app = NSRunningApplication(processIdentifier: front.pid), LiveSecurity.captureAllowed(app) else { return }
         feed.begin(front, protectingVideo: true, patience: 4)
     }
 
@@ -1142,9 +1142,9 @@ final class GPTLiveAdapter {
         for round in 0..<25 {
             if round > 0 { try? await Task.sleep(for: .milliseconds(100)) }
             guard share, ready, !closed, !Task.isCancelled, AXIsProcessTrusted(), !LiveSecurity.secureInput(),
-                  CGPreflightScreenCaptureAccess(), let front = ScreenTaskWindow.capture(),
+                  CGPreflightScreenCaptureAccess(), let front = ScreenTaskWindow.capture(panels: true),
                   let app = NSRunningApplication(processIdentifier: front.pid), LiveSecurity.captureAllowed(app) else {
-                why = "notAllowed"
+                why = ScreenTaskWindow.capture(panels: true) == nil ? "noWindow: " + ScreenTaskWindow.missing() : "notAllowed"
                 break
             }
             feed.begin(front, protectingVideo: true, patience: 4)

@@ -18,19 +18,43 @@ struct ScreenTaskWindow: Equatable {
     let pid: pid_t
     let id: CGWindowID
     let appName: String
+    /// Dialogs and file-choosing windows count too (`capture(panels:)`).
+    var panels = false
+    /// The process that draws the window, when it isn't the app itself (macOS's own file-choosing window).
+    var owner: pid_t?
 
     struct Surface {
         let id: CGWindowID
         let pid: pid_t
         let layer: Int
         let bounds: CGRect
+        /// macOS's own open and save window, which a process of its own shows for the app.
+        var isFilePanel = false
     }
 
-    @MainActor static func capture() -> Self? {
+    /// `panels`: a dialog in front is the window too. A modal one lies in a layer above ordinary windows, so without this
+    /// there is no window at all while it is open (25 Dec: no picture of a "new project" and an import dialog).
+    @MainActor static func capture(panels: Bool = false) -> Self? {
         guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid(),
               let window = selectedSurface(pid: app.processIdentifier, in: surfaces(),
-                                           focusedFrame: focusedFrame(pid: app.processIdentifier)) else { return nil }
-        return Self(pid: app.processIdentifier, id: window.id, appName: app.localizedName ?? "Current app")
+                                           focusedFrame: focusedFrame(pid: app.processIdentifier), panels: panels) else { return nil }
+        return Self(pid: app.processIdentifier, id: window.id, appName: app.localizedName ?? "Current app", panels: panels,
+                    owner: window.pid == app.processIdentifier ? nil : window.pid)
+    }
+
+    /// Why `capture(panels: true)` finds nothing, for the developer log: only layers and distances, never a name or a title.
+    @MainActor static func missing() -> String {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return "no app" }
+        guard app.processIdentifier != getpid() else { return "Bibbles in front" }
+        let own = surfaces().filter { $0.pid == app.processIdentifier || $0.isFilePanel }
+        let layers = own.prefix(6).map { "\($0.layer)" }.joined(separator: ",")
+        guard let frame = focusedFrame(pid: app.processIdentifier) else { return "no focused window, layers \(layers)" }
+        let off = own.map { surface -> Int in
+            let sides = [surface.bounds.minX - frame.minX, surface.bounds.minY - frame.minY,
+                         surface.bounds.maxX - frame.maxX, surface.bounds.maxY - frame.maxY]
+            return Int(min(9_999, sides.map(abs).max() ?? 0))
+        }.min()
+        return "layers \(layers), off by \(off ?? -1)"
     }
 
     /// Resolve Accessibility and WindowServer identity in one pass during a Live observation.
@@ -99,15 +123,26 @@ struct ScreenTaskWindow: Equatable {
     }
 
     private func frontSurface(in surfaces: [Surface], focusedFrame: CGRect?) -> Surface? {
-        guard let window = Self.selectedSurface(pid: pid, in: surfaces, focusedFrame: focusedFrame),
+        guard let window = Self.selectedSurface(pid: pid, in: surfaces, focusedFrame: focusedFrame, panels: panels),
               window.id == id else { return nil }
         return window
     }
 
     /// Full-screen browsers can expose layer-zero toolbars and other auxiliary
     /// surfaces before the document. Match the focused AX window when available.
-    static func selectedSurface(pid: pid_t, in surfaces: [Surface], focusedFrame: CGRect?) -> Surface? {
+    /// `panels`: when no ordinary window has that frame, a dialog of the app's (up to the layer of modal ones) or macOS's
+    /// file-choosing window that has it.
+    static func selectedSurface(pid: pid_t, in surfaces: [Surface], focusedFrame: CGRect?, panels: Bool = false) -> Surface? {
         let documents = surfaces.filter { $0.pid == pid && $0.layer == 0 }
+        if panels, let focusedFrame {
+            let dialog = surfaces.first { surface in
+                let frame = surface.bounds
+                return (surface.isFilePanel ? 0...8 : 1...8).contains(surface.layer) && (surface.pid == pid || surface.isFilePanel)
+                    && abs(frame.minX - focusedFrame.minX) <= 1 && abs(frame.minY - focusedFrame.minY) <= 1
+                    && abs(frame.maxX - focusedFrame.maxX) <= 1 && abs(frame.maxY - focusedFrame.maxY) <= 1
+            }
+            if let dialog { return dialog }
+        }
         guard let focusedFrame else { return documents.first }
         let exact = documents.filter { $0.bounds == focusedFrame }
         if exact.count == 1 { return exact.first }
@@ -167,7 +202,8 @@ struct ScreenTaskWindow: Equatable {
                   let raw = window[kCGWindowBounds as String] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: raw as CFDictionary),
                   AnnotationGeometry.isValid(bounds) else { return nil }
-            return Surface(id: id, pid: pid, layer: layer, bounds: bounds)
+            let owner = window[kCGWindowOwnerName as String] as? String ?? ""
+            return Surface(id: id, pid: pid, layer: layer, bounds: bounds, isFilePanel: owner.hasPrefix("Open and Save Panel Service"))
         }
     }
 }

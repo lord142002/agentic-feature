@@ -113,6 +113,8 @@ enum LiveStuck {
         if tool == "get_screen" { return .read }
         if response["verified"] as? Bool == false { return .quiet }
         guard response["changes"] as? String == "none visible" else { return .moved }
+        // The cursor is in a text box now: that is all such a click does, and the typing after it goes on.
+        if response["cursor"] != nil { return .neutral }
         switch tool {
         case "click": return .quiet
         case "do_steps": return response["found"] == nil && response["saved"] == nil ? .quiet : .moved

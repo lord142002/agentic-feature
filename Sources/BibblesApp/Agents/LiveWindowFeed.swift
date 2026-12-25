@@ -154,12 +154,13 @@ final class LiveWindowFeed {
         bounds = frame
         let output = WindowSamples(privacy: protectingVideo ? LiveCapturePrivacy(pid: target.pid, bounds: frame, patience: patience) : nil)
         samples = output
+        let owner = target.owner ?? target.pid
         startup = Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
                 guard !Task.isCancelled,
                       let selected = content.windows.first(where: {
-                          $0.windowID == target.id && $0.owningApplication?.processID == target.pid && $0.frame == frame
+                          $0.windowID == target.id && $0.owningApplication?.processID == owner && $0.frame == frame
                       }) else {
                     await self?.failedStartup(output)
                     return
