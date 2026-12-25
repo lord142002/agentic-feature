@@ -12,7 +12,7 @@ enum LiveCascadeSettings {
     static let showsOptions = false
 
     static let pairKey = "bibbles.dev.liveCascadePair"
-    static var pair: LiveCascadePair { LiveCascadePair(rawValue: UserDefaults.standard.string(forKey: pairKey) ?? "") ?? .gptLiveMiniMax }
+    static var pair: LiveCascadePair { LiveCascadePair(rawValue: UserDefaults.standard.string(forKey: pairKey) ?? "") ?? .realtimeHaiku }
 }
 
 /// Who hears and speaks, and who does the tasks, in the cascade.

@@ -2212,7 +2212,7 @@ private struct DeveloperPage: View {
     @AppStorage(LiveSleepSettings.enabledKey) private var liveSleep = true
     @AppStorage(LiveSleepSettings.afterKey) private var liveSleepAfter = LiveSleepSettings.defaultAfter
     @AppStorage(LiveCascadeSettings.enabledKey) private var liveCascade = false
-    @AppStorage(LiveCascadeSettings.pairKey) private var liveCascadePair = LiveCascadePair.gptLiveMiniMax
+    @AppStorage(LiveCascadeSettings.pairKey) private var liveCascadePair = LiveCascadePair.realtimeHaiku
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
