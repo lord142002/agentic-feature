@@ -597,7 +597,9 @@ final class GPTLiveAdapter {
             fail("GPT-Live disconnected. Check your internet, then try again.")
             return
         }
-        follow(realtime?.take(event, now: now) ?? [])
+        let steps = realtime?.take(event, now: now) ?? []
+        if event["type"] as? String == "response.done", let line = realtime?.lastAnswer, !line.isEmpty { Diagnostics.log("gptLive", line) }
+        follow(steps)
     }
 
     private func follow(_ steps: [LiveRealtimeFlow.Step]) {
@@ -617,7 +619,7 @@ final class GPTLiveAdapter {
                 return
             case .refused(let code):
                 Diagnostics.log("gptLive", ["providerError": true, "code": String(code.prefix(60))])
-                fail(LiveRealtime.refusal(status: code == "invalid_api_key" ? 401 : 429, body: Data()), permanent: true)
+                fail(LiveRealtime.ended(by: code), permanent: true)
                 return
             case .trouble(let code):
                 Diagnostics.log("gptLive", ["providerError": true, "code": String(code.prefix(60)), "goesOn": true])

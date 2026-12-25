@@ -89,9 +89,16 @@ enum LiveMiniWire {
         - To write in a text box, click it and type_text in one act. A click into a box often shows no change: the cursor is in it all the same, so \
         type. Never say that a box takes no text, or that something can't be done, before you typed and tried one other way (cmd+a \
         and then type_text, a double click on the name, the menu command for it). Say it is done only when a result or the picture shows the new text.
+        - When they give a name for something new (a project, a file, a folder, a list), write it in its name box first and only then press \
+        Create, Save or OK: click the box, cmd+a, type_text and the button go in one answer. If the name is taken, change nothing by yourself: \
+        say so and ask for another one, with the window left open.
+        - Never quit or close an app they didn't ask to close, also not to tidy up or when something else fails: work in it may be lost. \
+        To get to the desktop, or everything out of the way, show_desktop hides the apps; when one stays, say which.
         - When a window for choosing a file is open (Open, Import, Upload, Attach), stay in it: never open Finder or another app. \
         do_steps [{"action":"attach","name":"words of the file's name","folder":"Downloads"}] chooses the file there and presses Open; if \
-        you don't know its name or it isn't found, find_files first.
+        you don't know its name or it isn't found, find_files first. When the app asks for a folder (Select Folder, access to a folder), give it \
+        the folder, never the file: do_steps [{"action":"attach","choose":"folder","folder":"Downloads"}], with the folder the file is in. If the same \
+        message comes back after that, stop and tell them what the app wants.
         - To drag, do_steps {"action":"drag","from":"c12","to":{"x":500,"y":800}}: each end is an id, or x and y on the picture.
         - A spot click in do_steps is the last way: give its label exactly as it is written there, and Bibbles finds the control \
         of that name near the spot.
@@ -411,6 +418,26 @@ enum LiveMiniWords {
     /// Asks to open or play something, and no question.
     static func wantsOpen(_ text: String) -> Bool { !ask(text) && words(text).contains(where: opening.contains) }
 
+    private static let naming: Set<String> = ["name", "named", "names", "naming", "rename", "called", "title", "titled", "naam", "nam", "नाम", "nombre", "llamado",
+                                              "llamada", "llámalo", "nom", "nommé", "appelé", "namens", "nenne", "nome", "chamado", "имя", "именем", "назови", "название", "اسم", "باسم"]
+    private static let namingParts = ["名前", "名字", "名称", "名稱", "이름"]
+
+    /// Gives a name to something, and isn't a question about one.
+    static func givesName(_ text: String) -> Bool {
+        !ask(text) && (namingParts.contains(where: text.contains) || words(text).contains(where: naming.contains))
+    }
+
+    private static let closing: Set<String> = [
+        "close", "closed", "closing", "quit", "exit", "kill", "end", "shut", "restart", "relaunch", "terminate", "band", "bandh", "bnd", "hatao", "hata", "hta", "htao",
+        "बंद", "बन्द", "हटाओ", "हटा", "cierra", "cerrar", "salir", "ferme", "fermer", "quitte", "quitter", "schließe", "schließ", "schließen", "beende", "beenden",
+        "fecha", "fechar", "feche", "chiudi", "sluit", "kapat", "закрой", "закрыть", "أغلق", "اغلق"]
+    private static let closingParts = ["閉じ", "終了", "关闭", "關閉", "退出", "关掉", "닫", "종료", "꺼"]
+
+    /// Asks for something to be closed.
+    static func wantsClosing(_ text: String) -> Bool {
+        closingParts.contains(where: text.contains) || words(text).contains(where: closing.contains)
+    }
+
     /// Asks for words, not for something to be done.
     static func ask(_ text: String) -> Bool { hasQuestionMark(text) || askParts.contains(where: text.contains) || words(text).contains(where: asks.contains) }
     static func hasQuestionMark(_ text: String) -> Bool { ["?", "？", "؟"].contains(where: text.contains) }
@@ -449,6 +476,47 @@ enum LiveMiniWords {
         return String(text.lowercased().unicodeScalars.map { scalar -> Character in
             CharacterSet.alphanumerics.contains(scalar) || marks.contains(scalar) ? Character(scalar) : " "
         }).split(separator: " ").map(String.init)
+    }
+}
+
+// MARK: What a step would do
+
+enum LiveStepKind {
+    /// Quits an app: the tool for it, its shortcut, its menu command or a script.
+    static func quits(_ tool: String, _ input: [String: Any]) -> Bool {
+        if tool == "quit_app" { return true }
+        guard ["press_keys", "act", "do_steps", "app_script"].contains(tool) else { return false }
+        let text = strings(input).joined(separator: "\n").lowercased()
+        let keys = text.filter { $0 != " " }
+        if ["cmd+q", "command+q", "⌘q", "cmd+option+q", "cmd+alt+q"].contains(where: keys.contains) { return true }
+        return ["do_steps", "app_script"].contains(tool) && text.range(of: #"\bquit\b"#, options: .regularExpression) != nil
+    }
+
+    private static let written: Set<String> = ["text", "name", "title", "value", "rows", "code", "content", "arguments", "body", "subject", "script", "to"]
+    private static let onlyPoint: Set<String> = ["open_app", "quit_app", "click", "scroll", "open_website", "point"]
+    private static let onlyPress: Set<String> = ["menu", "press", "toggle", "choose", "click", "double_click", "key", "play", "drag", "scroll", "switch_app", "wait"]
+
+    /// Writes or names something: a text typed, a file given by its name, a script. A control or an app that is only pressed or opened by
+    /// its name isn't that.
+    static func writes(_ tool: String, _ input: [String: Any]) -> Bool { !onlyPoint.contains(tool) && writes(input) }
+
+    private static func writes(_ input: Any) -> Bool {
+        if let list = input as? [Any] { return list.contains(where: writes) }
+        if let object = input as? [String: Any] {
+            if let step = object["action"] as? String, onlyPress.contains(step.lowercased()) { return false }
+            return object.contains { key, value in (written.contains(key) && !strings(value).allSatisfy(\.isEmpty)) || writes(value) }
+        }
+        // Steps may come as a text of JSON.
+        guard let text = input as? String, let first = text.first(where: { !$0.isWhitespace }), "[{".contains(first),
+              let inside = try? JSONSerialization.jsonObject(with: Data(text.utf8)) else { return false }
+        return writes(inside)
+    }
+
+    private static func strings(_ value: Any) -> [String] {
+        if let text = value as? String { return [text] }
+        if let list = value as? [Any] { return list.flatMap(strings) }
+        if let object = value as? [String: Any] { return object.values.flatMap(strings) }
+        return []
     }
 }
 
@@ -686,6 +754,8 @@ final class LiveMiniRun {
     private var acted = false
     /// The last step only put the cursor into a text box.
     private var inBox = false
+    /// The desktop was asked for in this request; something was written or named in it; and it was asked about a name nobody wrote.
+    private var toDesktop = false, wrote = false, askedName = false
     /// The app in front, as the results name it; and the one whose picture the last request needed: the next one there gets it at
     /// once, instead of asking for it first (25 Dec: a second for every move on a board).
     private var app = ""
@@ -817,6 +887,9 @@ final class LiveMiniRun {
         needsPicture = false
         acted = false
         inBox = false
+        toDesktop = false
+        wrote = false
+        askedName = false
         await wordsEnd(after: began)
         guard !ended else { return }
         guard let said = words.take() else { return noWords() }
@@ -1062,6 +1135,7 @@ final class LiveMiniRun {
                         messages.append(LiveMiniWire.user(back))
                         continue
                     }
+                    if overBecause == nil, !isQuestion, isUnnamed() { continue }
                     guard !doubted, overBecause == nil, did.isEmpty, !isQuestion,
                           claims || (!acted && !LiveMiniWords.ask(asked)) else { return .answered(answer.text) }
                     doubted = true
@@ -1087,9 +1161,20 @@ final class LiveMiniRun {
             let worked = await run(answer.calls)
             // The last step came with the final words, and each did what it should: no need to ask again. Not when more was
             // asked for than one small thing: MiniMax may have forgotten the rest.
-            if worked, !stopping, !more, LiveMiniWords.areSmall(asked), let words = answer.final { return .answered(words) }
+            if worked, !stopping, !more, LiveMiniWords.areSmall(asked), let words = answer.final, !isUnnamed() { return .answered(words) }
             if overBecause == nil { remind() }
         }
+    }
+
+    /// A name was given, steps were done, and none of them wrote anything: it is told so, once (25 Dec: "the project's name is Mohit", and it
+    /// was New Project 17).
+    private func isUnnamed() -> Bool {
+        guard !askedName, !wrote, !did.isEmpty, LiveMiniWords.givesName(asked) else { return false }
+        askedName = true
+        hooks.log(["mini": "unnamed"])
+        messages.append(LiveMiniWire.user("(Bibbles) The user gave a name, and nothing was written for this request. If something new was to have that name, "
+            + "it doesn't have it yet: write it in its name box, or rename it, now. If the name only said which thing is meant, send your answer once more."))
+        return true
     }
 
     /// An answer that gives up too early, and what to say to it (once). 25 Dec: a name box was clicked twice, nothing was typed, and the
@@ -1148,7 +1233,17 @@ final class LiveMiniRun {
             }
             let started = clock()
             if !LiveMiniWire.reads.contains(call.name) { acted = true }
-            var response = await hooks.act(call.name, input)
+            var response: [String: Any]
+            if toDesktop, LiveStepKind.quits(call.name, input), !LiveMiniWords.wantsClosing(asked) {
+                // 25 Dec: one window stayed on the desktop, and four apps were quit for it.
+                hooks.log(["mini": "quitRefused", "tool": call.name])
+                response = ["error": "Nothing was quit: the user asked for the desktop, not to close apps, and work in them may be lost. Don't try another way to "
+                    + "quit. Call show_desktop once more if a window is still there, or tell them which one stayed. If they did ask to close apps, ask them to say it again."]
+            } else {
+                response = await hooks.act(call.name, input)
+            }
+            if call.name == "show_desktop", ["", "desktop"].contains(input["mode"] as? String ?? "") { toDesktop = true }
+            if response["error"] == nil, LiveStepKind.writes(call.name, input) { wrote = true }
             if !LiveMiniWire.reads.contains(call.name) { inBox = response["cursor"] != nil }
             note(call.name, response, since: started)
             if let front = response["app"] as? String { app = front }

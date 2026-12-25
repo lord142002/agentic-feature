@@ -355,5 +355,35 @@ final class LiveCascadeTests: XCTestCase {
         var guarding = LiveLoopGuard()
         for _ in 0..<5 { XCTAssertNil(guarding.record(changedScreen: false, failed: false, saysNothing: true)) }
     }
+
+    /// 25 Dec: one window stayed on the desktop, and four apps were quit for it.
+    func testOnlyAWishToCloseQuitsApps() {
+        for words in ["Chrome close karo", "sab apps band kar do", "quit Notes", "चैट बंद करो", "cierra Safari", "Safariを閉じて", "关闭所有应用"] {
+            XCTAssertTrue(LiveMiniWords.wantsClosing(words), words)
+        }
+        for words in ["desktop dikhao", "show me the desktop", "sab minimize karo", "टेबल दिखाओ", "muéstrame el escritorio"] {
+            XCTAssertFalse(LiveMiniWords.wantsClosing(words), words)
+        }
+        XCTAssertTrue(LiveStepKind.quits("quit_app", ["name": "Notes"]))
+        XCTAssertTrue(LiveStepKind.quits("press_keys", ["keys": "cmd + Q"]))
+        XCTAssertTrue(LiveStepKind.quits("do_steps", ["steps": [["action": "menu", "path": ["Notes", "Quit Notes"]]]]))
+        XCTAssertTrue(LiveStepKind.quits("app_script", ["code": "tell application \"Notes\" to quit"]))
+        XCTAssertFalse(LiveStepKind.quits("press_keys", ["keys": "cmd+h"]))
+        XCTAssertFalse(LiveStepKind.quits("type_text", ["text": "never quit"]))
+    }
+
+    /// 25 Dec: a project's name was given, and it was made as "New Project 17".
+    func testAGivenNameMustBeWritten() {
+        for words in ["naya project banao, naam Mohit rakho", "make a folder called Taxes", "प्रोजेक्ट का नाम टेस्ट रखो"] {
+            XCTAssertTrue(LiveMiniWords.givesName(words), words)
+        }
+        for words in ["Safari kholo", "iska naam kya hai", "what's the name of this song?", "call Rahul"] { XCTAssertFalse(LiveMiniWords.givesName(words), words) }
+        XCTAssertTrue(LiveStepKind.writes("type_text", ["text": "Mohit"]))
+        XCTAssertTrue(LiveStepKind.writes("do_steps", ["steps": #"[{"action":"click","id":"c1"},{"action":"type","text":"Mohit"}]"#]))
+        XCTAssertTrue(LiveStepKind.writes("files", ["name": "Taxes"]))
+        XCTAssertFalse(LiveStepKind.writes("open_app", ["name": "DaVinci Resolve"]))
+        XCTAssertFalse(LiveStepKind.writes("click", ["name": "Create"]))
+        XCTAssertFalse(LiveStepKind.writes("do_steps", ["steps": [["action": "press", "name": "Create"]]]))
+    }
 }
 #endif

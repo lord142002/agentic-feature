@@ -2498,7 +2498,7 @@ enum ScreenAX {
 
     /// The button that chooses a file in an open window.
     nonisolated static let openTitles: Set<String> = ["open", "choose", "choose files", "choose file", "attach", "upload", "insert", "select",
-                                           "add", "import", "importieren", "importer", "importar", "importa", "offnen", "abrir", "ouvrir", "apri", "auswahlen", "elegir", "choisir", "scegli",
+                                           "select folder", "choose folder", "open folder", "grant access", "add", "import", "importieren", "importer", "importar", "importa", "offnen", "abrir", "ouvrir", "apri", "auswahlen", "elegir", "choisir", "scegli",
                                            "anhangen", "joindre", "adjuntar"]
 
     /// An open-file window or sheet (a file list and an Open/Choose button), never a save sheet.
@@ -2895,6 +2895,17 @@ enum ScreenAX {
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         guard let focused = element(appElement, kAXFocusedUIElementAttribute) else { return nil }
         return isTextBox(focused) ? focused : nil
+    }
+
+    /// Whether typing here may bring up a list to pick from: a box on a web page, a search box, or one with a list of its own.
+    static func mayList(_ box: AXUIElement) -> Bool {
+        string(box, kAXRoleAttribute) != "AXTextField" || string(box, kAXSubroleAttribute) == "AXSearchField" || isOnPage(box)
+    }
+
+    /// The app's windows on the screen, its lists and menus too.
+    static func windowCount(of app: NSRunningApplication) -> Int {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        return list.filter { ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == app.processIdentifier }.count
     }
 
     /// Whether something is part of a web page, not of the browser around it.
@@ -5079,6 +5090,8 @@ final class ScreenExecutor {
     private func pickSuggestion(for text: String, box: AXUIElement, before: Set<String>) async -> SuggestionOutcome {
         guard ScreenSuggestion.worthPicking(text) else { return .noList }
         var sawList = false
+        // For the log: how many items were near the box, and how many have the typed name.
+        var listed = 0, matches = 0, tries = 0
         let started = Date()
         for attempt in 0..<5 {
             if attempt > 0 { try? await Task.sleep(nanoseconds: 350_000_000) }
@@ -5086,7 +5099,10 @@ final class ScreenExecutor {
             // Reading a big window takes long each time: Live's cascade doesn't wait five times for a list that didn't come
             // (25 Dec: 6 to 8 s for a few words).
             if clicksUnasked, attempt > 1, Date().timeIntervalSince(started) > 2 { break }
+            tries = attempt + 1
             let items = ScreenAX.suggestions(near: box)
+            matches = items.filter { ScreenSuggestion.score($0.text, typed: text) != nil }.count
+            listed = items.count
             sawList = sawList || items.contains { !before.contains($0.key) } || items.contains { $0.inList }
             var best: (item: ScreenAX.Suggestion, rank: Int)?
             for item in items {
@@ -5105,13 +5121,19 @@ final class ScreenExecutor {
             }
             guard let best else { continue }
             ScreenAX.scrollIntoView(best.item.element)
-            guard let point = ScreenAX.center(of: best.item.element) else { return .notPicked }
+            guard let point = ScreenAX.center(of: best.item.element) else {
+                Diagnostics.log("screen_agent", ["event": "suggestion_not_picked", "list": true, "why": "noPlace"])
+                return .notPicked
+            }
             ScreenAX.click(at: point)
             try? await Task.sleep(nanoseconds: 500_000_000)
-            Diagnostics.log("screen_agent", ["event": "suggestion_picked", "new": best.rank >= 10, "items": items.count])
+            Diagnostics.log("screen_agent", ["event": "suggestion_picked", "new": best.rank >= 10, "items": items.count, "matches": matches,
+                                             "tries": tries, "rank": best.rank, "stillThere": ScreenAX.center(of: best.item.element) != nil,
+                                             "ms": Int(Date().timeIntervalSince(started) * 1_000)])
             return .picked
         }
-        Diagnostics.log("screen_agent", ["event": "suggestion_not_picked", "list": sawList])
+        Diagnostics.log("screen_agent", ["event": "suggestion_not_picked", "list": sawList, "items": listed, "matches": matches, "tries": tries,
+                                         "ms": Int(Date().timeIntervalSince(started) * 1_000)])
         return sawList ? .notPicked : .noList
     }
 
@@ -5601,7 +5623,10 @@ final class ScreenExecutor {
                 }
             }
             let isSearchBox = ScreenSuggestion.worthPicking(text) && ScreenAX.string(target, kAXRoleAttribute) != "AXTextArea"
-            let before = isSearchBox ? Set(ScreenAX.suggestions(near: target).map(\.key)) : []
+            // Live's cascade doesn't look for a list where none is likely, in a name box of an ordinary window (25 Dec: 3.7 s for one word).
+            let isPlainBox = clicksUnasked && isSearchBox && !ScreenAX.mayList(target)
+            let windowsBefore = isPlainBox ? ScreenAX.windowCount(of: app) : 0
+            let before = isSearchBox && !isPlainBox ? Set(ScreenAX.suggestions(near: target).map(\.key)) : []
             guard !stopRequested, !Task.isCancelled, LiveSecurity.inputProblem(in: app) == nil else { return "Input context changed before typing." }
             do { try inserter.paste(text, restoringClipboard: true) } catch { return "couldn't type the text" }
             try? await Task.sleep(nanoseconds: 450_000_000)
@@ -5620,7 +5645,11 @@ final class ScreenExecutor {
                 typedBox = (text, target)
             }
             var suggestion = SuggestionOutcome.noList
-            if isSearchBox { suggestion = await pickSuggestion(for: text, box: target, before: before) }
+            if isPlainBox {
+                // A list there comes in a window of its own: what is in it shows in the result.
+                if ScreenAX.windowCount(of: app) > windowsBefore { suggestion = .notPicked }
+                Diagnostics.log("screen_agent", ["event": "plainBox", "list": suggestion == .notPicked])
+            } else if isSearchBox { suggestion = await pickSuggestion(for: text, box: target, before: before) }
             if suggestion == .notPicked { result.looksAgain = true }
             // A one-line box with no list picked from: a button pressed next leaves it first (`leaveTypedBox`).
             if suggestion == .noList, ScreenAX.oneLineRoles.contains(ScreenAX.string(target, kAXRoleAttribute) ?? "") {

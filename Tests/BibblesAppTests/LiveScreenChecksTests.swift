@@ -271,5 +271,25 @@ final class LiveScreenChecksTests: XCTestCase {
         XCTAssertEqual(LiveSpokenAddress.spellings("apple.com"), [])
         XCTAssertEqual(LiveSpokenAddress.moved(URL(string: "https://a9.com/x?y=1")!, to: "anine.com")?.absoluteString, "https://anine.com/x?y=1")
     }
+
+    func testAnAppIsFoundByItsSound() {
+        let apps = ["DaVinci Resolve", "Notes", "Numbers", "Safari", "Safari Technology Preview", "WhatsApp", "Google Chrome", "Calculator", "Calendar",
+                    "Photos", "Photo Booth", "Visual Studio Code", "Spotify", "Pages"]
+        for (heard, app) in [("Da Vinchi", "DaVinci Resolve"), ("davinchi resolv", "DaVinci Resolve"), ("Watsap", "WhatsApp"), ("Spotifi", "Spotify"),
+                             ("Crome", "Google Chrome"), ("Calculater", "Calculator")] {
+            XCTAssertEqual(LiveAppNames.near(heard, in: apps).best, app, heard)
+        }
+        for heard in ["Figma", "Blender", "Slack", "TV", "Telegram", "Photoshop"] { XCTAssertNil(LiveAppNames.near(heard, in: apps).best, heard) }
+        // Two sound alike: neither is taken by itself.
+        XCTAssertNil(LiveAppNames.near("Calen", in: ["Calend", "Calenz"]).best)
+        XCTAssertEqual(LiveAppNames.near("Calen", in: ["Calend", "Calenz"]).close.count, 2)
+    }
+
+    func testAFolderIsChosenAsAFolder() {
+        XCTAssertEqual(LiveFolderStep.folder(["action": "attach", "choose": "folder", "folder": "Downloads"]), "Downloads")
+        XCTAssertEqual(LiveFolderStep.folder(["action": "attach", "choose": "folder", "name": "Movies"]), "Movies")
+        XCTAssertNil(LiveFolderStep.folder(["action": "attach", "name": "clip.mov", "folder": "Downloads"]))
+        XCTAssertNil(LiveFolderStep.folder(["action": "click", "choose": "folder", "folder": "Downloads"]))
+    }
 }
 #endif

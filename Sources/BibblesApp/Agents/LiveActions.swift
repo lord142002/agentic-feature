@@ -848,6 +848,11 @@ final class LiveActions {
             // The exact element: the executor checks it and what is under it, then clicks, with no search by name.
             var outcome = await runAction(.pressElement(element, label: label, final: final), in: app, done: "Clicked \(label)")
             if keysFirst, outcome["error"] == nil, isTextBox(id) { outcome["cursor"] = Self.inBox }
+            if keysFirst {
+                // The kind of control, and whether it has the name typed last (an item of its list): never the words.
+                Diagnostics.log("live", ["clicked": control.role, "ok": outcome["error"] == nil,
+                                         "typedName": lastTyped.map { control.title.localizedCaseInsensitiveContains($0) } ?? false])
+            }
             return outcome
         case "type_text":
             guard let text = args["text"], !text.isEmpty else { return ["error": "Give the text to type."] }
@@ -858,6 +863,7 @@ final class LiveActions {
             if let handoff = handoff(in: app) { return ["error": handoff] }
             onStep("Typing…")
             let menuBefore = cache.menuOpen
+            lastTyped = text.count <= 60 ? text.trimmingCharacters(in: .whitespacesAndNewlines) : nil
             let started = Date()
             let outcome = await runAction(.type(text), in: app, done: "Typed the text")
             await cache.waitUntilSettled(since: started)
@@ -899,6 +905,9 @@ final class LiveActions {
             return ["error": "Unknown tool."]
         }
     }
+
+    /// The short text type_text wrote last, for the log's `typedName`.
+    private var lastTyped: String?
 
     /// How far one scroll goes. MiniMax's: most of a window, with a little of what was there before (a page of flights took
     /// a dozen small ones, each with an answer of its own). A line is about 35 points on a web page.
@@ -1348,9 +1357,10 @@ final class LiveActions {
         let display = CGRect(x: screen.frame.minX, y: primaryHeight - screen.frame.maxY,
                              width: screen.frame.width, height: screen.frame.height)
         _ = cache.current(for: app)
+        chosenFolder = nil
         let placed: [[String: Any]]
         do {
-            let given = objects.map { ScreenPlanParser.normalized(keysFirst ? LiveGrid.plain($0) : $0) }
+            let given = try objects.map { ScreenPlanParser.normalized(keysFirst ? try folderChosen(LiveGrid.plain($0)) : $0) }
             let ways = given.compactMap(LiveGrid.way)
             if ways.contains(where: { $0 == "grid" || $0 == "xy" }), let old = outOfDate(app, listed: !ways.contains("grid")) { return ["error": old] }
             placed = try LiveGrid.spots(unit.steps(given, window: (windowFrame ?? display).size))
@@ -1390,13 +1400,22 @@ final class LiveActions {
         snapshot.primaryHeight = primaryHeight
         snapshot.isBrowser = ScreenSnapshot.browserIDs.contains(app.bundleIdentifier ?? "")
         let preview = ScreenPlanValidator.preview(ScreenPlan(summary: "", steps: steps), snapshot: snapshot, request: heard,
-                                                  details: MyDetailsStore.load(), knownFiles: foundFiles)
+                                                  details: MyDetailsStore.load(), knownFiles: foundFiles + (chosenFolder.map { [$0] } ?? []))
         var skipped = preview.dropped.map { "step \($0.index + 1): \($0.reason)" }
         if !unread.isEmpty { skipped.append("couldn't read " + unread.joined(separator: ", ")) }
         guard !preview.actions.isEmpty, skipped.isEmpty else {
             return ["error": "Plan rejected before execution: " + (skipped.isEmpty ? "no steps" : skipped.joined(separator: "; "))]
         }
         if let problem = LiveSecurity.inputProblem(in: app) { return ["error": problem] }
+        let files = preview.actions.compactMap { action -> URL? in if case .attach(let url) = action { return url } else { return nil } }
+        if keysFirst, let last = attached, files.contains(last.url), Date().timeIntervalSince(last.at) < 120 {
+            // Asked about once: a second place may want the same file.
+            attached = nil
+            Diagnostics.log("live", ["attachedAgain": true])
+            return ["error": "This file was chosen a moment ago already, so this window most likely wants something else. Read what it and the "
+                    + "window before it ask for: if that is a folder (Select Folder, access to a folder), give do_steps "
+                    + "[{\"action\":\"attach\",\"choose\":\"folder\",\"folder\":\"the folder the file is in\"}]. If it does want this file again, send the same step once more."]
+        }
         let before = cache.state(for: app)
         let started = Date()
         // The cascade's clicks aren't asked about: it isn't told that they are.
@@ -1420,12 +1439,32 @@ final class LiveActions {
             response["completed_steps"] = max(0, result.done - result.failed)
             response["cursor"] = nil
         }
+        if keysFirst, response["error"] == nil, let file = files.last { attached = file == chosenFolder ? nil : (file, Date()) }
         Diagnostics.log("live", ["doSteps": steps.count, "ran": result.done, "skipped": skipped.count])
         return await changes(response, since: before, started: started)
     }
 
+    /// The file chosen last in a file window; and the folder these steps are to choose in one that asks for a folder.
+    private var attached: (url: URL, at: Date)?
+    private var chosenFolder: URL?
+
+    /// {"action":"attach","choose":"folder","folder":"Downloads"}: the folder itself is chosen (25 Dec: an app asked for access to a folder,
+    /// was given the file in it, and refused the import).
+    private func folderChosen(_ step: [String: Any]) throws -> [String: Any] {
+        guard let spec = LiveFolderStep.folder(step) else { return step }
+        switch ScreenSaveLocation.resolve(spec, request: "") {
+        case .failure(let problem): throw LiveStepProblem("The folder can't be chosen: \(problem.reason). No steps executed.")
+        case .success(let found):
+            chosenFolder = found.url
+            Diagnostics.log("live", ["choosesFolder": true])
+            return ["action": "attach", "name": found.url.lastPathComponent]
+        }
+    }
+
     /// The apps the last show_desktop hid, and the one that was in front, so restore brings back just those.
     private var hiddenForDesktop: (apps: [pid_t], front: pid_t?)?
+    /// The windows it put in the Dock, of apps that wouldn't hide.
+    private var minimized: [AXUIElement] = []
 
     /// The desktop is shown by hiding the apps (nothing is quit), full screen is left through Accessibility (as the
     /// green button does, whatever the shortcut is); Mission Control, Launchpad and spaces as their own keys or apps do.
@@ -1491,6 +1530,22 @@ final class LiveActions {
             ScreenAX.postKey(4, flags: .maskCommand) // cmd+h, as a person hides an app
             left = await Self.windowsGone()
         }
+        if keysFirst, !left.isEmpty, !executor.stopRequested {
+            // An app that comes to the front because the others hid is shown again by that: hidden once more, alone now (25 Dec).
+            way = 4
+            left.forEach { _ = $0.hide() }
+            left = await Self.windowsGone()
+        }
+        minimized = []
+        if keysFirst, !left.isEmpty, !executor.stopRequested {
+            // It won't hide: its windows go to the Dock, as with their yellow button. Never quit.
+            way = 5
+            for app in left {
+                let windows = ScreenAX.value(AXUIElementCreateApplication(app.processIdentifier), kAXWindowsAttribute) as? [AXUIElement] ?? []
+                minimized += windows.filter { AXUIElementSetAttributeValue($0, kAXMinimizedAttribute as CFString, kCFBooleanTrue) == .success }
+            }
+            left = await Self.windowsGone()
+        }
         let hidden = shown.map(\.processIdentifier).filter { pid in !left.contains { $0.processIdentifier == pid } }
         if !hidden.isEmpty {
             hiddenForDesktop = (hidden, front.flatMap { $0.processIdentifier == own ? nil : $0.processIdentifier })
@@ -1540,6 +1595,8 @@ final class LiveActions {
             guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { continue }
             if !app.isHidden || app.unhide() { shown += 1 }
         }
+        for window in minimized { AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse) }
+        minimized = []
         if let pid = saved.front, let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated {
             app.activate(options: [.activateIgnoringOtherApps])
             _ = await ScreenApps.waitForFront(timeout: 3) { $0.processIdentifier == pid }
@@ -2105,7 +2162,19 @@ final class LiveActions {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, !ScreenApps.isNeverSwitch(name) else { return ["error": "Bibbles doesn't open that app."] }
         if let view = LiveWindows.view(named: name) { return await showDesktop(view) }
-        let target = Self.target(named: name)
+        var target = Self.target(named: name)
+        if target == nil, keysFirst {
+            // Misheard, or written in another script: the app here that sounds the same (25 Dec: "no app called DaVinci").
+            let near = LiveAppNames.near(LiveAppNames.latin(name), in: appNames)
+            target = near.best.flatMap(Self.target(named:))
+            // Never the name itself.
+            Diagnostics.log("live", ["appNotFound": true, "letters": name.count, "latin": LiveAppNames.latin(name) == name,
+                                     "near": near.close.count, "took": target != nil])
+            if target == nil, !near.close.isEmpty {
+                return ["error": "No app called \(name) is on this Mac. The ones here that sound most like it: \(near.close.joined(separator: ", ")). "
+                        + "If one of them is meant, open it now; if not, ask the user which app."]
+            }
+        }
         guard let target else {
             return ["error": "No app called \(name) was found by name. If it exists under another name, try open_app " +
                     "with that name, or search for it with Spotlight (press_keys cmd+space, type_text, press_keys return)."]

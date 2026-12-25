@@ -48,6 +48,76 @@ enum LiveWindows {
     }
 }
 
+/// An app's name as speech recognition heard it, against the apps on this Mac.
+enum LiveAppNames {
+    /// In Latin letters, without accents: a name written in another script ("दाविंची") is compared by its sound.
+    static func latin(_ name: String) -> String {
+        guard name.unicodeScalars.contains(where: { !$0.isASCII && $0.properties.isAlphabetic }) else { return name }
+        return name.applyingTransform(.toLatin, reverse: false)?.applyingTransform(.stripDiacritics, reverse: false) ?? name
+    }
+
+    /// `best`: the one app that is most likely meant, close to it and clearly closer than any other. `close`: the ones that sound like it.
+    static func near(_ name: String, in apps: [String]) -> (best: String?, close: [String]) {
+        let wanted = sound(name)
+        guard wanted.count >= 4 else { return (nil, []) }
+        var scored: [(name: String, far: Double)] = []
+        for app in Set(apps) {
+            let far = spoken(app).map { distance(wanted, $0) }.min() ?? 1
+            if far <= 0.4 { scored.append((app, far)) }
+        }
+        scored.sort { ($0.far, $0.name) < ($1.far, $1.name) }
+        let close = scored.prefix(3).map(\.name)
+        guard let first = scored.first, first.far <= (wanted.count >= 8 ? 0.25 : 0.2),
+              scored.count < 2 || scored[1].far - first.far >= 0.15 else { return (nil, close) }
+        return (first.name, close)
+    }
+
+    /// How people say it: in full, its first words, or one longer word of it.
+    private static func spoken(_ app: String) -> [[Character]] {
+        let words = app.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        guard !words.isEmpty else { return [] }
+        let starts = (1...words.count).map { sound(words[..<$0].joined()) }
+        return (starts + words.map(sound)).filter { $0.count >= 4 }
+    }
+
+    /// Letters that are heard alike become one.
+    private static func sound(_ name: String) -> [Character] {
+        var text = name.lowercased()
+        for (heard, letter) in [("ph", "f"), ("ck", "k"), ("ch", "c"), ("sh", "s"), ("w", "v"), ("q", "k"), ("z", "s"), ("y", "i")] {
+            text = text.replacingOccurrences(of: heard, with: letter)
+        }
+        var letters: [Character] = []
+        for letter in text where letter.isLetter || letter.isNumber {
+            if letters.last != letter { letters.append(letter) }
+        }
+        return letters
+    }
+
+    /// How many letters differ, as a part of the longer name: 0 the same, 1 nothing alike.
+    private static func distance(_ a: [Character], _ b: [Character]) -> Double {
+        guard !a.isEmpty, !b.isEmpty else { return 1 }
+        var row = Array(0...b.count)
+        for i in 1...a.count {
+            var corner = row[0]
+            row[0] = i
+            for j in 1...b.count {
+                let change = corner + (a[i - 1] == b[j - 1] ? 0 : 1)
+                corner = row[j]
+                row[j] = min(change, min(row[j], row[j - 1]) + 1)
+            }
+        }
+        return Double(row[b.count]) / Double(max(a.count, b.count))
+    }
+}
+
+/// An attach step that is to choose a folder, not a file: which one.
+enum LiveFolderStep {
+    static func folder(_ step: [String: Any]) -> String? {
+        guard (step["action"] as? String)?.lowercased() == "attach", (step["choose"] as? String)?.lowercased() == "folder" else { return nil }
+        return [step["folder"], step["name"], step["path"]].compactMap { $0 as? String }.first { !$0.isEmpty }
+    }
+}
+
 /// Tiles, boxes and pictures that stand in rows and columns and have no names (a game's board, a seat plan): people name
 /// them by their place, so Bibbles does too.
 enum LiveGrid {

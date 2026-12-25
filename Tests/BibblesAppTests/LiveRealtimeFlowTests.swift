@@ -204,5 +204,25 @@ final class LiveRealtimeFlowTests: XCTestCase {
         XCTAssertEqual(bill.inputTokens, 1_000)
         XCTAssertEqual(LiveRealtimeBill().cost, 0, accuracy: 0)
     }
+
+    /// 25 Dec: the credit ran out, and Live went on without a word.
+    func testNoCreditEndsLiveWithThatReason() {
+        for code in ["credit_balance_exhausted", "insufficient_quota"] {
+            var flow = LiveRealtimeFlow()
+            XCTAssertEqual(flow.take(["type": "error", "error": ["code": code]], now: 1), [.refused(code: code)])
+            XCTAssertTrue(LiveRealtime.ended(by: code).contains("credit has run out"))
+        }
+        XCTAssertFalse(LiveRealtime.ended(by: "invalid_api_key").contains("credit has run out"))
+    }
+
+    func testTheLogSaysWhetherAnAnswerKnewAResult() {
+        var flow = LiveRealtimeFlow()
+        _ = flow.take(["type": "response.created"], now: 1)
+        _ = flow.take(["type": "response.output_audio_transcript.delta", "delta": "Haan"], now: 1)
+        _ = flow.take(["type": "response.done", "response": ["status": "completed"]], now: 2)
+        XCTAssertEqual(flow.lastAnswer["knows"] as? Bool, false)
+        XCTAssertEqual(flow.lastAnswer["letters"] as? Int, 4)
+        XCTAssertFalse("\(flow.lastAnswer)".contains("Haan"))
+    }
 }
 #endif

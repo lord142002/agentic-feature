@@ -52,8 +52,10 @@ enum LiveRealtime {
         In request put the user's exact words, in their language, with nothing left out and nothing added.
         Before the call say one word at most, such as "Haan." or "Okay.", never a sentence such as "Let me open that for you"; for a stop say nothing. Never repeat what they asked \
         for. Then wait in silence: work takes from a second to a minute, and the result comes by itself. While it runs, never guess it, never \
-        say that something is open or done, and don't call the tool again for the same words. If it is your turn while it still \
+        say that something is open, done, missing or not found, and don't call the tool again for the same words. If it is your turn while it still \
         runs and the user asked nothing new, call wait_for_user: don't tell them that it is running, or to wait.
+        You don't know what is on this Mac: which apps, files and sites there are, what a button looks like, whether something worked. Say \
+        such a thing only when a result said it, and add nothing of your own to a result: no names, places, reasons or tips that aren't in it.
         When a result comes, tell the user right away, in their language. Something small that worked (a click, a page opened, text \
         typed, a move played): one to three words, such as "Ho gaya.", "Khul gaya." or "Done.", and nothing about what is on the \
         screen, what you will do next or whether they need anything else. If they asked for information or an explanation, tell \
@@ -140,6 +142,16 @@ enum LiveRealtime {
         GPTLive.refusal(status: status, body: body).replacingOccurrences(of: "GPT-Live", with: "Realtime Mini")
     }
 
+    static func isOutOfCredit(_ code: String) -> Bool {
+        ["insufficient_quota", "credit_balance_exhausted", "billing_hard_limit_reached"].contains(code)
+    }
+
+    /// Why Live ended in the middle of a session.
+    static func ended(by code: String) -> String {
+        if isOutOfCredit(code) { return "Your OpenAI credit has run out, so Live stopped. Add credit on OpenAI's billing page, then start Live again." }
+        return refusal(status: code == "invalid_api_key" ? 401 : 429, body: Data())
+    }
+
     /// What to try after a refused start; nil: nothing of the settings was the reason, or there is nothing left to leave out.
     static func form(after form: Form, status: Int, body: Data) -> Form? {
         guard [400, 422].contains(status), form != .plain else { return nil }
@@ -223,6 +235,7 @@ struct LiveRealtimeFlow {
     private var isNew = false
     /// A task whose words aren't written out yet, with the words as the voice understood them.
     private var understood: (id: String, requests: [String], since: Double)?
+    private var letters = 0
     private var answering = false, spoke = false, acted = false, knows = false
     private var speechBegan: Double?, speechEnded: Double?
     private var soundBegan: Double?
@@ -297,6 +310,7 @@ struct LiveRealtimeFlow {
         case "response.output_audio_transcript.delta":
             guard let text = event["delta"] as? String, !text.isEmpty else { return [] }
             spoke = true
+            letters += text.count
             return [.said(text)]
         case "output_audio_buffer.started":
             soundBegan = now
@@ -310,6 +324,8 @@ struct LiveRealtimeFlow {
             let response = event["response"] as? [String: Any] ?? [:]
             answering = false
             bill.response(response)
+            lastAnswer = ["voice": "answer", "knows": knows, "task": acted, "letters": letters, "running": pending.count]
+            letters = 0
             // With a new task in it, it spoke of that one: the result is still to be told.
             if knows, owesWords || (acted ? owesStart : spoke) { owes = false }
             knows = false
@@ -345,8 +361,12 @@ struct LiveRealtimeFlow {
     }
 
     private static func isFinal(_ code: String) -> Bool {
-        ["invalid_api_key", "insufficient_quota", "account_deactivated", "billing_hard_limit_reached"].contains(code)
+        ["invalid_api_key", "account_deactivated"].contains(code) || LiveRealtime.isOutOfCredit(code)
     }
+
+    /// The answer that just ended, for the developer log, never its words: whether it told a result, started a task, and how much it said.
+    /// One that said something with neither was the voice's own.
+    private(set) var lastAnswer: [String: Any] = [:]
 
     private mutating func call(_ item: [String: Any], now: Double) -> [Step] {
         // One that the user cut short is no call: it may hold half of the words.
@@ -440,7 +460,7 @@ struct LiveRealtimeFlow {
             guard !owes, !answering, speechBegan == nil, soundBegan == nil else { return [] }
             owe()
             owesWords = true
-            return [LiveRealtime.note("Not a result: it still works on the task. Tell the user that in a few words.")]
+            return [LiveRealtime.note("Not a result: it still works on the task. Say two or three words in the user's language, such as \"Bas, thoda aur\" or \"Almost there\", and nothing else.")]
         }
         var done = pending
         let next = moreComes && done.count > 1 ? done.removeLast() : nil
