@@ -68,9 +68,13 @@ struct LivePointer: Equatable {
             guard let x = LiveDrawing.number(object["x"]) ?? LiveDrawing.number(object["cx"]), let y = LiveDrawing.number(object["y"]) ?? LiveDrawing.number(object["cy"]) else { return nil }
             if rounds.contains((object["shape"] as? String)?.lowercased().trimmingCharacters(in: .whitespaces) ?? "") {
                 // The middle and the radius, which counts across the window.
-                let across = LiveDrawing.number(object["rx"]) ?? LiveDrawing.number(object["r"]) ?? LiveDrawing.number(object["radius"]) ?? LiveDrawing.number(object["w"]).map { $0 / 2 }
-                    ?? LiveDrawing.number(object["size"]).map { $0 / 2 } ?? 30
-                let high = LiveDrawing.number(object["ry"]) ?? LiveDrawing.number(object["h"]).map { $0 / 2 } ?? across
+                func radius(_ halves: [String], _ wholes: [String]) -> Double? {
+                    for key in halves { if let half = LiveDrawing.number(object[key]) { return half } }
+                    for key in wholes { if let whole = LiveDrawing.number(object[key]) { return whole / 2 } }
+                    return nil
+                }
+                let across: Double = radius(["rx", "r", "radius"], ["w", "size"]) ?? 30
+                let high: Double = radius(["ry"], ["h"]) ?? across
                 let down = high * Double(window.width / window.height)
                 return Place(frame: try onScreen(CGRect(x: x - across, y: y - down, width: 2 * across, height: 2 * down)))
             }

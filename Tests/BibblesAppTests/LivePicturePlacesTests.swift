@@ -78,6 +78,19 @@ final class LivePicturePlacesTests: XCTestCase {
         }
     }
 
+    func testACircleIsAsLargeAsItIsSaid() throws {
+        let window = CGRect(x: 100, y: 50, width: 1_000, height: 500)
+        let sizes: [([String: Any], [Int])] = [
+            (["r": 40], [80, 80]), (["radius": 40], [80, 80]), (["w": 80], [80, 80]), (["size": 80], [80, 80]), ([:], [60, 60]),
+            (["rx": 40, "ry": 20], [80, 40]), (["w": 80, "h": 40], [80, 40])
+        ]
+        for (size, wanted) in sizes {
+            let item = size.merging(["shape": "circle", "cx": 500, "cy": 500]) { $1 }
+            let place = try LivePointer.make([item], window: window) { _ in .zero }[0].to
+            XCTAssertEqual([place.frame.width, place.frame.height, place.middle.x, place.middle.y].map { Int($0.rounded()) }, wanted + [600, 300], "\(size)")
+        }
+    }
+
     func testHaikuIsToldOfPixelsAndOfNothingElse() throws {
         let live = LiveActions.standingInstructions() + LiveMiniWire.part
             + String(decoding: try LiveMiniWire.data(LiveMiniWire.tools(LiveActions.declarations(gemini: false, guided: true, layout: .fields))), as: UTF8.self)
