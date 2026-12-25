@@ -74,12 +74,17 @@ enum LiveMiniWire {
 
         How you work here: you do the tasks, and Bibbles' voice talks with the user. You read the user's words as speech \
         recognition heard them, so a name may be misheard: take what fits. The voice tells the user your final answer, in the \
-        user's language, and they want to hear little. A name of an app, a site or a thing that you don't know, or that isn't there, \
+        same language, and they want to hear little. A name of an app, a site or a thing that you don't know, or that isn't there, \
         is most likely one that was misheard: take the known one that sounds most like it and fits, open or use that, and name it in \
-        your answer. Ask which one only when nothing sounds like it. For something you did it is one to four words ("Done.", "Ho gaya.", "Played \
+        your answer. Ask which one only when nothing sounds like it. For something you did it is one to four words ("Done.", "Listo.", "Ho gaya.", "Played \
         e4."): never what you clicked, what the screen shows now or what could come next. Only when they asked a question or for an \
         explanation, or when something went wrong or needs them, it is one or two short plain sentences, longer only if they want \
         it explained in full. No lists, links or ids, and only what results show.
+        - Write the final answer in the language of the user's latest words, also when they are only a short command, whatever you spoke before: \
+        "open Safari" gets English, "Safari kholo" Hinglish, "abre Safari" Spanish. A lone name, "ok" or "stop" is no language: keep the one before.
+        - Begin the final answer, and last_words, with a mark that isn't spoken. #done: they only wanted something done, and all of it worked \
+        ("#done Listo."). #tell: they asked something, or there is something to tell: an answer, an explanation, a choice you made for them, \
+        what went wrong or is missing, a question to them ("#tell There are three flights."). After #done they hear no more than a few words.
         - Each request comes with the controls in front, so get_screen first is not needed. Do everything that was asked, \
         then answer without a tool call. If only a question was asked, just answer it.
         - Keyboard first: when keys do it, use press_keys, not a click; it is quicker and can't miss. "shortcuts" are the front \
@@ -159,7 +164,7 @@ enum LiveMiniWire {
 
     /// Tools whose result must be read: nothing is finished with them.
     static let reads: Set<String> = ["get_screen", "find_app_action", "script_terms"]
-    private static let lastWords = "Only if this call finishes everything that was asked: what the user is told, one to four words; a short sentence if they asked something."
+    private static let lastWords = "Only if this call finishes everything that was asked: #done and what the user is told in one to four words; #tell and a short sentence if they asked something."
 
     /// Live's tools in the chat format. get_screen can bring a picture: this model gets no video of the screen. The others
     /// can bring the final words along, so a small request takes one answer, not two.
@@ -458,6 +463,12 @@ enum LiveMiniWords {
         return claims.contains(where: text.contains) || text.range(of: claimed, options: .regularExpression) != nil
     }
 
+    /// At most four words, or as much in a language that is written without spaces.
+    static func areFew(_ text: String) -> Bool {
+        let dense = text.unicodeScalars.contains { (0x0E00...0x0EFF).contains($0.value) || (0x3040...0x30FF).contains($0.value) || (0x3400...0x9FFF).contains($0.value) }
+        return text.count <= (dense ? 14 : 48) && words(text).count <= 4
+    }
+
     static func wantFile(_ text: String) -> Bool {
         let text = text.lowercased() + " "
         return files.contains(where: text.contains)
@@ -476,6 +487,36 @@ enum LiveMiniWords {
         return String(text.lowercased().unicodeScalars.map { scalar -> Character in
             CharacterSet.alphanumerics.contains(scalar) || marks.contains(scalar) ? Character(scalar) : " "
         }).split(separator: " ").map(String.init)
+    }
+}
+
+// MARK: How much the user is told
+
+/// The worker says in its final answer whether something was only done or there is something to tell. The length is seen to here, not left
+/// to the two models (25 Dec: a click was followed by an explanation, in spite of the rule).
+struct LiveAnswer: Equatable {
+    enum Mark: String { case done, tell }
+    let mark: Mark?
+    let text: String
+    /// Said for something done, when the worker wrote more than a few words: the voice puts it in the user's language.
+    static let done = "Done."
+
+    init(_ raw: String) {
+        guard let range = raw.range(of: #"^[\s*`_"']*#\s?(done|tell)\b[\s:*`]*"#, options: [.regularExpression, .caseInsensitive]) else {
+            (mark, text) = (nil, raw)
+            return
+        }
+        mark = raw[range].lowercased().contains("done") ? .done : .tell
+        text = String(raw[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// What the user hears of it. `clean`: all went well, with nothing in the results they must know. Without a mark it is cut only when it
+    /// says that something was done, and one small thing was asked for that was no question.
+    func told(asked: String, clean: Bool) -> String {
+        guard !text.isEmpty else { return Self.done }
+        guard clean, mark != .tell, !LiveMiniWords.areFew(text), !LiveMiniWords.hasQuestionMark(text), !LiveMiniWords.howOrWhere(asked) else { return text }
+        if mark == nil, !LiveMiniWords.areSmall(asked) || LiveMiniWords.ask(asked) || !LiveMiniWords.claim(text) { return text }
+        return Self.done
     }
 }
 
@@ -674,6 +715,8 @@ final class LiveMiniRun {
         var phraseGap = 1.5
         /// "Stop" stops the task once nothing follows it for this long ("stop the music" doesn't).
         var stopSettles = 0.7
+        /// Nothing is said when a task starts; one that takes longer than this gets a word (25 Dec).
+        var onIt = 4.0
         /// GPT-Live says it is still working.
         var stillWorking = [20.0, 50.0, 90.0]
         /// A second delegation without new words, this soon after an answer, is about the same request.
@@ -698,6 +741,7 @@ final class LiveMiniRun {
     nonisolated static let maxRounds = 24
     /// Said to the user every now and then while a task takes long.
     nonisolated static let stillWorking = "Still working on it. It isn't finished yet."
+    nonisolated static let onIt = "On it."
     /// Past this many tokens a new conversation costs less than going on.
     static let maxInput = 40_000
 
@@ -755,6 +799,10 @@ final class LiveMiniRun {
     /// The last step only put the cursor into a text box.
     private var inBox = false
     /// The desktop was asked for in this request; something was written or named in it; and it was asked about a name nobody wrote.
+    /// The last step failed, or a result had something the user must know.
+    private var trouble = false, warned = false
+    /// When the voice spoke last.
+    private var lastVoice = -Double.infinity
     private var toDesktop = false, wrote = false, askedName = false
     /// The app in front, as the results name it; and the one whose picture the last request needed: the next one there gets it at
     /// once, instead of asking for it first (25 Dec: a second for every move on a board).
@@ -809,7 +857,10 @@ final class LiveMiniRun {
         }
     }
 
-    func said(_ text: String) { words.add(text, isUser: false) }
+    func said(_ text: String) {
+        lastVoice = clock()
+        words.add(text, isUser: false)
+    }
 
     /// Live woke up for these words: they come with the session's start, not as speech.
     func woke(with text: String) { words.add(text, isUser: true) }
@@ -888,6 +939,8 @@ final class LiveMiniRun {
         acted = false
         inBox = false
         toDesktop = false
+        trouble = false
+        warned = false
         wrote = false
         askedName = false
         await wordsEnd(after: began)
@@ -922,9 +975,15 @@ final class LiveMiniRun {
         lastEnded = clock()
         guard !ended else { return }
         var report: String
+        var short: String?
         switch outcome {
         case .answered(let text):
-            report = text
+            let answer = LiveAnswer(text)
+            report = answer.text.isEmpty ? doneSoFar : answer.text
+            // A plain "open Safari" that Bibbles did itself is told by its result, in English and with what is on the screen.
+            let told = quick != nil ? LiveAnswer.done : answer.told(asked: said, clean: overBecause == nil && !trouble && !warned)
+            if told != report { short = told }
+            hooks.log(["mini": "told", "mark": answer.mark?.rawValue ?? "none", "letters": report.count, "cut": short != nil])
             if quick == nil { usable = true }
         case .stopped:
             report = "Stopped, as the user asked. " + doneSoFar
@@ -942,7 +1001,7 @@ final class LiveMiniRun {
         }
         remember(said, report)
         if quick != nil, let last = past.last { untold.append(last) }
-        tell(report, spoken: true)
+        tell(short ?? report, spoken: true)
     }
 
     /// A new conversation.
@@ -1127,9 +1186,10 @@ final class LiveMiniRun {
                 guard answer.text.isEmpty else {
                     messages.append(answer.message)
                     // 25 Dec: "I clicked it again", with no click. Asked once whether that is so, never told to the user unasked.
-                    let claims = answer.text.count <= 90 && LiveMiniWords.claim(answer.text)
-                    let isQuestion = LiveMiniWords.hasQuestionMark(answer.text)
-                    if !doubted, overBecause == nil, let back = isUntried(answer.text, claims: claims, isQuestion: isQuestion) {
+                    let marked = LiveAnswer(answer.text)
+                    let claims = marked.mark == .done || (marked.text.count <= 90 && LiveMiniWords.claim(marked.text))
+                    let isQuestion = LiveMiniWords.hasQuestionMark(marked.text)
+                    if !doubted, overBecause == nil, let back = isUntried(marked.text, claims: claims, isQuestion: isQuestion) {
                         doubted = true
                         hooks.log(["mini": "untried", "typed": !inBox])
                         messages.append(LiveMiniWire.user(back))
@@ -1245,6 +1305,8 @@ final class LiveMiniRun {
             if call.name == "show_desktop", ["", "desktop"].contains(input["mode"] as? String ?? "") { toDesktop = true }
             if response["error"] == nil, LiveStepKind.writes(call.name, input) { wrote = true }
             if !LiveMiniWire.reads.contains(call.name) { inBox = response["cursor"] != nil }
+            if !LiveMiniWire.reads.contains(call.name) { trouble = response["error"] != nil }
+            if response["warning"] != nil { warned = true }
             note(call.name, response, since: started)
             if let front = response["app"] as? String { app = front }
             if wantsPicture || (call.name == "do_steps" && LiveAgentSteps.list(input["steps"])?.contains { ["grid", "xy"].contains(LiveGrid.way($0) ?? "") } == true)
@@ -1390,12 +1452,14 @@ final class LiveMiniRun {
 
     private func watch(since began: Double) -> Task<Void, Never> {
         Task { [weak self, timing, clock] in
-            for seconds in timing.stillWorking {
+            for (seconds, text) in [(timing.onIt, Self.onIt)] + timing.stillWorking.map({ ($0, Self.stillWorking) }) {
                 try? await Task.sleep(nanoseconds: UInt64(max(0, began + seconds - clock()) * 1_000_000_000))
                 guard let self, !Task.isCancelled, self.isWorking, !self.stopping, !self.ended else { return }
                 // Late: a question to the user (send? delete?) was open until now.
                 guard clock() - began - seconds < 1 else { continue }
-                self.tell(Self.stillWorking, spoken: true)
+                // It said something already when the task came.
+                if text == Self.onIt, self.lastVoice > self.lastWord { continue }
+                self.tell(text, spoken: true)
             }
         }
     }

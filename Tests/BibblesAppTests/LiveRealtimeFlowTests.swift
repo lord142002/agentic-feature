@@ -224,5 +224,33 @@ final class LiveRealtimeFlowTests: XCTestCase {
         XCTAssertEqual(flow.lastAnswer["letters"] as? Int, 4)
         XCTAssertFalse("\(flow.lastAnswer)".contains("Haan"))
     }
+
+    func testEachResultSaysHowItIsToBeSaid() {
+        XCTAssertTrue(LiveRealtime.how("Listo.").contains("not a word more"))
+        XCTAssertFalse(LiveRealtime.how("There are three flights from Delhi to Goa today.").contains("not a word more"))
+        for text in ["Listo.", "There are three flights from Delhi to Goa today."] { XCTAssertTrue(LiveRealtime.how(text).contains("language of the user's latest words")) }
+    }
+
+    func testTheVoiceIsTheChosenOne() throws {
+        let before = UserDefaults.standard.string(forKey: LiveVoice.key)
+        defer {
+            UserDefaults.standard.set(before, forKey: LiveVoice.key)
+            LiveVoice.isRefused = false
+        }
+        func realtime() -> String? { ((LiveRealtime.session(.plain)["audio"] as? [String: Any])?["output"] as? [String: Any])?["voice"] as? String }
+        func live() -> [String: Any]? { (GPTLive.cascadeSessionBody(sdp: "v=0")["session"] as? [String: Any])?["audio"] as? [String: Any] }
+        UserDefaults.standard.removeObject(forKey: LiveVoice.key)
+        XCTAssertEqual(realtime(), "marin")
+        XCTAssertNil(live())
+        UserDefaults.standard.set("cedar", forKey: LiveVoice.key)
+        XCTAssertEqual(realtime(), "cedar")
+        XCTAssertEqual((live()?["output"] as? [String: Any])?["voice"] as? String, "cedar")
+        XCTAssertTrue(LiveVoice.refuses(400, Data("Invalid value for audio.output.voice".utf8)))
+        XCTAssertFalse(LiveVoice.refuses(400, Data("Unknown tool".utf8)))
+        // Refused: the default speaks, and the same reason isn't tried again.
+        LiveVoice.isRefused = true
+        XCTAssertEqual(realtime(), "marin")
+        XCTAssertFalse(LiveVoice.refuses(400, Data("voice".utf8)))
+    }
 }
 #endif

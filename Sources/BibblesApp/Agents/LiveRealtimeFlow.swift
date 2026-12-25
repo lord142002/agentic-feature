@@ -7,11 +7,29 @@ import Foundation
 //
 // Kept free of AppKit and WebRTC so it can be tested on its own.
 
+/// OpenAI's voices for the cascade (Settings → Voice → Live voice). A session keeps the one it started with.
+enum LiveVoice: String, CaseIterable, Identifiable {
+    case marin, cedar, coral, sage, ash
+
+    static let key = "bibbles.liveVoice"
+    /// OpenAI didn't take the chosen one: the default speaks until Bibbles starts again.
+    static var isRefused = false
+    static var chosen: LiveVoice { LiveVoice(rawValue: UserDefaults.standard.string(forKey: key) ?? "") ?? .marin }
+    static var current: LiveVoice { isRefused ? .marin : chosen }
+
+    var id: String { rawValue }
+    var title: String { rawValue.capitalized }
+
+    /// Whether a refused start was about the voice.
+    static func refuses(_ status: Int, _ body: Data) -> Bool {
+        current != .marin && [400, 422].contains(status) && String(decoding: body.prefix(4_000), as: UTF8.self).lowercased().contains("voice")
+    }
+}
+
 enum LiveRealtime {
     static let endpoint = URL(string: "https://api.openai.com/v1/realtime/calls")!
     static let model = "gpt-realtime-2.1-mini"
     static let name = "GPT Realtime 2.1 Mini"
-    static let voice = "marin"
     /// Writes out what the user said, for the worker and for the checks that read the user's own words.
     static let transcriber = "gpt-transcribe"
     static let tool = "do_on_mac"
@@ -31,10 +49,10 @@ enum LiveRealtime {
         anything on the Mac yourself. The tool do_on_mac does both, and it is the only way anything gets done.
 
         # Language
-        - Reply in the language of the user's last full sentence. Hindi, or Hindi mixed with English, gets Hinglish: simple \
-        spoken Hindi with the everyday English words. English gets English.
-        - Change the language only when the user says a full sentence in another one, or asks for it. An accent, a name or a \
-        single word is no reason.
+        - Reply in the language of the user's latest words, also when they are only a short command: "Open Safari" gets English, "Safari kholo" \
+        gets Hinglish, "Abre Safari" gets Spanish. It is so for every language, whatever was spoken before.
+        - Hindi, or Hindi mixed with English, gets Hinglish: simple spoken Hindi with the everyday English words. English gets English, never Hinglish.
+        - Words that tell no language, such as a lone name, "ok" or "stop", change nothing, and neither does an accent: keep the one before.
 
         # Style
         Warm and quick, like a friend sitting next to them who doesn't talk much. For anything done on the Mac one to three words \
@@ -50,14 +68,14 @@ enum LiveRealtime {
         the tool looks at their screen and points at it, and you don't know what their screen looks like;
         - answers a question that came with a result; or adds to, changes or stops what is running ("stop", "ruko", "bas").
         In request put the user's exact words, in their language, with nothing left out and nothing added.
-        Before the call say one word at most, such as "Haan." or "Okay.", never a sentence such as "Let me open that for you"; for a stop say nothing. Never repeat what they asked \
+        Before the call say nothing at all, not even "Okay": call it at once. If the work takes long, you are told to say a word. Never repeat what they asked \
         for. Then wait in silence: work takes from a second to a minute, and the result comes by itself. While it runs, never guess it, never \
         say that something is open, done, missing or not found, and don't call the tool again for the same words. If it is your turn while it still \
         runs and the user asked nothing new, call wait_for_user: don't tell them that it is running, or to wait.
         You don't know what is on this Mac: which apps, files and sites there are, what a button looks like, whether something worked. Say \
         such a thing only when a result said it, and add nothing of your own to a result: no names, places, reasons or tips that aren't in it.
-        When a result comes, tell the user right away, in their language. Something small that worked (a click, a page opened, text \
-        typed, a move played): one to three words, such as "Ho gaya.", "Khul gaya." or "Done.", and nothing about what is on the \
+        When a result comes, tell the user right away, in the language of their latest words. Something small that worked (a click, a page opened, text \
+        typed, a move played): one to three words, such as "Done.", "Listo." or "Ho gaya.", and nothing about what is on the \
         screen, what you will do next or whether they need anything else. If they asked for information or an explanation, tell \
         them what the result says. If it failed or only a part is done, say that plainly in one short sentence, \
         without offering to try again. If it asks something, ask \
@@ -89,7 +107,7 @@ enum LiveRealtime {
     ]
 
     static func session(_ form: Form) -> [String: Any] {
-        var audio: [String: Any] = ["output": ["voice": voice]]
+        var audio: [String: Any] = ["output": ["voice": LiveVoice.current.rawValue]]
         var session: [String: Any] = ["type": "realtime", "model": model, "instructions": instructions, "tools": tools, "tool_choice": "auto"]
         if form != .plain {
             var input: [String: Any] = ["noise_reduction": ["type": "far_field"], "turn_detection": turns(answers: true)]
@@ -182,6 +200,12 @@ enum LiveRealtime {
 
     static func note(_ text: String) -> [String: Any] {
         create(["type": "message", "role": "system", "content": [["type": "input_text", "text": text]]])
+    }
+
+    /// Goes with each result: what was said once at the start is soon forgotten.
+    static func how(_ text: String) -> String {
+        LiveMiniWords.areFew(text) ? "\n(Say just this and not a word more, in the language of the user's latest words.)"
+            : "\n(Say this in the language of the user's latest words, and add nothing.)"
     }
 
     static func output(_ call: String, _ text: String) -> [String: Any] {
@@ -455,12 +479,13 @@ struct LiveRealtimeFlow {
 
     /// What Bibbles has to say about a task → what goes to the voice at once. `moreComes`: the newest task is still to be done.
     mutating func tell(_ text: String, spoken: Bool, moreComes: Bool, now: Double) -> [[String: Any]] {
-        if text == LiveMiniRun.stillWorking {
+        if text == LiveMiniRun.stillWorking || text == LiveMiniRun.onIt {
             // Out of date by the time it could be said.
             guard !owes, !answering, speechBegan == nil, soundBegan == nil else { return [] }
             owe()
             owesWords = true
-            return [LiveRealtime.note("Not a result: it still works on the task. Say two or three words in the user's language, such as \"Bas, thoda aur\" or \"Almost there\", and nothing else.")]
+            if text == LiveMiniRun.onIt { return [LiveRealtime.note("Not a result: the task takes a moment. Say one or two words in the language of the user's latest words, that you're on it, and nothing else.")] }
+            return [LiveRealtime.note("Not a result: it still works on the task. Say two or three words in the user's language, that it is almost there, and nothing else.")]
         }
         var done = pending
         let next = moreComes && done.count > 1 ? done.removeLast() : nil
@@ -468,6 +493,7 @@ struct LiveRealtimeFlow {
         if rests, pending.isEmpty { answers(true) }
         var sends = silent + done.dropLast().map { LiveRealtime.output($0, "Done together with the next one: see its result.") }
         silent = []
+        let text = spoken ? text + LiveRealtime.how(text) : text
         if let last = done.last { sends.append(LiveRealtime.output(last, text)) } else { sends.append(LiveRealtime.note("A result to tell the user: " + text)) }
         if spoken { owe() }
         return sends

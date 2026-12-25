@@ -1598,6 +1598,10 @@ extension GeneralPage {
 
 private struct VoicePage: View {
     @ObservedObject var model: SettingsModel
+    #if BIBBLES_DEVELOPER
+    @AppStorage(LiveVoice.key) private var liveVoice = LiveVoice.marin
+    @StateObject private var sample = LiveVoiceSample()
+    #endif
     private let speeds: [Double] = [0.75, 1.0, 1.25, 1.5]
     private let columns = [GridItem(.adaptive(minimum: 140, maximum: 200), spacing: 14)]
 
@@ -1652,6 +1656,25 @@ private struct VoicePage: View {
                 .font(.system(size: 12)).foregroundStyle(.white.opacity(0.45))
                 .padding(.leading, 6).padding(.top, 12).padding(.bottom, 22)
 
+            #if BIBBLES_DEVELOPER
+            SectionLabel(text: "Live voice")
+            LazyVGrid(columns: columns, spacing: 14) {
+                ForEach(LiveVoice.allCases) { voice in liveVoiceCard(voice) }
+            }
+            .onDisappear { sample.stop() }
+            if let message = sample.message {
+                Label(message, systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(Color.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 6).padding(.top, 12)
+            }
+            Text("For Live, from the next time you start it. The first sample of a voice uses your OpenAI key; after that it plays from this Mac.")
+                .font(.system(size: 12)).foregroundStyle(.white.opacity(0.45))
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.leading, 6).padding(.top, 12).padding(.bottom, 22)
+            #endif
+
             SectionLabel(text: "Check")
             Card {
                 SettingRow(title: "Test voice", detail: "Generates a short spoken line through Bibbles Cloud.") {
@@ -1662,16 +1685,31 @@ private struct VoicePage: View {
     }
 
     private func voiceCard(id: String, name: String) -> some View {
-        let selected = model.voiceID == id
-        let info = VoiceStyle.info(for: id)
         let title = name.components(separatedBy: " (").first ?? name
-        let playing = model.previewingVoiceID == id
-        return Button {
+        return card(VoiceStyle.info(for: id), title: title, selected: model.voiceID == id, playing: model.previewingVoiceID == id) {
             // Saved under "bibbles.geminiVoice"; used for every language.
             OpenRouterSpeech.englishVoice = id
             model.voiceID = id
             model.previewVoice(id)
-        } label: {
+        }
+    }
+
+    #if BIBBLES_DEVELOPER
+    private func liveVoiceCard(_ voice: LiveVoice) -> some View {
+        let isLoading = sample.playing == voice && sample.isLoading
+        var info = VoiceStyle.info(for: voice)
+        if isLoading { info.tagline = "Loading…" }
+        return card(info, title: voice.title, selected: liveVoice == voice, playing: sample.playing == voice && !isLoading) {
+            liveVoice = voice
+            LiveVoice.isRefused = false
+            sample.play(voice)
+        }
+    }
+    #endif
+
+    private func card(_ info: (symbol: String, tagline: String, color: Color), title: String, selected: Bool, playing: Bool,
+                      action: @escaping () -> Void) -> some View {
+        Button(action: action) {
             VStack(spacing: 10) {
                 Image(systemName: info.symbol)
                     .font(.system(size: 30, weight: .semibold))
@@ -1720,6 +1758,18 @@ private struct VoicePage: View {
 }
 
 private enum VoiceStyle {
+    #if BIBBLES_DEVELOPER
+    static func info(for voice: LiveVoice) -> (symbol: String, tagline: String, color: Color) {
+        switch voice {
+        case .marin: return ("water.waves", "Default", Color(red: 0.38, green: 0.86, blue: 0.82))
+        case .cedar: return ("tree.fill", "Tap to hear", Color(red: 0.49, green: 0.85, blue: 0.6))
+        case .coral: return ("fish.fill", "Tap to hear", Color(red: 0.996, green: 0.49, blue: 0.56))
+        case .sage: return ("leaf.fill", "Tap to hear", Color(red: 0.72, green: 0.82, blue: 0.5))
+        case .ash: return ("flame.fill", "Tap to hear", Color(red: 1.0, green: 0.74, blue: 0.38))
+        }
+    }
+    #endif
+
     static func info(for id: String) -> (symbol: String, tagline: String, color: Color) {
         switch id {
         case "Kore": return ("waveform", "Firm & clear", BibblesStyle.accentSecondary)
@@ -2277,81 +2327,7 @@ private struct DeveloperPage: View {
                     keyRow(slot)
                 }
             }
-            SectionLabel(text: "Live")
-            Card {
-                SettingRow(title: "Live voice model",
-                           detail: "Listens and watches your screen while Live is on. Gemini uses your Gemini API (AI Studio) key "
-                               + "(3.8 Live falls back to the Vertex key only when no AI Studio key is saved); "
-                               + "Qwen uses your EmpirioLabs key; GPT-Live uses your OpenAI key, with GPT Sol 6.2 "
-                               + "(medium thinking) doing the task.") {
-                    Picker("", selection: $liveVoiceModel) {
-                        Text("Gemini 3.8 Live · AI Studio key").tag(LiveVoiceModel.gemini)
-                        Text("Gemini Live 1 · AI Studio key").tag(LiveVoiceModel.geminiLive1)
-                        Text("Gemini Live Duplex 1 · AI Studio key").tag(LiveVoiceModel.geminiDuplex1)
-                        Text("Qwen 3.8 Omni Flash Realtime · EmpirioLabs").tag(LiveVoiceModel.qwen)
-                        Text("GPT-Live 1.2 + GPT Sol 6.2 · OpenAI key").tag(LiveVoiceModel.gptLive)
-                    }
-                    .labelsHidden()
-                    .frame(width: 280)
-                    .accessibilityLabel("Live voice model")
-                }
-                if liveVoiceModel == LiveVoiceModel.gptLive {
-                    RowDivider()
-                    SettingRow(title: "Deep sleep (Silero VAD)",
-                               detail: "After a quiet spell with no task working, GPT-Live's session closes, so nothing is billed or "
-                                   + "sent. Silero VAD listens on this Mac; when you speak, your words are written out "
-                                   + "(gpt-transcribe, any language) and Live wakes with the conversation so far.") {
-                        Toggle("", isOn: $liveSleep)
-                            .toggleStyle(.switch)
-                            .labelsHidden()
-                            .accessibilityLabel("Deep sleep")
-                    }
-                    if liveSleep {
-                        RowDivider()
-                        SettingRow(title: "Sleep after", detail: "Quiet time before Live sleeps. A task that is working keeps it awake.") {
-                            Picker("", selection: $liveSleepAfter) {
-                                ForEach(LiveSleepSettings.choices, id: \.self) { seconds in
-                                    Text(seconds < 60 ? "\(seconds) s" : "\(seconds / 60) min").tag(seconds)
-                                }
-                            }
-                            .labelsHidden()
-                            .frame(width: 110)
-                            .accessibilityLabel("Sleep after")
-                        }
-                    }
-                    RowDivider()
-                    SettingRow(title: "Live cascade (test)",
-                               detail: "Off: Live works as it does now, with GPT Sol 6.2. On: one model hears and speaks, and a low-cost one "
-                                   + "does each task. It reads the controls in front and, while you share the screen, gets a picture of the "
-                                   + "window when a task needs one. If it can't be reached, Live goes on with Sol. "
-                                   + "Used the next time Live starts.") {
-                        Toggle("", isOn: $liveCascade)
-                            .toggleStyle(.switch)
-                            .labelsHidden()
-                            .accessibilityLabel("Live cascade")
-                    }
-                    if liveCascade {
-                        RowDivider()
-                        SettingRow(title: "Cascade models",
-                                   detail: "Who hears and speaks + who does the tasks. GPT-Live is billed by the minute; Realtime Mini by what "
-                                       + "is said, so silence costs nothing. MiniMax uses your OpenRouter key, Haiku your Anthropic key, and both "
-                                       + "voices your OpenAI key.") {
-                            Picker("", selection: $liveCascadePair) {
-                                ForEach(LiveCascadePair.allCases) { pair in Text(pair.title).tag(pair) }
-                            }
-                            .labelsHidden()
-                            .frame(width: 280)
-                            .accessibilityLabel("Cascade models")
-                        }
-                        if !controls.hasKey(liveCascadePair.worker == .haiku ? .anthropic : .openrouter) {
-                            AccountNotice(message: "Add your \(liveCascadePair.worker.keyName) key above. Until then Live stays on GPT Sol 6.2.",
-                                          isError: true)
-                                .padding(.horizontal, 22)
-                                .padding(.bottom, 16)
-                        }
-                    }
-                }
-            }
+            if LiveCascadeSettings.showsOptions { liveSection }
             SectionLabel(text: "Connected apps")
             Card {
                 SettingRow(title: "Connected apps", detail: "Connect Notion, Gmail and more in Settings → Connected apps.") {
@@ -2489,6 +2465,85 @@ private struct DeveloperPage: View {
 
     /// The model pickers agent tasks used before Jev sized them.
     private static let agentFeatures: Set<ModelFeature> = [.agentPlanner, .agentBackup, .screenAgent]
+
+    /// Live's models, its sleep and the cascade.
+    @ViewBuilder private var liveSection: some View {
+        SectionLabel(text: "Live")
+        Card {
+            SettingRow(title: "Live voice model",
+                       detail: "Listens and watches your screen while Live is on. Gemini uses your Gemini API (AI Studio) key "
+                           + "(3.8 Live falls back to the Vertex key only when no AI Studio key is saved); "
+                           + "Qwen uses your EmpirioLabs key; GPT-Live uses your OpenAI key, with GPT Sol 6.2 "
+                           + "(medium thinking) doing the task.") {
+                Picker("", selection: $liveVoiceModel) {
+                    Text("Gemini 3.8 Live · AI Studio key").tag(LiveVoiceModel.gemini)
+                    Text("Gemini Live 1 · AI Studio key").tag(LiveVoiceModel.geminiLive1)
+                    Text("Gemini Live Duplex 1 · AI Studio key").tag(LiveVoiceModel.geminiDuplex1)
+                    Text("Qwen 3.8 Omni Flash Realtime · EmpirioLabs").tag(LiveVoiceModel.qwen)
+                    Text("GPT-Live 1.2 + GPT Sol 6.2 · OpenAI key").tag(LiveVoiceModel.gptLive)
+                }
+                .labelsHidden()
+                .frame(width: 280)
+                .accessibilityLabel("Live voice model")
+            }
+            if liveVoiceModel == LiveVoiceModel.gptLive {
+                RowDivider()
+                SettingRow(title: "Deep sleep (Silero VAD)",
+                           detail: "After a quiet spell with no task working, GPT-Live's session closes, so nothing is billed or "
+                               + "sent. Silero VAD listens on this Mac; when you speak, your words are written out "
+                               + "(gpt-transcribe, any language) and Live wakes with the conversation so far.") {
+                    Toggle("", isOn: $liveSleep)
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .accessibilityLabel("Deep sleep")
+                }
+                if liveSleep {
+                    RowDivider()
+                    SettingRow(title: "Sleep after", detail: "Quiet time before Live sleeps. A task that is working keeps it awake.") {
+                        Picker("", selection: $liveSleepAfter) {
+                            ForEach(LiveSleepSettings.choices, id: \.self) { seconds in
+                                Text(seconds < 60 ? "\(seconds) s" : "\(seconds / 60) min").tag(seconds)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 110)
+                        .accessibilityLabel("Sleep after")
+                    }
+                }
+                RowDivider()
+                SettingRow(title: "Live cascade (test)",
+                           detail: "Off: Live works as it does now, with GPT Sol 6.2. On: one model hears and speaks, and a low-cost one "
+                               + "does each task. It reads the controls in front and, while you share the screen, gets a picture of the "
+                               + "window when a task needs one. If it can't be reached, Live goes on with Sol. "
+                               + "Used the next time Live starts.") {
+                    Toggle("", isOn: $liveCascade)
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .accessibilityLabel("Live cascade")
+                }
+                if liveCascade {
+                    RowDivider()
+                    SettingRow(title: "Cascade models",
+                               detail: "Who hears and speaks + who does the tasks. GPT-Live is billed by the minute; Realtime Mini by what "
+                                   + "is said, so silence costs nothing. MiniMax uses your OpenRouter key, Haiku your Anthropic key, and both "
+                                   + "voices your OpenAI key.") {
+                        Picker("", selection: $liveCascadePair) {
+                            ForEach(LiveCascadePair.allCases) { pair in Text(pair.title).tag(pair) }
+                        }
+                        .labelsHidden()
+                        .frame(width: 280)
+                        .accessibilityLabel("Cascade models")
+                    }
+                    if !controls.hasKey(liveCascadePair.worker == .haiku ? .anthropic : .openrouter) {
+                        AccountNotice(message: "Add your \(liveCascadePair.worker.keyName) key above. Until then Live stays on GPT Sol 6.2.",
+                                      isError: true)
+                            .padding(.horizontal, 22)
+                            .padding(.bottom, 16)
+                    }
+                }
+            }
+        }
+    }
 
     /// What the agent's models are fixed to, while they are locked.
     private var lockedModelsNote: String {

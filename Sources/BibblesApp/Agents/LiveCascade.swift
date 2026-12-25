@@ -4,8 +4,12 @@ import Foundation
 /// Settings → Developer → Live cascade: MiniMax (or Haiku) does Live's tasks instead of Sol (`LiveMiniRun`).
 enum LiveCascadeSettings {
     static let enabledKey = "bibbles.dev.liveCascade"
-    /// Off unless turned on: Live then works exactly as it does without the cascade.
-    static var enabled: Bool { UserDefaults.standard.bool(forKey: enabledKey) }
+    /// Always on while Settings → Developer → Live is hidden (25 Dec), whatever was chosen there before. With the section shown, the switch
+    /// decides; off, Live works exactly as it does without the cascade.
+    static var enabled: Bool { !showsOptions || UserDefaults.standard.bool(forKey: enabledKey) }
+
+    /// Hidden, so that nobody changes Live's models by accident. The pair chosen last stays in use.
+    static let showsOptions = false
 
     static let pairKey = "bibbles.dev.liveCascadePair"
     static var pair: LiveCascadePair { LiveCascadePair(rawValue: UserDefaults.standard.string(forKey: pairKey) ?? "") ?? .gptLiveMiniMax }

@@ -117,7 +117,7 @@ final class LiveCascadeTests: XCTestCase {
         run.delegated("d1")
         await finish(run)
         XCTAssertEqual(steps, ["open_app"])
-        XCTAssertEqual(told, ["Clicked"], "what the tool says it did, not what was asked for")
+        XCTAssertEqual(told, [LiveAnswer.done], "a word is enough for that")
     }
 
     func testTheFinalWordsComeWithTheLastStepOnlyIfItWorked() async {
@@ -385,5 +385,37 @@ final class LiveCascadeTests: XCTestCase {
         XCTAssertFalse(LiveStepKind.writes("click", ["name": "Create"]))
         XCTAssertFalse(LiveStepKind.writes("do_steps", ["steps": [["action": "press", "name": "Create"]]]))
     }
+
+    // MARK: How much the user is told
+
+    func testTheMarkIsReadAndNeverTold() {
+        XCTAssertEqual(LiveAnswer("#done Listo.").text, "Listo.")
+        XCTAssertEqual(LiveAnswer(" **#TELL:** Three flights.").text, "Three flights.")
+        XCTAssertEqual(LiveAnswer("#tell\nThree flights.").mark, .tell)
+        XCTAssertNil(LiveAnswer("The tag is #done now").mark)
+        XCTAssertEqual(LiveAnswer("#donetsk is a tag").text, "#donetsk is a tag")
+    }
+
+    /// 25 Dec: a click was followed by an explanation.
+    func testSomethingDoneIsToldInAFewWords() {
+        let long = "I clicked the Inspector button and the panel is open on the right now."
+        XCTAssertEqual(LiveAnswer("#done " + long).told(asked: "click the inspector", clean: true), LiveAnswer.done)
+        XCTAssertEqual(LiveAnswer(long).told(asked: "click the inspector", clean: true), LiveAnswer.done)
+        for words in ["Listo.", "Kar diya.", "Played e4.", "できました。"] { XCTAssertEqual(LiveAnswer("#done " + words).told(asked: "x", clean: true), words) }
+        XCTAssertEqual(LiveAnswer("#done ボタンをクリックしてパネルを開きました。").told(asked: "開いて", clean: true), LiveAnswer.done)
+        XCTAssertEqual(LiveAnswer("#done").told(asked: "x", clean: true), LiveAnswer.done)
+    }
+
+    func testWhatTheUserMustKnowIsNeverCut() {
+        let long = "I opened the page, but the sixth column isn't there, so nothing is clicked."
+        XCTAssertEqual(LiveAnswer("#tell " + long).told(asked: "click it", clean: true), long)
+        XCTAssertEqual(LiveAnswer("#done " + long).told(asked: "click it", clean: false), long)
+        XCTAssertEqual(LiveAnswer("#done I opened the list. Which one do you want?").told(asked: "open it", clean: true), "I opened the list. Which one do you want?")
+        // No mark: only what plainly says that something was done, and never the answer to a question.
+        XCTAssertEqual(LiveAnswer("El vuelo más barato cuesta 80 euros.").told(asked: "busca vuelos", clean: true), "El vuelo más barato cuesta 80 euros.")
+        XCTAssertEqual(LiveAnswer("I clicked it and it plays the song again.").told(asked: "what did you do?", clean: true), "I clicked it and it plays the song again.")
+    }
+
+    func testTheCascadeIsOnWhileItsOptionsAreHidden() { XCTAssertTrue(LiveCascadeSettings.showsOptions || LiveCascadeSettings.enabled) }
 }
 #endif

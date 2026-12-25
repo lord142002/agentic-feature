@@ -360,6 +360,15 @@ final class GPTLiveAdapter {
                 }
                 if let refusal = refused {
                     Diagnostics.log("gptLive", ["refused": true])
+                    if realtime != nil || miniSession, let status = peer.refusedStatus, LiveVoice.refuses(status, peer.refusedBody) {
+                        LiveVoice.isRefused = true
+                        Diagnostics.log("gptLive", ["voice": "refused", "status": status])
+                        peer.close()
+                        self.peer = nil
+                        deadline?.cancel()
+                        connect(input: input, prepared: nil)
+                        return
+                    }
                     if realtime != nil, let status = peer.refusedStatus, ![401, 429].contains(status) {
                         leaveOutOfRealtime(status, peer.refusedBody)
                         peer.close()
