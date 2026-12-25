@@ -298,5 +298,70 @@ final class LivePicturePlacesTests: XCTestCase {
         XCTAssertFalse(LiveMiniWords.wantsOpen("what is open here"))
         XCTAssertFalse(LiveMiniWords.wantsOpen("woh wala dabao"))
     }
+
+    // MARK: The picture is the window
+
+    /// 25 Dec: a strip 89 points high joined on above a full-screen window; the frame then holds 1311 of 1440 points across.
+    func testAFrameWithMoreThanTheWindowIsNoPictureOfIt() {
+        let size = CGSize(width: 1_440, height: 900)
+        XCTAssertFalse(LiveFeedShape.fits(content: CGRect(x: 0, y: 0, width: 1_311, height: 900), window: size))
+        for content in [CGRect(x: 0, y: 0, width: 1_440, height: 900), CGRect(x: 0, y: 0, width: 2_000, height: 1_250), CGRect(x: 0, y: 0, width: 1_000, height: 624)] {
+            XCTAssertTrue(LiveFeedShape.fits(content: content, window: size), "\(content)")
+        }
+        XCTAssertTrue(LiveFeedShape.fits(content: nil, window: size))
+    }
+
+    func testFullScreenIsTakenFromTheDisplay() {
+        let display = CGRect(x: 0, y: 0, width: 1_512, height: 982)
+        XCTAssertTrue(LiveFeedShape.fills(display, display: display))
+        XCTAssertTrue(LiveFeedShape.fills(CGRect(x: 0, y: 38, width: 1_512, height: 944), display: display))
+        XCTAssertFalse(LiveFeedShape.fills(CGRect(x: 0, y: 0, width: 756, height: 982), display: display))
+        XCTAssertFalse(LiveFeedShape.isInside(CGRect(x: 1_000, y: 0, width: 800, height: 600), display: display))
+        XCTAssertTrue(LiveFeedShape.isStrip(CGRect(x: 0, y: 0, width: 1_512, height: 89), of: display))
+        for other in [display, CGRect(x: 400, y: 300, width: 600, height: 300), CGRect(x: 0, y: 900, width: 1_512, height: 82)] {
+            XCTAssertFalse(LiveFeedShape.isStrip(other, of: display), "\(other)")
+        }
+    }
+
+    // MARK: What a click by its place hit
+
+    func testAClickOnSomethingElseIsSaid() {
+        func told(_ name: String, _ meant: String) -> [String: Any] {
+            var response: [String: Any] = ["ok": "Done"]
+            LiveLanding.tell([LiveLanding(name: name, meant: meant)], in: &response)
+            return response
+        }
+        XCTAssertNotNil(told("Ships from Amazon", "Add to cart")["missed"])
+        XCTAssertNotNil(told("Cart", "Add to cart")["landed_on"])
+        XCTAssertNil(told("Add to Cart", "Add to cart")["landed_on"])
+        XCTAssertNil(told("Add to cart: headphones", "Add to cart")["landed_on"])
+        XCTAssertNil(told("कार्ट में डालें", "कार्ट में डालें")["landed_on"])
+        XCTAssertNil(told(LiveLanding.box, "Search")["missed"])
+        XCTAssertNotNil(told(LiveLanding.box, "Add to cart")["landed_on"])
+        XCTAssertNotNil(told("Photos", "")["landed_on"])
+        XCTAssertNil(told("Photos", "")["missed"])
+        XCTAssertEqual(LiveStuck.sign("do_steps", told("Ships from Amazon", "Add to cart")), .quiet)
+    }
+
+    func testAButtonThatBuysIsNotHitByMistake() {
+        func refusal(_ name: String, _ meant: String) -> String? {
+            LiveLanding.refusal(name: name, meant: meant) { $0.lowercased().contains("buy") }
+        }
+        XCTAssertNotNil(refusal("Buy Now", "Add to cart"))
+        XCTAssertNotNil(refusal("Buy Now", ""))
+        XCTAssertNil(refusal("Buy Now", "buy now"))
+        XCTAssertNil(refusal("Add to cart", "Add to cart"))
+    }
+
+    func testALongPageKeepsItsButtons() {
+        let texts = Array(repeating: true, count: 150), buttons = Array(repeating: false, count: 60)
+        let kept = LivePageCut.kept(texts + buttons, limit: 110)
+        XCTAssertEqual(kept.count, 110)
+        XCTAssertEqual(kept.filter { $0 >= 150 }.count, 60)
+        XCTAssertEqual(kept, kept.sorted())
+        XCTAssertEqual(LivePageCut.kept(buttons + buttons + buttons + texts, limit: 110).filter { $0 >= 180 }.count, 40)
+        XCTAssertEqual(LivePageCut.kept(texts, limit: 110), Array(0..<110))
+        XCTAssertEqual(LivePageCut.kept(buttons, limit: 110).count, 60)
+    }
 }
 #endif

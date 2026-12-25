@@ -106,7 +106,8 @@ enum LiveMiniWire {
         message comes back after that, stop and tell them what the app wants.
         - To drag, do_steps {"action":"drag","from":"c12","to":{"x":500,"y":800}}: each end is an id, or x and y on the picture.
         - A spot click in do_steps is the last way: give its label exactly as it is written there, and Bibbles finds the control \
-        of that name near the spot.
+        of that name near the spot. "landed_on" in a result is what a click by x and y really hit: if that isn't what was meant, it isn't done.
+        - To go to another tab in a browser, press_keys cmd+1 to cmd+8 for the first to the eighth and cmd+9 for the last.
         - Open a website with open_website: it comes up in front, in a new tab, or in the tab in front if that is still empty. When the \
         user says in this tab, give tab "this". An address said aloud is one word: "cloud \
         bet nine dot com" is cloudbet9.com. Never search the web for an address, and never type it in the browser.
@@ -798,6 +799,8 @@ final class LiveMiniRun {
     private var acted = false
     /// The last step only put the cursor into a text box.
     private var inBox = false
+    /// The last step's click hit something else than it was meant for.
+    private var missed = false
     /// The desktop was asked for in this request; something was written or named in it; and it was asked about a name nobody wrote.
     /// The last step failed, or a result had something the user must know.
     private var trouble = false, warned = false
@@ -938,6 +941,7 @@ final class LiveMiniRun {
         needsPicture = false
         acted = false
         inBox = false
+        missed = false
         toDesktop = false
         trouble = false
         warned = false
@@ -1240,6 +1244,10 @@ final class LiveMiniRun {
     /// An answer that gives up too early, and what to say to it (once). 25 Dec: a name box was clicked twice, nothing was typed, and the
     /// user heard that it takes no text; and a site's name that was misheard was asked back with nothing tried.
     private func isUntried(_ answer: String, claims: Bool, isQuestion: Bool) -> String? {
+        if missed, claims {
+            return "(Bibbles) Your last click hit something else than you meant, so this isn't done by it. Click the right one by its id now. If the "
+                + "picture shows that it is done all the same, send your answer once more."
+        }
         if inBox, !claims, !isQuestion {
             return "(Bibbles) The cursor is in the text box you clicked, and nothing was typed. If something was to be written there, type_text "
                 + "now. If not, send your answer once more."
@@ -1254,7 +1262,7 @@ final class LiveMiniRun {
     /// Whether a result leaves nothing to look at: it worked, and nothing came with it that must be read.
     private static func isPlain(_ tool: String, _ response: [String: Any]) -> Bool {
         (LiveStuck.sign(tool, response) == .moved || (response["cursor"] != nil && response["error"] == nil))
-            && !["found", "problems", "skipped", "continuation_required", "stopped_at", "new_popups", "stop", "warning"].contains { response[$0] != nil }
+            && !["found", "problems", "skipped", "continuation_required", "stopped_at", "new_popups", "stop", "warning", "landed_on"].contains { response[$0] != nil }
     }
 
     /// The answer's calls, in order, up to the first that didn't work; every one gets a result. Whether all of them
@@ -1305,6 +1313,7 @@ final class LiveMiniRun {
             if call.name == "show_desktop", ["", "desktop"].contains(input["mode"] as? String ?? "") { toDesktop = true }
             if response["error"] == nil, LiveStepKind.writes(call.name, input) { wrote = true }
             if !LiveMiniWire.reads.contains(call.name) { inBox = response["cursor"] != nil }
+            if !LiveMiniWire.reads.contains(call.name) { missed = response["missed"] != nil }
             if !LiveMiniWire.reads.contains(call.name) { trouble = response["error"] != nil }
             if response["warning"] != nil { warned = true }
             note(call.name, response, since: started)

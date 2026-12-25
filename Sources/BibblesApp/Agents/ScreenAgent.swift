@@ -4767,6 +4767,9 @@ final class ScreenExecutor {
     var known: (@MainActor (_ label: String, _ point: CGPoint) -> (name: String, element: AXUIElement)?)?
     /// Where this run's clicks landed (top-left origin).
     private(set) var clickedAt: [CGPoint] = []
+    /// What this run's clicks by x and y landed on (Live's cascade).
+    private(set) var landings: [LiveLanding] = []
+    var checksLandings = false
     /// A button is held down on the way (a drag, played notes): there, a real movement of the user's does get in between.
     private(set) var holdsMouse = false
     /// Why a click wasn't sent, when it wasn't the target.
@@ -5004,6 +5007,7 @@ final class ScreenExecutor {
         defer { escapesAtStart = outerEscapes }
         clicksThisRun = 0
         clickedAt = []
+        landings = []
         consecutiveFailures = 0
         lastFailedActionKind = nil
         var last = ""
@@ -5205,9 +5209,13 @@ final class ScreenExecutor {
         guard let first = target() else {
             guard clicksUnasked else { return stale }
             let isOff = ScreenAX.value(element, kAXEnabledAttribute) as? Bool == false
+            let isRenamed = ScreenAX.title(element) != originalName, frame = ScreenAX.frame(of: element)
+            let over = frame.flatMap { ScreenAX.ownerAt(CGPoint(x: $0.midX, y: $0.midY)) }
             // Which check it was: kinds only, never a name.
-            Diagnostics.log("screen_agent", ["event": "clickNotPossible", "role": role, "off": isOff,
-                                             "renamed": ScreenAX.title(element) != originalName, "frame": ScreenAX.frame(of: element) != nil])
+            Diagnostics.log("screen_agent", ["event": "clickNotPossible", "role": role, "off": isOff, "renamed": isRenamed, "frame": frame != nil,
+                                             "over": over == getpid() ? "bibbles" : over == app.processIdentifier ? "app" : "other"])
+            if !isOff, !isRenamed, let frame, frame.width > 0, frame.height > 0,
+               let ended = await pressDirectly(element, role: role, name: originalName, label: label, frame: frame, in: app) { return ended.problem }
             return isOff ? "“\(label)” is greyed out right now, so it takes no click. Do first what it needs, or choose something else." : stale
         }
         let titles = [originalName, label, ScreenAX.titleAt(first) ?? ""]
@@ -5220,7 +5228,11 @@ final class ScreenExecutor {
             guard await mayClick("Click “\(sensitive ?? label)”", in: app) else { return "Stopped before clicking." }
         }
         await AgentPointerController.shared.fly(to: first)
-        guard let point = target() else { return stale }
+        guard let point = target() else {
+            if clicksUnasked, ScreenAX.title(element) == originalName, let frame = ScreenAX.frame(of: element),
+               let ended = await pressDirectly(element, role: role, name: originalName, label: label, frame: frame, in: app) { return ended.problem }
+            return stale
+        }
         let previous = ScreenAX.value(element, kAXValueAttribute) as? NSNumber
         let useMouse = field || clicksByPlace || usesMouse || role == "AXRow" || role == "AXCell"
             || Self.menuRoles.contains(role) || role == "AXButton" || role == "AXLink"
@@ -5238,6 +5250,31 @@ final class ScreenExecutor {
             return "The control value has not changed. Check the screen before trying again."
         }
         return nil
+    }
+
+    private struct DirectPress { let problem: String? }
+
+    /// The very control, through Accessibility, when the mouse can't be shown to reach it: some windows (a browser's own bar in full screen)
+    /// name something else at its place. It can't hit a neighbour. nil: it doesn't take that either.
+    private func pressDirectly(_ element: AXUIElement, role: String, name: String, label: String, frame: CGRect,
+                               in app: NSRunningApplication) async -> DirectPress? {
+        guard app.isActive, !stopRequested, !Task.isCancelled, LiveSecurity.inputProblem(in: app) == nil,
+              ScreenAX.value(element, kAXEnabledAttribute) as? Bool != false, LiveSecurity.onDisplay(CGPoint(x: frame.midX, y: frame.midY)) else { return nil }
+        if let denied = [name, label].first(where: { ScreenSafety.neverWord(in: $0) != nil }) { return DirectPress(problem: "Bibbles never presses “\(denied)”") }
+        // One that buys, sends or deletes is only ever clicked where it is seen.
+        guard ScreenSafety.blockedWord(in: name) == nil, ScreenSafety.blockedWord(in: label) == nil else { return nil }
+        if let untilMouseRests, let why = await untilMouseRests() { return DirectPress(problem: why) }
+        let before = ScreenAX.value(element, kAXValueAttribute) as? NSNumber
+        let isField = ScreenAX.textRoles.contains(role)
+        let worked = isField ? AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success : ScreenAX.press(element)
+        Diagnostics.log("screen_agent", ["event": "pressedDirectly", "role": role, "worked": worked])
+        guard worked else { return nil }
+        try? await Task.sleep(nanoseconds: 180_000_000)
+        if isField { return DirectPress(problem: await keyboardProblem(after: element, clickedAt: CGPoint(x: frame.midX, y: frame.midY), in: app)) }
+        if ["AXCheckBox", "AXSwitch"].contains(role), let before, ScreenAX.value(element, kAXValueAttribute) as? NSNumber == before {
+            return DirectPress(problem: "The control value has not changed. Check the screen before trying again.")
+        }
+        return DirectPress(problem: nil)
     }
 
     /// After a click into a text box: nil when typing may follow, and the box is remembered for it (`ScreenBoxFocus`);
@@ -5527,6 +5564,10 @@ final class ScreenExecutor {
             // (its guess at a name) counts only for a nameless icon, such as a send arrow. 22 Dec: Bibbles asked
             // "Click “done”?" before a harmless checkmark that finishes an edit.
             let ownName = ScreenAX.titleAt(target, parent: false) ?? ""
+            if checksLandings, let refused = LiveLanding.refusal(name: ownName, meant: label, isFinal: { ScreenSafety.blockedWord(in: $0) != nil }) {
+                Diagnostics.log("screen_agent", ["event": "spotIsFinal", "label": !label.isEmpty])
+                return refused
+            }
             let nameWord = ScreenSafety.blockedWord(in: underneath)
             let labelWord = ownName.isEmpty ? ScreenSafety.blockedWord(in: label) : nil
             if isFinalStep || nameWord != nil || labelWord != nil {
@@ -5561,6 +5602,12 @@ final class ScreenExecutor {
             // Live's cascade waits for the screen to settle after its last step.
             try? await Task.sleep(nanoseconds: known == nil ? 450_000_000 : 250_000_000)
             clickedTextBox = ScreenAX.textBox(at: target, pid: app.processIdentifier).map { ($0, false) }
+            if checksLandings {
+                let landing = LiveLanding(name: ownName.isEmpty && clickedTextBox != nil ? LiveLanding.box : String(ownName.prefix(80)), meant: label)
+                if !landing.name.isEmpty { landings.append(landing) }
+                Diagnostics.log("screen_agent", ["event": "landed", "named": !ownName.isEmpty, "label": !label.isEmpty,
+                                                 "same": LiveLanding.isSame(landing.name, label), "elsewhere": landing.isElsewhere])
+            }
         case .type(let text):
             // Only into a text box: never type into nothing (a box that didn't open).
             var target: AXUIElement?

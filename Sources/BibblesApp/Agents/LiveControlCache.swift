@@ -487,6 +487,8 @@ final class LiveControlCache {
             found += listed(icons, besides: places.nameless.map(\.frame)).map { ($0.control, $0.element, $0.frame.minY, $0.frame.minX) }
         }
         found.sort { abs($0.top - $1.top) > 6 ? $0.top < $1.top : $0.left < $1.left }
+        // 25 Dec: a shop's page was longer than the list, and its "Buy Now" wasn't in it.
+        if tiles { found = LivePageCut.kept(found.map { $0.control.role == "AXStaticText" }, limit: limit).map { found[$0] } }
         return found.prefix(limit).map { (control: $0.control, element: $0.element) }
     }
 

@@ -26,9 +26,38 @@ private final class WindowSamples: NSObject, SCStreamOutput, SCStreamDelegate {
     private var frames = LatestWindowFrame<CVPixelBuffer>()
     private let privacy: LiveCapturePrivacy?
     private var message: String?
+    /// The window's size, for a feed of one window alone: a frame that holds more than it is no picture of it.
+    private let window: CGSize?
+    private var misfit = false, isMeasured = false
 
-    init(privacy: LiveCapturePrivacy?) {
+    init(privacy: LiveCapturePrivacy?, window: CGSize? = nil) {
         self.privacy = privacy
+        self.window = window
+    }
+
+    /// Its frames hold more than the window: places on them would be wrong, and so would the boxes over passwords.
+    var isMisfit: Bool { lock.withLock { misfit } }
+
+    /// Whether this frame is the window and nothing else. 25 Dec: in full screen a browser's strip of tabs was joined on above the window,
+    /// everything was drawn smaller and lower, and four clicks landed 80 points off.
+    private func fits(_ info: [SCStreamFrameInfo: Any]?) -> Bool {
+        func rect(_ key: SCStreamFrameInfo) -> CGRect? {
+            guard let raw = info?[key] as? NSDictionary else { return nil }
+            return CGRect(dictionaryRepresentation: raw as CFDictionary)
+        }
+        let content = rect(.contentRect)
+        let fits = window.map { LiveFeedShape.fits(content: content, window: $0) } ?? true
+        let isFirst = lock.withLock { () -> Bool in
+            defer { isMeasured = true }
+            if !fits { misfit = true }
+            return !isMeasured
+        }
+        if isFirst, privacy != nil {
+            // Sizes only.
+            Diagnostics.log("gptLive", ["feed": window == nil ? "display" : "window", "fits": fits, "wide": Int(window?.width ?? 0), "high": Int(window?.height ?? 0),
+                                        "content": content.map { "\(Int($0.minX)),\(Int($0.minY)) \(Int($0.width))x\(Int($0.height))" } ?? "none"])
+        }
+        return fits
     }
 
     var protectingVideo: Bool { privacy != nil }
@@ -38,7 +67,7 @@ private final class WindowSamples: NSObject, SCStreamOutput, SCStreamDelegate {
         guard type == .screen, sample.isValid,
               let info = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let status = info.first?[.status] as? Int, SCFrameStatus(rawValue: status) == .complete,
-              let pixels = sample.imageBuffer else { return }
+              let pixels = sample.imageBuffer, fits(info.first) else { return }
         // No expensive work under the reader lock, or on the audio/main queue.
         // An unprotected sample cannot enter the WebRTC slot, even on AX errors.
         let timestamp = sample.presentationTimeStamp.seconds
@@ -134,6 +163,9 @@ final class LiveWindowFeed {
     private var window: ScreenTaskWindow?
     private var bounds: CGRect?
     private var boundary = 0.0
+    /// Windows that can't be taken alone (something of theirs is always joined on), and when the display's way last failed.
+    private var misfits = Set<CGWindowID>()
+    private var displayFailed = Date.distantPast
     private static let context = CIContext(options: [.cacheIntermediates: false])
 
     var videoPrivacyMessage: String? { samples?.videoPrivacyMessage }
@@ -148,13 +180,22 @@ final class LiveWindowFeed {
         }
         boundary = CMClockGetTime(CMClockGetHostTimeClock()).seconds
         if target == window, frame == bounds, (stream != nil || startup != nil),
-           let samples, samples.protectingVideo == protectingVideo, !samples.hasFailed { return }
+           let samples, samples.protectingVideo == protectingVideo, !samples.hasFailed, !samples.isMisfit { return }
+        if target == window, samples?.isMisfit == true { misfits.insert(target.id) }
         stop()
         window = target
         bounds = frame
-        let output = WindowSamples(privacy: protectingVideo ? LiveCapturePrivacy(pid: target.pid, bounds: frame, patience: patience) : nil)
+        // A window as wide as its display (full screen), or one that can't be taken alone: its part of the display, with nothing but the window
+        // on it. There each point of the picture is that point of the screen, whatever else the app has joined to the window.
+        let screens = NSScreen.screens, top = screens.first?.frame.maxY ?? 0
+        let display = screens.map { ScreenTaskWindow.flipped($0.frame, primaryTop: top) }.first { LiveFeedShape.isInside(frame, display: $0) }
+        var byDisplay = false
+        if let display, protectingVideo, Date().timeIntervalSince(displayFailed) > 30 { byDisplay = misfits.contains(target.id) || LiveFeedShape.fills(frame, display: display) }
+        let output = WindowSamples(privacy: protectingVideo ? LiveCapturePrivacy(pid: target.pid, bounds: frame, patience: patience) : nil,
+                                   window: protectingVideo && !byDisplay ? frame.size : nil)
         samples = output
         let owner = target.owner ?? target.pid
+        let isByDisplay = byDisplay
         startup = Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
@@ -165,8 +206,20 @@ final class LiveWindowFeed {
                     await self?.failedStartup(output)
                     return
                 }
-                let filter = SCContentFilter(desktopIndependentWindow: selected)
                 let config = SCStreamConfiguration()
+                let filter: SCContentFilter
+                if isByDisplay, let screen = content.displays.first(where: { LiveFeedShape.isInside(frame, display: $0.frame) }) {
+                    let strips = content.windows.filter {
+                        $0.windowID != target.id && $0.owningApplication?.processID == owner && LiveFeedShape.isStrip($0.frame, of: frame)
+                    }
+                    filter = SCContentFilter(display: screen, including: [selected] + strips)
+                    config.sourceRect = frame.offsetBy(dx: -screen.frame.minX, dy: -screen.frame.minY)
+                    config.ignoreShadowsDisplay = true
+                } else if isByDisplay {
+                    throw ScreenCaptureServiceError.invalidFrame
+                } else {
+                    filter = SCContentFilter(desktopIndependentWindow: selected)
+                }
                 let scale = min(CGFloat(filter.pointPixelScale), 2000 / max(frame.width, frame.height))
                 config.width = max(1, Int((frame.width * scale).rounded()))
                 config.height = max(1, Int((frame.height * scale).rounded()))
@@ -183,8 +236,8 @@ final class LiveWindowFeed {
                 let installed = await self?.install(feed, output: output) ?? false
                 if !installed { try? await feed.stopCapture() }
             } catch {
-                if !Task.isCancelled { Diagnostics.log("screenAgentCapture", ["result": "streamFallback"]) }
-                await self?.failedStartup(output)
+                if !Task.isCancelled { Diagnostics.log("screenAgentCapture", ["result": "streamFallback", "display": isByDisplay]) }
+                await self?.failedStartup(output, byDisplay: isByDisplay && !Task.isCancelled)
             }
         }
     }
@@ -196,7 +249,9 @@ final class LiveWindowFeed {
         return true
     }
 
-    private func failedStartup(_ output: WindowSamples) {
+    private func failedStartup(_ output: WindowSamples, byDisplay: Bool = false) {
+        // The next try takes the window alone.
+        if byDisplay { displayFailed = Date() }
         if samples === output { stop() }
     }
 

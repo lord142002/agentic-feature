@@ -240,4 +240,90 @@ enum LiveTab {
         return text.removingPercentEncoding ?? text
     }
 }
+
+/// Whether what is captured is the window, all of it and nothing else: only then a place on the picture is that place on the screen.
+enum LiveFeedShape {
+    /// The content of a frame has the window's own shape. A strip joined on above makes it taller, whatever unit it is told in.
+    /// Not told at all: taken as right.
+    static func fits(content: CGRect?, window: CGSize) -> Bool {
+        guard let content, content.width > 0, content.height > 0, window.width > 0, window.height > 0 else { return true }
+        let ratio = (content.width / content.height) / (window.width / window.height)
+        return abs(ratio - 1) <= 0.03
+    }
+
+    static func isInside(_ window: CGRect, display: CGRect) -> Bool {
+        display.insetBy(dx: -1, dy: -1).contains(window)
+    }
+
+    /// Full screen, also below a camera housing.
+    static func fills(_ window: CGRect, display: CGRect) -> Bool {
+        isInside(window, display: display) && window.width >= display.width - 1 && window.height >= display.height * 0.85
+    }
+
+    /// The bar with tabs or tools that an app in full screen keeps as a window of its own, over the top of the real one.
+    static func isStrip(_ other: CGRect, of window: CGRect) -> Bool {
+        window.insetBy(dx: -1, dy: -1).contains(other) && other.width >= window.width * 0.9 && other.height > 0
+            && other.height <= window.height * 0.25 && other.minY <= window.minY + 40
+    }
+}
+
+/// What a click by x and y landed on, against what it was meant for.
+struct LiveLanding: Equatable {
+    /// The name of what is there, and the label the step gave ("" for none).
+    let name: String, meant: String
+    /// What a text box without a name is called.
+    static let box = "a text box"
+
+    private static func words(_ text: String) -> [String] {
+        text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+    }
+
+    /// It is what was meant: its name holds the label, or is a good part of it ("Buy" for "Buy now", not "Cart" for "Add to cart").
+    static func isSame(_ name: String, _ meant: String) -> Bool {
+        let there = words(name), wanted = words(meant)
+        return holds(name, meant) || (there.count * 2 >= wanted.count && holds(meant, name))
+    }
+
+    static func holds(_ name: String, _ part: String) -> Bool {
+        let whole = words(name).joined(separator: " "), part = words(part).joined(separator: " ")
+        return !part.isEmpty && " \(whole) ".contains(" \(part) ")
+    }
+
+    /// Something else was hit: less than half of the words that were meant are there.
+    var isElsewhere: Bool {
+        let wanted = Set(Self.words(meant)), there = Set(Self.words(name))
+        guard name != Self.box, !wanted.isEmpty, !there.isEmpty, !Self.isSame(name, meant) else { return false }
+        return wanted.intersection(there).count * 2 < wanted.count
+    }
+
+    /// What the worker reads about clicks that weren't surely on what was meant. Nothing for the others.
+    static func tell(_ landings: [LiveLanding], in response: inout [String: Any]) {
+        let open = landings.filter { !isSame($0.name, $0.meant) }
+        guard !open.isEmpty else { return }
+        response["landed_on"] = open.map { "“\($0.name)”" }.joined(separator: ", ")
+        let missed = open.filter(\.isElsewhere)
+        guard !missed.isEmpty else { return }
+        response["missed"] = "The click for " + missed.map { "“\($0.meant)”" }.joined(separator: ", ")
+            + " landed on something else, as landed_on says. Look at the picture: unless it did what was asked, put it right now, by id."
+    }
+
+    /// A button that buys, sends or deletes, hit by a click that was meant for something else or didn't say for what. nil: click.
+    static func refusal(name: String, meant: String, isFinal: (String) -> Bool) -> String? {
+        guard !name.isEmpty, name.count <= 40, isFinal(name), !isSame(name, meant) else { return nil }
+        return "At that spot is “\(name)”" + (meant.isEmpty ? "" : ", not “\(meant)”") + ". Nothing was clicked. If the user asked for exactly that button, "
+            + "click it by its id; if not, click what they asked for by its id."
+    }
+}
+
+/// Which of a long page's items are listed: buttons before plain text, but always some of the text.
+enum LivePageCut {
+    static let texts = 40
+
+    static func kept(_ isText: [Bool], limit: Int) -> [Int] {
+        guard isText.count > limit else { return Array(isText.indices) }
+        let words = isText.indices.filter { isText[$0] }, others = isText.indices.filter { !isText[$0] }
+        let room = max(limit - others.count, min(words.count, texts, limit))
+        return (words.prefix(room) + others.prefix(limit - min(room, words.count))).sorted()
+    }
+}
 #endif

@@ -252,5 +252,49 @@ final class LiveRealtimeFlowTests: XCTestCase {
         XCTAssertEqual(realtime(), "marin")
         XCTAssertFalse(LiveVoice.refuses(400, Data("voice".utf8)))
     }
+
+    /// What is said while a task runs is passed on or left alone, never answered aloud (25 Dec: "One moment", "Please wait").
+    func testWordsDuringATaskGetNoSpokenFiller() {
+        func words(_ flow: inout LiveRealtimeFlow) -> [String: Any]? {
+            _ = flow.take(["type": "input_audio_buffer.committed", "item_id": "u1"], now: 1)
+            _ = flow.take(["type": "conversation.item.input_audio_transcription.completed", "item_id": "u1", "transcript": "Open Notes"], now: 1)
+            _ = flow.take(["type": "response.created"], now: 1)
+            _ = flow.take(["type": "response.output_item.done", "item": ["type": "function_call", "name": LiveRealtime.tool, "call_id": "c1", "arguments": "{\"request\":\"Open Notes\"}"]], now: 1)
+            _ = flow.take(["type": "response.done", "response": ["status": "completed"]], now: 2)
+            _ = flow.next(now: 2)
+            _ = flow.take(["type": "input_audio_buffer.committed", "item_id": "u2"], now: 5)
+            _ = flow.take(["type": "conversation.item.input_audio_transcription.completed", "item_id": "u2", "transcript": "haan theek hai"], now: 5)
+            return flow.next(now: 5).last { $0["type"] as? String == "response.create" }
+        }
+        var flow = LiveRealtimeFlow()
+        let first = words(&flow), asked = first?["response"] as? [String: Any]
+        XCTAssertEqual(asked?["tool_choice"] as? String, "required")
+        XCTAssertEqual(asked?["output_modalities"] as? [String], ["text"])
+        // The voice doesn't take it: asked again in the plain way.
+        _ = flow.take(["type": "error", "error": ["code": "invalid_value", "event_id": first?["event_id"] as? String ?? ""]], now: 5.1)
+        let again = flow.next(now: 7).last { $0["type"] as? String == "response.create" }
+        XCTAssertNotNil(again)
+        XCTAssertNil(again?["response"])
+        // The result itself is spoken.
+        _ = flow.take(["type": "response.created"], now: 7)
+        _ = flow.take(["type": "response.done", "response": ["status": "completed"]], now: 7.5)
+        _ = flow.tell("Done.", spoken: true, moreComes: false, now: 8)
+        let result = flow.next(now: 8).last { $0["type"] as? String == "response.create" }
+        XCTAssertNotNil(result)
+        XCTAssertNil(result?["response"])
+    }
+
+    func testOnItIsNotSaidTwice() {
+        for spoke in [true, false] {
+            var flow = LiveRealtimeFlow()
+            _ = flow.take(["type": "input_audio_buffer.speech_started"], now: 1)
+            _ = flow.take(["type": "input_audio_buffer.speech_stopped"], now: 1)
+            _ = flow.take(["type": "response.created"], now: 1)
+            if spoke { _ = flow.take(["type": "response.output_audio_transcript.delta", "delta": "On it."], now: 1) }
+            _ = flow.take(["type": "response.output_item.done", "item": ["type": "function_call", "name": LiveRealtime.tool, "call_id": "c1", "arguments": "{}"]], now: 1)
+            _ = flow.take(["type": "response.done", "response": ["status": "completed"]], now: 2)
+            XCTAssertEqual(flow.tell(LiveMiniRun.onIt, spoken: true, moreComes: false, now: 6).isEmpty, spoke)
+        }
+    }
 }
 #endif

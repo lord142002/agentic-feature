@@ -565,6 +565,11 @@ final class LiveActions {
             cache.refresh()
             found = named()
         }
+        if found == nil {
+            // Not letter for letter: the one control near the spot whose name holds the label.
+            let near = cache.entries.filter { $0.control.role != "AXStaticText" && far($0) <= 200 && LiveLanding.holds($0.control.title, wanted) }
+            if near.count == 1 { found = near.first }
+        }
         guard let found, ScreenAX.frame(of: found.element) != nil else { return nil }
         return (found.control.title, found.element)
     }
@@ -1422,7 +1427,11 @@ final class LiveActions {
         let told = preview.lines.map { keysFirst ? $0.text.replacingOccurrences(of: " (asks you first)", with: "") : $0.text }
         onStep((told.first ?? "Working") + "…")
         activity.beginActing()
+        // A tile given by its row and column may well have a name of its own.
+        let isByPlace = objects.contains { LiveGrid.way($0) == "grid" }
+        executor.checksLandings = keysFirst && !isByPlace
         let result = await executor.run(preview.actions, in: app) { _, _ in }
+        executor.checksLandings = false
         activity.endActing(at: Date())
         if keysFirst, let windowFrame, !executor.clickedAt.isEmpty { landed = (app.processIdentifier, windowFrame, executor.clickedAt, Date()) }
         var response: [String: Any] = ["ok": "Done: " + told.joined(separator: "; ")]
@@ -1433,6 +1442,7 @@ final class LiveActions {
         if let saved = result.savedFile { response["saved"] = saved.lastPathComponent }
         if !skipped.isEmpty { response["skipped"] = skipped.joined(separator: "; ") }
         if keysFirst, executor.isInClickedBox { response["cursor"] = Self.inBox }
+        LiveLanding.tell(executor.landings, in: &response)
         if result.stopped || result.firstError != nil {
             response.removeValue(forKey: "ok")
             response["error"] = result.firstError ?? "Stopped before completing the plan."

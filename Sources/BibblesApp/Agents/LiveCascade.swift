@@ -116,6 +116,8 @@ enum LiveStuck {
         if response["stop"] != nil { return .usersOwn }
         if tool == "get_screen" { return .read }
         if response["verified"] as? Bool == false { return .quiet }
+        // The click hit something else than it was meant for, whatever moved since.
+        if response["missed"] != nil { return .quiet }
         guard response["changes"] as? String == "none visible" else { return .moved }
         // The cursor is in a text box now: that is all such a click does, and the typing after it goes on.
         if response["cursor"] != nil { return .neutral }

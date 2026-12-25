@@ -205,8 +205,11 @@ enum LiveRealtime {
     /// Goes with each result: what was said once at the start is soon forgotten.
     static func how(_ text: String) -> String {
         LiveMiniWords.areFew(text) ? "\n(Say just this and not a word more, in the language of the user's latest words.)"
-            : "\n(Say this in the language of the user's latest words, and add nothing.)"
+            : "\n(Say this in the language of the user's latest words, and add nothing: no reason, guess or next step that isn't in it.)"
     }
+
+    /// An answer without a voice: it can only call a tool (pass the words on, or wait).
+    static let hushed: [String: Any] = ["output_modalities": ["text"], "tool_choice": "required"]
 
     static func output(_ call: String, _ text: String) -> [String: Any] {
         create(["type": "function_call_output", "call_id": call, "output": text])
@@ -266,6 +269,11 @@ struct LiveRealtimeFlow {
     /// A result was sent and hasn't been told to the user yet; or the session's start hasn't been answered; or only the user's
     /// own words, or that it still works: after one answer to those, also a silent one, nothing is owed.
     private var owes = false, owesStart = false, owesWords = false
+    /// The user's words during a task: only passed on or left alone, never answered aloud (25 Dec: "One moment", "Please wait", "Still
+    /// scrolling"). `mayHush`: the voice takes such a request.
+    private var hushes = false, mayHush = true
+    /// It said a word as it started the task that runs: no "On it." after that.
+    private var spokeAtStart = false
     /// While a task runs, the voice doesn't answer every sound by itself (25 Dec: "it's still processing" seven times in three
     /// minutes, each paid for): only what turns out to be words. `mayRest`: the session takes the setting, and does write out.
     private(set) var rests = false
@@ -350,6 +358,7 @@ struct LiveRealtimeFlow {
             bill.response(response)
             lastAnswer = ["voice": "answer", "knows": knows, "task": acted, "letters": letters, "running": pending.count]
             letters = 0
+            if acted { spokeAtStart = spoke }
             // With a new task in it, it spoke of that one: the result is still to be told.
             if knows, owesWords || (acted ? owesStart : spoke) { owes = false }
             knows = false
@@ -377,6 +386,7 @@ struct LiveRealtimeFlow {
                 // Refused: another answer was being made. Once more when that is over.
                 self.asked = nil
                 notBefore = now + 1
+                if hushes, code != "conversation_already_has_active_response" { mayHush = false }
             }
             return [.trouble(code: code), .settle]
         default:
@@ -445,6 +455,7 @@ struct LiveRealtimeFlow {
         silent.append(LiveRealtime.note("The task still runs. If these last words ask for nothing new, call wait_for_user and say nothing."))
         owe()
         owesWords = true
+        hushes = true
     }
 
     /// Results nobody is told about, and settings.
@@ -481,12 +492,13 @@ struct LiveRealtimeFlow {
     mutating func tell(_ text: String, spoken: Bool, moreComes: Bool, now: Double) -> [[String: Any]] {
         if text == LiveMiniRun.stillWorking || text == LiveMiniRun.onIt {
             // Out of date by the time it could be said.
-            guard !owes, !answering, speechBegan == nil, soundBegan == nil else { return [] }
+            guard !owes, !answering, speechBegan == nil, soundBegan == nil, text != LiveMiniRun.onIt || !spokeAtStart else { return [] }
             owe()
             owesWords = true
             if text == LiveMiniRun.onIt { return [LiveRealtime.note("Not a result: the task takes a moment. Say one or two words in the language of the user's latest words, that you're on it, and nothing else.")] }
             return [LiveRealtime.note("Not a result: it still works on the task. Say two or three words in the user's language, that it is almost there, and nothing else.")]
         }
+        spokeAtStart = false
         var done = pending
         let next = moreComes && done.count > 1 ? done.removeLast() : nil
         pending = next.map { [$0] } ?? []
@@ -503,6 +515,7 @@ struct LiveRealtimeFlow {
         owes = true
         owesStart = false
         owesWords = false
+        hushes = false
         tries = 0
         // An answer that is being made now doesn't know it.
         knows = false
@@ -533,7 +546,8 @@ struct LiveRealtimeFlow {
             return sends
         }
         tries += 1
-        let event: [String: Any] = ["type": "response.create", "event_id": GPTLive.eventID()]
+        var event: [String: Any] = ["type": "response.create", "event_id": GPTLive.eventID()]
+        if hushes, mayHush { event["response"] = LiveRealtime.hushed }
         asked = (event["event_id"] as? String ?? "", now)
         sends.append(event)
         return sends
