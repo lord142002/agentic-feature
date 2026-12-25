@@ -27,7 +27,7 @@ final class LiveControlCache {
     private var knownShortcuts: [pid_t: [LiveShortcut]] = [:]
     private var shortcutReads: [pid_t: Int] = [:]
 
-    /// Nameless tiles that stand in rows and columns are listed by their place (MiniMax's steps).
+    /// Nameless tiles that stand in rows and columns are listed by their place (Haiku's steps).
     var namesTiles = false
 
     private var ids = LiveControlIDs<AXUIElement>()
@@ -80,7 +80,7 @@ final class LiveControlCache {
         observer = created
     }
 
-    /// Another app came to the front (MiniMax's steps): what the last one's page did says nothing about it.
+    /// Another app came to the front (Haiku's steps): what the last one's page did says nothing about it.
     func turn(to target: NSRunningApplication) {
         guard target.processIdentifier != app?.processIdentifier else { return }
         attach(target)
@@ -220,7 +220,7 @@ final class LiveControlCache {
         app.flatMap { ScreenAX.element(AXUIElementCreateApplication($0.processIdentifier), kAXFocusedWindowAttribute) }.map { ScreenAX.title($0) }
     }
 
-    /// A step begins (MiniMax's only): notes whether the page was changing by itself already.
+    /// A step begins (Haiku's only): notes whether the page was changing by itself already.
     func stepBegins() {
         let moving = pageItems > 0 && Date().timeIntervalSince(lastChange) < 0.4
         restless = (moving ? windowTitle : nil, moving)

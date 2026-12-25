@@ -3043,7 +3043,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     #if BIBBLES_WEBRTC
     private let liveReply = LiveReplyController()
 
-    /// Live mode: Bibbles keeps listening and starts each task you say as an agent task.
+    /// Live mode: Bibbles keeps listening and does each task you say.
     private func configureLive() {
         let live = agentPanel.entry.realtime
         agentPanel.entry.onToggleLive = { [weak self] in self?.toggleLive() }
@@ -3058,28 +3058,10 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             guard let self else { return }
             if on { self.updateEscapeCapture() } else { self.hotkeys.setEscapeCaptureEnabled(false) }
         }
-        live.isWorking = { [weak self] in self?.activeScreenSession?.isActive == true }
         live.onCaption = { [weak self] in
             guard let self else { return }
             self.liveReply.show(self.agentPanel.entry.realtime.replyCaption)
         }
-        live.onAppPlan = { [weak self] text in
-            guard let self, self.activeScreenSession?.isActive != true else { return false }
-            self.startAgentFromRobot(text)
-            return true
-        }
-        live.onCommand = { [weak self] command, _ in self?.runLiveCommand(command) ?? "" }
-    }
-
-    private func runLiveCommand(_ command: String) -> String {
-        if AgentVoiceCommand.parse(command) == .stop {
-            return "Live is still listening. Press Escape or choose Stop Live to end it."
-        }
-        guard activeScreenSession?.isActive != true else {
-            return "Already working. Wait for this task to finish, then say the next one."
-        }
-        startAgentFromRobot(command)
-        return "Task sent · Listening"
     }
 
     @objc private func toggleLive() {
@@ -3087,7 +3069,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         if live.active {
             stopLive()
         } else {
-            live.start(automaticCommands: true)
+            live.start()
         }
         updateEscapeCapture()
     }

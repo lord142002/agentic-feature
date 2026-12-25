@@ -238,13 +238,10 @@ final class LiveRealtimeFlowTests: XCTestCase {
             LiveVoice.isRefused = false
         }
         func realtime() -> String? { ((LiveRealtime.session(.plain)["audio"] as? [String: Any])?["output"] as? [String: Any])?["voice"] as? String }
-        func live() -> [String: Any]? { (GPTLive.cascadeSessionBody(sdp: "v=0")["session"] as? [String: Any])?["audio"] as? [String: Any] }
         UserDefaults.standard.removeObject(forKey: LiveVoice.key)
         XCTAssertEqual(realtime(), "marin")
-        XCTAssertNil(live())
         UserDefaults.standard.set("cedar", forKey: LiveVoice.key)
         XCTAssertEqual(realtime(), "cedar")
-        XCTAssertEqual((live()?["output"] as? [String: Any])?["voice"] as? String, "cedar")
         XCTAssertTrue(LiveVoice.refuses(400, Data("Invalid value for audio.output.voice".utf8)))
         XCTAssertFalse(LiveVoice.refuses(400, Data("Unknown tool".utf8)))
         // Refused: the default speaks, and the same reason isn't tried again.

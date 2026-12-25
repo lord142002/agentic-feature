@@ -2208,11 +2208,6 @@ private struct DeveloperPage: View {
     @AppStorage(AgentHelp.backupKey) private var agentHelpBackup = AgentHelp.defaultBackup.id
     @AppStorage(AgentNarration.key) private var agentNarration = true
     @AppStorage(ScreenVerifier.key) private var checkTaskAtEnd = true
-    @AppStorage(LiveVoiceModel.key) private var liveVoiceModel = LiveVoiceModel.gemini
-    @AppStorage(LiveSleepSettings.enabledKey) private var liveSleep = true
-    @AppStorage(LiveSleepSettings.afterKey) private var liveSleepAfter = LiveSleepSettings.defaultAfter
-    @AppStorage(LiveCascadeSettings.enabledKey) private var liveCascade = false
-    @AppStorage(LiveCascadeSettings.pairKey) private var liveCascadePair = LiveCascadePair.realtimeHaiku
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -2327,7 +2322,6 @@ private struct DeveloperPage: View {
                     keyRow(slot)
                 }
             }
-            if LiveCascadeSettings.showsOptions { liveSection }
             SectionLabel(text: "Connected apps")
             Card {
                 SettingRow(title: "Connected apps", detail: "Connect Notion, Gmail and more in Settings → Connected apps.") {
@@ -2465,85 +2459,6 @@ private struct DeveloperPage: View {
 
     /// The model pickers agent tasks used before Jev sized them.
     private static let agentFeatures: Set<ModelFeature> = [.agentPlanner, .agentBackup, .screenAgent]
-
-    /// Live's models, its sleep and the cascade.
-    @ViewBuilder private var liveSection: some View {
-        SectionLabel(text: "Live")
-        Card {
-            SettingRow(title: "Live voice model",
-                       detail: "Listens and watches your screen while Live is on. Gemini uses your Gemini API (AI Studio) key "
-                           + "(3.8 Live falls back to the Vertex key only when no AI Studio key is saved); "
-                           + "Qwen uses your EmpirioLabs key; GPT-Live uses your OpenAI key, with GPT Sol 6.2 "
-                           + "(medium thinking) doing the task.") {
-                Picker("", selection: $liveVoiceModel) {
-                    Text("Gemini 3.8 Live · AI Studio key").tag(LiveVoiceModel.gemini)
-                    Text("Gemini Live 1 · AI Studio key").tag(LiveVoiceModel.geminiLive1)
-                    Text("Gemini Live Duplex 1 · AI Studio key").tag(LiveVoiceModel.geminiDuplex1)
-                    Text("Qwen 3.8 Omni Flash Realtime · EmpirioLabs").tag(LiveVoiceModel.qwen)
-                    Text("GPT-Live 1.2 + GPT Sol 6.2 · OpenAI key").tag(LiveVoiceModel.gptLive)
-                }
-                .labelsHidden()
-                .frame(width: 280)
-                .accessibilityLabel("Live voice model")
-            }
-            if liveVoiceModel == LiveVoiceModel.gptLive {
-                RowDivider()
-                SettingRow(title: "Deep sleep (Silero VAD)",
-                           detail: "After a quiet spell with no task working, GPT-Live's session closes, so nothing is billed or "
-                               + "sent. Silero VAD listens on this Mac; when you speak, your words are written out "
-                               + "(gpt-transcribe, any language) and Live wakes with the conversation so far.") {
-                    Toggle("", isOn: $liveSleep)
-                        .toggleStyle(.switch)
-                        .labelsHidden()
-                        .accessibilityLabel("Deep sleep")
-                }
-                if liveSleep {
-                    RowDivider()
-                    SettingRow(title: "Sleep after", detail: "Quiet time before Live sleeps. A task that is working keeps it awake.") {
-                        Picker("", selection: $liveSleepAfter) {
-                            ForEach(LiveSleepSettings.choices, id: \.self) { seconds in
-                                Text(seconds < 60 ? "\(seconds) s" : "\(seconds / 60) min").tag(seconds)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 110)
-                        .accessibilityLabel("Sleep after")
-                    }
-                }
-                RowDivider()
-                SettingRow(title: "Live cascade (test)",
-                           detail: "Off: Live works as it does now, with GPT Sol 6.2. On: one model hears and speaks, and a low-cost one "
-                               + "does each task. It reads the controls in front and, while you share the screen, gets a picture of the "
-                               + "window when a task needs one. If it can't be reached, Live goes on with Sol. "
-                               + "Used the next time Live starts.") {
-                    Toggle("", isOn: $liveCascade)
-                        .toggleStyle(.switch)
-                        .labelsHidden()
-                        .accessibilityLabel("Live cascade")
-                }
-                if liveCascade {
-                    RowDivider()
-                    SettingRow(title: "Cascade models",
-                               detail: "Who hears and speaks + who does the tasks. GPT-Live is billed by the minute; Realtime Mini by what "
-                                   + "is said, so silence costs nothing. MiniMax uses your OpenRouter key, Haiku your Anthropic key, and both "
-                                   + "voices your OpenAI key.") {
-                        Picker("", selection: $liveCascadePair) {
-                            ForEach(LiveCascadePair.allCases) { pair in Text(pair.title).tag(pair) }
-                        }
-                        .labelsHidden()
-                        .frame(width: 280)
-                        .accessibilityLabel("Cascade models")
-                    }
-                    if !controls.hasKey(liveCascadePair.worker == .haiku ? .anthropic : .openrouter) {
-                        AccountNotice(message: "Add your \(liveCascadePair.worker.keyName) key above. Until then Live stays on GPT Sol 6.2.",
-                                      isError: true)
-                            .padding(.horizontal, 22)
-                            .padding(.bottom, 16)
-                    }
-                }
-            }
-        }
-    }
 
     /// What the agent's models are fixed to, while they are locked.
     private var lockedModelsNote: String {

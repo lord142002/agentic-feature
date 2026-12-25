@@ -1492,7 +1492,7 @@ enum ScreenSuggestion {
 /// Faint guide lines every 100 (of 0-1000), numbered on the top and left
 /// edges, drawn on the screenshot so the AI reads x and y exactly.
 enum ScreenGrid {
-    /// `digits`: how high the numbers are at least, in pixels. `pixels`: a line every 100 pixels of the image instead (Live's cascade
+    /// `digits`: how high the numbers are at least, in pixels. `pixels`: a line every 100 pixels of the image instead (Live
     /// with Haiku).
     static func overlay(_ image: CGImage, digits: CGFloat = 10, pixels: Bool = false) -> CGImage? {
         let width = CGFloat(image.width), height = CGFloat(image.height)
@@ -4748,7 +4748,7 @@ final class ScreenExecutor {
     /// Asks before a final action (Send, Buy, Delete…); tests replace it.
     /// The session sets this: the question waits in the agent card (the robot shows a red 1).
     var confirm: @MainActor (String, NSRunningApplication) async -> Bool = { action, app in await ScreenConfirm.ask(action, in: app) }
-    /// Live's cascade: every step goes ahead without that question, as the user asked for it aloud (25 Dec: first clicks, then
+    /// Live: every step goes ahead without that question, as the user asked for it aloud (25 Dec: first clicks, then
     /// Return, scripts, drags, connected apps too). What Bibbles never presses stays so.
     var clicksUnasked = false
 
@@ -4758,16 +4758,16 @@ final class ScreenExecutor {
         return true
     }
 
-    /// Live's cascade: returns once the user's hand has left the mouse alone, so a click waits a moment instead of being given
+    /// Live: returns once the user's hand has left the mouse alone, so a click waits a moment instead of being given
     /// up. nil: go ahead; otherwise why not.
     var untilMouseRests: (@MainActor () async -> String?)?
-    /// Live's cascade: the control of this name at a place, from the list that was read a moment ago. Without it, a click by
+    /// Live: the control of this name at a place, from the list that was read a moment ago. Without it, a click by
     /// place first searches the whole app for its label, up to 2 s for each one that nothing is called (25 Dec: a chess
     /// piece).
     var known: (@MainActor (_ label: String, _ point: CGPoint) -> (name: String, element: AXUIElement)?)?
     /// Where this run's clicks landed (top-left origin).
     private(set) var clickedAt: [CGPoint] = []
-    /// What this run's clicks by x and y landed on (Live's cascade).
+    /// What this run's clicks by x and y landed on (Live).
     private(set) var landings: [LiveLanding] = []
     var checksLandings = false
     /// A button is held down on the way (a drag, played notes): there, a real movement of the user's does get in between.
@@ -4845,7 +4845,7 @@ final class ScreenExecutor {
         stopFlag = true
     }
 
-    /// Opens an address in the browser's tab in front, as a person does: the address field, the address, Return (Live's cascade).
+    /// Opens an address in the browser's tab in front, as a person does: the address field, the address, Return (Live).
     /// nil: it is on its way; otherwise why not, and the tab shows what it did before.
     func openInTab(_ address: String, in app: NSRunningApplication) async -> String? {
         func blocked() -> Bool { stopRequested || Task.isCancelled || !app.isActive || LiveSecurity.inputProblem(in: app) != nil }
@@ -5100,7 +5100,7 @@ final class ScreenExecutor {
         for attempt in 0..<5 {
             if attempt > 0 { try? await Task.sleep(nanoseconds: 350_000_000) }
             if stopRequested || Task.isCancelled { return .noList }
-            // Reading a big window takes long each time: Live's cascade doesn't wait five times for a list that didn't come
+            // Reading a big window takes long each time: Live doesn't wait five times for a list that didn't come
             // (25 Dec: 6 to 8 s for a few words).
             if clicksUnasked, attempt > 1, Date().timeIntervalSince(started) > 2 { break }
             tries = attempt + 1
@@ -5599,7 +5599,7 @@ final class ScreenExecutor {
                 }
             }
             guard delivered else { return refusal ?? "The click target changed. Inspect the current screen." }
-            // Live's cascade waits for the screen to settle after its last step.
+            // Live waits for the screen to settle after its last step.
             try? await Task.sleep(nanoseconds: known == nil ? 450_000_000 : 250_000_000)
             clickedTextBox = ScreenAX.textBox(at: target, pid: app.processIdentifier).map { ($0, false) }
             if checksLandings {
@@ -5670,7 +5670,7 @@ final class ScreenExecutor {
                 }
             }
             let isSearchBox = ScreenSuggestion.worthPicking(text) && ScreenAX.string(target, kAXRoleAttribute) != "AXTextArea"
-            // Live's cascade doesn't look for a list where none is likely, in a name box of an ordinary window (25 Dec: 3.7 s for one word).
+            // Live doesn't look for a list where none is likely, in a name box of an ordinary window (25 Dec: 3.7 s for one word).
             let isPlainBox = clicksUnasked && isSearchBox && !ScreenAX.mayList(target)
             let windowsBefore = isPlainBox ? ScreenAX.windowCount(of: app) : 0
             let before = isSearchBox && !isPlainBox ? Set(ScreenAX.suggestions(near: target).map(\.key)) : []

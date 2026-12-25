@@ -1254,8 +1254,6 @@ private struct IslandLiveStatus: View {
         if let rest = live.restStatus { return rest }
         if let privacy = live.privacyStatus { return privacy }
         if !live.words.isEmpty { return live.words }
-        if live.microphoneQuiet && live.phase == .listening { return "No speech heard yet. Check your microphone." }
-        if live.phase == .listening && live.status.hasPrefix("Listening") { return "Live · Say a task. It starts when you pause." }
         return live.status
     }
 

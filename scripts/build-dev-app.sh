@@ -59,7 +59,7 @@ if [ -d "$PROJECT_DIR/Resources/AppLogos" ]; then
   rm -rf "$CONTENTS/Resources/AppLogos"
   cp -R "$PROJECT_DIR/Resources/AppLogos" "$CONTENTS/Resources/AppLogos"
 fi
-# Silero VAD (Core ML): hears speech on the Mac while GPT-Live sleeps (Live → Deep sleep).
+# Silero VAD (Core ML): hears speech on the Mac while Live sleeps (Live → Deep sleep).
 if [ -d "$PROJECT_DIR/Resources/SileroVAD/silero-vad.mlmodelc" ]; then
   rm -rf "$CONTENTS/Resources/silero-vad.mlmodelc"
   cp -R "$PROJECT_DIR/Resources/SileroVAD/silero-vad.mlmodelc" "$CONTENTS/Resources/silero-vad.mlmodelc"
@@ -94,33 +94,14 @@ else
   build_arch arm64 "$MACOS/Bibbles"
 fi
 
-# Live's parts beside the app: WebRTC, the local voice model and the small Python
-# bridge (its runtime lives in .build-dev/rtc-python, where the app looks for it).
-LIVE_READY=0
+# Live's part beside the app: WebRTC.
 if [ "${BIBBLES_WEBRTC:-0}" = "1" ]; then
   mkdir -p "$CONTENTS/Frameworks"
   rm -rf "$CONTENTS/Frameworks/WebRTC.framework"
   cp -R "$BIN_PATH/WebRTC.framework" "$CONTENTS/Frameworks/WebRTC.framework"
-  cp "$PROJECT_DIR/Tools/Realtime/quick_scroll.py" "$PROJECT_DIR/Tools/Realtime/bridge.py" \
-     "$PROJECT_DIR/Tools/Realtime/openrouter.py" "$PROJECT_DIR/Tools/Realtime/qwen.py" "$CONTENTS/Resources/"
-  RUNTIME="$SCRATCH_PATH/rtc-python"
-  # The bridge needs Python 3.10 to 3.12 (3.13 removed a module it uses).
-  PYTHON=""
-  for candidate in python3.12 python3.11 python3.10; do
-    if command -v "$candidate" >/dev/null 2>&1; then PYTHON=$candidate; break; fi
-  done
-  if [ -x "$RUNTIME/bin/python" ] || [ -n "$PYTHON" ]; then
-    if { [ -x "$RUNTIME/bin/python" ] || "$PYTHON" -m venv "$RUNTIME"; } \
-       && "$RUNTIME/bin/python" -m pip --disable-pip-version-check install --quiet --only-binary=:all: \
-         -r "$PROJECT_DIR/Tools/Realtime/requirements.txt" \
-       && "$RUNTIME/bin/python" "$PROJECT_DIR/Tools/Realtime/prepare_scroll.py" "$CONTENTS/Resources"; then
-      LIVE_READY=1
-    fi
-  fi
-  if [ "$LIVE_READY" = "0" ]; then
-    echo "Note: Live's voice parts weren't set up (needs Python 3.10-3.12, e.g. 'brew install python@3.12', and internet)." >&2
-    echo "      Bibbles still builds; everything else works. Run this script again after installing it." >&2
-  fi
+  # Left from builds that had other Live models.
+  rm -rf "$CONTENTS/Resources/quick_scroll.py" "$CONTENTS/Resources/bridge.py" "$CONTENTS/Resources/openrouter.py" \
+     "$CONTENTS/Resources/qwen.py" "$CONTENTS/Resources/libvosk.dyld" "$CONTENTS/Resources"/vosk-model-*
 fi
 
 SIGNING_IDENTITY=${BIBBLES_CODESIGN_IDENTITY:-}
@@ -143,9 +124,6 @@ fi
 # Parts inside the app are signed first, with the same identity as the app.
 if [ -d "$CONTENTS/Frameworks/WebRTC.framework" ]; then
   codesign --force --sign "$SIGNING_IDENTITY" "$CONTENTS/Frameworks/WebRTC.framework"
-fi
-if [ -f "$CONTENTS/Resources/libvosk.dyld" ]; then
-  codesign --force --sign "$SIGNING_IDENTITY" "$CONTENTS/Resources/libvosk.dyld"
 fi
 if [ "${BIBBLES_APPLE_SIGN_IN:-0}" = "1" ]; then
   /usr/libexec/PlistBuddy -c 'Set :BibblesAppleSignInEnabled true' "$CONTENTS/Info.plist"

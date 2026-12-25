@@ -1,46 +1,18 @@
 #if BIBBLES_DEVELOPER
 import Foundation
 
-/// Who does the cascade's tasks. One of them does all of a run's: they are never mixed (`LiveMiniRun`).
-enum LiveWorker: String, Equatable, CaseIterable {
-    case miniMax, haiku
-
-    var name: String { self == .haiku ? LiveHaikuWire.name : LiveMiniWire.name }
-    var shortName: String { self == .haiku ? "Haiku 5.5" : "MiniMax" }
-    var model: String { self == .haiku ? LiveHaikuWire.model : LiveMiniWire.model }
-    var effort: String { self == .haiku ? LiveHaikuWire.effort : LiveMiniWire.effort }
-    /// Whose key it needs.
-    var keyName: String { self == .haiku ? "Anthropic" : "OpenRouter" }
-
-    /// After Live's own rules.
-    var part: String { self == .haiku ? unit.worded(LiveMiniWire.part) + LiveHaikuWire.part : LiveMiniWire.part }
-    /// How it counts places on the window's picture.
-    var unit: LivePictureUnit { self == .haiku ? .pixels : .thousandths }
-
-    /// The conversation is kept in the chat format for both; Haiku's is written anew for each request, always the same way.
-    func body(system: String, tools: [[String: Any]], messages: [[String: Any]], provider: [String: Any], session: String,
-              turn: Int) -> [String: Any] {
-        self == .haiku ? LiveHaikuWire.body(system: system, tools: tools, messages: messages)
-            : LiveMiniWire.body(system: system, tools: tools, messages: messages, provider: provider, session: session, turn: turn)
-    }
-
-    /// The tokens a request that only gets the cache ready may answer with.
-    var warmTokens: Int { self == .haiku ? 0 : LiveMiniWire.warmTokens }
-
-    func answer(_ object: [String: Any]) -> LiveMiniWire.Answer? {
-        self == .haiku ? LiveHaikuWire.answer(object) : LiveMiniWire.answer(object)
-    }
-
-    /// Who answered, for the developer log.
-    func host(_ object: [String: Any]?) -> String { self == .haiku ? "anthropic" : object?["provider"] as? String ?? "?" }
-}
-
 /// Haiku 5.5's requests and answers, in Anthropic's Messages format.
 enum LiveHaikuWire {
     static let model = "claude-haiku-5-5"
     static let name = "Haiku 5.5"
-    /// It thinks as much as a step needs; at "low" the least, as MiniMax does here: the user waits for each step.
+    /// It thinks as much as a step needs; at "low" the least: the user waits for each step.
     static let effort = "low"
+
+    /// It counts places on the window's picture in pixels.
+    static let unit = LivePictureUnit.pixels
+
+    /// After Live's own rules.
+    static var instructions: String { unit.worded(LiveMiniWire.part) + part }
 
     /// At this effort it may stop before a long task is done.
     static let part = """

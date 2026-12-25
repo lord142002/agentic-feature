@@ -1,38 +1,6 @@
 #if BIBBLES_DEVELOPER
 import Foundation
 
-/// Settings → Developer → Live cascade: MiniMax (or Haiku) does Live's tasks instead of Sol (`LiveMiniRun`).
-enum LiveCascadeSettings {
-    static let enabledKey = "bibbles.dev.liveCascade"
-    /// Always on while Settings → Developer → Live is hidden (25 Dec), whatever was chosen there before. With the section shown, the switch
-    /// decides; off, Live works exactly as it does without the cascade.
-    static var enabled: Bool { !showsOptions || UserDefaults.standard.bool(forKey: enabledKey) }
-
-    /// Hidden, so that nobody changes Live's models by accident. The pair chosen last stays in use.
-    static let showsOptions = false
-
-    static let pairKey = "bibbles.dev.liveCascadePair"
-    static var pair: LiveCascadePair { LiveCascadePair(rawValue: UserDefaults.standard.string(forKey: pairKey) ?? "") ?? .realtimeHaiku }
-}
-
-/// Who hears and speaks, and who does the tasks, in the cascade.
-enum LiveCascadePair: String, CaseIterable, Identifiable {
-    case gptLiveMiniMax, realtimeMiniMax, realtimeHaiku
-
-    var id: String { rawValue }
-    /// Realtime Mini hears and speaks instead of GPT-Live.
-    var usesRealtime: Bool { self != .gptLiveMiniMax }
-    var worker: LiveWorker { self == .realtimeHaiku ? .haiku : .miniMax }
-
-    var title: String {
-        switch self {
-        case .gptLiveMiniMax: return "GPT-Live 1.2 + MiniMax M3.1 Flash"
-        case .realtimeMiniMax: return "GPT Realtime 2.1 Mini + MiniMax M3.1 Flash"
-        case .realtimeHaiku: return "GPT Realtime 2.1 Mini + Haiku 5.5"
-        }
-    }
-}
-
 /// What a tool's result says about the step, from Bibbles' own words in it: no model is asked, so it costs nothing
 /// and takes no time.
 enum LiveStuck {
@@ -43,11 +11,11 @@ enum LiveStuck {
         case read
         /// Nothing to tell from it: a key or a scroll with no visible effect.
         case neutral
-        /// A click that changed nothing visible: often fine (a copy button), so MiniMax looks before it goes on.
+        /// A click that changed nothing visible: often fine (a copy button), so Haiku looks before it goes on.
         case quiet
-        /// The result names what to fix (a wrong field, an id that is gone): MiniMax knows what to do next.
+        /// The result names what to fix (a wrong field, an id that is gone): Haiku knows what to do next.
         case fixable
-        /// Bibbles tried and couldn't, or nothing changed for three steps: MiniMax needs to see the window.
+        /// Bibbles tried and couldn't, or nothing changed for three steps: Haiku needs to see the window.
         case stuck
         /// The user stopped it, said no, or is the only one who may go on.
         case usersOwn
@@ -105,7 +73,7 @@ enum LiveStuck {
             if let text, text.hasPrefix("stopped: "), text.contains("changed nothing") { return .stuck }
         }
         if let problem {
-            // An act stops before a step the user is asked about: MiniMax calls it on its own next.
+            // An act stops before a step the user is asked about: Haiku calls it on its own next.
             if problem.contains("needs the user's confirmation") { return .neutral }
             if has(usersOwn, in: problem) { return .usersOwn }
             if problem.contains("no visible result") { return .quiet }

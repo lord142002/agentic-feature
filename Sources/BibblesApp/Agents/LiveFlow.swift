@@ -3,68 +3,6 @@ import Foundation
 
 // Live mode's bookkeeping, kept free of AppKit so it can be tested on its own.
 
-/// One spoken task, from the user's first words to the model's final reply:
-/// model turns, actions, time to the first action, time per step.
-struct LiveTaskMetrics {
-    private(set) var spokeAt: Date?
-    private(set) var firstActionAt: Date?
-    private(set) var modelTurns = 0
-    private(set) var actions = 0
-    private(set) var reads = 0
-    private(set) var stepMilliseconds: [Int] = []
-
-    var isEmpty: Bool { spokeAt == nil && modelTurns == 0 && actions == 0 && reads == 0 }
-
-    /// The user's voice: the first time in a task starts its clock.
-    mutating func heard(at time: Date) {
-        if spokeAt == nil { spokeAt = time }
-    }
-
-    /// One model response (a tool-call round or the final reply).
-    mutating func modelTurn() { modelTurns += 1 }
-
-    /// A tool ran. get_screen is a read, not an action; a batch counts each of its steps.
-    mutating func tool(_ name: String, started: Date, milliseconds: Int, steps: Int = 1) {
-        if name == "get_screen" {
-            reads += 1
-        } else {
-            actions += max(1, steps)
-            if firstActionAt == nil { firstActionAt = started }
-        }
-        stepMilliseconds.append(max(0, milliseconds))
-    }
-
-    /// "3 turns · 2 actions · 1.5 turns/action · first action 1840 ms · steps 420/380 ms · total 5200 ms".
-    func summary(now: Date) -> String {
-        var parts = ["\(modelTurns) turns", "\(actions) actions"]
-        if reads > 0 { parts.append("\(reads) reads") }
-        if actions > 0 {
-            parts.append(String(format: "%.1f turns/action", Double(modelTurns) / Double(actions)))
-        }
-        if let spokeAt, let firstActionAt {
-            parts.append("first action \(Self.ms(firstActionAt.timeIntervalSince(spokeAt))) ms")
-        }
-        if !stepMilliseconds.isEmpty {
-            parts.append("steps " + stepMilliseconds.prefix(12).map(String.init).joined(separator: "/") + " ms")
-        }
-        if let spokeAt { parts.append("total \(Self.ms(now.timeIntervalSince(spokeAt))) ms") }
-        return parts.joined(separator: " · ")
-    }
-
-    /// For the diagnostics log: numbers only.
-    func fields(now: Date) -> [String: Any] {
-        var fields: [String: Any] = ["turns": modelTurns, "actions": actions, "reads": reads,
-                                     "steps": stepMilliseconds.map(String.init).joined(separator: "/")]
-        if let spokeAt {
-            fields["totalMs"] = Self.ms(now.timeIntervalSince(spokeAt))
-            if let firstActionAt { fields["firstActionMs"] = Self.ms(firstActionAt.timeIntervalSince(spokeAt)) }
-        }
-        return fields
-    }
-
-    private static func ms(_ seconds: TimeInterval) -> Int { max(0, Int((seconds * 1000).rounded())) }
-}
-
 /// Ids for the front app's controls ("c7") that stay the same while the element exists.
 /// A new element always gets a fresh id, so an id the model saw earlier never clicks
 /// something else: it either finds the same element or nothing.
@@ -208,7 +146,7 @@ enum LiveSettle {
     }
 }
 
-/// When a page that was just opened can be read (MiniMax's steps). Many pages never get quiet (a video, moving ads):
+/// When a page that was just opened can be read (Haiku's steps). Many pages never get quiet (a video, moving ads):
 /// waiting for that took up to 10 s, and the list was there long before.
 enum LivePageReady {
     /// How long a step waits on a page that was already changing by itself, unless its window's title changes.
@@ -409,7 +347,7 @@ struct LiveUserActivity {
     func mayResume(now: Date) -> Bool { now.timeIntervalSince(lastInput) >= Self.resumeAfter }
 }
 
-/// The user's hand on the mouse while Live's cascade works. A hand resting on a trackpad moves the pointer by a point now and
+/// The user's hand on the mouse while Live works. A hand resting on a trackpad moves the pointer by a point now and
 /// then, and that says nothing (25 Dec: three clicks in a row were given up for it). A real movement makes the next click
 /// wait until it is over; only a click, a scroll or a key of the user's stops the steps.
 struct LiveMouseHand {
@@ -437,43 +375,6 @@ struct LiveMouseHand {
     func isMoving(at time: Double) -> Bool { time - lastReal < Self.rests }
 }
 
-/// When to send the model a screen frame: when the picture changed, and (for Qwen) a keep-alive
-/// frame on a still screen so each spoken turn has a picture. Qwen refuses frames before audio.
-struct LiveFramePacer {
-    enum Decision: Equatable {
-        case skip
-        case send(changed: Bool)
-    }
-
-    let keepAlive: TimeInterval?
-    let needsAudioFirst: Bool
-    private(set) var lastSent = Date.distantPast
-    private var lastSignature: String?
-
-    static let gemini = LiveFramePacer(keepAlive: nil, needsAudioFirst: false)
-    static let qwen = LiveFramePacer(keepAlive: 5, needsAudioFirst: true)
-
-    init(keepAlive: TimeInterval?, needsAudioFirst: Bool) {
-        self.keepAlive = keepAlive
-        self.needsAudioFirst = needsAudioFirst
-    }
-
-    mutating func decide(signature: String, now: Date, audioStarted: Bool) -> Decision {
-        if needsAudioFirst && !audioStarted { return .skip }
-        let changed = signature != lastSignature
-        let due = keepAlive.map { now.timeIntervalSince(lastSent) >= $0 } ?? false
-        guard changed || due else { return .skip }
-        lastSent = now
-        lastSignature = signature
-        return .send(changed: changed)
-    }
-
-    /// Another window: its first frame always goes.
-    mutating func reset() {
-        lastSignature = nil
-    }
-}
-
 /// Typing opened a suggestion menu and the model now presses Return: Escape closes the menu
 /// first so Return does what the model meant, not pick a suggestion. Not in browsers, where
 /// Escape in the address bar throws away what was typed, and where the list is the result.
@@ -484,35 +385,6 @@ enum LiveAutocomplete {
         guard ["return", "enter"].contains(keys), menuOpenedByTyping, menuStillOpen else { return false }
         let app = app.lowercased()
         return !browsers.contains { app.contains($0) }
-    }
-}
-
-/// The app a request clearly names while the user is still speaking ("open Notion", "…in Notion…"),
-/// so it can be opened before the turn ends. Only ever opens or focuses an app; nothing else is early.
-enum LiveEarlyApp {
-    static let triggers = ["open ", "launch ", "start ", "switch to ", "go to ", "in ", "on ", "using "]
-    static let negations = ["don't", "dont", "do not", "not ", "never", "close", "quit", "stop", "without", "instead of"]
-
-    static func named(in transcript: String, apps: [String]) -> String? {
-        let spoken = " " + normalized(transcript) + " "
-        var best: (app: String, at: String.Index)?
-        for app in apps {
-            let name = normalized(app)
-            guard name.count >= 3 else { continue }
-            for trigger in triggers {
-                guard let range = spoken.range(of: " " + trigger + name + " ") ?? spoken.range(of: " " + trigger + "the " + name + " ") else { continue }
-                if best == nil || name.count > normalized(best!.app).count { best = (app, range.lowerBound) }
-            }
-        }
-        guard let best else { return nil }
-        let before = String(spoken[..<best.at])
-        if negations.contains(where: before.contains) { return nil }
-        return best.app
-    }
-
-    private static func normalized(_ text: String) -> String {
-        let kept = text.lowercased().map { $0.isLetter || $0.isNumber || $0 == "'" ? $0 : " " }
-        return String(kept).split(separator: " ").joined(separator: " ")
     }
 }
 
@@ -648,15 +520,8 @@ enum LiveArrange {
 
 /// move_files: which files (in Desktop, Downloads or Documents) go to which folder.
 /// The Files agent's scanner, matcher and path checks do the rest.
-/// How much of the session Gemini keeps: past this many tokens it drops the oldest turns (old page
-/// lists, old frames) down to the target, so each turn costs about the same however long the session is.
+/// Notes Live writes.
 enum LiveContext {
-    static let triggerTokens = 32_000
-    static let targetTokens = 16_000
-    static var geminiCompression: [String: Any] {
-        ["triggerTokens": triggerTokens, "slidingWindow": ["targetTokens": targetTokens]]
-    }
-
     /// A note's text: the title on the first line, then the body. nil when there is nothing to write.
     static func note(title: String?, text: String?) -> String? {
         let title = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -668,29 +533,25 @@ enum LiveContext {
 }
 
 /// The agent's quick Mac tools (music, volume, reminders…) offered to Live as they are. open_app and
-/// open_website are Live's own. Their schemas are the agent's, rewritten for Gemini or Qwen.
+/// open_website are Live's own. Their schemas are the agent's.
 enum LiveMacTools {
     static let names: Set<String> = ["music", "lock_screen", "open_folder", "find_files", "create_folder", "rename_item",
                                      "create_reminder", "create_calendar_event", "set_volume", "set_brightness",
                                      "set_dark_mode", "set_timer"]
 
-    /// One agent tool ({name, description, input_schema}) as a Live declaration. Gemini spells types in
-    /// capitals; Qwen (OpenAI style) adds "type": "function".
-    static func declaration(_ tool: [String: Any], gemini: Bool) -> [String: Any]? {
+    /// One agent tool ({name, description, input_schema}) as a Live declaration.
+    static func declaration(_ tool: [String: Any]) -> [String: Any]? {
         guard let name = tool["name"] as? String, names.contains(name),
               let schema = tool["input_schema"] as? [String: Any] else { return nil }
         var properties: [String: Any] = [:]
         for (key, value) in schema["properties"] as? [String: Any] ?? [:] {
             guard let property = value as? [String: Any] else { continue }
             let type = property["type"] as? String ?? "string"
-            properties[key] = ["type": gemini ? type.uppercased() : type, "description": property["description"] as? String ?? ""]
+            properties[key] = ["type": type, "description": property["description"] as? String ?? ""]
         }
-        let parameters: [String: Any] = ["type": gemini ? "OBJECT" : "object", "properties": properties,
+        let parameters: [String: Any] = ["type": "object", "properties": properties,
                                          "required": schema["required"] as? [String] ?? []]
-        var declaration: [String: Any] = ["name": name, "description": tool["description"] as? String ?? "",
-                                          "parameters": parameters]
-        if gemini { declaration["behavior"] = "BLOCKING" } else { declaration["type"] = "function" }
-        return declaration
+        return ["type": "function", "name": name, "description": tool["description"] as? String ?? "", "parameters": parameters]
     }
 }
 
@@ -1217,34 +1078,6 @@ struct LiveFileMove: Equatable {
 /// it) run one at a time, in arrival order: a click never overlaps another. Calls that don't touch
 /// the screen (files, reminders, volume…) have a lane of their own, so they don't wait behind a click.
 /// A cancelled call that hasn't started never runs; a running one is stopped at its next safe point.
-/// Tool argument deltas are data, never executable until a final event arrives.
-struct LiveToolFragments {
-    private struct Fragment { var text = ""; var bytes = 0 }
-    private var values: [String: Fragment] = [:]
-    static let maxBytes = 100_000
-    static let maxCalls = 16
-
-    mutating func append(id: String, delta: String) -> Bool {
-        guard !id.isEmpty, id.utf8.count <= 128,
-              values[id] != nil || values.count < Self.maxCalls else { return false }
-        var fragment = values.removeValue(forKey: id) ?? Fragment()
-        let bytes = delta.utf8.count
-        guard bytes <= Self.maxBytes - fragment.bytes else { return false }
-        fragment.text.append(delta)
-        fragment.bytes += bytes
-        values[id] = fragment
-        return true
-    }
-
-    mutating func complete(id: String, alias: String?, final: Any?) -> Any? {
-        let direct = values.removeValue(forKey: id)
-        let alternate = alias.flatMap { values.removeValue(forKey: $0) }
-        if let final = final as? String, !final.isEmpty { return final }
-        if let final = final as? [String: Any] { return final }
-        return direct?.text ?? alternate?.text
-    }
-}
-
 struct LiveCallQueue: Equatable {
     enum Lane: Hashable { case screen, offScreen }
     enum Cancelled: Equatable {
@@ -1309,58 +1142,5 @@ struct LiveCallQueue: Equatable {
 
     /// Nothing runs or waits in either lane.
     var isIdle: Bool { running.isEmpty && waiting.values.allSatisfy(\.isEmpty) }
-}
-
-/// Qwen's tool results: each is sent once the response that asked for it is done (the server takes no
-/// new item while a response runs), in the order the calls were made; the next response is asked for
-/// once every call of the turn has its result.
-struct LiveQwenResults: Equatable {
-    struct Output: Equatable {
-        let id: String
-        let output: String
-    }
-
-    private var order: [String] = []
-    private var ready: [String: String] = [:]
-    private(set) var responseActive = false
-
-    /// A call was dispatched (arguments complete).
-    mutating func called(_ id: String) {
-        if !order.contains(id) { order.append(id) }
-    }
-
-    mutating func responseStarted() { responseActive = true }
-
-    /// A call's result is in: what may be sent now, in call order.
-    mutating func result(_ id: String, output: String) -> [Output] {
-        guard order.contains(id) else { return [] }
-        ready[id] = output
-        return responseActive ? [] : flush()
-    }
-
-    /// response.done: the results held back go out now.
-    mutating func responseDone() -> [Output] {
-        responseActive = false
-        return flush()
-    }
-
-    /// A cancelled call: no result is sent for it, and the calls after it aren't held behind it.
-    mutating func drop(_ id: String) -> [Output] {
-        order.removeAll { $0 == id }
-        ready.removeValue(forKey: id)
-        return responseActive ? [] : flush()
-    }
-
-    /// Calls still without a result.
-    var pending: Int { order.count }
-
-    private mutating func flush() -> [Output] {
-        var out: [Output] = []
-        while let first = order.first, let output = ready.removeValue(forKey: first) {
-            out.append(Output(id: first, output: output))
-            order.removeFirst()
-        }
-        return out
-    }
 }
 #endif

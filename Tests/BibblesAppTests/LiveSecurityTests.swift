@@ -53,39 +53,6 @@ final class LiveSecurityTests: XCTestCase {
         XCTAssertNil(budget.reserve(10, now: now + .seconds(13)), "the next spoken request starts fresh")
     }
 
-    @MainActor
-    func testAudioIngressDropsOldFramesWhenConsumerIsBusy() async throws {
-        let mic = MicrophoneCapture()
-        let ingress = LiveAudioIngress()
-        var sequences: [UInt64] = []
-        let received = expectation(description: "Newest 24 frames consumed")
-        received.expectedFulfillmentCount = 24
-        ingress.start(mic: mic) { frame in
-            sequences.append(frame.sequence)
-            received.fulfill()
-        }
-        for sequence in 0..<40 {
-            mic.onFrame?(PCMFrame(sequence: UInt64(sequence), capturedAt: .now, linearPCM16: Data(count: PCMFrame.byteCount)))
-        }
-        await fulfillment(of: [received], timeout: 2)
-        ingress.stop()
-        XCTAssertEqual(sequences, Array(16..<40).map(UInt64.init))
-    }
-
-    func testToolFragmentsAreBoundedAndOnlyCompletedArgumentsAreUsed() throws {
-        var buffer = LiveToolFragments()
-        XCTAssertTrue(buffer.append(id: "item-1", delta: #"{"di"#))
-        XCTAssertTrue(buffer.append(id: "item-1", delta: #"rection":"up"}"#))
-        let final = try XCTUnwrap(buffer.complete(id: "call-1", alias: "item-1", final: nil) as? String)
-        XCTAssertEqual(GPTLive.arguments(final)["direction"] as? String, "up")
-        XCTAssertNil(buffer.complete(id: "item-1", alias: nil, final: nil))
-        XCTAssertFalse(buffer.append(id: "large", delta: String(repeating: "x", count: LiveToolFragments.maxBytes + 1)))
-        for index in 0..<LiveToolFragments.maxCalls {
-            XCTAssertTrue(buffer.append(id: "item-\(index)", delta: "{"))
-        }
-        XCTAssertFalse(buffer.append(id: "overflow", delta: "{"))
-    }
-
     func testGeometryClampsToDisplay() {
         let frame = CGRect(x: -800, y: 0, width: 800, height: 600)
         let point = ScreenGeometry.globalPoint(x: 10, y: -4, displayFrame: frame, primaryHeight: 600)

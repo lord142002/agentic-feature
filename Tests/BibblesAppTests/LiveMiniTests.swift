@@ -2,15 +2,14 @@
 import XCTest
 @testable import BibblesApp
 
-/// Live's cascade: MiniMax alone does the tasks.
+/// Live's tasks: Haiku 5.5 alone does them.
 @MainActor
-final class LiveCascadeTests: XCTestCase {
-    // MARK: What MiniMax is told
+final class LiveMiniTests: XCTestCase {
+    // MARK: What Haiku is told
 
-    func testMiniMaxsInstructionsNeverChange() {
+    func testHaikusInstructionsNeverChange() {
         // A date (or a time) would keep them from being read from the cache.
-        XCTAssertFalse((LiveActions.standingInstructions() + LiveMiniWire.part).contains("Today is"))
-        XCTAssertEqual(LiveActions.backendInstructions(), LiveActions.standingInstructions() + LiveToday.line(Date()))
+        XCTAssertFalse((LiveActions.standingInstructions() + LiveHaikuWire.instructions).contains("Today is"))
     }
 
     /// Its clicks have no question before them, so only the user's own words may lead to Send, Pay or Bet.
@@ -22,7 +21,7 @@ final class LiveCascadeTests: XCTestCase {
 
     /// 25 Dec: Live asks in no window. So no tool may say that the user is asked: the worker would count on it.
     func testNoToolSaysThatAWindowAsksTheUser() throws {
-        let live = LiveActions.declarations(gemini: false, guided: true, layout: .fields)
+        let live = LiveActions.declarations()
         func words(_ tools: [[String: Any]]) throws -> String { String(decoding: try LiveMiniWire.data(tools), as: UTF8.self) }
         let before = try words(live), after = try words(LiveMiniWire.tools(live)) + LiveMiniWire.part + LiveActions.standingInstructions()
         for (old, _) in LiveMiniWire.askTexts {
@@ -35,30 +34,11 @@ final class LiveCascadeTests: XCTestCase {
         XCTAssertTrue(after.contains("only when the user asks for a new file"))
     }
 
-    func testMiniMaxsRequestThinksLittleAndNeverLeavesPrivacyOut() throws {
-        let tools = LiveMiniWire.tools(LiveActions.declarations(gemini: false, guided: true))
-        func body() -> [String: Any] {
-            LiveMiniWire.body(system: "s", tools: tools, messages: [LiveMiniWire.user("x")], provider: ["data_collection": "deny"], session: "1")
-        }
+    func testTheRequestIsHaikusAndTheSameEachTime() throws {
+        let tools = LiveMiniWire.tools(LiveActions.declarations())
+        func body() -> [String: Any] { LiveHaikuWire.body(system: "s", tools: tools, messages: [LiveMiniWire.user("x")]) }
         XCTAssertEqual(try LiveMiniWire.data(body()), try LiveMiniWire.data(body()))
-        XCTAssertEqual((body()["reasoning"] as? [String: Any])?["effort"] as? String, "low")
-        let provider = try XCTUnwrap(body()["provider"] as? [String: Any])
-        XCTAssertEqual(provider["data_collection"] as? String, "deny")
-        XCTAssertNotNil(provider["order"])
-        XCTAssertEqual((body()["messages"] as? [[String: Any]])?.first?["role"] as? String, "system")
-    }
-
-    func testAnAnswerGoesBackWithItsThinkingAndItsCalls() throws {
-        let call: [String: Any] = ["id": "a", "function": ["name": "click", "arguments": "{broken"]]
-        let message: [String: Any] = ["role": "assistant", "content": NSNull(), "reasoning": "hm", "tool_calls": [call]]
-        let answer = try XCTUnwrap(LiveMiniWire.answer(["choices": [["finish_reason": "tool_calls", "message": message]]]))
-        XCTAssertEqual(answer.calls.count, 1)
-        XCTAssertNil(answer.calls.first?.input)
-        XCTAssertEqual(answer.message["reasoning"] as? String, "hm")
-        let sent = try XCTUnwrap((answer.message["tool_calls"] as? [[String: Any]])?.first?["function"] as? [String: Any])
-        XCTAssertEqual(sent["arguments"] as? String, "{}")
-        // OpenRouter reports a host's failure inside a 200.
-        XCTAssertEqual(LiveMiniWire.status(200, ["error": ["code": 503]]), 503)
+        XCTAssertEqual(body()["model"] as? String, "claude-haiku-5-5")
     }
 
     func testTheWordsSinceTheLastTaskAreTakenOnce() {
@@ -72,62 +52,65 @@ final class LiveCascadeTests: XCTestCase {
         XCTAssertFalse(words.hasUser)
     }
 
-    func testLongAnswersGoInPartsGPTLiveTakes() {
-        let long = Array(repeating: "नमस्ते", count: 200).joined(separator: " ")
-        let parts = LiveMiniRun.parts(long)
-        XCTAssertTrue(parts.count > 1)
-        XCTAssertTrue(parts.allSatisfy { LiveHistory.estimatedTokens($0) <= 500 })
-        XCTAssertEqual(LiveMiniRun.parts("ok"), ["ok"])
-    }
-
-    private func mini(_ answers: [[String: Any]], act: @escaping (String) -> Void = { _ in }, tell: @escaping ([String: Any]) -> Void,
-                      leave: @escaping (String, String?) -> Void = { _, _ in }, apps: [String] = [],
+    private func mini(_ answers: [[[String: Any]]], act: @escaping (String) -> Void = { _ in }, tell: @escaping (String) -> Void,
+                      refusal: (status: Int, body: String) = (402, ""), apps: [String] = [],
                       result: [String: Any] = ["ok": "Clicked"]) -> LiveMiniRun {
         var answers = answers
         var timing = LiveMiniRun.Timing()
         timing.quiet = 0.02
         timing.retry = 0.01
-        return LiveMiniRun(system: "s", tools: LiveMiniWire.tools([["name": "click", "parameters": ["type": "object"]]]), provider: [:], session: "1",
+        return LiveMiniRun(system: "s", tools: LiveMiniWire.tools([["name": "click", "parameters": ["type": "object"]]]),
                            hooks: .init(act: { name, _ in act(name); return name == "get_screen" ? ["controls": "c1"] : result },
                                         cancelStep: {}, picture: { nil },
                                         send: { _, _, _ in
-                                            if answers.isEmpty { return .init(status: 402, data: Data()) }
-                                            let answer: [String: Any] = ["choices": [["finish_reason": "stop", "message": answers.removeFirst()]]]
+                                            if answers.isEmpty { return .init(status: refusal.status, data: Data(refusal.body.utf8)) }
+                                            let answer: [String: Any] = ["content": answers.removeFirst(), "stop_reason": "end_turn"]
                                             return .init(status: 200, data: try JSONSerialization.data(withJSONObject: answer))
                                         },
-                                        tell: { tell($0); return true }, onStep: { _ in }, spent: { _, _ in }, shortcuts: { nil },
+                                        tell: { words, _ in tell(words); return true }, onStep: { _ in }, spent: { _, _ in }, shortcuts: { nil },
                                         opens: { LiveOpenRequest($0, apps: apps) }, log: { _ in }, today: { "Today is Friday." },
-                                        isStop: { $0 == "stop" }, working: { _ in }, leave: leave), timing: timing)
+                                        isStop: { $0 == "stop" }, working: { _ in }), timing: timing)
     }
 
     private func finish(_ run: LiveMiniRun) async {
         for _ in 0..<200 where run.isWorking { try? await Task.sleep(nanoseconds: 10_000_000) }
     }
 
-    func testMiniMaxDoesTheStepAndGPTLiveSaysTheAnswer() async {
-        var steps: [String] = [], told: [[String: Any]] = []
-        let call: [String: Any] = ["id": "a", "type": "function", "function": ["name": "click", "arguments": "{}"]]
-        let run = mini([["content": NSNull(), "tool_calls": [call]], ["content": "Ho gaya."]], act: { steps.append($0) }, tell: { told.append($0) })
+    func testHaikuDoesTheStepAndTheVoiceSaysTheAnswer() async {
+        var steps: [String] = [], told: [String] = []
+        let run = mini([[Self.call()], [Self.text("Ho gaya.")]], act: { steps.append($0) }, tell: { told.append($0) })
         run.heard("save karo")
         run.delegated("d1")
         await finish(run)
         XCTAssertEqual(steps, ["get_screen", "click"])
-        XCTAssertEqual(told.map { $0["content"] as? String ?? "" }, ["Ho gaya."])
-        XCTAssertEqual(told.first?["delegation_id"] as? String, "d1")
+        XCTAssertEqual(told, ["Ho gaya."])
     }
 
-    func testWithoutCreditSolGetsTheOpenRequest() async {
-        var left: [String?] = []
-        let run = mini([], tell: { _ in }, leave: { left = [$0, $1] })
-        run.heard("save karo")
-        run.delegated("d1")
-        await finish(run)
-        XCTAssertEqual(left, ["http402", "save karo"])
+    private static func text(_ words: String) -> [String: Any] { ["type": "text", "text": words] }
+    private static func call(_ input: [String: Any] = [:]) -> [String: Any] { ["type": "tool_use", "id": "a", "name": "click", "input": input] }
+
+    /// No other model takes over: the user is told why, and Live can do the next task.
+    func testWhenHaikuCantBeReachedTheUserIsTold() async {
+        for (status, body, words) in [(402, "", "credit"), (400, #"{"error":{"type":"invalid_request_error","message":"Your credit balance is too low"}}"#, "credit"),
+                                      (401, "", "key"), (404, "", "couldn't take"), (429, "", "limiting")] {
+            var told: [String] = []
+            let run = mini([], tell: { told.append($0) }, refusal: (status, body), apps: ["Safari"])
+            run.heard("save karo")
+            run.delegated("d1")
+            await finish(run)
+            XCTAssertEqual(told.count, 1)
+            XCTAssertTrue(told.first?.contains(words) == true, "\(status): \(told)")
+            XCTAssertTrue(told.first?.contains("Nothing was done yet.") == true)
+            run.heard("Safari kholo")
+            run.delegated("d2")
+            await finish(run)
+            XCTAssertEqual(told.last, LiveAnswer.done, "it goes on")
+        }
     }
 
-    func testAPlainOpenIsDoneWithoutAskingMiniMax() async {
+    func testAPlainOpenIsDoneWithoutAskingHaiku() async {
         var steps: [String] = [], told: [String] = []
-        let run = mini([], act: { steps.append($0) }, tell: { told.append($0["content"] as? String ?? "") }, apps: ["Safari"])
+        let run = mini([], act: { steps.append($0) }, tell: { told.append($0) }, apps: ["Safari"])
         run.heard("Safari kholo")
         run.delegated("d1")
         await finish(run)
@@ -136,13 +119,12 @@ final class LiveCascadeTests: XCTestCase {
     }
 
     func testTheFinalWordsComeWithTheLastStepOnlyIfItWorked() async {
-        let call: [String: Any] = ["id": "a", "type": "function", "function": ["name": "click", "arguments": "{\"last_words\":\"Saved.\"}"]]
-        let answers: [[String: Any]] = [["content": "", "tool_calls": [call]], ["content": "It didn't save."]]
+        let answers = [[Self.call(["last_words": "Saved."])], [Self.text("It didn't save.")]]
         for (words, result, said) in [("save karo", ["ok": "Clicked"], "Saved."), ("save karo", ["error": "couldn't press Save"], "It didn't save."),
                                       ("save karo", ["ok": "Clicked", "new_popups": "sheet"], "It didn't save."),
                                       ("save karo aur phir band karo", ["ok": "Clicked"], "It didn't save.")] {
             var told: [String] = []
-            let run = mini(answers, tell: { told.append($0["content"] as? String ?? "") }, result: result)
+            let run = mini(answers, tell: { told.append($0) }, result: result)
             run.heard(words)
             run.delegated("d1")
             await finish(run)
@@ -202,12 +184,15 @@ final class LiveCascadeTests: XCTestCase {
         XCTAssertNil(body["temperature"])
     }
 
-    func testEachWorkersTokensHaveTheirOwnPrice() {
-        let usage = LiveMiniUsage(["input_tokens": 100, "cache_read_input_tokens": 9_000, "cache_creation_input_tokens": 900, "output_tokens": 50],
-                                  worker: .haiku)
+    func testHaikusTokensHaveTheirPrice() {
+        let usage = LiveMiniUsage(["input_tokens": 100, "cache_read_input_tokens": 9_000, "cache_creation_input_tokens": 900, "output_tokens": 50])
         XCTAssertEqual(usage.cost, 0.000_237_5, accuracy: 0.000_000_1)
-        XCTAssertEqual(LiveCascadePair.allCases.map(\.worker), [.miniMax, .miniMax, .haiku])
-        XCTAssertEqual(LiveCascadePair.allCases.map(\.usesRealtime), [false, true, true])
+        var bill = LiveTaskBill()
+        bill.add(usage, seconds: 1)
+        bill.add(usage, seconds: 2)
+        XCTAssertEqual(bill.cost, 0.000_475, accuracy: 0.000_000_1)
+        XCTAssertEqual([bill.answers, bill.input, bill.cached, bill.output], [2, 20_000, 18_000, 100])
+        XCTAssertEqual(bill.seconds, 3)
     }
 
     // MARK: Opening what is plainly named
@@ -325,28 +310,7 @@ final class LiveCascadeTests: XCTestCase {
         XCTAssertEqual(LiveStuck.sign("click", ["ok": "Clicked", "stop": stopped ?? ""]), .usersOwn)
     }
 
-    func testAnErrorIsAboutTheWordsItNames() {
-        let refusal: [String: Any] = ["type": "error", "error": ["client_event_id": "e1", "message": "no such delegation"]]
-        XCTAssertEqual(GPTLive.refusedWords(refusal, waiting: ["e1"]), "e1")
-        XCTAssertNil(GPTLive.refusedWords(refusal, waiting: ["e2"]))
-        XCTAssertNil(GPTLive.refusedWords(["type": "error", "error": ["type": "server_error", "message": "oops"]], waiting: ["e2"]))
-    }
-
-    // MARK: Cost
-
-    func testMiniMaxCostsWhatOpenRouterSaysElseItsListPrice() {
-        let tokens: [String: Any] = ["prompt_tokens": 10_000, "prompt_tokens_details": ["cached_tokens": 8_000], "completion_tokens": 100]
-        let listed = LiveMiniUsage(tokens)
-        XCTAssertEqual(listed.cost, 0.000_48, accuracy: 0.000_001)
-        let charged = LiveMiniUsage(tokens.merging(["cost": 0.0002]) { $1 })
-        XCTAssertEqual(charged.cost, 0.0002, accuracy: 0.000_001)
-        var bill = GPTLiveBill()
-        bill.backend(charged.response, charged: charged.cost)
-        bill.backend(charged.response, charged: charged.cost)
-        XCTAssertEqual(bill.backendCost, 0.0004, accuracy: 0.000_001)
-        XCTAssertEqual(bill.backendTokens.input, 20_000)
-        XCTAssertEqual(bill.backendTokens.cached, 16_000)
-    }
+    // MARK: The user's hand
 
     /// 25 Dec: a hand resting on the trackpad moved the pointer by a point or two, and three clicks in a row were given up.
     func testAHandRestingOnTheMouseIsNoMovement() {
@@ -431,6 +395,5 @@ final class LiveCascadeTests: XCTestCase {
         XCTAssertEqual(LiveAnswer("I clicked it and it plays the song again.").told(asked: "what did you do?", clean: true), "I clicked it and it plays the song again.")
     }
 
-    func testTheCascadeIsOnWhileItsOptionsAreHidden() { XCTAssertTrue(LiveCascadeSettings.showsOptions || LiveCascadeSettings.enabled) }
 }
 #endif

@@ -1,10 +1,9 @@
 #if BIBBLES_DEVELOPER
 import AppKit
 
-/// Live mode doing the task itself: the Live model (Gemini or Qwen) reads the
+/// Live mode doing the task itself: Haiku 5.5 reads the
 /// front window and calls these tools; Bibbles' own executor does each step.
-/// Send, buy, delete and the like still ask the user first (the executor's
-/// confirmation; not in the cascade), and the never-press list is never pressed.
+/// The never-press list is never pressed.
 @MainActor
 final class LiveActions {
     struct Tool {
@@ -12,41 +11,16 @@ final class LiveActions {
         let description: String
         /// (name, description); all are strings.
         let fields: [(String, String)]
-        /// How and when to use it. In GPT-Live's tools it goes in the description, which its backend caches with
-        /// the tools; Gemini and Qwen get it in their instructions.
+        /// How and when to use it: it joins the description, unless it is too long for one (then the instructions have it).
         var guide = ""
-        /// The rest of a guide too long for a description: the field whose description it joins in GPT-Live's
-        /// tools (cached with them too), and the text. Gemini and Qwen get it in their instructions, after the guide.
+        /// The rest of a guide too long for a description: the field whose description it joins, and the text.
         var detail: (field: String, text: String)? = nil
     }
 
-    /// Where GPT-Live's backend reads the long guides (`Tool.detail`). `fields`: in the tools, which it caches, so
-    /// they cost a twentieth of the price after the first call. `instructions`: in its instructions, which it reads
-    /// after the conversation and pays in full on every call; only used if OpenAI won't take them in the tools.
-    enum GuideLayout: String {
-        case fields, instructions
-    }
-
-    /// Sent when a Gemini or Qwen Live session starts: the rules, each tool's guide, the connected apps, today's date.
-    static var instructions: String {
-        rules + "\n" + tools.compactMap(guideLine).joined(separator: "\n") + "\n" + connectedAppsLine + LiveToday.line(Date())
-    }
-
-    /// GPT-Live's backend (GPT Sol). Its tools come first in its prompt and are cached from call to call; its
-    /// instructions come after the conversation and are paid in full on every call. So each tool's guide is in the
-    /// tool (`declarations(guided: true)`), and the instructions hold only what applies to everything: the rules,
-    /// the connected apps and today's date (and the long guides, in the `instructions` layout).
-    static func backendInstructions(layout: GuideLayout = .fields) -> String {
-        standingInstructions(layout: layout) + LiveToday.line(Date())
-    }
-
-    /// The part of them that is the same in every session (the cascade's backend reads them from its cache).
-    static func standingInstructions(layout: GuideLayout = .fields) -> String {
-        let long = tools.compactMap { tool -> String? in
-            if !fitsDescription(tool) { return guideLine(tool) }
-            guard layout == .instructions, let detail = tool.detail else { return nil }
-            return "- \(tool.name): " + detail.text
-        }
+    /// The instructions, the same in every session, so that they are read from the cache: the rules, the guides that are too long for
+    /// their tool, and the connected apps. Each other guide is in its tool (`declarations`).
+    static func standingInstructions() -> String {
+        let long = tools.filter { !fitsDescription($0) }.compactMap(guideLine)
         return rules + "\n" + (long.isEmpty ? "" : long.joined(separator: "\n") + "\n") + connectedAppsLine
     }
 
@@ -62,13 +36,12 @@ final class LiveActions {
         return text.isEmpty ? nil : "- \(tool.name): " + text
     }
 
-    /// A tool's description and its fields' descriptions as a Live model reads them. `guided` (GPT-Live's backend):
-    /// the guide joins the description, and in the `fields` layout the detail joins its field's description.
-    /// A guide too long for the description stays out of the tool (the backend's instructions have it).
-    static func texts(_ tool: Tool, guided: Bool, layout: GuideLayout = .fields) -> (description: String, fields: [(String, String)]) {
-        guard guided, !tool.guide.isEmpty || tool.detail != nil, fitsDescription(tool) else { return (tool.description, tool.fields) }
+    /// A tool's description and its fields' descriptions as Haiku reads them: the guide joins the description, and the detail its
+    /// field's description. A guide too long for the description stays out of the tool (the instructions have it).
+    static func texts(_ tool: Tool) -> (description: String, fields: [(String, String)]) {
+        guard !tool.guide.isEmpty || tool.detail != nil, fitsDescription(tool) else { return (tool.description, tool.fields) }
         let description = tool.guide.isEmpty ? tool.description : tool.description + " " + tool.guide
-        guard layout == .fields, let detail = tool.detail else { return (description, tool.fields) }
+        guard let detail = tool.detail else { return (description, tool.fields) }
         return (description, tool.fields.map { field in field.0 == detail.field ? (field.0, field.1 + " " + detail.text) : field })
     }
 
@@ -347,15 +320,14 @@ final class LiveActions {
 
     static let names = Set(tools.map(\.name)).union(LiveMacTools.names)
 
-    /// Tool declarations. Gemini spells types in capitals ("STRING"); OpenAI-style APIs (Qwen) in lower case
-    /// and add "type": "function". `guided`: each tool's guide is in the tool (GPT-Live's backend; `texts`).
-    static func declarations(gemini: Bool, guided: Bool = false, layout: GuideLayout = .fields) -> [[String: Any]] {
+    /// Tool declarations, each with its guide (`texts`).
+    static func declarations() -> [[String: Any]] {
         var result: [[String: Any]] = []
         for tool in tools {
-            let parts = Self.texts(tool, guided: guided, layout: layout)
+            let parts = Self.texts(tool)
             var properties: [String: Any] = [:]
             for (field, about) in parts.fields {
-                let property: [String: Any] = ["type": gemini ? "STRING" : "string", "description": about]
+                let property: [String: Any] = ["type": "string", "description": about]
                 properties[field] = property
             }
             var required = tool.fields.map { $0.0 }
@@ -371,26 +343,24 @@ final class LiveActions {
             if tool.name == "draw" { required = ["strokes"] }
             if tool.name == "make_table" { required = ["title", "rows"] }
             if tool.name == "act" {
-                properties["steps"] = stepsSchema(gemini: gemini)
+                properties["steps"] = stepsSchema()
                 required = ["steps"]
             }
             if tool.name == "arrange_windows" {
-                properties["windows"] = windowsSchema(gemini: gemini)
+                properties["windows"] = windowsSchema()
                 required = ["windows"]
             }
-            let parameters: [String: Any] = ["type": gemini ? "OBJECT" : "object", "properties": properties, "required": required]
-            var declaration: [String: Any] = ["name": tool.name, "description": parts.description, "parameters": parameters]
-            if gemini { declaration["behavior"] = "BLOCKING" } else { declaration["type"] = "function" }
-            result.append(declaration)
+            let parameters: [String: Any] = ["type": "object", "properties": properties, "required": required]
+            result.append(["type": "function", "name": tool.name, "description": parts.description, "parameters": parameters])
         }
         // The agent's quick Mac tools, as the agent declares them.
-        result += CommandAgent.tools.compactMap { LiveMacTools.declaration($0, gemini: gemini) }
+        result += CommandAgent.tools.compactMap { LiveMacTools.declaration($0) }
         return result
     }
 
     /// act's list: each step names its tool and that tool's own field.
-    private static func stepsSchema(gemini: Bool) -> [String: Any] {
-        let text = gemini ? "STRING" : "string"
+    private static func stepsSchema() -> [String: Any] {
+        let text = "string"
         let fields: [String: Any] = [
             "tool": ["type": text, "description": "click, type_text, press_keys or scroll."],
             "id": ["type": text, "description": "For click: the control id."],
@@ -398,21 +368,21 @@ final class LiveActions {
             "keys": ["type": text, "description": "For press_keys: for example return or cmd+f."],
             "direction": ["type": text, "description": "For scroll: up or down."],
         ]
-        return ["type": gemini ? "ARRAY" : "array",
+        return ["type": "array",
                 "description": "The steps, in order (at most 8), each with its tool and only that tool's field, for example "
                     + #"[{"tool":"click","id":"c3"},{"tool":"type_text","text":"youtube.com"},{"tool":"press_keys","keys":"return"}]."#,
-                "items": ["type": gemini ? "OBJECT" : "object", "properties": fields, "required": ["tool"]] as [String: Any]]
+                "items": ["type": "object", "properties": fields, "required": ["tool"]] as [String: Any]]
     }
 
     /// arrange_windows' list: each app and where it goes.
-    private static func windowsSchema(gemini: Bool) -> [String: Any] {
-        let text = gemini ? "STRING" : "string"
+    private static func windowsSchema() -> [String: Any] {
+        let text = "string"
         let fields: [String: Any] = [
             "app": ["type": text, "description": "The app's name, for example Calculator."],
             "position": ["type": text, "description": "Where its window goes, for example left or right."],
         ]
-        return ["type": gemini ? "ARRAY" : "array", "description": "Every app to place and its position (at most 6).",
-                "items": ["type": gemini ? "OBJECT" : "object", "properties": fields, "required": ["app", "position"]] as [String: Any]]
+        return ["type": "array", "description": "Every app to place and its position (at most 6).",
+                "items": ["type": "object", "properties": fields, "required": ["app", "position"]] as [String: Any]]
     }
 
     /// Shown while a step runs ("Clicking Reply…").
@@ -433,7 +403,7 @@ final class LiveActions {
     private var busy: Bool { calls.screenBusy }
 
     private var activity = LiveUserActivity()
-    /// The user's hand on the mouse (the cascade).
+    /// The user's hand on the mouse (Live).
     private var hand = LiveMouseHand()
     /// Where the last steps' clicks landed, and on which window: shown on its next picture.
     private var landed: (pid: pid_t, window: CGRect, points: [CGPoint], at: Date)?
@@ -453,8 +423,6 @@ final class LiveActions {
         executor.stop()
         stoppedForCancel = false
         for id in calls.dropAll() { resume(id, startsNow: false) }
-        early?.task.cancel()
-        early = nil
         drawing.clear()
         cache.detach()
         if let inputMonitor { NSEvent.removeMonitor(inputMonitor) }
@@ -463,11 +431,9 @@ final class LiveActions {
         if LiveScreenRecorder.shared.isRecording { Task { _ = await LiveScreenRecorder.shared.stop() } }
     }
 
-    /// GPT-Live sleeps between tasks (its session closes): the controls read from the screen are let go and the
+    /// The voice sleeps between tasks (its session closes): the controls read from the screen are let go and the
     /// action limits start afresh for the next session. Drawings, a recording and the last file move's undo stay.
     func rest() {
-        early?.task.cancel()
-        early = nil
         cache.detach()
         if let inputMonitor { NSEvent.removeMonitor(inputMonitor) }
         inputMonitor = nil
@@ -487,7 +453,7 @@ final class LiveActions {
     var isWorking: Bool { !calls.isIdle || !admitted.isEmpty }
 
     /// What the user said lately, in their own words: the agent's checks read it (names and folders must come
-    /// from the user, and what may run unasked). GPT-Live gives it from its transcript.
+    /// from the user, and what may run unasked). The voice gives it from its transcript.
     func hear(_ words: String) {
         heard = words
     }
@@ -517,7 +483,7 @@ final class LiveActions {
         }
     }
 
-    /// The cascade: a hand that moves the mouse makes a click wait (`untilMouseRests`), and one that only rests on it does
+    /// Live: a hand that moves the mouse makes a click wait (`untilMouseRests`), and one that only rests on it does
     /// nothing. A click, a scroll or a key of the user's stops the steps, and the worker is told that it was the user.
     private func userTouched(moved far: Double?, isRest: Bool, at time: Date) {
         if isRest { return }
@@ -914,7 +880,7 @@ final class LiveActions {
     /// The short text type_text wrote last, for the log's `typedName`.
     private var lastTyped: String?
 
-    /// How far one scroll goes. MiniMax's: most of a window, with a little of what was there before (a page of flights took
+    /// How far one scroll goes. Haiku's: most of a window, with a little of what was there before (a page of flights took
     /// a dozen small ones, each with an answer of its own). A line is about 35 points on a web page.
     private func scrollLines(in app: NSRunningApplication) -> Int32 {
         guard keysFirst, let window = ScreenAX.element(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedWindowAttribute),
@@ -930,7 +896,7 @@ final class LiveActions {
         return ScreenAX.title(focused)
     }
 
-    /// What Bibbles never presses, when these keys would (the cascade: without it, they are asked about).
+    /// What Bibbles never presses, when these keys would (Live: without it, they are asked about).
     private func neverPressed(by keys: String, in app: NSRunningApplication) -> String? {
         guard keysFirst else { return nil }
         return [focusedButton(keys, in: app), menuCommand(keys, in: app).flatMap { Self.isFinal($0) ? $0.title : nil }]
@@ -999,7 +965,7 @@ final class LiveActions {
         return result
     }
 
-    /// The window whose picture the model sees: x and y from 0 to 1000 are on it. For MiniMax's steps exactly the one that is
+    /// The window whose picture the model sees: x and y from 0 to 1000 are on it. For Haiku's steps exactly the one that is
     /// photographed; an app that names no window to Accessibility (a game, a canvas) is known by that too.
     private func pictured(_ app: NSRunningApplication) -> CGRect? {
         if keysFirst, let window = ScreenTaskWindow.capture(panels: true), window.pid == app.processIdentifier, let bounds = window.bounds() { return bounds }
@@ -1007,13 +973,13 @@ final class LiveActions {
             ?? ScreenTaskWindow.capture()?.bounds()
     }
 
-    /// Where the controls read last are on the window's picture (MiniMax's steps).
+    /// Where the controls read last are on the window's picture (Haiku's steps).
     func spots() -> [String: String] {
         guard keysFirst, let app = Self.frontApp(), app.processIdentifier == cache.app?.processIdentifier, let window = pictured(app) else { return [:] }
         return LiveSpots.make(cache.entries.map { ($0.id, $0.control.center) }, in: window, unit: unit)
     }
 
-    /// What is written on the window's next picture (the cascade): the buttons' ids, and where the last steps' clicks landed.
+    /// What is written on the window's next picture (Live): the buttons' ids, and where the last steps' clicks landed.
     func marks() -> LivePictureMarks {
         guard keysFirst, let app = Self.frontApp(), let window = pictured(app), window.width > 0, window.height > 0 else { return LivePictureMarks() }
         shown = LiveShownPicture(pid: app.processIdentifier, size: window.size, at: Date())
@@ -1115,7 +1081,7 @@ final class LiveActions {
         return await changes(outcome, since: nil, started: started)
     }
 
-    /// Installed and running apps, for spotting an app named while the user is still speaking.
+    /// Installed and running apps, for finding the app a request names.
     private(set) lazy var appNames: [String] = {
         var names = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.compactMap(\.localizedName)
         for folder in ScreenApps.folders {
@@ -1125,32 +1091,14 @@ final class LiveActions {
         return Array(Set(names)).filter { !ScreenApps.isNeverSwitch($0) && $0 != "Bibbles" }
     }()
 
-    /// An app opened before the user finished speaking; open_app for it waits on this instead of starting again.
-    private var early: (name: String, task: Task<NSRunningApplication?, Never>)?
-
-    /// Opens or focuses the app a request clearly names, while the user is still talking. Nothing else happens early.
-    func openEarly(fromTranscript transcript: String) -> Bool {
-        userSpoke()
-        heard = transcript
-        guard !closed, !LiveSecurity.secureInput(), early == nil, !busy, !executor.stopRequested, !activity.mustPause(now: Date()),
-              let name = LiveEarlyApp.named(in: transcript, apps: appNames),
-              let target = Self.target(named: name) else { return false }
-        if NSWorkspace.shared.frontmostApplication?.localizedName == target.name { return false }
-        guard budget.reserve(1) == nil else { return false }
-        onStep("Opening \(target.name)…")
-        early = (target.name, Task { await ScreenApps.activate(target) })
-        Diagnostics.log("live", ["earlyApp": true])
-        return true
-    }
-
     /// What a request plainly asks to open: an app on this Mac by its name here, or a well-known website.
     func whatToOpen(in words: String) -> LiveOpenRequest? { LiveOpenRequest(words, apps: appNames) }
 
-    /// How the cascade's worker counts places on the window's picture.
+    /// How Haiku counts places on the window's picture.
     var unit = LivePictureUnit.thousandths
 
-    /// MiniMax does the steps (Live's cascade): it is given the app's shortcuts and works by keyboard first, and steps wait
-    /// only as long as the screen needs. Off: everything is as without the cascade.
+    /// Haiku does the steps: it is given the app's shortcuts and works by keyboard first, and steps wait
+    /// only as long as the screen needs. Off: everything is as without it.
     var keysFirst = false {
         didSet {
             cache.namesTiles = keysFirst
@@ -1168,7 +1116,7 @@ final class LiveActions {
     /// The shortcut pressed last without anything to see.
     private var quietKeys = ""
 
-    /// The shortcuts of the app in front, as MiniMax reads them.
+    /// The shortcuts of the app in front, as Haiku reads them.
     func shortcuts() -> (app: String, list: String)? {
         guard keysFirst, !closed, let app = Self.frontApp(), LiveSecurity.inputProblem(in: app) == nil else { return nil }
         let list = LiveShortcuts.text(cache.shortcuts(of: app))
@@ -1200,10 +1148,6 @@ final class LiveActions {
         if budget.heard() { loop.reset() }
     }
 
-    func endTurn() {
-        early = nil
-    }
-
     private static func target(named name: String) -> ScreenAppTarget? {
         guard !name.isEmpty, !ScreenApps.isNeverSwitch(name) else { return nil }
         var target = ScreenApps.find(name)
@@ -1221,7 +1165,7 @@ final class LiveActions {
 
     /// Moves files with the Files agent's own scanner, matcher, path checks and mover: only inside
     /// Desktop, Downloads and Documents, never hidden files, apps or links leading out, never overwriting.
-    /// The user sees the list and confirms first (not in the cascade; undo_files puts them back).
+    /// The user sees the list and confirms first (not in Live; undo_files puts them back).
     private func moveFiles(_ args: [String: Any]) async -> [String: Any] {
         let move: LiveFileMove
         switch LiveFileMove.parse(args) {
@@ -1426,7 +1370,7 @@ final class LiveActions {
         }
         let before = cache.state(for: app)
         let started = Date()
-        // The cascade's clicks aren't asked about: it isn't told that they are.
+        // Live's clicks aren't asked about: it isn't told that they are.
         let told = preview.lines.map { keysFirst ? $0.text.replacingOccurrences(of: " (asks you first)", with: "") : $0.text }
         onStep((told.first ?? "Working") + "…")
         activity.beginActing()
@@ -1786,7 +1730,7 @@ final class LiveActions {
     /// whole screen when asked or when no window is in front (the empty desktop).
     private func draw(_ raw: Any?, over: String?, in app: NSRunningApplication?) -> [String: Any] {
         var raw = raw, pointsToo = false
-        // In the cascade, over the window that is in the worker's picture.
+        // In Live, over the window that is in the worker's picture.
         let focused = keysFirst ? app.flatMap(pictured) : app.flatMap {
             ScreenAX.element(AXUIElementCreateApplication($0.processIdentifier), kAXFocusedWindowAttribute)
                 .flatMap { ScreenAX.frame(of: $0) }
@@ -1855,7 +1799,7 @@ final class LiveActions {
         return report
     }
 
-    /// Points something out on the window (the cascade): exactly where the worker says it is, or not at all.
+    /// Points something out on the window (Live): exactly where the worker says it is, or not at all.
     private func point(_ shapes: [[String: Any]], window: CGRect, in app: NSRunningApplication) -> [String: Any] {
         cache.attach(app)
         cache.refresh()
@@ -1886,7 +1830,7 @@ final class LiveActions {
     private func macTool(_ name: String, _ args: [String: Any]) async -> [String: Any] {
         let call = AgentToolCall(name: name, input: args.mapValues(AgentValue.init))
         let about = CommandAgent.describe(call)
-        // The cascade asks about nothing (25 Dec: a window for pausing a song): the user's spoken words are the yes.
+        // Live asks about nothing (25 Dec: a window for pausing a song): the user's spoken words are the yes.
         if !keysFirst, CommandAgent.needsConfirmation(call, command: heard) {
             onStep("Waiting for your OK…")
             activity.beginActing()
@@ -1968,7 +1912,7 @@ final class LiveActions {
 
     /// Opens the address in the browser the user named, else the one they are in, else their default browser
     /// (no setting changed), then waits for the page to fill in (10 s at most) so the result can list it.
-    /// `tab` (the cascade): "this" for the tab in front. An empty one in front is used anyway, unless a new one is asked for.
+    /// `tab` (Live): "this" for the tab in front. An empty one in front is used anyway, unless a new one is asked for.
     private func openWebsite(_ raw: String, browser named: String?, tab: Any? = nil) async -> [String: Any] {
         guard var url = AppLauncher.websiteURL(from: raw) ?? LiveSpokenAddress.written(raw).flatMap(AppLauncher.websiteURL(from:)) else {
             return ["error": "Give a full web address, for example https://www.makemytrip.com."]
@@ -2038,7 +1982,7 @@ final class LiveActions {
         cache.attach(browser)
         let appElement = AXUIElementCreateApplication(browser.processIdentifier)
         let oldTitle = before?.app == browser.localizedName ? before?.window : nil
-        // The cascade looks for itself at a page that is still filling in by then.
+        // Live looks for itself at a page that is still filling in by then.
         let deadline = Date().addingTimeInterval(keysFirst ? 7 : 10)
         let waiting = Date()
         var counts: [Int] = []
@@ -2196,14 +2140,8 @@ final class LiveActions {
         onStep("Opening \(target.name)…")
         let before = Self.frontApp().map { cache.state(for: $0) }
         let started = Date()
-        let opening: NSRunningApplication?
-        if let early, early.name == target.name {
-            opening = await early.task.value
-        } else {
-            if let url = target.bundleURL, LiveWindows.isHelper(Bundle(url: url)?.infoDictionary) { return await openHelper(target.name, url) }
-            opening = await ScreenApps.activate(target, settle: keysFirst ? 0 : 0.6, leaves: true)
-        }
-        guard let app = opening else {
+        if let url = target.bundleURL, LiveWindows.isHelper(Bundle(url: url)?.infoDictionary) { return await openHelper(target.name, url) }
+        guard let app = await ScreenApps.activate(target, settle: keysFirst ? 0 : 0.6, leaves: true) else {
             return ["error": "\(target.name) didn't come to the front. Try open_app once more."]
         }
         if !(await showsWindow(app, starting: target.processID == nil)), !executor.stopRequested {
@@ -2226,126 +2164,6 @@ final class LiveActions {
         if keysFirst { cache.turn(to: app) }
         return await changes(["ok": "\(app.localizedName ?? target.name) is open and in front."], since: before,
                              started: keysFirst ? Date() : started)
-    }
-}
-#endif
-
-#if BIBBLES_DEVELOPER
-/// Live mode's cost lines in the developer cost log, one per Live turn.
-/// Prices are per million tokens. Gemini 3.8 Live: as reported for the Gemini API
-/// (check ai.google.dev/pricing); Qwen: EmpirioLabs' listed price.
-enum LiveCost {
-    struct Line: Equatable {
-        let model: String
-        let input: Int
-        let output: Int
-        let cost: Double
-    }
-
-    enum Gemini {
-        static let textIn = 0.75, audioIn = 3.00, imageIn = 1.00
-        static let textOut = 4.50, audioOut = 12.00
-    }
-
-    enum Qwen {
-        static let input = 0.46, output = 1.40
-    }
-
-    private static func count(_ value: Any?) -> Int { (value as? NSNumber)?.intValue ?? 0 }
-
-    /// Gemini Live's usageMetadata: tokens split by modality (TEXT, AUDIO, IMAGE, VIDEO).
-    static func gemini(_ usage: [String: Any], model code: String = "gemini-3.8-live") -> Line? {
-        let prompt = count(usage["promptTokenCount"])
-        let response = count(usage["responseTokenCount"]) + count(usage["candidatesTokenCount"])
-        let thoughts = count(usage["thoughtsTokenCount"])
-        guard prompt + response + thoughts > 0 else { return nil }
-        func split(_ key: String) -> [String: Int] {
-            var parts: [String: Int] = [:]
-            for item in usage[key] as? [[String: Any]] ?? [] {
-                parts[(item["modality"] as? String ?? "").uppercased(), default: 0] += count(item["tokenCount"])
-            }
-            return parts
-        }
-        var inputs = split("promptTokensDetails")
-        var outputs = split("responseTokensDetails")
-        // Without a split, Live input is mostly audio and the reply is audio.
-        if inputs.isEmpty { inputs["AUDIO"] = prompt }
-        if outputs.isEmpty { outputs["AUDIO"] = response }
-        let audioIn = inputs["AUDIO", default: 0]
-        let imageIn = inputs["IMAGE", default: 0] + inputs["VIDEO", default: 0]
-        let textIn = max(0, prompt - audioIn - imageIn)
-        let audioOut = outputs["AUDIO", default: 0]
-        let textOut = max(0, response - audioOut) + thoughts
-        let cost = (Double(textIn) * Gemini.textIn + Double(audioIn) * Gemini.audioIn + Double(imageIn) * Gemini.imageIn
-                    + Double(textOut) * Gemini.textOut + Double(audioOut) * Gemini.audioOut) / 1_000_000
-        let model = "\(LiveVoiceModel.geminiName(code)) (in: audio \(audioIn), image \(imageIn), text \(textIn) · out: audio \(audioOut), text \(textOut))"
-        return Line(model: model, input: prompt, output: response + thoughts, cost: cost)
-    }
-
-    /// Gemini Live Duplex 1 bills session time, silence included: $0.09 a minute of audio, $0.015 a minute
-    /// more with 1 FPS video, and its background thinking at $1.50 in / $7.50 out per million tokens.
-    /// `usage` is the last cumulative usage Google sent (interaction.status_update or interaction.completed).
-    enum Duplex {
-        static let audioPerMinute = 0.09, videoPerMinute = 0.015
-        static let thinkingIn = 1.50, thinkingOut = 7.50
-    }
-
-    static func duplex(_ usage: [String: Any]) -> Line? {
-        let audio = count(usage["total_audio_seconds"]), video = count(usage["total_audio_video_seconds"])
-        let input = count(usage["total_input_tokens"]), output = count(usage["total_output_tokens"])
-        guard audio + video + input + output > 0 else { return nil }
-        // Audio+video seconds are taken as part of the audio seconds when they fit inside them, else as their own.
-        let audioMinutes = Double(video <= audio ? audio : audio + video) / 60
-        let videoMinutes = Double(video) / 60
-        let cost = audioMinutes * Duplex.audioPerMinute + videoMinutes * Duplex.videoPerMinute
-            + (Double(input) * Duplex.thinkingIn + Double(output) * Duplex.thinkingOut) / 1_000_000
-        let model = "Gemini Live Duplex 1 (audio \(audio) s, with video \(video) s · thinking in \(input), out \(output))"
-        return Line(model: model, input: input, output: output, cost: cost)
-    }
-
-    /// Qwen's usage, summed over a task's responses.
-    struct QwenUsage: Equatable {
-        var input = 0, output = 0, audio = 0, image = 0, text = 0
-
-        static func + (a: QwenUsage, b: QwenUsage) -> QwenUsage {
-            QwenUsage(input: a.input + b.input, output: a.output + b.output, audio: a.audio + b.audio,
-                      image: a.image + b.image, text: a.text + b.text)
-        }
-
-        var line: Line? {
-            guard input + output > 0 else { return nil }
-            let other = max(0, input - audio - image - text)
-            let model = "Qwen 3.8 Omni Flash Realtime (in: audio \(audio), image/video \(image), text \(text)"
-                + (other > 0 ? ", other \(other))" : ")")
-            let cost = (Double(input) * Qwen.input + Double(output) * Qwen.output) / 1_000_000
-            return Line(model: model, input: input, output: output, cost: cost)
-        }
-    }
-
-    /// Qwen (OpenAI Realtime style): response.done's usage.
-    static func qwenUsage(_ usage: [String: Any]) -> QwenUsage? {
-        let input = count(usage["input_tokens"])
-        let output = count(usage["output_tokens"])
-        guard input + output > 0 else { return nil }
-        // OpenAI spells it input_token_details, Alibaba input_tokens_details; take whichever has the split.
-        let details = ["input_token_details", "input_tokens_details", "prompt_tokens_details"]
-            .compactMap { usage[$0] as? [String: Any] }
-            .first { $0["audio_tokens"] != nil || $0["image_tokens"] != nil || $0["text_tokens"] != nil } ?? [:]
-        // Frames may be billed as video rather than image tokens.
-        return QwenUsage(input: input, output: output, audio: count(details["audio_tokens"]),
-                         image: count(details["image_tokens"]) + count(details["video_tokens"]),
-                         text: count(details["text_tokens"]))
-    }
-
-    static func qwen(_ usage: [String: Any]) -> Line? { qwenUsage(usage)?.line }
-
-    /// One cost line per task, with its timing: turns, actions, time to first action, per step, total.
-    static func record(_ line: Line, metrics: LiveTaskMetrics, fallbackStart: Date, now: Date = Date()) {
-        let summary = metrics.isEmpty ? "" : " · " + metrics.summary(now: now)
-        let started = metrics.spokeAt ?? fallbackStart
-        LocalCostLog.shared.record(LocalCostLog.Entry(
-            date: now, feature: "live", model: line.model + summary, inputTokens: line.input, outputTokens: line.output,
-            cost: line.cost, milliseconds: Int(now.timeIntervalSince(started) * 1000)))
     }
 }
 #endif

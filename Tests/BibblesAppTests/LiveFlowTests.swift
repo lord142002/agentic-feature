@@ -3,35 +3,6 @@ import XCTest
 @testable import BibblesApp
 
 final class LiveFlowTests: XCTestCase {
-    // MARK: Task timing
-
-    func testTaskMetricsSummarizeTurnsActionsAndTimes() {
-        let start = Date(timeIntervalSince1970: 1000)
-        var metrics = LiveTaskMetrics()
-        XCTAssertTrue(metrics.isEmpty)
-        metrics.heard(at: start)
-        metrics.heard(at: start.addingTimeInterval(1)) // later words don't move the start
-        metrics.modelTurn()
-        metrics.tool("get_screen", started: start.addingTimeInterval(0.9), milliseconds: 40)
-        metrics.modelTurn()
-        metrics.tool("click", started: start.addingTimeInterval(1.84), milliseconds: 420)
-        metrics.modelTurn()
-        metrics.tool("act", started: start.addingTimeInterval(2.5), milliseconds: 900, steps: 3)
-        metrics.modelTurn()
-        XCTAssertEqual(metrics.summary(now: start.addingTimeInterval(5.2)),
-                       "4 turns · 4 actions · 1 reads · 1.0 turns/action · first action 1840 ms · steps 40/420/900 ms · total 5200 ms")
-        let fields = metrics.fields(now: start.addingTimeInterval(5.2))
-        XCTAssertEqual(fields["firstActionMs"] as? Int, 1840)
-        XCTAssertEqual(fields["totalMs"] as? Int, 5200)
-        XCTAssertEqual(fields["actions"] as? Int, 4)
-    }
-
-    func testTaskWithoutActionsHasNoRatio() {
-        var metrics = LiveTaskMetrics()
-        metrics.modelTurn()
-        XCTAssertEqual(metrics.summary(now: Date()), "1 turns · 0 actions")
-    }
-
     // MARK: Control cache ids
 
     func testIdsStayStableWhileTheElementExists() {
@@ -263,31 +234,6 @@ final class LiveFlowTests: XCTestCase {
         XCTAssertTrue(activity.mustPause(now: start.addingTimeInterval(0.6)))
     }
 
-    // MARK: Screen frames
-
-    func testQwenGetsFramesOnChangeWithAKeepAlive() {
-        let start = Date(timeIntervalSince1970: 0)
-        var pacer = LiveFramePacer.qwen
-        XCTAssertEqual(pacer.decide(signature: "a", now: start, audioStarted: false), .skip, "no frame before audio")
-        XCTAssertEqual(pacer.decide(signature: "a", now: start, audioStarted: true), .send(changed: true))
-        // A still screen isn't re-sent every tick (it was every 2 s)...
-        XCTAssertEqual(pacer.decide(signature: "a", now: start.addingTimeInterval(2), audioStarted: true), .skip)
-        XCTAssertEqual(pacer.decide(signature: "a", now: start.addingTimeInterval(4.5), audioStarted: true), .skip)
-        // ...only as a keep-alive after 5 s.
-        XCTAssertEqual(pacer.decide(signature: "a", now: start.addingTimeInterval(5.1), audioStarted: true), .send(changed: false))
-        // A change goes at once.
-        XCTAssertEqual(pacer.decide(signature: "b", now: start.addingTimeInterval(5.6), audioStarted: true), .send(changed: true))
-    }
-
-    func testGeminiGetsFramesOnlyOnChange() {
-        let start = Date(timeIntervalSince1970: 0)
-        var pacer = LiveFramePacer.gemini
-        XCTAssertEqual(pacer.decide(signature: "a", now: start, audioStarted: false), .send(changed: true))
-        XCTAssertEqual(pacer.decide(signature: "a", now: start.addingTimeInterval(60), audioStarted: false), .skip)
-        pacer.reset()
-        XCTAssertEqual(pacer.decide(signature: "a", now: start.addingTimeInterval(61), audioStarted: false), .send(changed: true))
-    }
-
     // MARK: Steps Bibbles does itself
 
     func testSuggestionMenuIsClosedBeforeReturnOutsideBrowsers() {
@@ -296,20 +242,6 @@ final class LiveFlowTests: XCTestCase {
         XCTAssertFalse(LiveAutocomplete.dismissFirst(keys: "return", menuOpenedByTyping: false, menuStillOpen: true, app: "Mail"))
         XCTAssertFalse(LiveAutocomplete.dismissFirst(keys: "return", menuOpenedByTyping: true, menuStillOpen: false, app: "Mail"))
         XCTAssertFalse(LiveAutocomplete.dismissFirst(keys: "tab", menuOpenedByTyping: true, menuStillOpen: true, app: "Mail"))
-    }
-
-    // MARK: Opening the named app early
-
-    func testEarlyAppNeedsAClearRequest() {
-        let apps = ["Notion", "Notes", "Safari", "System Settings", "Mail"]
-        XCTAssertEqual(LiveEarlyApp.named(in: "Open Notion and go to my", apps: apps), "Notion")
-        XCTAssertEqual(LiveEarlyApp.named(in: "search for budget in Notion", apps: apps), "Notion")
-        XCTAssertEqual(LiveEarlyApp.named(in: "open system settings and", apps: apps), "System Settings")
-        XCTAssertEqual(LiveEarlyApp.named(in: "open the Notes app", apps: apps), "Notes")
-        XCTAssertNil(LiveEarlyApp.named(in: "I took notes yesterday", apps: apps), "a word, not a request")
-        XCTAssertNil(LiveEarlyApp.named(in: "don't open Safari", apps: apps))
-        XCTAssertNil(LiveEarlyApp.named(in: "close Mail", apps: apps))
-        XCTAssertNil(LiveEarlyApp.named(in: "Open No", apps: apps), "half a word isn't an app yet")
     }
 
     // MARK: Going round in circles
@@ -430,8 +362,6 @@ final class LiveFlowTests: XCTestCase {
         XCTAssertEqual(LiveContext.note(title: " Flights ", text: "IndiGo 5,233\nAir India 6,010\n"), "Flights\nIndiGo 5,233\nAir India 6,010")
         XCTAssertEqual(LiveContext.note(title: nil, text: "Only text"), "Only text")
         XCTAssertNil(LiveContext.note(title: " ", text: nil))
-        XCTAssertEqual(LiveContext.geminiCompression["triggerTokens"] as? Int, 32_000)
-        XCTAssertEqual((LiveContext.geminiCompression["slidingWindow"] as? [String: Int])?["targetTokens"], 16_000)
     }
 
     func testMacToolDeclarations() {
@@ -440,18 +370,15 @@ final class LiveFlowTests: XCTestCase {
                                                     "properties": ["action": ["type": "string", "description": "set, up"],
                                                                    "level": ["type": "integer", "description": "0-100"]],
                                                     "required": ["action"]]]
-        let gemini = LiveMacTools.declaration(tool, gemini: true)
-        let parameters = gemini?["parameters"] as? [String: Any]
-        XCTAssertEqual(parameters?["type"] as? String, "OBJECT")
-        XCTAssertEqual(((parameters?["properties"] as? [String: Any])?["level"] as? [String: Any])?["type"] as? String, "INTEGER")
+        let declared = LiveMacTools.declaration(tool)
+        let parameters = declared?["parameters"] as? [String: Any]
+        XCTAssertEqual(declared?["type"] as? String, "function")
+        XCTAssertEqual(parameters?["type"] as? String, "object")
+        XCTAssertEqual(((parameters?["properties"] as? [String: Any])?["level"] as? [String: Any])?["type"] as? String, "integer")
         XCTAssertEqual(parameters?["required"] as? [String], ["action"])
-        XCTAssertEqual(gemini?["behavior"] as? String, "BLOCKING")
-        let qwen = LiveMacTools.declaration(tool, gemini: false)
-        XCTAssertEqual(qwen?["type"] as? String, "function")
-        XCTAssertEqual(((qwen?["parameters"] as? [String: Any])?["properties"] as? [String: Any])?.count, 2)
         // Live's own open_app isn't replaced, and unknown tools aren't offered.
-        XCTAssertNil(LiveMacTools.declaration(["name": "open_app", "input_schema": [:] as [String: Any]], gemini: true))
-        XCTAssertNil(LiveMacTools.declaration(["name": "delete_everything", "input_schema": [:] as [String: Any]], gemini: true))
+        XCTAssertNil(LiveMacTools.declaration(["name": "open_app", "input_schema": [:] as [String: Any]]))
+        XCTAssertNil(LiveMacTools.declaration(["name": "delete_everything", "input_schema": [:] as [String: Any]]))
     }
 
     func testAgentStepsSpotsGoOnTheDisplay() {
@@ -588,83 +515,7 @@ final class LiveFlowTests: XCTestCase {
         XCTAssertNil(queue.finished("d", lane: .screen))
     }
 
-    func testQwenResultsWaitForResponseDoneAndKeepCallOrder() {
-        var results = LiveQwenResults()
-        results.responseStarted()
-        results.called("1")
-        results.called("2")
-        // Call 2 finished first, and both finished while the response still ran: nothing goes yet.
-        XCTAssertEqual(results.result("2", output: "two"), [])
-        XCTAssertEqual(results.result("1", output: "one"), [])
-        XCTAssertEqual(results.pending, 2)
-        XCTAssertEqual(results.responseDone(), [.init(id: "1", output: "one"), .init(id: "2", output: "two")])
-        XCTAssertEqual(results.pending, 0)
-    }
-
-    func testQwenResultAfterResponseDoneGoesAtOnceButNotAheadOfAnEarlierCall() {
-        var results = LiveQwenResults()
-        results.responseStarted()
-        results.called("1")
-        results.called("2")
-        XCTAssertEqual(results.responseDone(), [])
-        XCTAssertEqual(results.result("2", output: "two"), [], "call 1 has no result yet")
-        XCTAssertEqual(results.result("1", output: "one"), [.init(id: "1", output: "one"), .init(id: "2", output: "two")])
-        results.called("3")
-        XCTAssertEqual(results.drop("3"), [])
-        XCTAssertEqual(results.result("3", output: "late"), [], "a cancelled call's result is never sent")
-    }
-
     #if BIBBLES_WEBRTC && !BIBBLES_DISTRIBUTION
-    @MainActor
-    func testGeminiLiveOnVertexNamesThePublisherModelAndDropsBehavior() async throws {
-        XCTAssertEqual(GeminiLiveAdapter.directURL(vertex: true).host, "aiplatform.googleapis.com")
-        XCTAssertEqual(GeminiLiveAdapter.directURL(vertex: false).host, "generativelanguage.googleapis.com")
-        for actsItself in [false, true] {
-            let api = try XCTUnwrap(GeminiLiveAdapter.directSetup(share: true, actsItself: actsItself)["setup"] as? [String: Any])
-            XCTAssertEqual(api["model"] as? String, "models/gemini-3.8-live")
-            let vertex = try XCTUnwrap(GeminiLiveAdapter.directSetup(share: true, actsItself: actsItself, vertex: true)["setup"] as? [String: Any])
-            XCTAssertEqual(vertex["model"] as? String, "publishers/google/models/gemini-3.8-live")
-            let tools = try XCTUnwrap((vertex["tools"] as? [[String: Any]])?.first?["functionDeclarations"] as? [[String: Any]])
-            XCTAssertFalse(tools.isEmpty)
-            XCTAssertTrue(tools.allSatisfy { $0["behavior"] == nil && $0["name"] != nil })
-            // Gemini Live 1 is the same setup with its own model code.
-            let live1 = try XCTUnwrap(GeminiLiveAdapter.directSetup(share: true, actsItself: actsItself, vertex: true,
-                                                                    model: GeminiLiveAdapter.live1Model)["setup"] as? [String: Any])
-            XCTAssertEqual(live1["model"] as? String, "publishers/google/models/gemini-live-1")
-        }
-        XCTAssertEqual(LiveVoiceModel.geminiName("gemini-live-1"), "Gemini Live 1")
-        XCTAssertEqual(LiveVoiceModel.geminiName("gemini-3.8-live"), "Gemini 3.8 Live")
-        XCTAssertEqual(LiveVoiceModel.geminiName(LiveVoiceModel.duplexModel), "Gemini Live Duplex 1")
-    }
-
-    @MainActor
-    func testDuplexOneStartsALiveInteractionWithJSONSchemaTools() async throws {
-        XCTAssertEqual(GeminiLiveAdapter.duplexURL.absoluteString, "wss://generativelanguage.googleapis.com/v1beta/interactions/live")
-        for actsItself in [false, true] {
-            let create = GeminiLiveAdapter.duplexCreate(share: true, actsItself: actsItself)
-            XCTAssertEqual(create["event_type"] as? String, "interaction.create")
-            XCTAssertEqual(create["model"] as? String, "gemini-live-duplex-1")
-            XCTAssertEqual(create["store"] as? Bool, false)
-            XCTAssertTrue((create["system_instruction"] as? String)?.contains("Never say a task is done") == true)
-            let tools = try XCTUnwrap(create["tools"] as? [[String: Any]])
-            XCTAssertFalse(tools.isEmpty)
-            for tool in tools {
-                XCTAssertEqual(tool["type"] as? String, "function")
-                XCTAssertNil(tool["behavior"])
-                XCTAssertNotNil(tool["name"] as? String)
-                let parameters = try XCTUnwrap(tool["parameters"] as? [String: Any])
-                XCTAssertEqual(parameters["type"] as? String, "object")
-            }
-        }
-        // Nested schemas too, and a property that is itself called "type".
-        let schema = GeminiLiveAdapter.jsonSchemaTypes(["type": "OBJECT", "properties": [
-            "type": ["type": "STRING"], "steps": ["type": "ARRAY", "items": ["type": "OBJECT"]]]]) as? [String: Any]
-        let properties = schema?["properties"] as? [String: Any]
-        XCTAssertEqual(schema?["type"] as? String, "object")
-        XCTAssertEqual((properties?["type"] as? [String: Any])?["type"] as? String, "string")
-        XCTAssertEqual(((properties?["steps"] as? [String: Any])?["items"] as? [String: Any])?["type"] as? String, "object")
-    }
-
     @MainActor
     func testLiveMakesTheAgentsStyledTable() async throws {
         // Live's fields come as text: rows as a JSON array, sources comma separated.
@@ -681,19 +532,12 @@ final class LiveFlowTests: XCTestCase {
         XCTAssertEqual(ScreenTableSpec.live(["title": "T", "rows": "A,B\n1,2"])?.rows, [["A", "B"], ["1", "2"]])
         XCTAssertNil(ScreenTableSpec.live(["title": "T", "rows": "  "]))
         // make_table is a Live tool that needs only a title and rows.
-        let tool = try XCTUnwrap(LiveActions.declarations(gemini: true).first { $0["name"] as? String == "make_table" })
+        let tool = try XCTUnwrap(LiveActions.declarations().first { $0["name"] as? String == "make_table" })
         XCTAssertEqual((tool["parameters"] as? [String: Any])?["required"] as? [String], ["title", "rows"])
         XCTAssertTrue(LiveActions.names.contains("make_table"))
         XCTAssertTrue(LiveActions.rules.contains("call make_table"))
     }
 
-    func testDuplexOneCostIsSessionTimeAndThinking() throws {
-        // 2 minutes of audio, 1 of them with video, 100k thinking tokens in and 10k out.
-        let line = try XCTUnwrap(LiveCost.duplex(["total_audio_seconds": 120, "total_audio_video_seconds": 60,
-                                                  "total_input_tokens": 100_000, "total_output_tokens": 10_000]))
-        XCTAssertEqual(line.cost, 2 * 0.09 + 1 * 0.015 + 0.15 + 0.075, accuracy: 0.0001)
-        XCTAssertNil(LiveCost.duplex([:]))
-    }
     #endif
 }
 #endif

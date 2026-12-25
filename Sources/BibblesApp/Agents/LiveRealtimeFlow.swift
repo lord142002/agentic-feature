@@ -1,13 +1,13 @@
 #if BIBBLES_DEVELOPER
 import Foundation
 
-// Realtime Mini as the cascade's voice (Settings → Developer → Live cascade → pair). It hears and speaks like GPT-Live, but
+// Realtime Mini, Live's voice. It hears and speaks, and
 // is billed by what is said, not by the minute: silence, and the time a task works, cost nothing. It hands each task to
-// Bibbles with one tool, and Bibbles' worker does it (`LiveMiniRun`).
+// Bibbles with one tool, and Haiku does it (`LiveMiniRun`).
 //
 // Kept free of AppKit and WebRTC so it can be tested on its own.
 
-/// OpenAI's voices for the cascade (Settings → Voice → Live voice). A session keeps the one it started with.
+/// OpenAI's voices for Live (Settings → Voice → Live voice). A session keeps the one it started with.
 enum LiveVoice: String, CaseIterable, Identifiable {
     case marin, cedar, coral, sage, ash
 
@@ -34,7 +34,8 @@ enum LiveRealtime {
     static let transcriber = "gpt-transcribe"
     static let tool = "do_on_mac"
     static let quiet = "wait_for_user"
-    /// Silence costs nothing here, so Live sleeps later than with GPT-Live: the next words are answered at once.
+    static let channel = "oai-events"
+    /// Silence costs nothing here, so Live sleeps late: the next words are answered at once.
     static let sleepsAfter: TimeInterval = 120
 
     /// What the session is asked for. OpenAI's own pages differ on whether such a session may write out the user's words;
@@ -129,7 +130,7 @@ enum LiveRealtime {
 
     static func answering(_ answers: Bool) -> [String: Any] {
         let input: [String: Any] = ["turn_detection": turns(answers: answers)]
-        return ["type": "session.update", "event_id": GPTLive.eventID(), "session": ["type": "realtime", "audio": ["input": input]] as [String: Any]]
+        return ["type": "session.update", "event_id": LiveRealtime.eventID(), "session": ["type": "realtime", "audio": ["input": input]] as [String: Any]]
     }
 
     /// The offer and the settings. The key goes in the Authorization header only, to api.openai.com.
@@ -141,7 +142,7 @@ enum LiveRealtime {
             body.append(Data("\r\n".utf8))
         }
         field("sdp", "application/sdp", Data(sdp.utf8))
-        field("session", "application/json", try GPTLive.bodyData(session(form)))
+        field("session", "application/json", try LiveMiniWire.data(session(form)))
         body.append(Data("--\(boundary)--\r\n".utf8))
         var request = URLRequest(url: endpoint, timeoutInterval: 15)
         request.httpMethod = "POST"
@@ -151,13 +152,27 @@ enum LiveRealtime {
         return request
     }
 
+    static func eventID() -> String { "evt_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(24) }
+
+    /// Arguments as a dictionary (an unreadable string gives none).
+    static func arguments(_ text: String) -> [String: Any] {
+        (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] ?? [:]
+    }
+
     static func answerSDP(_ data: Data) -> String? {
         let sdp = String(decoding: data, as: UTF8.self)
         return sdp.hasPrefix("v=") ? sdp : nil
     }
 
     static func refusal(status: Int, body: Data) -> String {
-        GPTLive.refusal(status: status, body: body).replacingOccurrences(of: "GPT-Live", with: "Realtime Mini")
+        let error = ((try? JSONSerialization.jsonObject(with: body)) as? [String: Any])?["error"] as? [String: Any]
+        let message = (error?["message"] as? String).map { String($0.prefix(160)) }
+        switch status {
+        case 401: return "OpenAI rejected the key. Update the OpenAI key in Settings → Developer → API keys."
+        case 403: return "This OpenAI project can't use Realtime Mini" + (message.map { ": " + $0 } ?? ".")
+        case 429: return "OpenAI is rate limiting or out of credit. Check the OpenAI project's billing."
+        default: return "Realtime Mini didn't start (\(status))" + (message.map { ": " + $0 } ?? ".")
+        }
     }
 
     static func isOutOfCredit(_ code: String) -> Bool {
@@ -185,7 +200,7 @@ enum LiveRealtime {
 
     // MARK: Events to it
 
-    /// The conversation so far, for a session after a sleep: as `LiveHistory.sessionInput` gives it to GPT-Live.
+    /// The conversation so far, for a session after a sleep: from `LiveHistory.sessionInput`.
     static func items(_ input: [[String: Any]]) -> [[String: Any]] {
         input.map { item in
             var item = item
@@ -195,7 +210,7 @@ enum LiveRealtime {
     }
 
     static func create(_ item: [String: Any]) -> [String: Any] {
-        ["type": "conversation.item.create", "event_id": GPTLive.eventID(), "item": item]
+        ["type": "conversation.item.create", "event_id": LiveRealtime.eventID(), "item": item]
     }
 
     static func note(_ text: String) -> [String: Any] {
@@ -420,7 +435,7 @@ struct LiveRealtimeFlow {
     private mutating func cut() -> [Step] {
         guard !isCut else { return [] }
         isCut = true
-        silent.append(["type": "response.cancel", "event_id": GPTLive.eventID()])
+        silent.append(["type": "response.cancel", "event_id": LiveRealtime.eventID()])
         return [.settle]
     }
 
@@ -440,7 +455,7 @@ struct LiveRealtimeFlow {
             silent.append(LiveRealtime.output(id, "ok"))
             return [.settle]
         }
-        let request = (GPTLive.arguments(item["arguments"] as? String ?? "")["request"] as? String ?? "")
+        let request = (LiveRealtime.arguments(item["arguments"] as? String ?? "")["request"] as? String ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if acted {
             // A second one of the same words: they are one task.
@@ -581,7 +596,7 @@ struct LiveRealtimeFlow {
             return sends
         }
         tries += 1
-        var event: [String: Any] = ["type": "response.create", "event_id": GPTLive.eventID()]
+        var event: [String: Any] = ["type": "response.create", "event_id": LiveRealtime.eventID()]
         if hushes, mayHush { event["response"] = LiveRealtime.hushed }
         asked = (event["event_id"] as? String ?? "", now)
         sends.append(event)

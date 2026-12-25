@@ -54,7 +54,7 @@ private final class WindowSamples: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         if isFirst, privacy != nil {
             // Sizes only.
-            Diagnostics.log("gptLive", ["feed": window == nil ? "display" : "window", "fits": fits, "wide": Int(window?.width ?? 0), "high": Int(window?.height ?? 0),
+            Diagnostics.log("live", ["feed": window == nil ? "display" : "window", "fits": fits, "wide": Int(window?.width ?? 0), "high": Int(window?.height ?? 0),
                                         "content": content.map { "\(Int($0.minX)),\(Int($0.minY)) \(Int($0.width))x\(Int($0.height))" } ?? "none"])
         }
         return fits
@@ -93,13 +93,6 @@ private final class WindowSamples: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         lock.withLock { failed = true }
-    }
-
-    func current() throws -> (time: Double, value: CVPixelBuffer)? {
-        try lock.withLock {
-            if failed { throw ScreenCaptureServiceError.invalidFrame }
-            return frames.latest
-        }
     }
 
     /// The latest frame, and whether it is only black: password boxes couldn't be told apart, or one is in use.
@@ -266,22 +259,8 @@ final class LiveWindowFeed {
         return (image, ScreenTaskWindow.flipped(bounds, primaryTop: top))
     }
 
-    // Static windows emit idle events. Repeat the last complete frame at a
-    // lower rate for the video encoder, never for the action planner.
-    func currentFrame() throws -> (time: Double, value: CVPixelBuffer)? {
-        guard let window, let bounds, let app = NSRunningApplication(processIdentifier: window.pid),
-              CGPreflightScreenCaptureAccess(), AXIsProcessTrusted(), LiveSecurity.captureAllowed(app),
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == window.pid,
-              window.bounds() == bounds else {
-            stop()
-            throw ScreenCaptureServiceError.invalidFrame
-        }
-        guard let frame = try samples?.current(), frame.time >= boundary else { return nil }
-        return frame
-    }
-
-    /// The latest frame as a JPEG, for the cascade's MiniMax: only from a feed that hides password boxes, and only of the
-    /// window in front, with the numbered guide lines the agent's screenshots have. Unlike `currentFrame`, it never ends the
+    /// The latest frame as a JPEG, for Haiku: only from a feed that hides password boxes, and only of the
+    /// window in front, with the numbered guide lines the agent's screenshots have. It never ends the
     /// feed. nil, and why: there is none yet, or all of it is hidden.
     ///
     /// A window that stands still sends no new frame, so its last one is how it is now however old: every feed is one window's

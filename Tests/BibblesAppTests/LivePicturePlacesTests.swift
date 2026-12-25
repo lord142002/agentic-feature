@@ -93,7 +93,7 @@ final class LivePicturePlacesTests: XCTestCase {
 
     func testHaikuIsToldOfPixelsAndOfNothingElse() throws {
         let live = LiveActions.standingInstructions() + LiveMiniWire.part
-            + String(decoding: try LiveMiniWire.data(LiveMiniWire.tools(LiveActions.declarations(gemini: false, guided: true, layout: .fields))), as: UTF8.self)
+            + String(decoding: try LiveMiniWire.data(LiveMiniWire.tools(LiveActions.declarations())), as: UTF8.self)
         for phrase in LivePictureUnit.phrases {
             // JSON escapes the quotes of a description.
             let escaped = phrase.thousandths.replacingOccurrences(of: "\"", with: "\\\"")
@@ -102,12 +102,11 @@ final class LivePicturePlacesTests: XCTestCase {
         let told = LivePictureUnit.pixels.worded(LiveMiniWire.part)
         XCTAssertFalse(told.contains("1000"))
         XCTAssertTrue(told.contains("its size comes with it"))
-        let tools = LivePictureUnit.pixels.worded(LiveActions.declarations(gemini: false, guided: true, layout: .fields))
+        let tools = LivePictureUnit.pixels.worded(LiveActions.declarations())
         let words = String(decoding: try JSONSerialization.data(withJSONObject: tools), as: UTF8.self)
         for wrong in ["0 to 1000", "0-1000", "0–1000"] { XCTAssertFalse(words.contains(wrong), wrong) }
         XCTAssertEqual(LivePictureUnit.thousandths.worded(LiveMiniWire.part), LiveMiniWire.part)
-        XCTAssertTrue(LiveWorker.haiku.part.contains("counted from its top left corner"))
-        XCTAssertTrue(LiveWorker.miniMax.part.contains("from 0 to 1000"))
+        XCTAssertTrue(LiveHaikuWire.instructions.contains("counted from its top left corner"))
     }
 
     func testAPictureSaysItsOwnSize() {

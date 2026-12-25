@@ -5,11 +5,11 @@ import FoundationNetworking
 #endif
 
 // Live's deep sleep, kept free of AppKit, CoreML and WebRTC so it can be tested on its own.
-// After a quiet spell GPT-Live's session is closed (nothing is billed or sent) and Silero VAD
+// After a quiet spell the voice's session is closed (nothing is billed or sent) and Silero VAD
 // listens on the Mac. When the user speaks, Bibbles records what they say, has it written out
 // (any language) and starts a new session that answers it, with the conversation so far.
 
-/// Settings → Developer → Live.
+/// Whether and when Live sleeps.
 enum LiveSleepSettings {
     static let enabledKey = "bibbles.dev.liveSleep"
     static let afterKey = "bibbles.dev.liveSleepAfter"
@@ -211,7 +211,7 @@ struct LiveHistory: Equatable {
 
     private(set) var messages: [Message] = []
 
-    /// GPT-Live's transcript deltas, appended exactly as they come; a new speaker starts a message.
+    /// The voice's transcript deltas, appended exactly as they come; a new speaker starts a message.
     mutating func heard(_ delta: String) { append(.user, delta) }
     mutating func said(_ delta: String) { append(.assistant, delta) }
 
@@ -350,7 +350,7 @@ enum LiveWakeAudio {
         }
     }
 
-    /// The developer message a woken session starts with: GPT-Live answers it at once.
+    /// The developer message a woken session starts with: the voice answers it at once.
     static func wakeMessage(_ said: String) -> String {
         "While you were resting, the user said (from their voice, any language): «\(said)». If it is a request or a "
             + "question for you, act on it now exactly as you always do: delegate Mac tasks to your backend with their "
@@ -367,120 +367,6 @@ enum LiveWakeAudio {
         let letters = words.joined().count
         guard letters >= 2 else { return false }
         return !words.allSatisfy { fillers.contains($0) }
-    }
-}
-
-// MARK: What a GPT-Live session cost
-
-/// GPT-Live bills seconds (audio $0.05 a minute, video $0.02 more, standby $0.02); its backend
-/// (GPT Sol 6.2) bills tokens: $2 in, $0.10 cached, $2.50 written to the cache, $10 out a million.
-struct GPTLiveBill: Equatable {
-    struct Tokens: Equatable {
-        var input = 0, cached = 0, cacheWrite = 0, output = 0, reasoning = 0
-
-        static func + (a: Tokens, b: Tokens) -> Tokens {
-            Tokens(input: a.input + b.input, cached: a.cached + b.cached, cacheWrite: a.cacheWrite + b.cacheWrite,
-                   output: a.output + b.output, reasoning: a.reasoning + b.reasoning)
-        }
-    }
-
-    enum Price {
-        static let audioPerMinute = 0.05, videoPerMinute = 0.02, standbyPerMinute = 0.02
-        static let input = 2.00, cached = 0.10, cacheWrite = 2.50, output = 10.00
-    }
-
-    /// The latest totals GPT-Live sent (each update replaces the last; they are not added up).
-    private(set) var seconds = 0.0
-    private(set) var activeSeconds: Double?
-    private(set) var pausedSeconds: Double?
-    private(set) var videoSeconds: Double?
-    private(set) var usageRatio: Double?
-    /// Each backend response once, by its id.
-    private(set) var responses: [String: Tokens] = [:]
-    /// What an answer cost, when its price isn't Sol's (the cascade's).
-    private var charged: [String: Double] = [:]
-    /// The response counted last.
-    private(set) var last: Tokens?
-
-    private static func number(_ value: Any?) -> Double? { (value as? NSNumber)?.doubleValue }
-    private static func count(_ value: Any?) -> Int { (value as? NSNumber)?.intValue ?? 0 }
-
-    /// session.usage.updated or session.closed.
-    mutating func session(_ event: [String: Any]) {
-        if let usage = event["usage"] as? [String: Any] {
-            if let value = Self.number(usage["seconds"]) { seconds = max(seconds, value) }
-            if let value = Self.number(usage["active_seconds"]) { activeSeconds = value }
-            if let value = Self.number(usage["paused_seconds"]) { pausedSeconds = value }
-            if let value = Self.number(usage["video_seconds"]) { videoSeconds = value }
-        }
-        if let window = event["context_window"] as? [String: Any], let ratio = Self.number(window["usage_ratio"]) {
-            usageRatio = ratio
-        }
-    }
-
-    /// A backend response (response.completed and the like, inside response.event): counted once.
-    @discardableResult
-    mutating func backend(_ response: [String: Any]) -> Bool {
-        guard let usage = response["usage"] as? [String: Any] else { return false }
-        let id = response["id"] as? String ?? "response-\(responses.count)"
-        let inputDetails = usage["input_tokens_details"] as? [String: Any] ?? [:]
-        let outputDetails = usage["output_tokens_details"] as? [String: Any] ?? [:]
-        let tokens = Tokens(input: Self.count(usage["input_tokens"]), cached: Self.count(inputDetails["cached_tokens"]),
-                            cacheWrite: Self.count(inputDetails["cache_write_tokens"]),
-                            output: Self.count(usage["output_tokens"]), reasoning: Self.count(outputDetails["reasoning_tokens"]))
-        guard tokens.input + tokens.output > 0 else { return false }
-        responses[id] = tokens
-        last = tokens
-        return true
-    }
-
-    /// An answer from another model than Sol, with what it cost.
-    mutating func backend(_ response: [String: Any], charged cost: Double) {
-        let id = "charged-\(responses.count)"
-        if backend(response.merging(["id": id]) { $1 }) { charged[id] = cost }
-    }
-
-    var backendTokens: Tokens { responses.values.reduce(Tokens(), +) }
-
-    /// Every session is billed 15 s at least (the 15 s billed when it starts count towards its time).
-    static let minimumSeconds = 15.0
-
-    /// Seconds billed as active audio, in standby, and with video. GPT-Live sends its totals now and then, so by
-    /// the close they are seconds old: Bibbles' own clock counts the session to its end (Live has no standby, so the
-    /// rest is active, and with the screen shared, video too).
-    func split(video: Bool, elapsed: Double) -> (active: Double, paused: Double, video: Double) {
-        let total = max(seconds, elapsed)
-        let paused = pausedSeconds ?? 0
-        let active = max(activeSeconds ?? 0, total - paused, Self.minimumSeconds - paused)
-        return (active, paused, video ? max(videoSeconds ?? 0, active) : (videoSeconds ?? 0))
-    }
-
-    func voiceCost(video: Bool, elapsed: Double) -> Double {
-        let parts = split(video: video, elapsed: elapsed)
-        return (parts.active * Price.audioPerMinute + parts.paused * Price.standbyPerMinute + parts.video * Price.videoPerMinute) / 60
-    }
-
-    var backendCost: Double {
-        let tokens = responses.filter { charged[$0.key] == nil }.values.reduce(Tokens(), +)
-        let plain = max(0, tokens.input - tokens.cached - tokens.cacheWrite)
-        return charged.values.reduce(0, +) + (Double(plain) * Price.input + Double(tokens.cached) * Price.cached + Double(tokens.cacheWrite) * Price.cacheWrite
-                + Double(tokens.output) * Price.output) / 1_000_000
-    }
-
-    /// The cost log's line for one awake session.
-    func summary(video: Bool, elapsed: Double, backendModel: String, delegations: Int, tools: Int) -> String {
-        let parts = split(video: video, elapsed: elapsed)
-        func clock(_ value: Double) -> String { String(format: "%d:%02d", Int(value) / 60, Int(value) % 60) }
-        let tokens = backendTokens
-        var line = "GPT-Live 1.2 (active \(clock(parts.active))"
-        if parts.paused > 0 { line += ", standby \(clock(parts.paused))" }
-        if parts.video > 0 { line += ", video \(clock(parts.video))" }
-        line += ") + \(backendModel) (\(responses.count) call\(responses.count == 1 ? "" : "s"): in \(tokens.input)"
-            + ", cached \(tokens.cached)" + (tokens.cacheWrite > 0 ? ", cache write \(tokens.cacheWrite)" : "")
-            + ", out \(tokens.output)" + (tokens.reasoning > 0 ? " incl. \(tokens.reasoning) thinking" : "") + ")"
-        line += " · \(delegations) task\(delegations == 1 ? "" : "s"), \(tools) tool call\(tools == 1 ? "" : "s")"
-        if let usageRatio { line += String(format: " · context %.0f%%", usageRatio * 100) }
-        return line
     }
 }
 #endif

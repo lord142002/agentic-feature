@@ -1,7 +1,7 @@
 #if BIBBLES_DEVELOPER
 import Foundation
 
-/// How the cascade's worker gives places on the window's picture. The tools count from 0 to 1000 across the window. Claude reads
+/// How Haiku gives places on the window's picture. The tools count from 0 to 1000 across the window. Claude reads
 /// places as pixels of the picture it sees, and does badly when it is asked for anything else (Anthropic's guide on coordinates;
 /// 25 Dec: for e2-e4 on a chess board it gave the exact pixels, they were taken for thousandths, and g4 and g5 were clicked). So
 /// Haiku is told pixels, and they are worked out here.
@@ -200,7 +200,7 @@ struct LiveShownPicture: Equatable {
     static func isOld(_ response: [String: Any]) -> Bool { (response["error"] as? String)?.hasPrefix(begins) == true }
 }
 
-/// Which tab a website opens in (the cascade). A browser's own way is a new tab for every address, also when the user has just opened
+/// Which tab a website opens in (Live). A browser's own way is a new tab for every address, also when the user has just opened
 /// an empty one for it (25 Dec: "open it in this tab" left that tab empty and opened another).
 enum LiveTab {
     enum Wish: Equatable { case this, new, any }

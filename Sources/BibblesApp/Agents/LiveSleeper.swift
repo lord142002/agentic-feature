@@ -126,7 +126,7 @@ final class LiveSleeper: @unchecked Sendable {
         queue.async { [self] in if !gate.isSpeaking { gate.rules = rules } }
     }
 
-    /// Closes the microphone (GPT-Live's own audio takes it when Live wakes).
+    /// Closes the microphone (the voice's own audio takes it when Live wakes).
     @MainActor
     func stop() {
         if micRunning {

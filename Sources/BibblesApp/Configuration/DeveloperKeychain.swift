@@ -5,7 +5,7 @@ import Security
 
 /// The developer's own provider keys for local testing. Developer builds only.
 enum DeveloperKeySlot: String, CaseIterable, Identifiable {
-    case openrouter, anthropic, deepgram, openai, google, vertex, empirio, composio
+    case openrouter, anthropic, deepgram, openai, google, vertex, composio
 
     var id: String { rawValue }
 
@@ -14,10 +14,9 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
         case .openrouter: return "OpenRouter"
         case .anthropic: return "Anthropic"
         case .deepgram: return "Deepgram"
-        case .openai: return "OpenAI (GPT-Live, optional)"
+        case .openai: return "OpenAI (Live's voice)"
         case .google: return "Google Gemini API (AI Studio key)"
         case .vertex: return "Google Vertex AI (Google Cloud key)"
-        case .empirio: return "EmpirioLabs (Live, optional)"
         case .composio: return "Composio (connected apps)"
         }
     }
@@ -26,12 +25,11 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
     var usage: String {
         switch self {
         case .openrouter: return "Light tasks, web search, speech to text, spoken answers, agent planner, screen agents."
-        case .anthropic: return "Deep tasks, light backup, AI router, agent backup."
+        case .anthropic: return "Live's tasks (Haiku 5.5). Also deep tasks, light backup, AI router, agent backup."
         case .deepgram: return "Backup speech to text."
-        case .openai: return "GPT-Live 1.2 with GPT Sol 6.2 in Live mode, when Live uses GPT-Live (Settings → Developer → Live). Also for calling OpenAI models directly."
-        case .google: return "A key from AI Studio (AIza… or AQ.…). Always used for Gemini Live (3.8 Live, Live 1 and Live Duplex 1). Also Bibbles' voice and Gemini task planning when no Vertex key is saved."
-        case .vertex: return "A Vertex AI key from Google Cloud. Gemini task planning (light and medium tasks) and Bibbles' voice on Vertex AI, billed to your Google Cloud project and its credits. Used before the Gemini API key when saved. Live uses the AI Studio key (Vertex only for 3.8 Live when no AI Studio key is saved)."
-        case .empirio: return "Qwen 3.8 Omni Flash Realtime, when Live uses Qwen (Settings → Developer → Live)."
+        case .openai: return "GPT Realtime 2.1 Mini, the voice in Live. Also for calling OpenAI models directly."
+        case .google: return "A key from AI Studio (AIza… or AQ.…). Bibbles' voice and Gemini task planning when no Vertex key is saved."
+        case .vertex: return "A Vertex AI key from Google Cloud. Gemini task planning (light and medium tasks) and Bibbles' voice on Vertex AI, billed to your Google Cloud project and its credits. Used before the Gemini API key when saved."
         case .composio: return "Lets agents use apps you connect below (Notion, Gmail, Calendar…) through their own API, off-screen."
         }
     }
@@ -44,42 +42,8 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
         case .openai: return "sk-…"
         case .google: return "AIza… or AQ.…"
         case .vertex: return "Vertex AI key"
-        case .empirio: return "EmpirioLabs key"
         case .composio: return "Composio project key"
         }
-    }
-}
-
-/// Which model listens and watches in Live mode.
-enum LiveVoiceModel {
-    static let key = "bibbles.dev.liveVoiceModel"
-    /// Gemini 3.8 Live straight from Google (the Gemini API row's key, else the Vertex row's).
-    static let gemini = "gemini"
-    /// Gemini Live 1 (Dec 2026, Google's recommended Live model): the Gemini API key only (not on Vertex yet).
-    static let geminiLive1 = "geminiLive1"
-    /// Gemini Live Duplex 1 (Dec 2026): listens while it speaks. Google's Live Interactions API with the
-    /// Gemini API key only (no Vertex, no BidiGenerateContent).
-    static let geminiDuplex1 = "geminiDuplex1"
-    /// Qwen 3.8 Omni Flash Realtime through EmpirioLabs (the EmpirioLabs key).
-    static let qwen = "qwen"
-
-    /// GPT-Live-1.2 talking, GPT Sol 6.2 (medium effort) doing the task, straight from OpenAI (the OpenAI key).
-    static let gptLive = "gptLive"
-
-    static var usesQwen: Bool { UserDefaults.standard.string(forKey: key) == qwen }
-    /// The cascade is part of it, so it is always this one while the choice is hidden.
-    static var usesGPTLive: Bool { !LiveCascadeSettings.showsOptions || UserDefaults.standard.string(forKey: key) == gptLive }
-    static var usesGeminiLive1: Bool { UserDefaults.standard.string(forKey: key) == geminiLive1 }
-    static var usesGeminiDuplex1: Bool { UserDefaults.standard.string(forKey: key) == geminiDuplex1 }
-
-    static let duplexModel = "gemini-live-duplex-1"
-
-    /// Google's model code for the picked Gemini Live model.
-    static var geminiModel: String {
-        usesGeminiDuplex1 ? duplexModel : usesGeminiLive1 ? "gemini-live-1" : "gemini-3.8-live"
-    }
-    static func geminiName(_ model: String) -> String {
-        model == duplexModel ? "Gemini Live Duplex 1" : model == "gemini-live-1" ? "Gemini Live 1" : "Gemini 3.8 Live"
     }
 }
 
@@ -265,9 +229,6 @@ enum DeveloperKeyTester {
             request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
         case .vertex:
             request = GoogleVertex.testRequest(key: key) ?? URLRequest(url: URL(string: GoogleVertex.base)!)
-        case .empirio:
-            request = URLRequest(url: URL(string: "https://api.empiriolabs.ai/v1/models")!)
-            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         case .composio:
             request = URLRequest(url: URL(string: "https://backend.composio.dev/api/v3.1/auth_configs?limit=1")!)
             request.setValue(key, forHTTPHeaderField: "x-api-key")

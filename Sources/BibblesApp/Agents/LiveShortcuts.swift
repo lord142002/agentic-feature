@@ -12,7 +12,7 @@ struct LiveShortcut: Equatable {
 }
 
 /// The shortcuts an app itself shows in its menus. Pressing one takes a moment and can't miss, where a click first has to
-/// find its button; and every app has its own, so MiniMax gets the real ones instead of guessing.
+/// find its button; and every app has its own, so Haiku gets the real ones instead of guessing.
 enum LiveShortcuts {
     /// The modifiers macOS gives with a menu item: command is meant unless the last says not.
     static let shift = 1, option = 2, control = 4, noCommand = 8
@@ -23,7 +23,7 @@ enum LiveShortcuts {
     /// Characters typed with shift.
     static let shifted: [String: String] = ["+": "=", "?": "/", "{": "[", "}": "]", ":": ";", "<": ",", ">": ".", "_": "-", "\"": "'",
                                             "|": "\\", "~": "`"]
-    /// The same in every app: MiniMax knows them.
+    /// The same in every app: Haiku knows them.
     static let usual: Set<String> = ["cmd+z", "shift+cmd+z", "cmd+x", "cmd+c", "cmd+v", "cmd+a", "cmd+h", "option+cmd+h", "cmd+m"]
 
     static let most = 70, mostCharacters = 2_400
@@ -52,7 +52,7 @@ enum LiveShortcuts {
         return ScreenKeys.parse(keys) == nil ? nil : keys
     }
 
-    /// One short line for MiniMax: "New Tab cmd+t; Close Tab cmd+w".
+    /// One short line for Haiku: "New Tab cmd+t; Close Tab cmd+w".
     static func text(_ list: [LiveShortcut]) -> String {
         var seen = usual
         var parts: [String] = [], length = 0
