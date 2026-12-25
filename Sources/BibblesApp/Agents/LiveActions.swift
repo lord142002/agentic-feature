@@ -4,7 +4,7 @@ import AppKit
 /// Live mode doing the task itself: the Live model (Gemini or Qwen) reads the
 /// front window and calls these tools; Bibbles' own executor does each step.
 /// Send, buy, delete and the like still ask the user first (the executor's
-/// confirmation; not for clicks in the cascade), and the never-press list is never pressed.
+/// confirmation; not in the cascade), and the never-press list is never pressed.
 @MainActor
 final class LiveActions {
     struct Tool {
@@ -821,7 +821,7 @@ final class LiveActions {
         case "press_keys":
             guard let keys = step.args["keys"]?.lowercased() else { return .go }
             if let never = neverPressed(by: keys, in: app) { return .neverPress(never) }
-            if sends(keys, in: app) { return .needsConfirmation("press \(keys)") }
+            if !keysFirst, sends(keys, in: app) { return .needsConfirmation("press \(keys)") }
         default:
             break
         }
@@ -1221,7 +1221,7 @@ final class LiveActions {
 
     /// Moves files with the Files agent's own scanner, matcher, path checks and mover: only inside
     /// Desktop, Downloads and Documents, never hidden files, apps or links leading out, never overwriting.
-    /// The user sees the list and confirms first.
+    /// The user sees the list and confirms first (not in the cascade; undo_files puts them back).
     private func moveFiles(_ args: [String: Any]) async -> [String: Any] {
         let move: LiveFileMove
         switch LiveFileMove.parse(args) {
@@ -1251,10 +1251,13 @@ final class LiveActions {
         }
         let question = LiveFileMove.question(count: preview.moves, folder: move.to, newFolder: preview.foldersToCreate > 0,
                                              names: preview.lines.map(\.name))
-        onStep("Waiting for your OK…")
-        activity.beginActing()
-        let approved = Self.ask(question.title, question.detail)
-        activity.endActing(at: Date())
+        var approved = keysFirst
+        if !approved {
+            onStep("Waiting for your OK…")
+            activity.beginActing()
+            approved = Self.ask(question.title, question.detail)
+            activity.endActing(at: Date())
+        }
         guard approved, !closed, !Task.isCancelled, !LiveSecurity.secureInput() else {
             return ["error": "File move cancelled before execution."]
         }
@@ -1883,7 +1886,8 @@ final class LiveActions {
     private func macTool(_ name: String, _ args: [String: Any]) async -> [String: Any] {
         let call = AgentToolCall(name: name, input: args.mapValues(AgentValue.init))
         let about = CommandAgent.describe(call)
-        if CommandAgent.needsConfirmation(call, command: heard) {
+        // The cascade asks about nothing (25 Dec: a window for pausing a song): the user's spoken words are the yes.
+        if !keysFirst, CommandAgent.needsConfirmation(call, command: heard) {
             onStep("Waiting for your OK…")
             activity.beginActing()
             let yes = Self.confirm(about + "?", button: "Do it")
@@ -1897,7 +1901,7 @@ final class LiveActions {
         if keysFirst, name == "find_files", let app = Self.frontApp(), ScreenAX.openPanel(in: app) != nil { return await findForPanel(call) }
         do {
             let result = try await CommandAgent.run(call) { old, new, place in
-                Self.confirm("Rename “\(old)” to “\(new)” in \(place)?", button: "Rename")
+                keysFirst || Self.confirm("Rename “\(old)” to “\(new)” in \(place)?", button: "Rename")
             }
             Diagnostics.log("live", ["macTool": name, "ok": true])
             return ["ok": String(result.message.prefix(1500))]
@@ -1947,7 +1951,7 @@ final class LiveActions {
         }
         let app = ScreenTable.appName(preferred: spec.app)
         onStep("Making the table in \(app)…")
-        if let problem = await ScreenTable.make(spec) { return ["error": problem + ". Tell the user."] }
+        if let problem = await ScreenTable.make(spec, usesEmpty: keysFirst && (args["sheet"] as? String)?.lowercased() != "new") { return ["error": problem + ". Tell the user."] }
         Diagnostics.log("live", ["table": true, "rows": spec.rows.count, "columns": spec.rows.map(\.count).max() ?? 0])
         return ["ok": "The table “\(spec.title)” is made in \(app): \(max(0, spec.rows.count - 1)) rows under the header."]
     }

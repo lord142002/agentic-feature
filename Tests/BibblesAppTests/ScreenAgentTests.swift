@@ -1500,6 +1500,19 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(ScreenTable.csv([["a,b", "c"]]), "\"a,b\",c\n")
     }
 
+    /// 25 Dec: a new sheet was added for a table, and the table came in another file.
+    func testATableGoesInTheEmptySheetInFront() {
+        let spec = ScreenTableSpec(title: "T", rows: [["A"], ["1"]])
+        let new = ScreenTable.excelScript(spec), here = ScreenTable.excelScript(spec, here: true)
+        XCTAssertTrue(new.contains("make new workbook"))
+        XCTAssertTrue(new.contains("set name of theSheet"))
+        XCTAssertFalse(here.contains("make new workbook"))
+        XCTAssertTrue(here.contains("set theSheet to active sheet\n"))
+        XCTAssertFalse(here.contains("set name of theSheet"), "the user's sheet keeps its name")
+        XCTAssertTrue(ScreenTable.numbersScript(spec).contains("make new document"))
+        XCTAssertFalse(ScreenTable.numbersScript(spec, here: true).contains("make new document"))
+    }
+
     func testEachColumnIsStyledByWhatItHolds() {
         XCTAssertEqual(ScreenTable.kind(header: "Result", values: ["W", "L", "D"]), .status)
         XCTAssertEqual(ScreenTable.kind(header: "Status", values: ["Paid", "Unpaid", ""]), .status)

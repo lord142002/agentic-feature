@@ -619,7 +619,7 @@ final class GPTLiveAdapter {
                 speaking = false
                 prepareWhileHearing()
             case .heard(let text): heard(text, whole: true)
-            case .said(let text): said(text)
+            case .said(let text): said(speaking && realtime?.beginsPiece == true ? " " + text : text)
             case .task(let id): delegated(id)
             case .settle: settle()
             case .expired:

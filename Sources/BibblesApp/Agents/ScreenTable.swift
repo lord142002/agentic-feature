@@ -191,7 +191,8 @@ enum ScreenTable {
         }
     }
 
-    static func excelScript(_ spec: ScreenTableSpec, today: Date = Date()) -> String {
+    /// `here`: in the empty sheet in front (`emptyExcelScript` found it), which keeps the name the user knows it by.
+    static func excelScript(_ spec: ScreenTableSpec, today: Date = Date(), here: Bool = false) -> String {
         let rows = spec.rows
         let layout = Layout(spec: spec)
         let last = columnLetters(layout.width)
@@ -219,7 +220,7 @@ enum ScreenTable {
 
         // The whole sheet: clean canvas, one modern font.
         style("set display gridlines of active window to false")
-        style("set name of theSheet to \(text(sheetName(spec.title)))")
+        if !here { style("set name of theSheet to \(text(sheetName(spec.title)))") }
         style("set name of font object of \(range("A1:\(last)\((layout.sourcesRow ?? layout.noteRow ?? end))")) to \"Avenir Next\"")
         // Title and subtitle.
         style("set font size of font object of \(range("A1")) to 22")
@@ -294,8 +295,7 @@ enum ScreenTable {
         return """
         tell application id "\(excelID)"
         activate
-        set newBook to make new workbook
-        set theSheet to active sheet of newBook
+        \(here ? "set theSheet to active sheet" : "set newBook to make new workbook\nset theSheet to active sheet of newBook")
         \(values.joined(separator: "\n"))
         \(styled.joined(separator: "\n"))
         end tell
@@ -309,13 +309,61 @@ enum ScreenTable {
         return cleaned.isEmpty ? "Table" : String(cleaned.prefix(31))
     }
 
-    static func numbersScript(_ spec: ScreenTableSpec) -> String {
+    // MARK: The empty sheet in front
+
+    /// Whether the sheet in front has nothing at all in it: no cell, no picture or chart, not locked. A script of its own: if
+    /// the app doesn't know one of these words, the answer is no and the table is made in a new file, as always.
+    static let emptyExcelScript = """
+        tell application id "\(excelID)"
+        with timeout of 5 seconds
+        if (count of workbooks) is 0 then return "none"
+        set theSheet to active sheet
+        set usedCells to used range of theSheet
+        if (count of rows of usedCells) is not 1 or (count of columns of usedCells) is not 1 then return "used"
+        if ((formula of usedCells) as text) is not "" then return "used"
+        if (count of shapes of theSheet) is not 0 then return "used"
+        if protect contents of theSheet then return "locked"
+        return "empty"
+        end timeout
+        end tell
+        """
+
+    /// The same for Numbers: only one table on the sheet, with nothing in it.
+    static let emptyNumbersScript = """
+        tell application id "\(numbersID)"
+        with timeout of 5 seconds
+        if (count of documents) is 0 then return "none"
+        tell active sheet of front document
+        if (count of iWork items) is not 1 or (count of tables) is not 1 then return "used"
+        if (count of (cells of table 1 whose value is not missing value)) is not 0 then return "used"
+        end tell
+        return "empty"
+        end timeout
+        end tell
+        """
+
+    /// Asks an app that already runs. Anything but a clear yes is a no: what the user has is never written over.
+    @MainActor
+    private static func isEmptyInFront(_ bundleID: String, _ source: String) async -> Bool {
+        guard !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty else { return false }
+        let answer = await Task.detached(priority: .userInitiated) { () -> String in
+            guard let script = NSAppleScript(source: source) else { return "noScript" }
+            var error: NSDictionary?
+            let result = script.executeAndReturnError(&error)
+            if let error { return "error \(error[NSAppleScript.errorNumber] as? Int ?? 0)" }
+            return result.stringValue ?? "nothing"
+        }.value
+        Diagnostics.log("live", ["tableSheet": answer])
+        return answer == "empty"
+    }
+
+    static func numbersScript(_ spec: ScreenTableSpec, here: Bool = false) -> String {
         let rows = spec.rows
         let width = rows.first?.count ?? 1
         var lines = [
             "tell application id \"\(numbersID)\"",
             "    activate",
-            "    set newDoc to make new document",
+            here ? "    set newDoc to front document" : "    set newDoc to make new document",
             "    tell table 1 of active sheet of newDoc",
             "        try",
             "            set name to \"\(ScreenExecutor.appleScriptString(spec.title))\"",
@@ -341,12 +389,19 @@ enum ScreenTable {
         }.joined(separator: "\n") + "\n"
     }
 
-    /// Makes the sheet and shows it. nil when it worked; otherwise what went wrong.
+    /// Makes the sheet and shows it. nil when it worked; otherwise what went wrong. `usesEmpty`: in the sheet in front when it
+    /// is empty (25 Dec: the user had a new sheet added for a table, and the table came in another file).
     @MainActor
-    static func make(_ spec: ScreenTableSpec) async -> String? {
+    static func make(_ spec: ScreenTableSpec, usesEmpty: Bool = false) async -> String? {
         switch target(preferred: spec.app, hasExcel: installed(excelID), hasNumbers: installed(numbersID)) {
-        case .excel: return await run(excelScript(spec), app: "Excel")
-        case .numbers: return await run(numbersScript(spec), app: "Numbers")
+        case .excel:
+            var here = false
+            if usesEmpty { here = await isEmptyInFront(excelID, emptyExcelScript) }
+            return await run(excelScript(spec, here: here), app: "Excel")
+        case .numbers:
+            var here = false
+            if usesEmpty { here = await isEmptyInFront(numbersID, emptyNumbersScript) }
+            return await run(numbersScript(spec, here: here), app: "Numbers")
         case .csv:
             let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
                 ?? FileManager.default.homeDirectoryForCurrentUser

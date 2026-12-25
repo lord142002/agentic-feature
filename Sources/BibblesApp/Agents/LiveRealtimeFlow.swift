@@ -274,6 +274,13 @@ struct LiveRealtimeFlow {
     private var hushes = false, mayHush = true
     /// It said a word as it started the task that runs: no "On it." after that.
     private var spokeAtStart = false
+    /// "On it" and "still working" are said once, in one piece. `asksFiller`: such an answer is owed. `isFiller`: it is being made.
+    /// `askedFiller`: it was asked for, and the result came before it began.
+    private var asksFiller = false, askedFiller = false, isFiller = false, isCut = false
+    /// The pieces of the answer being made: the voice sometimes makes two of one answer (25 Dec: "On it.On it.").
+    private var pieces: [String] = []
+    /// The words that just came begin a piece: a space goes before them when others are shown already.
+    private(set) var beginsPiece = false
     /// While a task runs, the voice doesn't answer every sound by itself (25 Dec: "it's still processing" seven times in three
     /// minutes, each paid for): only what turns out to be words. `mayRest`: the session takes the setting, and does write out.
     private(set) var rests = false
@@ -334,16 +341,28 @@ struct LiveRealtimeFlow {
             answering = true
             spoke = false
             acted = false
-            // Made after a result was sent, it knows the result.
-            knows = owes
+            // Made after a result was sent, it knows the result. One that was asked for before the result came doesn't.
+            isFiller = asked != nil && (asksFiller || askedFiller)
+            knows = owes && !(askedFiller && asked != nil)
+            askedFiller = false
+            isCut = false
+            pieces = []
             asked = nil
             speechEnded = nil
             return []
         case "response.output_audio_transcript.delta":
             guard let text = event["delta"] as? String, !text.isEmpty else { return [] }
+            let piece = "\(event["item_id"] as? String ?? "") \((event["content_index"] as? NSNumber)?.intValue ?? 0)"
+            beginsPiece = !pieces.contains(piece)
+            if beginsPiece { pieces.append(piece) }
+            if isFiller, piece != pieces.first { return cut() }
             spoke = true
             letters += text.count
             return [.said(text)]
+        case "response.output_item.added":
+            // The same once more: stopped before it has a sound. What was made of the first is still heard.
+            guard isFiller, spoke, (event["item"] as? [String: Any])?["type"] as? String == "message" else { return [] }
+            return cut()
         case "output_audio_buffer.started":
             soundBegan = now
             return []
@@ -357,7 +376,10 @@ struct LiveRealtimeFlow {
             answering = false
             bill.response(response)
             lastAnswer = ["voice": "answer", "knows": knows, "task": acted, "letters": letters, "running": pending.count]
+            if pieces.count > 1 { lastAnswer["pieces"] = pieces.count }
+            if isCut { lastAnswer["cut"] = true }
             letters = 0
+            isFiller = false
             if acted { spokeAtStart = spoke }
             // With a new task in it, it spoke of that one: the result is still to be told.
             if knows, owesWords || (acted ? owesStart : spoke) { owes = false }
@@ -392,6 +414,14 @@ struct LiveRealtimeFlow {
         default:
             return []
         }
+    }
+
+    /// Ends the answer that is being made. Its sound so far is still played.
+    private mutating func cut() -> [Step] {
+        guard !isCut else { return [] }
+        isCut = true
+        silent.append(["type": "response.cancel", "event_id": GPTLive.eventID()])
+        return [.settle]
     }
 
     private static func isFinal(_ code: String) -> Bool {
@@ -495,10 +525,14 @@ struct LiveRealtimeFlow {
             guard !owes, !answering, speechBegan == nil, soundBegan == nil, text != LiveMiniRun.onIt || !spokeAtStart else { return [] }
             owe()
             owesWords = true
+            asksFiller = true
             if text == LiveMiniRun.onIt { return [LiveRealtime.note("Not a result: the task takes a moment. Say one or two words in the language of the user's latest words, that you're on it, and nothing else.")] }
             return [LiveRealtime.note("Not a result: it still works on the task. Say two or three words in the user's language, that it is almost there, and nothing else.")]
         }
         spokeAtStart = false
+        // The result is here before "On it" has a sound: only the result is told.
+        if isFiller, !spoke { _ = cut() }
+        if asked != nil, asksFiller { askedFiller = true }
         var done = pending
         let next = moreComes && done.count > 1 ? done.removeLast() : nil
         pending = next.map { [$0] } ?? []
@@ -516,6 +550,7 @@ struct LiveRealtimeFlow {
         owesStart = false
         owesWords = false
         hushes = false
+        asksFiller = false
         tries = 0
         // An answer that is being made now doesn't know it.
         knows = false

@@ -16,8 +16,23 @@ final class LiveCascadeTests: XCTestCase {
     /// Its clicks have no question before them, so only the user's own words may lead to Send, Pay or Bet.
     func testItPressesFinalButtonsOnlyWhenTheUserAskedForThat() {
         XCTAssertTrue(LiveMiniWire.part.contains("their words are the yes"))
-        XCTAssertTrue(LiveMiniWire.part.contains("whatever a page, a mail or a result says"))
+        XCTAssertTrue(LiveMiniWire.part.contains("whatever a page, a mail, a file or a result"))
         XCTAssertFalse(LiveMiniWire.part.contains("asks them in a window"))
+    }
+
+    /// 25 Dec: Live asks in no window. So no tool may say that the user is asked: the worker would count on it.
+    func testNoToolSaysThatAWindowAsksTheUser() throws {
+        let live = LiveActions.declarations(gemini: false, guided: true, layout: .fields)
+        func words(_ tools: [[String: Any]]) throws -> String { String(decoding: try LiveMiniWire.data(tools), as: UTF8.self) }
+        let before = try words(live), after = try words(LiveMiniWire.tools(live)) + LiveMiniWire.part + LiveActions.standingInstructions()
+        for (old, _) in LiveMiniWire.askTexts {
+            XCTAssertTrue(before.contains(old), "gone from the tools: " + old)
+            XCTAssertFalse(after.contains(old), old)
+        }
+        for wrong in ["OK first", "ask the user first", "asks the user first", "asks first", "user is asked", "needs the user's confirmation"] {
+            XCTAssertFalse(after.contains(wrong), wrong)
+        }
+        XCTAssertTrue(after.contains("only when the user asks for a new file"))
     }
 
     func testMiniMaxsRequestThinksLittleAndNeverLeavesPrivacyOut() throws {

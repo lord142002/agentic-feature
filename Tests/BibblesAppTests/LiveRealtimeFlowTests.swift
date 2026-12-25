@@ -284,6 +284,60 @@ final class LiveRealtimeFlowTests: XCTestCase {
         XCTAssertNil(result?["response"])
     }
 
+    /// 25 Dec: "On it.On it." came as one answer, and "On it." after the table was there.
+    func testOnItIsOnePieceAndNotSaidOnceTheResultIsThere() {
+        func begun() -> LiveRealtimeFlow {
+            var flow = LiveRealtimeFlow()
+            _ = flow.take(["type": "response.created"], now: 1)
+            _ = flow.take(["type": "input_audio_buffer.speech_started"], now: 1)
+            _ = flow.take(["type": "input_audio_buffer.speech_stopped"], now: 1)
+            _ = flow.take(["type": "response.output_item.done", "item": ["type": "function_call", "name": LiveRealtime.tool, "call_id": "c1", "arguments": "{}"]], now: 1)
+            _ = flow.take(["type": "response.done", "response": ["status": "completed"]], now: 2)
+            XCTAssertFalse(flow.tell(LiveMiniRun.onIt, spoken: true, moreComes: false, now: 6).isEmpty)
+            XCTAssertTrue(flow.next(now: 6).contains { $0["type"] as? String == "response.create" })
+            return flow
+        }
+        func cancels(_ sends: [[String: Any]]) -> Int { sends.filter { $0["type"] as? String == "response.cancel" }.count }
+        func creates(_ sends: [[String: Any]]) -> Int { sends.filter { $0["type"] as? String == "response.create" }.count }
+        let delta: (String) -> [String: Any] = { ["type": "response.output_audio_transcript.delta", "item_id": $0, "content_index": 0, "delta": "On it."] }
+
+        var twice = begun()
+        _ = twice.take(["type": "response.created"], now: 6)
+        XCTAssertEqual(twice.take(delta("a"), now: 6), [.said("On it.")])
+        XCTAssertEqual(twice.take(["type": "response.output_item.added", "item": ["type": "message", "id": "b"]], now: 6), [.settle])
+        XCTAssertEqual(cancels(twice.next(now: 6)), 1)
+        XCTAssertEqual(twice.take(delta("b"), now: 6), [], "never shown a second time")
+        XCTAssertEqual(cancels(twice.next(now: 6)), 0, "stopped once")
+
+        // The result comes while it is being made: only the result is told.
+        var late = begun()
+        _ = late.take(["type": "response.created"], now: 6)
+        XCTAssertEqual(cancels(late.tell("Table made.", spoken: true, moreComes: false, now: 6.2)), 1)
+        _ = late.take(["type": "response.done", "response": ["status": "cancelled"]], now: 6.3)
+        XCTAssertEqual(creates(late.next(now: 6.4)), 1)
+
+        // The result comes before it began: the answer that was asked for earlier doesn't know the result, so it is still told.
+        var early = begun()
+        _ = early.tell("Table made.", spoken: true, moreComes: false, now: 6.1)
+        _ = early.take(["type": "response.created"], now: 6.2)
+        _ = early.take(delta("a"), now: 6.3)
+        _ = early.take(["type": "response.done", "response": ["status": "completed"]], now: 6.4)
+        XCTAssertEqual(creates(early.next(now: 6.5)), 1)
+
+        // A result in two pieces is told whole.
+        var whole = begun()
+        _ = whole.take(["type": "response.created"], now: 6)
+        _ = whole.take(delta("a"), now: 6)
+        _ = whole.take(["type": "response.done", "response": ["status": "completed"]], now: 6.1)
+        _ = whole.tell("Two things.", spoken: true, moreComes: false, now: 7)
+        _ = whole.next(now: 7)
+        _ = whole.take(["type": "response.created"], now: 7)
+        XCTAssertEqual(whole.take(delta("c"), now: 7), [.said("On it.")])
+        XCTAssertTrue(whole.beginsPiece)
+        XCTAssertEqual(whole.take(["type": "response.output_item.added", "item": ["type": "message", "id": "d"]], now: 7), [])
+        XCTAssertEqual(whole.take(delta("d"), now: 7), [.said("On it.")])
+    }
+
     func testOnItIsNotSaidTwice() {
         for spoke in [true, false] {
             var flow = LiveRealtimeFlow()

@@ -4748,8 +4748,8 @@ final class ScreenExecutor {
     /// Asks before a final action (Send, Buy, Delete…); tests replace it.
     /// The session sets this: the question waits in the agent card (the robot shows a red 1).
     var confirm: @MainActor (String, NSRunningApplication) async -> Bool = { action, app in await ScreenConfirm.ask(action, in: app) }
-    /// Live's cascade: a click goes ahead without that question, as the user asked for it aloud (25 Dec). Sending with Return,
-    /// scripts, drags and connected apps are still asked about, and what Bibbles never presses stays so.
+    /// Live's cascade: every step goes ahead without that question, as the user asked for it aloud (25 Dec: first clicks, then
+    /// Return, scripts, drags, connected apps too). What Bibbles never presses stays so.
     var clicksUnasked = false
 
     private func mayClick(_ question: String, in app: NSRunningApplication) async -> Bool {
@@ -5706,7 +5706,7 @@ final class ScreenExecutor {
             guard let parsed = ScreenKeys.parse(keys) else { return "Bibbles doesn't press \(keys)" }
             if isFinalStep {
                 Self.logAsk(plannerFinal: true, nameWord: nil, labelWord: nil)
-                guard await confirm("Press \(keys)", app) else { return "you stopped before \(keys)" }
+                guard await mayClick("Press \(keys)", in: app) else { return "you stopped before \(keys)" }
                 // The question took the focus: put the cursor back where the text was typed.
                 if let lastTextElement {
                     AXUIElementSetAttributeValue(lastTextElement, kAXFocusedAttribute as CFString, kCFBooleanTrue)
@@ -5748,7 +5748,7 @@ final class ScreenExecutor {
             let names = [ScreenAX.titleAt(from) ?? "", ScreenAX.titleAt(to) ?? "", label]
             if isFinalStep || names.contains(where: { ScreenSafety.blockedWord(in: $0) != nil }) {
                 let name = names.first { !$0.isEmpty } ?? "this"
-                guard await confirm("Drag “\(name)”", app) else { return "you stopped before dragging “\(name)”" }
+                guard await mayClick("Drag “\(name)”", in: app) else { return "you stopped before dragging “\(name)”" }
             }
             if let untilMouseRests, let why = await untilMouseRests() { return why }
             guard LiveSecurity.onDisplay(from), LiveSecurity.onDisplay(to), LiveSecurity.inputProblem(in: app) == nil,
@@ -5803,7 +5803,7 @@ final class ScreenExecutor {
             case .failure(let problem): return problem.message
             }
         case .saveScreenshot(let display, let box, let file):
-            guard await confirm("Save screen pixels to \(file.lastPathComponent)?", app),
+            guard await mayClick("Save screen pixels to \(file.lastPathComponent)?", in: app),
                   !stopRequested, !Task.isCancelled, !LiveSecurity.secureInput(), CGPreflightScreenCaptureAccess() else {
                 return "Screenshot export was cancelled or screen access was revoked."
             }
@@ -5846,7 +5846,7 @@ final class ScreenExecutor {
                     + ScreenScriptTerms.summary(entries, query: query))
             case .run(let code, let about):
                 if task.asksFirst {
-                    guard await confirm("\(task.appName): " + (about.isEmpty ? "run a script that saves, sends or deletes" : about), app) else {
+                    guard await mayClick("\(task.appName): " + (about.isEmpty ? "run a script that saves, sends or deletes" : about), in: app) else {
                         return "you stopped before the script in \(task.appName)"
                     }
                 }
@@ -5876,7 +5876,7 @@ final class ScreenExecutor {
                 let title = ScreenPlanValidator.toolTitle(tool, app: ConnectedApp.owner(ofTool: tool))
                 let sending = files.isEmpty ? "" : " (sends " + files.map(\.lastPathComponent).joined(separator: ", ") + " from your Mac)"
                 aboutNextConfirm(files, appName)
-                guard await confirm("\(appName): \(title)\(sending)", app) else {
+                guard await mayClick("\(appName): \(title)\(sending)", in: app) else {
                     return "you stopped before \(tool)"
                 }
             }
@@ -5907,7 +5907,7 @@ final class ScreenExecutor {
                     return problem.message
                 }
             }
-            if let problem = await ScreenTable.make(spec) { return problem }
+            if let problem = await ScreenTable.make(spec, usesEmpty: clicksUnasked) { return problem }
             result.madeTables.append(spec)
             if let filledNote { result.foundOnWeb.append(filledNote) }
         case .file(let task):
