@@ -231,7 +231,10 @@ final class LiveWindowFeed {
     /// A window that stands still sends no new frame, so its last one is how it is now however old: every feed is one window's
     /// at one size. (Asking for one newer than the last `begin` never gave a picture: 25 Dec.)
     /// `marks`: asked for once there is a frame, so they fit the picture that goes out.
-    func picture(longestEdge: CGFloat = 1_280, quality: CGFloat = 0.6, marks: () -> LivePictureMarks) async -> (jpeg: Data?, why: PictureProblem) {
+    ///
+    /// `unit`: pixels for Haiku, which gives places as pixels of the picture: it has exactly the size they are counted on.
+    func picture(longestEdge: CGFloat = 1_280, quality: CGFloat = 0.6, unit: LivePictureUnit = .thousandths,
+                 marks: () -> LivePictureMarks) async -> (jpeg: Data?, why: PictureProblem) {
         guard let window, let bounds, let samples, samples.protectingVideo,
               CGPreflightScreenCaptureAccess(), AXIsProcessTrusted(), !LiveSecurity.secureInput(),
               let app = NSRunningApplication(processIdentifier: window.pid), LiveSecurity.captureAllowed(app),
@@ -241,12 +244,14 @@ final class LiveWindowFeed {
         let marks = marks()
         let source = CIImage(cvPixelBuffer: frame.value)
         let context = Self.context
+        let exact = unit == .pixels ? LivePictureUnit.size(of: bounds.size) : nil
         let jpeg = await Task.detached(priority: .userInitiated) { () -> Data? in
             let scale = min(1, longestEdge / max(source.extent.width, source.extent.height, 1))
-            let small = scale < 1 ? source.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : source
+            let small = exact.map { source.transformed(by: CGAffineTransform(scaleX: $0.width / source.extent.width, y: $0.height / source.extent.height)) }
+                ?? (scale < 1 ? source.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : source)
             guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-            let whole = CGRect(x: small.extent.minX, y: small.extent.minY, width: small.extent.width.rounded(.down), height: small.extent.height.rounded(.down))
-            if let image = context.createCGImage(small, from: whole, format: .RGBA8, colorSpace: space), let guided = ScreenGrid.overlay(image, digits: 13),
+            let whole = CGRect(origin: small.extent.origin, size: exact ?? CGSize(width: small.extent.width.rounded(.down), height: small.extent.height.rounded(.down)))
+            if let image = context.createCGImage(small, from: whole, format: .RGBA8, colorSpace: space), let guided = ScreenGrid.overlay(image, digits: 13, pixels: exact != nil),
                let jpeg = NSBitmapImageRep(cgImage: LivePictureInk.draw(marks, on: guided) ?? guided).representation(using: .jpeg, properties: [.compressionFactor: quality]) { return jpeg }
             let options = [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): quality]
             return context.jpegRepresentation(of: small, colorSpace: space, options: options)

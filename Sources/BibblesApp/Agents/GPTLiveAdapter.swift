@@ -1050,7 +1050,7 @@ final class GPTLiveAdapter {
         usesRealtime = pair.usesRealtime
         realtimeForm = UserDefaults.standard.string(forKey: LiveRealtime.formKey).flatMap(LiveRealtime.Form.init) ?? .full
         let system = LiveActions.standingInstructions() + worker.part
-        let tools = LiveMiniWire.tools(LiveActions.declarations(gemini: false, guided: true, layout: .fields))
+        let tools = LiveMiniWire.tools(worker.unit.worded(LiveActions.declarations(gemini: false, guided: true, layout: .fields)))
         mini = LiveMiniRun(worker: worker, system: system, tools: tools, provider: LocalBackend.privacy, session: UUID().uuidString, hooks: LiveMiniRun.Hooks(
             act: { [weak self] name, input in await self?.miniAct(name, input) ?? ["error": "Live was stopped."] },
             cancelStep: { [weak self] in
@@ -1092,6 +1092,7 @@ final class GPTLiveAdapter {
         Diagnostics.log("gptLive", ["cascade": "on", "systemChars": system.count,
                                     "toolsChars": (try? LiveMiniWire.data(tools))?.count ?? 0])
         actions?.keysFirst = true
+        actions?.unit = worker.unit
         mini?.tellsWhole = usesRealtime
         mini?.warmUp()
     }
@@ -1148,7 +1149,7 @@ final class GPTLiveAdapter {
             }
             feed.begin(front, protectingVideo: true, patience: 4)
             var marks = LivePictureMarks()
-            let picture = await feed.picture {
+            let picture = await feed.picture(unit: worker.unit) {
                 marks = actions?.marks() ?? marks
                 return marks
             }
@@ -1173,6 +1174,7 @@ final class GPTLiveAdapter {
         usesRealtime = false
         run.end()
         actions?.keysFirst = false
+        actions?.unit = .thousandths
         cascadeNote = "Cascade off · GPT Sol 6.2"
         Diagnostics.log("gptLive", ["cascade": "left", "why": String(why.prefix(60))])
     }

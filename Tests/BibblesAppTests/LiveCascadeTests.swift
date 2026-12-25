@@ -137,6 +137,35 @@ final class LiveCascadeTests: XCTestCase {
 
     // MARK: Haiku
 
+    /// 25 Dec: "I clicked it again", with no click.
+    func testAClaimIsKnownInItsWords() {
+        for text in ["I clicked it again.", "Opened.", "It's done!", "Okay. Played e4.", "I've just closed it.", "Ho gaya.", "Khol diya!", "हो गया", "Listo.", "完了しました"] {
+            XCTAssertTrue(LiveMiniWords.claim(text), text)
+        }
+        for text in ["e4, it takes the centre.", "It was played on Sunday.", "Which one?", "The shop is closed on Monday.", "Teen flights hain.", "Woh nahi mila."] {
+            XCTAssertFalse(LiveMiniWords.claim(text), text)
+        }
+    }
+
+    func testAQuestionIsToldFromAThingToDo() {
+        for text in ["yeh kya likha hai", "meri next move kya honi chahiye", "what does this say", "kitne ka hai", "is this right?", "これは何", "क्या लिखा है", "batao"] {
+            XCTAssertTrue(LiveMiniWords.ask(text), text)
+        }
+        for text in ["is row pe click karo", "next move chalo", "band karo", "open this in a new tab", "phir se dabao", "play it again"] {
+            XCTAssertFalse(LiveMiniWords.ask(text), text)
+        }
+    }
+
+    /// The pieces of a board are only in the picture.
+    func testAMoveOnABoardIsSeenBeforeItIsMade() {
+        for text in ["chess ki next move chalo", "mere next move kya honi chahiye", "pawn aage badhao", "अगली चाल चलो", "row 4 column 3 dabao"] {
+            XCTAssertTrue(LiveMiniWords.areAboutPlaces(text), text)
+        }
+        for text in ["move this file to the trash", "move the window left", "Safari kholo", "gaana chalao"] {
+            XCTAssertFalse(LiveMiniWords.areAboutPlaces(text), text)
+        }
+    }
+
     func testHaikusRequestKeepsItsThinkingAndAnswersEveryCallFirst() throws {
         let blocks: [[String: Any]] = [["type": "thinking", "thinking": "", "signature": "s"],
                                        ["type": "tool_use", "id": "a", "name": "click", "input": ["id": "c1", "last_words": "Saved."]]]

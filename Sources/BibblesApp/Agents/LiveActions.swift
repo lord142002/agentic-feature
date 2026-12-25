@@ -471,6 +471,8 @@ final class LiveActions {
         cache.detach()
         if let inputMonitor { NSEvent.removeMonitor(inputMonitor) }
         inputMonitor = nil
+        // What the user does from now on isn't seen.
+        shown = nil
         usedCallIDs.removeAll()
         budget = LiveSecurity.Budget()
         loop.reset()
@@ -713,11 +715,13 @@ final class LiveActions {
         if keysFirst { cache.stepBegins() }
         if name != "get_screen", let reason = await waitForUser() { return ["error": reason] }
         if name != "get_screen" { landed = nil }
+        // What was pointed out is about the screen before this step.
+        if keysFirst, !["get_screen", "draw", "clear_drawing", "find_app_action", "script_terms"].contains(name) { drawing.endPointing() }
         if name == "open_app" { return await openApp(args["name"] as? String ?? "") }
         if name == "quit_app" { return await quitApp(args["name"] as? String ?? "") }
         if name == "open_settings" { return await openSettings(args["page"] as? String ?? "") }
         if name == "arrange_windows" { return await arrangeWindows(args["windows"]) }
-        if name == "open_website" { return await openWebsite(args["url"] as? String ?? "", browser: args["browser"] as? String) }
+        if name == "open_website" { return await openWebsite(args["url"] as? String ?? "", browser: args["browser"] as? String, tab: args["tab"]) }
         if name == "create_note" { return createNote(args) }
         if name == "make_table" { return await makeTable(args) }
         if name == "show_desktop" { return await showDesktop(LiveDesktop.mode(args["mode"])) }
@@ -859,6 +863,7 @@ final class LiveActions {
             if let never = neverPressed(by: keys, in: app) {
                 return ["error": "Bibbles never presses “\(never)”. Tell the user to do it themselves."]
             }
+            if LiveShownPicture.scrolls(["keys": keys]) { scrolledAt = Date() }
             let command = menuCommand(keys, in: app)
             if let command, Self.isFinal(command) {
                 // Its own menu item, which the executor checks by its name.
@@ -880,6 +885,7 @@ final class LiveActions {
             let down = args["direction"]?.lowercased() != "up"
             onStep(down ? "Scrolling down…" : "Scrolling up…")
             let lines = scrollLines(in: app)
+            scrolledAt = Date()
             return await runAction(.scroll(at: nil, dx: 0, dy: down ? -lines : lines), in: app, done: down ? "Scrolled down" : "Scrolled up")
         default:
             return ["error": "Unknown tool."]
@@ -982,13 +988,14 @@ final class LiveActions {
     /// Where the controls read last are on the window's picture (MiniMax's steps).
     func spots() -> [String: String] {
         guard keysFirst, let app = Self.frontApp(), app.processIdentifier == cache.app?.processIdentifier, let window = pictured(app) else { return [:] }
-        return LiveSpots.make(cache.entries.map { ($0.id, $0.control.center) }, in: window)
+        return LiveSpots.make(cache.entries.map { ($0.id, $0.control.center) }, in: window, unit: unit)
     }
 
     /// What is written on the window's next picture (the cascade): the buttons' ids, and where the last steps' clicks landed.
     func marks() -> LivePictureMarks {
-        guard keysFirst, let app = Self.frontApp(), app.processIdentifier == cache.app?.processIdentifier, let window = pictured(app),
-              window.width > 0, window.height > 0 else { return LivePictureMarks() }
+        guard keysFirst, let app = Self.frontApp(), let window = pictured(app), window.width > 0, window.height > 0 else { return LivePictureMarks() }
+        shown = LiveShownPicture(pid: app.processIdentifier, size: window.size, at: Date())
+        guard app.processIdentifier == cache.app?.processIdentifier else { return LivePictureMarks() }
         func onPicture(_ point: CGPoint) -> CGPoint {
             CGPoint(x: (point.x - window.minX) / window.width, y: (point.y - window.minY) / window.height)
         }
@@ -1013,6 +1020,20 @@ final class LiveActions {
         }.compactMap(now)
         marks.middles = cache.entries.compactMap { $0.control.center.map(onPicture) }
         return marks
+    }
+
+    /// The window's last picture, which places are given on; and when Bibbles last scrolled.
+    private var shown: LiveShownPicture?
+    private var scrolledAt = Date.distantPast
+
+    /// Why places given on the last picture are wrong by now; nil: they aren't, or there was none. Said once: a new picture follows.
+    /// `listed`: the list of controls says places too, and it is newer than Bibbles' own scroll.
+    private func outOfDate(_ app: NSRunningApplication, listed: Bool) -> String? {
+        guard keysFirst, let last = shown, last.pid == app.processIdentifier, let window = pictured(app),
+              let problem = last.problem(window: window.size, touched: activity.lastInput, scrolled: listed ? nil : scrolledAt) else { return nil }
+        shown = nil
+        Diagnostics.log("live", ["pictureOld": true])
+        return problem
     }
 
     /// A stale id never clicks a guess: say so and give the current list.
@@ -1102,6 +1123,9 @@ final class LiveActions {
 
     /// What a request plainly asks to open: an app on this Mac by its name here, or a well-known website.
     func whatToOpen(in words: String) -> LiveOpenRequest? { LiveOpenRequest(words, apps: appNames) }
+
+    /// How the cascade's worker counts places on the window's picture.
+    var unit = LivePictureUnit.thousandths
 
     /// MiniMax does the steps (Live's cascade): it is given the app's shortcuts and works by keyboard first, and steps wait
     /// only as long as the screen needs. Off: everything is as without the cascade.
@@ -1317,8 +1341,14 @@ final class LiveActions {
                              width: screen.frame.width, height: screen.frame.height)
         _ = cache.current(for: app)
         let placed: [[String: Any]]
-        do { placed = try LiveGrid.spots(objects.map(ScreenPlanParser.normalized)) } catch {
-            return ["error": (error as? LiveStepProblem)?.message ?? "The steps couldn't be read."]
+        do {
+            let given = objects.map(ScreenPlanParser.normalized)
+            let ways = given.compactMap(LiveGrid.way)
+            if ways.contains(where: { $0 == "grid" || $0 == "xy" }), let old = outOfDate(app, listed: !ways.contains("grid")) { return ["error": old] }
+            placed = try LiveGrid.spots(unit.steps(given, window: (windowFrame ?? display).size))
+            if given.contains(where: LiveShownPicture.scrolls) { scrolledAt = Date() }
+        } catch {
+            return ["error": (error as? LiveStepProblem).map { unit.answered($0.message) } ?? "The steps couldn't be read."]
         }
         let converted = LiveAgentSteps.toDisplay(placed, window: windowFrame ?? display,
                                                  display: display) { id in self.cache.entry(id)?.control.center }
@@ -1561,7 +1591,7 @@ final class LiveActions {
     private func screenshot(_ args: [String: Any], in app: NSRunningApplication) async -> [String: Any] {
         guard CGPreflightScreenCaptureAccess() else { return ["error": "Bibbles needs Screen Recording permission to take a screenshot."] }
         let primaryHeight = ScreenGeometry.primaryHeight
-        let windowFrame = ScreenAX.element(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedWindowAttribute)
+        let windowFrame = keysFirst ? pictured(app) : ScreenAX.element(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedWindowAttribute)
             .flatMap { ScreenAX.frame(of: $0) }
         let anchor = windowFrame.map { CGPoint(x: $0.midX, y: primaryHeight - $0.midY) } ?? NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(anchor) }) ?? NSScreen.main ?? NSScreen.screens.first else {
@@ -1577,8 +1607,8 @@ final class LiveActions {
             guard let element = cache.entry(id)?.element, let frame = ScreenAX.frame(of: element) else { return gone(id, in: app) }
             region = frame
         } else if area.contains("part") || args["x"] != nil {
-            guard let window = windowFrame, let box = LiveShot.box(args) else {
-                return ["error": "For part give x, y, to_x and to_y from 0 to 1000 on the window picture."]
+            guard let window = windowFrame, let args = try? unit.steps([args], window: window.size).first, let box = LiveShot.box(args) else {
+                return ["error": unit.answered("For part give x, y, to_x and to_y from 0 to 1000 on the window picture.")]
             }
             region = CGRect(x: window.minX + box.minX * window.width, y: window.minY + box.minY * window.height,
                             width: box.width * window.width, height: box.height * window.height)
@@ -1672,13 +1702,29 @@ final class LiveActions {
     /// Strokes from 0-1000 on the window picture (what the model sees), drawn over that window; over the
     /// whole screen when asked or when no window is in front (the empty desktop).
     private func draw(_ raw: Any?, over: String?, in app: NSRunningApplication?) -> [String: Any] {
-        let focused = app.flatMap {
+        var raw = raw, pointsToo = false
+        // In the cascade, over the window that is in the worker's picture.
+        let focused = keysFirst ? app.flatMap(pictured) : app.flatMap {
             ScreenAX.element(AXUIElementCreateApplication($0.processIdentifier), kAXFocusedWindowAttribute)
                 .flatMap { ScreenAX.frame(of: $0) }
         }
-        let items = (raw as? [String: Any]).map { [$0] } ?? LiveAgentSteps.list(raw)
+        var items = (raw as? [String: Any]).map { [$0] } ?? LiveAgentSteps.list(raw)
         let hasScene = items?.contains { ($0["shape"] as? String)?.lowercased() == "scene" } ?? false
-        let wantsScreen = over.map { $0.lowercased().contains("screen") } ?? hasScene
+        var wantsScreen = over.map { $0.lowercased().contains("screen") } ?? hasScene
+        if keysFirst, !hasScene, let app, let focused, focused.width > 0, focused.height > 0, let given = items {
+            // Its places can only be the picture's, whatever it calls that.
+            wantsScreen = false
+            if given.contains(where: { $0["id"] == nil }), let old = outOfDate(app, listed: false) { return ["error": old] }
+            let shapes = unit.shapes(given, window: focused.size)
+            let pointers = shapes.filter(LivePointer.isOne), rest = shapes.filter { !LivePointer.isOne($0) }
+            if !pointers.isEmpty {
+                let result = point(pointers, window: focused, in: app)
+                if rest.isEmpty || result["error"] != nil { return result }
+                pointsToo = true
+            }
+            items = rest
+            raw = rest
+        }
         let window: CGRect
         if !wantsScreen, let focused, focused.width > 0, focused.height > 0 {
             window = focused
@@ -1717,12 +1763,36 @@ final class LiveActions {
         }
         onStep("Drawing…")
         let drawn = drawing.draw(strokes.map { (points: LiveDrawing.onScreen($0, window: window), stroke: $0) })
+        if pointsToo { drawing.tieLast() }
         Diagnostics.log("live", ["draw": drawn])
         guard drawn > 0 else { return ["error": "Nothing could be drawn."] }
         var report: [String: Any] = ["ok": "Drew \(drawn) vector pieces on the screen. clear_drawing takes away the drawing.",
                                        "pieces": drawn, "requested": strokes.count]
         if drawn < strokes.count { report["warning"] = "Some pieces were outside the available display. Adjust the scene frame if needed." }
         return report
+    }
+
+    /// Points something out on the window (the cascade): exactly where the worker says it is, or not at all.
+    private func point(_ shapes: [[String: Any]], window: CGRect, in app: NSRunningApplication) -> [String: Any] {
+        cache.attach(app)
+        cache.refresh()
+        let pointers: [LivePointer]
+        do {
+            pointers = try LivePointer.make(shapes, window: window) { id in
+                guard let entry = self.cache.entry(id), let frame = ScreenAX.frame(of: entry.element)?.intersection(window), !frame.isNull,
+                      LiveTargeting.point(in: frame, hits: { ScreenWebElements.isOnTop(entry.element, at: $0) }) != nil else {
+                    throw LiveStepProblem("\(id) is gone or covered now, so nothing was drawn. Take its new id from the list, or its place on the picture.")
+                }
+                return frame
+            }
+        } catch {
+            return ["error": unit.answered((error as? LiveStepProblem)?.message ?? "The shapes couldn't be read."), "controls": screen(of: app)["controls"] ?? ""]
+        }
+        onStep("Showing it…")
+        let drawn = drawing.point(pointers)
+        Diagnostics.log("live", ["pointed": drawn, "arrows": pointers.filter { $0.arrow != nil }.count])
+        guard drawn == pointers.count, drawn > 0 else { return ["error": "Nothing could be drawn there: that place isn't on a display."] }
+        return ["ok": "It is shown on the screen. It goes by itself when the screen changes."]
     }
 
     /// What the user said, for the agent's rule on which Mac tools need an OK first.
@@ -1791,12 +1861,13 @@ final class LiveActions {
 
     /// Opens the address in the browser the user named, else the one they are in, else their default browser
     /// (no setting changed), then waits for the page to fill in (10 s at most) so the result can list it.
-    private func openWebsite(_ raw: String, browser named: String?) async -> [String: Any] {
+    /// `tab` (the cascade): "this" for the tab in front. An empty one in front is used anyway, unless a new one is asked for.
+    private func openWebsite(_ raw: String, browser named: String?, tab: Any? = nil) async -> [String: Any] {
         guard var url = AppLauncher.websiteURL(from: raw) ?? LiveSpokenAddress.written(raw).flatMap(AppLauncher.websiteURL(from:)) else {
             return ["error": "Give a full web address, for example https://www.makemytrip.com."]
         }
         var chosen: URL?
-        var note = ""
+        var note = "", respelled = false
         if keysFirst, let given = url.host, await Self.siteExists(given) == false {
             // An address that was heard: the same one with "9" for "nine", if there is a site at it.
             for other in LiveSpokenAddress.spellings(given) where await Self.siteExists(other) == true {
@@ -1805,8 +1876,17 @@ final class LiveActions {
                 note = " There is no site at \(given), so this is \(other): tell the user."
                 break
             }
-            if note.isEmpty { note = " No site was found at \(given): check the page. If it isn't there, search the web for the name." }
-            Diagnostics.log("live", ["website": "notFound", "respelled": url.host != given])
+            respelled = !note.isEmpty
+            Diagnostics.log("live", ["website": "notFound", "respelled": respelled])
+            if !respelled {
+                // Asked for once more, it is opened: the browser may know a way that the Mac doesn't.
+                if missing != given, await Self.siteExists("www.apple.com") == true {
+                    missing = given
+                    return ["error": "There is no website at \(given), so nothing was opened. It was probably heard wrong: if you are sure which address is "
+                            + "meant, open that one; else tell the user that this site doesn't exist, and that they should spell it."]
+                }
+                note = " No site was found at \(given): check the page."
+            }
         }
         let host = url.host ?? "the website"
         let named = (named ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1825,7 +1905,14 @@ final class LiveActions {
         let started = Date()
         let expected = (chosen ?? NSWorkspace.shared.urlForApplication(toOpen: url))?.standardizedFileURL
         let wasOpen = NSWorkspace.shared.runningApplications.contains { ScreenApps.isApp($0, at: expected) }
-        if let chosen {
+        var isInFront = false
+        if keysFirst, let front = Self.frontApp(), ScreenApps.isApp(front, at: expected) {
+            isInFront = await openInFront(url, wish: LiveTab.wish(tab), browser: front)
+            if executor.stopRequested || Task.isCancelled { return ["error": executor.wasTakenOver ? LiveMouseHand.tookOver : "Stopped by the user."] }
+        }
+        if isInFront {
+            // It is loading in the tab that was in front.
+        } else if let chosen {
             NSWorkspace.shared.open([url], withApplicationAt: chosen, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
         } else {
             guard NSWorkspace.shared.open(url) else { return ["error": "The browser didn't open."] }
@@ -1866,8 +1953,58 @@ final class LiveActions {
             if cache.pageItems >= 8, Date().timeIntervalSince(cache.lastChange) > 0.5 { break }
         }
         // Read a moment ago, once it was filled in: not again.
-        return await changes(["ok": "Opened \(host) in \(browser.localizedName ?? "the browser")." + note], since: before,
+        var opened: [String: Any] = ["ok": "Opened \(host) in \(browser.localizedName ?? "the browser")." + note]
+        if keysFirst, !note.isEmpty, !respelled {
+            opened = ["ok": "Opened \(host) in \(browser.localizedName ?? "the browser").", "warning": note.trimmingCharacters(in: .whitespaces)]
+        }
+        return await changes(opened, since: before,
                              started: keysFirst ? .distantPast : started, isRead: keysFirst && !cache.isStale)
+    }
+
+    /// The address asked for last that no website has.
+    private var missing: String?
+
+    /// Opens the address in the browser's tab in front when the user says so, or when that tab is empty. false: the browser opens it its
+    /// own way, in a new tab.
+    private func openInFront(_ url: URL, wish: LiveTab.Wish, browser app: NSRunningApplication) async -> Bool {
+        guard wish != .new else { return false }
+        if wish == .any {
+            let tab = Self.frontTab(of: app)
+            guard LiveTab.isEmpty(address: tab.address, placeholder: tab.placeholder, page: tab.page) else { return false }
+        }
+        activity.beginActing()
+        defer { activity.endActing(at: Date()) }
+        let problem = await executor.openInTab(url.absoluteString, in: app)
+        Diagnostics.log("live", ["sameTab": problem ?? "yes", "asked": wish == .this])
+        return problem == nil
+    }
+
+    /// What the browser's address field says, and the address of the page it shows. The field is the widest box outside the page: the one
+    /// for finding words on it is small.
+    private static func frontTab(of app: NSRunningApplication) -> (address: String?, placeholder: String?, page: String?) {
+        guard let window = ScreenAX.element(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedWindowAttribute) else { return (nil, nil, nil) }
+        var field: (element: AXUIElement, width: CGFloat)?, page: (address: String?, size: CGFloat)?
+        var waiting = [window], next = 0
+        let deadline = Date().addingTimeInterval(0.4)
+        while next < waiting.count, next < 700, Date() < deadline {
+            let node = waiting[next]
+            next += 1
+            let role = ScreenAX.string(node, kAXRoleAttribute) ?? ""
+            if role == "AXWebArea" {
+                let size = ScreenAX.frame(of: node).map { $0.width * $0.height } ?? 0
+                let address = ScreenAX.value(node, "AXURL").map { ($0 as? URL)?.absoluteString ?? "\($0)" }
+                if size >= page?.size ?? 0 { page = (address, size) }
+                continue
+            }
+            if ScreenAX.textRoles.contains(role) {
+                if let width = ScreenAX.frame(of: node)?.width, width > field?.width ?? 0 { field = (node, width) }
+                continue
+            }
+            waiting += ScreenAX.children(node)
+        }
+        // Not all of it was read: the field may be one that wasn't seen.
+        guard next >= waiting.count, let field else { return (nil, nil, page?.address) }
+        return (ScreenAX.string(field.element, kAXValueAttribute) ?? "", ScreenAX.string(field.element, kAXPlaceholderValueAttribute), page?.address)
     }
 
     /// Whether there is an address of that name, asked as the browser would. nil: the Mac can't tell now (offline, slow).

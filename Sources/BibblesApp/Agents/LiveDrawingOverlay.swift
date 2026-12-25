@@ -25,10 +25,15 @@ final class LiveDrawingOverlay {
     private var canvases: [String: Canvas] = [:]
     private var groups: [[CALayer]] = []
     private var dismissTask: Task<Void, Never>?
+    /// What is pointed out now (`point`): it goes by itself once it is out of date.
+    private var pointed: [CALayer] = []
+    private var pointedEnds: Task<Void, Never>?
+    private var pointedMonitor: Any?
+    private var pointedObserver: NSObjectProtocol?
     /// Drawings fade away after this long unless more are added.
     private static let lifetime: UInt64 = 10 * 60 * 1_000_000_000
 
-    var isEmpty: Bool { groups.isEmpty }
+    var isEmpty: Bool { groups.isEmpty && pointed.isEmpty }
     /// Esc takes the drawing away (Bibbles' own key presses don't).
     private var escapeMonitors: [Any] = []
 
@@ -240,9 +245,97 @@ final class LiveDrawingOverlay {
         return drawn
     }
 
+    // MARK: Pointing something out
+
+    /// How long it stays at most, and after the user's click: a move on a board takes two.
+    private static let pointedFor = 180.0, pointedAfterClick = 5.0
+
+    /// Points things out on the window: an arrow that flies from one place to the other, and marks that light up. It takes the place of
+    /// what was pointed out before, and goes when it is out of date: the user scrolls or changes the app, has clicked, or Bibbles
+    /// itself does something. Returns how many were drawn.
+    func point(_ pointers: [LivePointer]) -> Int {
+        endPointing(fades: false)
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+        let moves = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let started = CACurrentMediaTime()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        var labels: [CGRect] = [], drawn = 0
+        for (index, pointer) in pointers.enumerated() {
+            let middle = CGPoint(x: pointer.to.middle.x, y: primaryHeight - pointer.to.middle.y)
+            guard let screen = NSScreen.screens.first(where: { $0.frame.contains(middle) }), let canvas = canvas(on: screen) else { continue }
+            // Layers count from the display's bottom left.
+            func local(_ point: CGPoint) -> CGPoint { CGPoint(x: point.x - canvas.frame.minX, y: primaryHeight - point.y - canvas.frame.minY) }
+            let layers = LivePointerInk.layers(pointer, local: local, in: canvas.root.bounds, avoiding: &labels, scale: screen.backingScaleFactor,
+                                               at: started + Double(index) * LivePointer.Time.next, moves: moves)
+            layers.forEach(canvas.root.addSublayer)
+            pointed += layers
+            drawn += 1
+        }
+        guard drawn > 0 else { return 0 }
+        if escapeMonitors.isEmpty { watchEscape(true) }
+        endPointing(after: Self.pointedFor)
+        pointedMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .scrollWheel], handler: { [weak self] event in
+            guard event.cgEvent?.getIntegerValueField(.eventSourceUserData) != ScreenAX.postedMarker else { return }
+            let scrolls = event.type == .scrollWheel
+            // Two fingers that only rest on the trackpad come as a scroll of nothing.
+            if scrolls, event.scrollingDeltaX == 0, event.scrollingDeltaY == 0 { return }
+            Task { @MainActor in self?.endPointing(after: scrolls ? 0 : Self.pointedAfterClick) }
+        })
+        pointedObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            guard app?.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+            Task { @MainActor in self?.endPointing() }
+        }
+        return drawn
+    }
+
+    /// The last drawing belongs to what is pointed out (words beside an arrow): it goes with it.
+    func tieLast() {
+        if !pointed.isEmpty, let last = groups.popLast() { pointed += last }
+    }
+
+    private func endPointing(after seconds: Double) {
+        pointedEnds?.cancel()
+        pointedEnds = Task { [weak self] in
+            if seconds > 0 { try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
+            guard !Task.isCancelled else { return }
+            self?.endPointing()
+        }
+    }
+
+    /// What was pointed out goes; drawings stay.
+    func endPointing(fades: Bool = true) {
+        pointedEnds?.cancel()
+        pointedEnds = nil
+        if let pointedMonitor { NSEvent.removeMonitor(pointedMonitor) }
+        if let pointedObserver { NSWorkspace.shared.notificationCenter.removeObserver(pointedObserver) }
+        pointedMonitor = nil
+        pointedObserver = nil
+        let layers = pointed
+        pointed = []
+        guard !layers.isEmpty else { return }
+        guard fades else { return layers.forEach { $0.removeFromSuperlayer() } }
+        for layer in layers {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = layer.opacity
+            fade.toValue = 0
+            fade.duration = LivePointer.Time.gone
+            layer.opacity = 0
+            layer.add(fade, forKey: "gone")
+        }
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64((LivePointer.Time.gone + 0.05) * 1_000_000_000))
+            layers.forEach { $0.removeFromSuperlayer() }
+            if self?.isEmpty == true { self?.clear() }
+        }
+    }
+
     /// Takes away the last drawing. false when there is none.
     @discardableResult
     func undo() -> Bool {
+        if !pointed.isEmpty { endPointing(); return true }
         guard let last = groups.popLast() else { return false }
         last.forEach { $0.removeFromSuperlayer() }
         if groups.isEmpty { clear() }
@@ -250,6 +343,7 @@ final class LiveDrawingOverlay {
     }
 
     func clear() {
+        endPointing(fades: false)
         watchEscape(false)
         dismissTask?.cancel()
         dismissTask = nil

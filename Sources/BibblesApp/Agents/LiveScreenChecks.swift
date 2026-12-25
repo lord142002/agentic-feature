@@ -205,22 +205,29 @@ enum LiveGrid {
         let grid = step["grid"] as? [String: Any] ?? step
         let isCell = step["row"] != nil && step["column"] != nil && step["action"] as? String == "click" && step["id"] == nil && step["x"] == nil
         guard step["grid"] != nil || isCell || (step["row"] != nil && step["rows"] != nil) else { return step }
-        guard let x = number(grid["x"]), let y = number(grid["y"]), let toX = number(grid["to_x"]), let toY = number(grid["to_y"]),
-              let rows = Lines(grid["rows"]), let columns = Lines(grid["columns"]),
-              let givenRow = step["row"] ?? grid["row"], let givenColumn = step["column"] ?? grid["column"],
-              toX > x, toY > y, rows.count <= 200, columns.count <= 200 else {
-            throw LiveStepProblem("For a grid give x, y, to_x, to_y (its outer edges, 0-1000 on the picture), rows, columns, row and column.")
-        }
-        guard let row = rows.place(of: givenRow), let column = columns.place(of: givenColumn) else {
-            throw LiveStepProblem("There is no row \(givenRow), column \(givenColumn): this grid has \(rows.says("row")) and \(columns.says("column")). "
-                                  + "Nothing was clicked: tell the user, and ask which one they mean.")
-        }
+        guard let givenRow = step["row"] ?? grid["row"], let givenColumn = step["column"] ?? grid["column"] else { throw incomplete }
+        let tile = try cell(grid, row: givenRow, column: givenColumn, nothing: "clicked")
         var spot = step
         // A label would have Bibbles look for a control of that name instead.
         for key in ["grid", "rows", "columns", "row", "column", "to_x", "to_y", "label"] { spot[key] = nil }
-        spot["x"] = x + (toX - x) * (Double(column) - 0.5) / Double(columns.count)
-        spot["y"] = y + (toY - y) * (Double(row) - 0.5) / Double(rows.count)
+        spot["x"] = Double(tile.midX)
+        spot["y"] = Double(tile.midY)
         return spot
+    }
+
+    private static let incomplete = LiveStepProblem("For a grid give x, y, to_x, to_y (its outer edges, 0-1000 on the picture), rows, columns, row and column.")
+
+    /// A tile of a grid, from the grid's outer edges and its lines. `nothing`: what wasn't done when there is no such tile.
+    static func cell(_ grid: [String: Any], row givenRow: Any, column givenColumn: Any, nothing: String) throws -> CGRect {
+        guard let x = number(grid["x"]), let y = number(grid["y"]), let toX = number(grid["to_x"]), let toY = number(grid["to_y"]),
+              let rows = Lines(grid["rows"]), let columns = Lines(grid["columns"]),
+              toX > x, toY > y, rows.count <= 200, columns.count <= 200 else { throw incomplete }
+        guard let row = rows.place(of: givenRow), let column = columns.place(of: givenColumn) else {
+            throw LiveStepProblem("There is no row \(givenRow), column \(givenColumn): this grid has \(rows.says("row")) and \(columns.says("column")). "
+                                  + "Nothing was \(nothing): tell the user, and ask which one they mean.")
+        }
+        let width = (toX - x) / Double(columns.count), height = (toY - y) / Double(rows.count)
+        return CGRect(x: x + width * Double(column - 1), y: y + height * Double(row - 1), width: width, height: height)
     }
 
     /// How a step says where it clicks, for the developer log.
@@ -449,13 +456,15 @@ enum LiveSpots {
     static let most = 80
 
     /// Each control's id → its middle, from global points (top-left origin). Those outside the window have none.
-    static func make(_ middles: [(id: String, middle: CGPoint?)], in window: CGRect) -> [String: String] {
+    /// `unit`: how the worker counts on the picture.
+    static func make(_ middles: [(id: String, middle: CGPoint?)], in window: CGRect, unit: LivePictureUnit = .thousandths) -> [String: String] {
         guard window.width > 0, window.height > 0 else { return [:] }
+        let whole = unit.whole(window.size)
         var spots: [String: String] = [:]
         for (id, middle) in middles {
             guard let middle else { continue }
-            let x = (middle.x - window.minX) / window.width * 1_000, y = (middle.y - window.minY) / window.height * 1_000
-            guard (0...1_000).contains(x), (0...1_000).contains(y) else { continue }
+            let x = (middle.x - window.minX) / window.width * whole.width, y = (middle.y - window.minY) / window.height * whole.height
+            guard (0...whole.width).contains(x), (0...whole.height).contains(y) else { continue }
             spots[id] = "\(Int(x.rounded())),\(Int(y.rounded()))"
         }
         return spots

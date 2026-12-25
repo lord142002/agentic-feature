@@ -1492,8 +1492,9 @@ enum ScreenSuggestion {
 /// Faint guide lines every 100 (of 0-1000), numbered on the top and left
 /// edges, drawn on the screenshot so the AI reads x and y exactly.
 enum ScreenGrid {
-    /// `digits`: how high the numbers are at least, in pixels.
-    static func overlay(_ image: CGImage, digits: CGFloat = 10) -> CGImage? {
+    /// `digits`: how high the numbers are at least, in pixels. `pixels`: a line every 100 pixels of the image instead (Live's cascade
+    /// with Haiku).
+    static func overlay(_ image: CGImage, digits: CGFloat = 10, pixels: Bool = false) -> CGImage? {
         let width = CGFloat(image.width), height = CGFloat(image.height)
         guard width > 0, height > 0,
               let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0,
@@ -1502,12 +1503,17 @@ enum ScreenGrid {
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         context.setLineWidth(max(1, width / 1_600))
         context.setStrokeColor(NSColor.systemPink.withAlphaComponent(0.3).cgColor)
-        for step in 1..<10 {
-            let x = width * CGFloat(step) / 10, y = height * CGFloat(step) / 10
-            context.move(to: CGPoint(x: x, y: 0))
-            context.addLine(to: CGPoint(x: x, y: height))
-            context.move(to: CGPoint(x: 0, y: y))
-            context.addLine(to: CGPoint(x: width, y: y))
+        /// Where the line of a number is.
+        func place(_ step: Int, _ length: CGFloat) -> CGFloat { pixels ? CGFloat(step) * 100 : length * CGFloat(step) / 10 }
+        // A number at the very end would be cut.
+        let across = pixels ? Int((width - 20) / 100) : 9, down = pixels ? Int((height - 10) / 100) : 9
+        for step in stride(from: 1, through: across, by: 1) {
+            context.move(to: CGPoint(x: place(step, width), y: 0))
+            context.addLine(to: CGPoint(x: place(step, width), y: height))
+        }
+        for step in stride(from: 1, through: down, by: 1) {
+            context.move(to: CGPoint(x: 0, y: height - place(step, height)))
+            context.addLine(to: CGPoint(x: width, y: height - place(step, height)))
         }
         context.strokePath()
         NSGraphicsContext.saveGraphicsState()
@@ -1517,12 +1523,12 @@ enum ScreenGrid {
             .foregroundColor: NSColor.white,
             .backgroundColor: NSColor.systemPink.withAlphaComponent(0.85),
         ]
-        for step in 1..<10 {
+        for step in stride(from: 1, through: max(across, down), by: 1) {
             let label = NSAttributedString(string: "\(step * 100)", attributes: attributes)
             let size = label.size()
             // Drawing starts at the bottom left: the top edge is at `height`.
-            label.draw(at: CGPoint(x: width * CGFloat(step) / 10 - size.width / 2, y: height - size.height))
-            label.draw(at: CGPoint(x: 0, y: height - height * CGFloat(step) / 10 - size.height / 2))
+            if step <= across { label.draw(at: CGPoint(x: place(step, width) - size.width / 2, y: height - size.height)) }
+            if step <= down { label.draw(at: CGPoint(x: 0, y: height - place(step, height) - size.height / 2)) }
         }
         NSGraphicsContext.restoreGraphicsState()
         return context.makeImage()
@@ -2889,6 +2895,17 @@ enum ScreenAX {
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         guard let focused = element(appElement, kAXFocusedUIElementAttribute) else { return nil }
         return isTextBox(focused) ? focused : nil
+    }
+
+    /// Whether something is part of a web page, not of the browser around it.
+    static func isOnPage(_ item: AXUIElement) -> Bool {
+        var node: AXUIElement? = item
+        for _ in 0..<40 {
+            guard let now = node else { return false }
+            if string(now, kAXRoleAttribute) == "AXWebArea" { return true }
+            node = element(now, kAXParentAttribute)
+        }
+        return false
     }
 
     /// A box text can be written into: a text field or area, or anything with a text cursor in it.
@@ -4810,6 +4827,38 @@ final class ScreenExecutor {
     func stop(because reason: String? = nil) {
         stopReason = stopFlag ? stopReason : reason
         stopFlag = true
+    }
+
+    /// Opens an address in the browser's tab in front, as a person does: the address field, the address, Return (Live's cascade).
+    /// nil: it is on its way; otherwise why not, and the tab shows what it did before.
+    func openInTab(_ address: String, in app: NSRunningApplication) async -> String? {
+        func blocked() -> Bool { stopRequested || Task.isCancelled || !app.isActive || LiveSecurity.inputProblem(in: app) != nil }
+        guard !blocked() else { return "blocked" }
+        ScreenAX.postKey(37, flags: .maskCommand)
+        var field: AXUIElement?
+        for _ in 0..<16 where field == nil {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            guard !blocked() else { return "blocked" }
+            // A box of the page itself isn't it.
+            if let focused = ScreenAX.focusedEditable(in: app), ScreenAX.oneLineRoles.contains(ScreenAX.string(focused, kAXRoleAttribute) ?? ""),
+               !ScreenAX.isOnPage(focused) { field = focused }
+        }
+        guard let field else { return "noField" }
+        do { try inserter.paste(address, restoringClipboard: true) } catch { return "paste" }
+        try? await Task.sleep(nanoseconds: 180_000_000)
+        guard !blocked() else { return "blocked" }
+        // What a browser adds by itself (the rest of an address it knows) is selected behind it: taken away.
+        ScreenAX.postKey(117)
+        for wait in [80, 150, 250] {
+            try? await Task.sleep(nanoseconds: UInt64(wait) * 1_000_000)
+            guard !blocked() else { return "blocked" }
+            // A browser that doesn't say what the field holds is believed.
+            if let shown = ScreenAX.string(field, kAXValueAttribute), !LiveTab.shows(shown, address) { continue }
+            guard let focused = ScreenAX.focusedEditable(in: app), CFEqual(focused, field) else { return "moved" }
+            ScreenAX.postKey(36)
+            return nil
+        }
+        return "otherText"
     }
 
     /// Live: a cancelled call was stopped; the next call may run.

@@ -13,7 +13,9 @@ enum LiveWorker: String, Equatable, CaseIterable {
     var keyName: String { self == .haiku ? "Anthropic" : "OpenRouter" }
 
     /// After Live's own rules.
-    var part: String { self == .haiku ? LiveMiniWire.part + LiveHaikuWire.part : LiveMiniWire.part }
+    var part: String { self == .haiku ? unit.worded(LiveMiniWire.part) + LiveHaikuWire.part : LiveMiniWire.part }
+    /// How it counts places on the window's picture.
+    var unit: LivePictureUnit { self == .haiku ? .pixels : .thousandths }
 
     /// The conversation is kept in the chat format for both; Haiku's is written anew for each request, always the same way.
     func body(system: String, tools: [[String: Any]], messages: [[String: Any]], provider: [String: Any], session: String,
