@@ -7,7 +7,7 @@ import Foundation
 // reached, Live goes on with Sol, as without the cascade.
 //
 // Two more pairs can be chosen there: Realtime Mini hears and speaks instead of GPT-Live (`LiveRealtimeFlow`), and with it
-// Haiku 5.5 may do the tasks instead of MiniMax (`LiveWorker`). "MiniMax" and "GPT-Live" below mean the pair's own two.
+// Haiku 5.5 or GPT-6.1 Terra may do the tasks instead of MiniMax (`LiveWorker`). "MiniMax" and "GPT-Live" below mean the pair's own two.
 //
 // Kept free of AppKit and WebRTC so it can be tested on its own.
 
@@ -345,6 +345,8 @@ struct LiveMiniUsage: Equatable {
     static let input = 0.15, cached = 0.015, output = 0.60
     /// Haiku 5.5's, for up to 100K tokens in; a longer request costs five times that.
     enum Haiku { static let input = 0.10, cached = 0.01, written = 0.125, output = 0.50, longTokens = 100_000 }
+    /// GPT-6.1 Terra's (26 Dec); above 272K tokens in, twice as much, and half as much again for what it writes.
+    enum Terra { static let input = 1.00, cached = 0.05, written = 1.25, output = 5.00, longTokens = 272_000 }
     let tokens: Int, read: Int, written: Int, out: Int
     private(set) var cost: Double
     private let inputPrice: Double
@@ -361,6 +363,19 @@ struct LiveMiniUsage: Equatable {
             inputPrice = Haiku.input * times
             cost = times * (Double(plain) * Haiku.input + Double(read) * Haiku.cached + Double(written) * Haiku.written
                             + Double(out) * Haiku.output) / 1_000_000
+            return
+        }
+        if worker == .terra {
+            let details = usage["input_tokens_details"] as? [String: Any] ?? [:]
+            tokens = count(usage["input_tokens"])
+            read = count(details["cached_tokens"])
+            written = count(details["cache_write_tokens"])
+            out = count(usage["output_tokens"])
+            let isLong = tokens > Terra.longTokens
+            inputPrice = Terra.input * (isLong ? 2 : 1)
+            let plain = Double(max(0, tokens - read - written))
+            let sent = plain * Terra.input + Double(read) * Terra.cached + Double(written) * Terra.written
+            cost = (sent * (isLong ? 2 : 1) + Double(out) * Terra.output * (isLong ? 1.5 : 1)) / 1_000_000
             return
         }
         inputPrice = Self.input
@@ -911,9 +926,7 @@ final class LiveMiniRun {
     /// before the first task needs them (its first answer took 2.5 s, the next ones 1-2 s). They would be paid once anyway.
     func warmUp() {
         guard !ended, warming == nil, messages.isEmpty else { return }
-        var body = worker.body(system: system, tools: tools, messages: [LiveMiniWire.user("Live starts now. Say ok.")],
-                               provider: provider, session: session, turn: 0)
-        body["max_tokens"] = worker.warmTokens
+        let body = worker.warmBody(system: system, tools: tools, provider: provider, session: session)
         guard let data = try? LiveMiniWire.data(body) else { return }
         warming = Task { [weak self, hooks, clock, worker] in
             let started = clock()

@@ -202,12 +202,65 @@ final class LiveCascadeTests: XCTestCase {
         XCTAssertNil(body["temperature"])
     }
 
+    func testTerrasRequestGivesBackWhatItSentAsItCame() throws {
+        let output: [[String: Any]] = [
+            ["type": "reasoning", "id": "rs_1", "encrypted_content": "x", "summary": [String]()],
+            ["type": "message", "id": "msg_1", "role": "assistant", "phase": "commentary", "content": [["type": "output_text", "text": "Saving."]]],
+            ["type": "function_call", "id": "fc_1", "call_id": "a", "name": "click", "arguments": #"{"id":"c1","last_words":"Saved."}"#],
+            ["type": "function_call", "id": "fc_2", "call_id": "b", "name": "click", "arguments": "{oops"]
+        ]
+        let answer = try XCTUnwrap(LiveTerraWire.answer(["status": "completed", "output": output]))
+        XCTAssertEqual(answer.calls.map(\.id), ["a", "b"])
+        XCTAssertEqual(answer.calls[0].lastWords, "Saved.")
+        XCTAssertNil(answer.calls[0].input?["last_words"], "the tool never sees them")
+        XCTAssertNil(answer.calls[1].input, "not an object")
+        let tools = LiveMiniWire.tools([["name": "click", "parameters": ["type": "object"]]])
+        let body = LiveTerraWire.body(system: "rules", tools: tools, messages: [
+            LiveMiniWire.user("save karo"), answer.message, ["role": "tool", "tool_call_id": "a", "content": "ok"],
+            ["role": "tool", "tool_call_id": "b", "content": "no"], LiveMiniWire.user("jaldi", picture: Data([1, 2, 3]))])
+        let input = try XCTUnwrap(body["input"] as? [[String: Any]])
+        XCTAssertEqual(input.first?["role"] as? String, "developer")
+        XCTAssertEqual(input.map { $0["type"] as? String ?? $0["role"] as? String },
+                       ["developer", "user", "reasoning", "message", "function_call", "function_call", "function_call_output", "function_call_output", "user"])
+        XCTAssertTrue(NSArray(array: Array(input[2...4])).isEqual(to: Array(output[0...2])), "exactly as it came")
+        XCTAssertEqual(input[5]["arguments"] as? String, "{}")
+        let picture = try XCTUnwrap((input.last?["content"] as? [[String: Any]])?.last)
+        XCTAssertEqual(picture["image_url"] as? String, "data:image/jpeg;base64,AQID")
+        XCTAssertEqual((body["tools"] as? [[String: Any]])?.first?["strict"] as? Bool, false)
+        XCTAssertEqual((body["reasoning"] as? [String: Any])?["effort"] as? String, LiveHaikuWire.effort, "as Haiku")
+        XCTAssertEqual(LiveWorker.terra.part, LiveWorker.haiku.part, "as Haiku")
+        XCTAssertEqual(LiveWorker.terra.unit, LiveWorker.haiku.unit, "as Haiku")
+        XCTAssertEqual(body["store"] as? Bool, false)
+    }
+
+    func testTerrasAnswerIsItsLastWordsAndSaysWhenItWasCutOrDeclined() {
+        func message(_ text: String, _ phase: String?) -> [String: Any] {
+            var item: [String: Any] = ["type": "message", "role": "assistant", "content": [["type": "output_text", "text": text]]]
+            item["phase"] = phase
+            return item
+        }
+        func answer(_ output: [[String: Any]], _ more: [String: Any] = ["status": "completed"]) -> LiveMiniWire.Answer? {
+            LiveTerraWire.answer(more.merging(["output": output]) { $1 })
+        }
+        XCTAssertEqual(answer([message("Looking.", "commentary"), message("Ho gaya.", "final_answer")])?.text, "Ho gaya.")
+        XCTAssertEqual(answer([message("Ho gaya.", nil)])?.finish, "stop")
+        XCTAssertEqual(answer([message("Half", nil)], ["status": "incomplete", "incomplete_details": ["reason": "max_output_tokens"]])?.finish, "length")
+        XCTAssertEqual(answer([["type": "message", "role": "assistant", "content": [["type": "refusal", "refusal": "No."]]]])?.finish, "content_filter")
+        XCTAssertNil(LiveTerraWire.answer(["error": "x"]))
+    }
+
     func testEachWorkersTokensHaveTheirOwnPrice() {
         let usage = LiveMiniUsage(["input_tokens": 100, "cache_read_input_tokens": 9_000, "cache_creation_input_tokens": 900, "output_tokens": 50],
                                   worker: .haiku)
         XCTAssertEqual(usage.cost, 0.000_237_5, accuracy: 0.000_000_1)
-        XCTAssertEqual(LiveCascadePair.allCases.map(\.worker), [.miniMax, .miniMax, .haiku])
-        XCTAssertEqual(LiveCascadePair.allCases.map(\.usesRealtime), [false, true, true])
+        XCTAssertEqual(LiveCascadePair.allCases.map(\.worker), [.terra, .haiku, .miniMax, .miniMax])
+        XCTAssertEqual(LiveCascadePair.allCases.map(\.usesRealtime), [true, true, true, false])
+        let terra = LiveMiniUsage(["input_tokens": 10_000, "input_tokens_details": ["cached_tokens": 9_000, "cache_write_tokens": 900], "output_tokens": 50],
+                                  worker: .terra)
+        XCTAssertEqual(terra.cost, 0.001_925, accuracy: 0.000_000_1)
+        XCTAssertEqual(terra.tokens, 10_000)
+        let long = LiveMiniUsage(["input_tokens": 300_000, "output_tokens": 1_000], worker: .terra)
+        XCTAssertEqual(long.cost, 0.607_5, accuracy: 0.000_000_1)
     }
 
     // MARK: Opening what is plainly named
@@ -431,6 +484,16 @@ final class LiveCascadeTests: XCTestCase {
         XCTAssertEqual(LiveAnswer("I clicked it and it plays the song again.").told(asked: "what did you do?", clean: true), "I clicked it and it plays the song again.")
     }
 
-    func testTheCascadeIsOnWhileItsOptionsAreHidden() { XCTAssertTrue(LiveCascadeSettings.showsOptions || LiveCascadeSettings.enabled) }
+    func testTheCascadeIsOnWithTerraUntilSomethingElseIsChosen() {
+        let saved = [LiveCascadeSettings.enabledKey, LiveCascadeSettings.pairKey].map { ($0, UserDefaults.standard.object(forKey: $0)) }
+        defer { for (key, value) in saved { UserDefaults.standard.set(value, forKey: key) } }
+        for (key, _) in saved { UserDefaults.standard.removeObject(forKey: key) }
+        XCTAssertTrue(LiveCascadeSettings.enabled)
+        XCTAssertEqual(LiveCascadeSettings.pair, .realtimeTerra)
+        UserDefaults.standard.set(LiveCascadePair.realtimeHaiku.rawValue, forKey: LiveCascadeSettings.pairKey)
+        XCTAssertEqual(LiveCascadeSettings.pair, .realtimeHaiku)
+        UserDefaults.standard.set(false, forKey: LiveCascadeSettings.enabledKey)
+        XCTAssertEqual(LiveCascadeSettings.enabled, !LiveCascadeSettings.showsOptions)
+    }
 }
 #endif

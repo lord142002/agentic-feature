@@ -1,33 +1,42 @@
 #if BIBBLES_DEVELOPER
 import Foundation
 
-/// Settings → Developer → Live cascade: MiniMax (or Haiku) does Live's tasks instead of Sol (`LiveMiniRun`).
+/// Settings → Developer → Live cascade: MiniMax (or Terra, or Haiku) does Live's tasks instead of Sol (`LiveMiniRun`).
 enum LiveCascadeSettings {
     static let enabledKey = "bibbles.dev.liveCascade"
-    /// Always on while Settings → Developer → Live is hidden (25 Dec), whatever was chosen there before. With the section shown, the switch
-    /// decides; off, Live works exactly as it does without the cascade.
-    static var enabled: Bool { !showsOptions || UserDefaults.standard.bool(forKey: enabledKey) }
+    /// On until it is switched off in Settings → Developer → Live; always on while that section is hidden. Off, Live works exactly as it
+    /// does without the cascade.
+    static var enabled: Bool { !showsOptions || UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true }
 
-    /// Hidden, so that nobody changes Live's models by accident. The pair chosen last stays in use.
-    static let showsOptions = false
+    /// Whether Settings → Developer shows Live's models (shown again 26 Dec).
+    static let showsOptions = true
 
-    static let pairKey = "bibbles.dev.liveCascadePair"
-    static var pair: LiveCascadePair { LiveCascadePair(rawValue: UserDefaults.standard.string(forKey: pairKey) ?? "") ?? .gptLiveMiniMax }
+    /// A new name (26 Dec), so that Live starts with Terra whichever pair was chosen before it was offered.
+    static let pairKey = "bibbles.dev.liveCascadeModels"
+    static let defaultPair = LiveCascadePair.realtimeTerra
+    static var pair: LiveCascadePair { LiveCascadePair(rawValue: UserDefaults.standard.string(forKey: pairKey) ?? "") ?? defaultPair }
 }
 
 /// Who hears and speaks, and who does the tasks, in the cascade.
 enum LiveCascadePair: String, CaseIterable, Identifiable {
-    case gptLiveMiniMax, realtimeMiniMax, realtimeHaiku
+    case realtimeTerra, realtimeHaiku, realtimeMiniMax, gptLiveMiniMax
 
     var id: String { rawValue }
     /// Realtime Mini hears and speaks instead of GPT-Live.
     var usesRealtime: Bool { self != .gptLiveMiniMax }
-    var worker: LiveWorker { self == .realtimeHaiku ? .haiku : .miniMax }
+    var worker: LiveWorker {
+        switch self {
+        case .realtimeTerra: return .terra
+        case .realtimeHaiku: return .haiku
+        case .realtimeMiniMax, .gptLiveMiniMax: return .miniMax
+        }
+    }
 
     var title: String {
         switch self {
         case .gptLiveMiniMax: return "GPT-Live 1.2 + MiniMax M3.1 Flash"
         case .realtimeMiniMax: return "GPT Realtime 2.1 Mini + MiniMax M3.1 Flash"
+        case .realtimeTerra: return "GPT Realtime 2.1 Mini + GPT-6.1 Terra"
         case .realtimeHaiku: return "GPT Realtime 2.1 Mini + Haiku 5.5"
         }
     }

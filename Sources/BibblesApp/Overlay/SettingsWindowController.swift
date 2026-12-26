@@ -2208,11 +2208,11 @@ private struct DeveloperPage: View {
     @AppStorage(AgentHelp.backupKey) private var agentHelpBackup = AgentHelp.defaultBackup.id
     @AppStorage(AgentNarration.key) private var agentNarration = true
     @AppStorage(ScreenVerifier.key) private var checkTaskAtEnd = true
-    @AppStorage(LiveVoiceModel.key) private var liveVoiceModel = LiveVoiceModel.gemini
+    @AppStorage(LiveVoiceModel.key) private var liveVoiceModel = LiveVoiceModel.gptLive
     @AppStorage(LiveSleepSettings.enabledKey) private var liveSleep = true
     @AppStorage(LiveSleepSettings.afterKey) private var liveSleepAfter = LiveSleepSettings.defaultAfter
-    @AppStorage(LiveCascadeSettings.enabledKey) private var liveCascade = false
-    @AppStorage(LiveCascadeSettings.pairKey) private var liveCascadePair = LiveCascadePair.gptLiveMiniMax
+    @AppStorage(LiveCascadeSettings.enabledKey) private var liveCascade = true
+    @AppStorage(LiveCascadeSettings.pairKey) private var liveCascadePair = LiveCascadeSettings.defaultPair
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -2512,7 +2512,7 @@ private struct DeveloperPage: View {
                 }
                 RowDivider()
                 SettingRow(title: "Live cascade (test)",
-                           detail: "Off: Live works as it does now, with GPT Sol 6.2. On: one model hears and speaks, and a low-cost one "
+                           detail: "Off: GPT-Live 1.2 talks and GPT Sol 6.2 does each task. On: one model hears and speaks, and a low-cost one "
                                + "does each task. It reads the controls in front and, while you share the screen, gets a picture of the "
                                + "window when a task needs one. If it can't be reached, Live goes on with Sol. "
                                + "Used the next time Live starts.") {
@@ -2525,8 +2525,8 @@ private struct DeveloperPage: View {
                     RowDivider()
                     SettingRow(title: "Cascade models",
                                detail: "Who hears and speaks + who does the tasks. GPT-Live is billed by the minute; Realtime Mini by what "
-                                   + "is said, so silence costs nothing. MiniMax uses your OpenRouter key, Haiku your Anthropic key, and both "
-                                   + "voices your OpenAI key.") {
+                                   + "is said, so silence costs nothing. Terra and both voices use your OpenAI key, Haiku your Anthropic key "
+                                   + "and MiniMax your OpenRouter key. Used the next time Live starts.") {
                         Picker("", selection: $liveCascadePair) {
                             ForEach(LiveCascadePair.allCases) { pair in Text(pair.title).tag(pair) }
                         }
@@ -2534,7 +2534,7 @@ private struct DeveloperPage: View {
                         .frame(width: 280)
                         .accessibilityLabel("Cascade models")
                     }
-                    if !controls.hasKey(liveCascadePair.worker == .haiku ? .anthropic : .openrouter) {
+                    if !controls.hasKey(liveCascadePair.worker.keySlot) {
                         AccountNotice(message: "Add your \(liveCascadePair.worker.keyName) key above. Until then Live stays on GPT Sol 6.2.",
                                       isError: true)
                             .padding(.horizontal, 22)

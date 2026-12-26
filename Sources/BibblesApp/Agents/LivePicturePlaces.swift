@@ -4,7 +4,7 @@ import Foundation
 /// How the cascade's worker gives places on the window's picture. The tools count from 0 to 1000 across the window. Claude reads
 /// places as pixels of the picture it sees, and does badly when it is asked for anything else (Anthropic's guide on coordinates;
 /// 25 Dec: for e2-e4 on a chess board it gave the exact pixels, they were taken for thousandths, and g4 and g5 were clicked). So
-/// Haiku is told pixels, and they are worked out here.
+/// Haiku, and Terra, are told pixels, and they are worked out here.
 ///
 /// Kept free of AppKit so it can be tested on its own.
 enum LivePictureUnit: Equatable {

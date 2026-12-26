@@ -161,7 +161,7 @@ final class GPTLivePeer {
 ///
 /// The cascade (Settings → Developer → Live cascade, off by default): MiniMax does the tasks instead of Sol, asked by
 /// Bibbles itself (`LiveMiniRun`). Its other pairs have Realtime Mini hear and speak instead of GPT-Live, over the same
-/// kind of connection (`LiveRealtimeFlow`), and Haiku 5.5 may do the tasks instead of MiniMax.
+/// kind of connection (`LiveRealtimeFlow`), and Haiku 5.5 or GPT-6.1 Terra may do the tasks instead of MiniMax.
 @MainActor
 final class GPTLiveAdapter {
     /// Live between tasks, for the notch.
@@ -1048,11 +1048,11 @@ final class GPTLiveAdapter {
 
     // MARK: The cascade
 
-    /// Turned on in Settings, with the worker's key saved: MiniMax (or Haiku) does this run's tasks. Otherwise nothing changes.
+    /// Turned on in Settings, with the worker's key saved: MiniMax (or Haiku, or Terra) does this run's tasks. Otherwise nothing changes.
     private func startCascade() {
         guard LiveCascadeSettings.enabled else { return }
         let pair = LiveCascadeSettings.pair, worker = pair.worker
-        guard let key = try? LocalBackend.key(worker == .haiku ? .anthropic : .openrouter) else {
+        guard let key = try? LocalBackend.key(worker.keySlot) else {
             cascadeNote = "Cascade off: no \(worker.keyName) key · GPT Sol 6.2"
             Diagnostics.log("gptLive", ["cascade": "off", "why": "no\(worker.keyName)Key"])
             return
@@ -1072,8 +1072,12 @@ final class GPTLiveAdapter {
             spots: { [weak self] in self?.actions?.spots() ?? [:] },
             send: { [weak self] body, seconds, isNew in
                 guard let self, !self.closed else { throw CancellationError() }
-                var request = try worker == .haiku ? LocalBackend.anthropicRequest(body: [:], key: key)
-                    : LocalBackend.openRouterRequest(path: "chat/completions", json: [:], key: key)
+                var request: URLRequest
+                switch worker {
+                case .miniMax: request = try LocalBackend.openRouterRequest(path: "chat/completions", json: [:], key: key)
+                case .haiku: request = try LocalBackend.anthropicRequest(body: [:], key: key)
+                case .terra: request = LocalBackend.openAIResponsesRequest(key: key)
+                }
                 request.httpBody = body
                 request.timeoutInterval = seconds
                 return try await self.reply(to: request, isNew: isNew)

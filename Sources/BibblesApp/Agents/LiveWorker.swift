@@ -3,36 +3,85 @@ import Foundation
 
 /// Who does the cascade's tasks. One of them does all of a run's: they are never mixed (`LiveMiniRun`).
 enum LiveWorker: String, Equatable, CaseIterable {
-    case miniMax, haiku
+    case miniMax, haiku, terra
 
-    var name: String { self == .haiku ? LiveHaikuWire.name : LiveMiniWire.name }
-    var shortName: String { self == .haiku ? "Haiku 5.5" : "MiniMax" }
-    var model: String { self == .haiku ? LiveHaikuWire.model : LiveMiniWire.model }
-    var effort: String { self == .haiku ? LiveHaikuWire.effort : LiveMiniWire.effort }
+    var name: String {
+        switch self {
+        case .miniMax: return LiveMiniWire.name
+        case .haiku: return LiveHaikuWire.name
+        case .terra: return LiveTerraWire.name
+        }
+    }
+    var shortName: String {
+        switch self {
+        case .miniMax: return "MiniMax"
+        case .haiku: return "Haiku 5.5"
+        case .terra: return "Terra 6.1"
+        }
+    }
+    var model: String {
+        switch self {
+        case .miniMax: return LiveMiniWire.model
+        case .haiku: return LiveHaikuWire.model
+        case .terra: return LiveTerraWire.model
+        }
+    }
+    var effort: String {
+        switch self {
+        case .miniMax: return LiveMiniWire.effort
+        case .haiku: return LiveHaikuWire.effort
+        case .terra: return LiveTerraWire.effort
+        }
+    }
     /// Whose key it needs.
-    var keyName: String { self == .haiku ? "Anthropic" : "OpenRouter" }
-
-    /// After Live's own rules.
-    var part: String { self == .haiku ? unit.worded(LiveMiniWire.part) + LiveHaikuWire.part : LiveMiniWire.part }
-    /// How it counts places on the window's picture.
-    var unit: LivePictureUnit { self == .haiku ? .pixels : .thousandths }
-
-    /// The conversation is kept in the chat format for both; Haiku's is written anew for each request, always the same way.
-    func body(system: String, tools: [[String: Any]], messages: [[String: Any]], provider: [String: Any], session: String,
-              turn: Int) -> [String: Any] {
-        self == .haiku ? LiveHaikuWire.body(system: system, tools: tools, messages: messages)
-            : LiveMiniWire.body(system: system, tools: tools, messages: messages, provider: provider, session: session, turn: turn)
+    var keyName: String {
+        switch self {
+        case .miniMax: return "OpenRouter"
+        case .haiku: return "Anthropic"
+        case .terra: return "OpenAI"
+        }
     }
 
-    /// The tokens a request that only gets the cache ready may answer with.
-    var warmTokens: Int { self == .haiku ? 0 : LiveMiniWire.warmTokens }
+    /// After Live's own rules. Terra gets the same as Haiku.
+    var part: String { self == .miniMax ? LiveMiniWire.part : unit.worded(LiveMiniWire.part) + LiveHaikuWire.part }
+    /// How it counts places on the window's picture.
+    var unit: LivePictureUnit { self == .miniMax ? .thousandths : .pixels }
+
+    /// The conversation is kept in the chat format for all; Haiku's and Terra's are written anew for each request, always the same way.
+    func body(system: String, tools: [[String: Any]], messages: [[String: Any]], provider: [String: Any], session: String,
+              turn: Int) -> [String: Any] {
+        switch self {
+        case .miniMax: return LiveMiniWire.body(system: system, tools: tools, messages: messages, provider: provider, session: session, turn: turn)
+        case .haiku: return LiveHaikuWire.body(system: system, tools: tools, messages: messages)
+        case .terra: return LiveTerraWire.body(system: system, tools: tools, messages: messages)
+        }
+    }
+
+    /// The request that only gets the cache ready as Live starts.
+    func warmBody(system: String, tools: [[String: Any]], provider: [String: Any], session: String) -> [String: Any] {
+        if self == .terra { return LiveTerraWire.warmBody(system: system, tools: tools) }
+        var body = self.body(system: system, tools: tools, messages: [LiveMiniWire.user("Live starts now. Say ok.")], provider: provider,
+                        session: session, turn: 0)
+        body["max_tokens"] = self == .haiku ? 0 : LiveMiniWire.warmTokens
+        return body
+    }
 
     func answer(_ object: [String: Any]) -> LiveMiniWire.Answer? {
-        self == .haiku ? LiveHaikuWire.answer(object) : LiveMiniWire.answer(object)
+        switch self {
+        case .miniMax: return LiveMiniWire.answer(object)
+        case .haiku: return LiveHaikuWire.answer(object)
+        case .terra: return LiveTerraWire.answer(object)
+        }
     }
 
     /// Who answered, for the developer log.
-    func host(_ object: [String: Any]?) -> String { self == .haiku ? "anthropic" : object?["provider"] as? String ?? "?" }
+    func host(_ object: [String: Any]?) -> String {
+        switch self {
+        case .miniMax: return object?["provider"] as? String ?? "?"
+        case .haiku: return "anthropic"
+        case .terra: return "openai"
+        }
+    }
 }
 
 /// Haiku 5.5's requests and answers, in Anthropic's Messages format.
@@ -122,6 +171,104 @@ enum LiveHaikuWire {
         let text = blocks.compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }.joined(separator: "\n")
         return LiveMiniWire.Answer(finish: finish, message: ["role": "assistant", "content": text, "blocks": blocks], calls: calls,
                                    text: text.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+}
+
+/// GPT-6.1 Terra's requests and answers, in OpenAI's Responses format: it takes tools in no other.
+enum LiveTerraWire {
+    static let model = "gpt-6.1-terra"
+    static let name = "GPT-6.1 Terra"
+    /// As Haiku here: the user waits for each step.
+    static let effort = "low"
+
+    /// OpenAI marks the end of the latest message by itself, and finds the ends of the ones before it, and of the rules: the tools,
+    /// the rules and the conversation so far are read from its cache at a twentieth of the price. The rules are a message, since
+    /// "instructions" can't be marked. Nothing is kept at OpenAI (`store`).
+    static func body(system: String, tools: [[String: Any]], messages: [[String: Any]]) -> [String: Any] {
+        let rules: [String: Any] = ["role": "developer", "content": [["type": "input_text", "text": system]]]
+        return ["model": model, "store": false, "max_output_tokens": LiveMiniWire.maxTokens, "input": [rules] + items(messages),
+                "tools": self.tools(tools), "tool_choice": "auto", "reasoning": ["effort": effort], "prompt_cache_options": ["mode": "implicit"]]
+    }
+
+    /// Writes the rules and tools to the cache and answers nothing.
+    static func warmBody(system: String, tools: [[String: Any]]) -> [String: Any] {
+        var body = self.body(system: system, tools: tools, messages: [])
+        body["prompt_cache_options"] = ["mode": "implicit", "prewarm": true] as [String: Any]
+        return body
+    }
+
+    /// Not strict: left out, OpenAI would make every field a tool has one that must be sent.
+    static func tools(_ chat: [[String: Any]]) -> [[String: Any]] {
+        chat.compactMap { tool in
+            guard let function = tool["function"] as? [String: Any], let name = function["name"] as? String else { return nil }
+            return ["type": "function", "name": name, "description": function["description"] ?? "",
+                    "parameters": function["parameters"] ?? ["type": "object"], "strict": false]
+        }
+    }
+
+    /// The chat format's messages as Responses takes them: what it sent goes back as it came, its thinking with it.
+    static func items(_ chat: [[String: Any]]) -> [[String: Any]] {
+        chat.flatMap { message -> [[String: Any]] in
+            switch message["role"] as? String {
+            case "assistant":
+                if let items = message["items"] as? [[String: Any]] { return items }
+                let words = message["content"] as? String ?? ""
+                return words.isEmpty ? [] : [["role": "assistant", "content": words]]
+            case "tool":
+                return [["type": "function_call_output", "call_id": message["tool_call_id"] ?? "", "output": message["content"] ?? ""]]
+            default:
+                let content = parts(message["content"])
+                return content.isEmpty ? [] : [["role": "user", "content": content]]
+            }
+        }
+    }
+
+    /// "high" leaves a picture of up to 2,048 pixels and 2,500 patches as it is, so places on it are its own pixels
+    /// (`LivePictureUnit.size` stays below both).
+    private static func parts(_ content: Any?) -> [[String: Any]] {
+        if let words = content as? String { return words.isEmpty ? [] : [["type": "input_text", "text": words]] }
+        return (content as? [[String: Any]] ?? []).compactMap { part in
+            if let words = part["text"] as? String { return words.isEmpty ? nil : ["type": "input_text", "text": words] }
+            guard let url = (part["image_url"] as? [String: Any])?["url"] as? String else { return nil }
+            return ["type": "input_image", "image_url": url, "detail": "high"]
+        }
+    }
+
+    static func answer(_ object: [String: Any]) -> LiveMiniWire.Answer? {
+        guard let output = object["output"] as? [[String: Any]] else { return nil }
+        var calls: [LiveMiniWire.Call] = [], items: [[String: Any]] = []
+        var words: [(text: String, isFinal: Bool)] = []
+        var declined = false
+        for item in output {
+            var item = item
+            switch item["type"] as? String {
+            case "function_call":
+                guard let id = item["call_id"] as? String, !id.isEmpty, let name = item["name"] as? String else { continue }
+                let sent = item["arguments"] as? String ?? ""
+                let isEmpty = sent.allSatisfy(\.isWhitespace)
+                var input = isEmpty ? [:] : (try? JSONSerialization.jsonObject(with: Data(sent.utf8))) as? [String: Any]
+                // Sent back unreadable, they could have the next request refused.
+                if input == nil || isEmpty { item["arguments"] = "{}" }
+                let last = (input?.removeValue(forKey: "last_words") as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                calls.append(LiveMiniWire.Call(id: id, name: name, input: input, lastWords: last?.isEmpty == false ? last : nil))
+            case "message":
+                let content = item["content"] as? [[String: Any]] ?? []
+                if content.contains(where: { $0["type"] as? String == "refusal" }) { declined = true }
+                let text = content.compactMap { $0["type"] as? String == "output_text" ? $0["text"] as? String : nil }.joined(separator: "\n")
+                if !text.isEmpty { words.append((text, item["phase"] as? String != "commentary")) }
+            default: break
+            }
+            items.append(item)
+        }
+        // What it says on the way isn't the answer when there is one.
+        let final = words.filter(\.isFinal)
+        let text = (final.isEmpty ? words : final).map(\.text).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        var finish = declined ? "content_filter" : "stop"
+        if object["status"] as? String == "incomplete" {
+            let why = (object["incomplete_details"] as? [String: Any])?["reason"] as? String
+            finish = why == "content_filter" ? "content_filter" : "length"
+        }
+        return LiveMiniWire.Answer(finish: finish, message: ["role": "assistant", "content": text, "items": items], calls: calls, text: text)
     }
 }
 #endif

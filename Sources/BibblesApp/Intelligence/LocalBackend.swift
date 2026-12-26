@@ -621,6 +621,16 @@ struct LocalBackend: Backend {
         return request
     }
 
+    /// OpenAI's Responses API; the body is the caller's.
+    static func openAIResponsesRequest(key: String) -> URLRequest {
+        var request = URLRequest(url: URL(string: "https://api.openai.com/v1/responses")!)
+        request.httpMethod = "POST"
+        request.timeoutInterval = timeout
+        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        return request
+    }
+
     // MARK: Transport
 
     static func send(_ request: URLRequest, provider: String, slot: DeveloperKeySlot,

@@ -50,6 +50,17 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
     }
 }
 
+extension LiveWorker {
+    /// The key its requests go with.
+    var keySlot: DeveloperKeySlot {
+        switch self {
+        case .miniMax: return .openrouter
+        case .haiku: return .anthropic
+        case .terra: return .openai
+        }
+    }
+}
+
 /// Which model listens and watches in Live mode.
 enum LiveVoiceModel {
     static let key = "bibbles.dev.liveVoiceModel"
@@ -67,8 +78,8 @@ enum LiveVoiceModel {
     static let gptLive = "gptLive"
 
     static var usesQwen: Bool { UserDefaults.standard.string(forKey: key) == qwen }
-    /// The cascade is part of it, so it is always this one while the choice is hidden.
-    static var usesGPTLive: Bool { !LiveCascadeSettings.showsOptions || UserDefaults.standard.string(forKey: key) == gptLive }
+    /// The cascade is part of it: the one used until another is chosen, and always while the choice is hidden.
+    static var usesGPTLive: Bool { !LiveCascadeSettings.showsOptions || (UserDefaults.standard.string(forKey: key) ?? gptLive) == gptLive }
     static var usesGeminiLive1: Bool { UserDefaults.standard.string(forKey: key) == geminiLive1 }
     static var usesGeminiDuplex1: Bool { UserDefaults.standard.string(forKey: key) == geminiDuplex1 }
 
