@@ -3,7 +3,7 @@ import AppKit
 import AVFoundation
 
 /// Live mode as the app sees it: starting, stopping, what the notch shows, and when it must end. GPT Realtime 2.1 Mini hears
-/// and speaks, Haiku 5.5 does the tasks (`LiveAdapter`).
+/// and writes replies, Claude handles the tasks (`LiveAdapter`).
 @MainActor
 final class RealtimeSession: ObservableObject {
     enum Phase { case idle, connecting, listening }
@@ -13,7 +13,33 @@ final class RealtimeSession: ObservableObject {
     @Published private(set) var privacyStatus: String?
     /// Between tasks (deep sleep): "Sleeping · …", "Listening…", "Waking…"; nil while awake.
     @Published private(set) var restStatus: String?
-    private(set) var replyCaption = ""
+    @Published var sharesWindow = true
+    @Published private(set) var microphoneMuted = false
+    @Published private(set) var presentationPaused = false
+    @Published private(set) var presentationWriting = false
+    @Published private(set) var presentationThinking = false
+    @Published private(set) var hearing = false
+
+    let inputMeter = DoppioMeter.live
+
+    func setMicrophoneMuted(_ muted: Bool) {
+        guard active else { return }
+        adapter?.mute(muted)
+        microphoneMuted = muted
+        if muted {
+            hearing = false
+            inputMeter.reset()
+            if LiveCompanion.shared.phase == .listening { LiveCompanion.shared.idle() }
+        }
+    }
+
+    func pause() {
+        guard active else { return }
+        cancel()
+        presentationPaused = true
+    }
+
+    @Published private(set) var replyCaption = ""
 
     private var adapter: LiveAdapter?
     private let feed = LiveWindowFeed()
@@ -33,13 +59,14 @@ final class RealtimeSession: ObservableObject {
     var escapeCapture: (Bool) -> Void = { _ in }
     var active: Bool { phase != .idle }
 
-    private static let listening = LiveAdapter.voiceName + " · Listening · Say a task"
+    private static let listening = LiveAdapter.voiceName + " · Listening · Text replies"
     /// Who gets the window in front.
-    private static let privacy = LiveHaikuWire.name + " sees the window in front only during a task · password boxes hidden"
+    private static let privacy = "Bibbles sees the window in front only during a task · password boxes hidden"
 
     /// Microphone and speaker go through WebRTC (the system's default devices).
     func start() {
         guard !active else { return }
+        presentationPaused = false
         privacyStatus = nil
         restStatus = nil
         words = ""
@@ -54,11 +81,12 @@ final class RealtimeSession: ObservableObject {
             return
         }
         guard let key = DeveloperKeychain.read(.openai, refresh: true), !key.isEmpty else {
-            fail("Add an OpenAI key in Settings → Developer → API keys: it is Live's voice.")
+            fail("Add an OpenAI key in Settings → Developer → API keys: Doppio uses it to understand speech.")
             return
         }
-        guard let workerKey = DeveloperKeychain.read(.anthropic, refresh: true), !workerKey.isEmpty else {
-            fail("Add an Anthropic key in Settings → Developer → API keys: Haiku 5.5 does Live's tasks.")
+        let workerKey = sharesWindow ? DeveloperKeychain.read(.anthropic, refresh: true) ?? "" : ""
+        guard !sharesWindow || !workerKey.isEmpty else {
+            fail("Add an Anthropic key in Settings → Developer → API keys: Bibbles uses it for Doppio tasks.")
             return
         }
         guard prepareForCapture() else { fail("Finish dictation before starting Live."); return }
@@ -82,9 +110,7 @@ final class RealtimeSession: ObservableObject {
                 Diagnostics.log("realtime", ["liveReady": true])
                 self.phase = .listening
                 self.status = Self.listening
-                self.privacyStatus = Self.privacy
-                // The voice hears the mic itself (WebRTC): no mic frames come here to turn the
-                // "Thinking" shown while connecting into the listening look.
+                self.privacyStatus = self.sharesWindow ? Self.privacy : "Voice in · Text out"
                 LiveCompanion.shared.idle()
                 self.onActivityChanged?()
             case .caption(let text):
@@ -100,8 +126,29 @@ final class RealtimeSession: ObservableObject {
             guard let self, self.generation == id else { return }
             self.rest(rest)
         }
+        adapter.onWorking = { [weak self] working in
+            guard let self, generation == id else { return }
+            presentationThinking = working
+        }
+        adapter.onLevel = { [weak self] rms in
+            guard let self, generation == id, !microphoneMuted, restStatus == nil else { return }
+            inputMeter.update(rms, speech: hearing)
+            LiveCompanion.shared.listen(level: inputMeter.level)
+        }
+        adapter.onVoice = { [weak self] event in
+            guard let self, generation == id else { return }
+            switch event {
+            case "input_audio_buffer.speech_started":
+                hearing = !microphoneMuted
+                presentationWriting = false
+            case "input_audio_buffer.speech_stopped": hearing = false
+            case "response.output_text.delta": presentationWriting = true
+            case "response.done", "response.output_text.done", "error": presentationWriting = false
+            default: break
+            }
+        }
         self.adapter = adapter
-        adapter.start(key: key, workerKey: workerKey, actions: actions)
+        adapter.start(key: key, workerKey: workerKey, actions: actions, sharesWindow: sharesWindow)
         onActivityChanged?()
     }
 
@@ -112,6 +159,8 @@ final class RealtimeSession: ObservableObject {
 
     /// The notch while Live sleeps, hears the user, wakes and is awake again.
     private func rest(_ rest: LiveAdapter.Rest) {
+        inputMeter.reset()
+        hearing = false
         switch rest {
         case .asleep(let hint):
             restStatus = hint.map { "Sleeping · " + $0 } ?? "Sleeping · say anything to wake Bibbles"
@@ -128,7 +177,7 @@ final class RealtimeSession: ObservableObject {
             LiveCompanion.shared.thinking()
         case .awake:
             restStatus = nil
-            privacyStatus = Self.privacy
+            privacyStatus = sharesWindow ? Self.privacy : "Voice in · Text out"
             status = Self.listening
             LiveCompanion.shared.idle()
         }
@@ -146,7 +195,7 @@ final class RealtimeSession: ObservableObject {
                 // Asleep, Live sees and sends nothing: a password box doesn't stop it (it won't wake until it's done).
                 let resting = self.adapter?.isResting == true
                 if ContinuousClock.now >= deadline { self.stop("Live session time limit reached. Start Live again.") }
-                else if !AXIsProcessTrusted() || (!resting && LiveSecurity.secureInput()) {
+                else if (self.sharesWindow && !AXIsProcessTrusted()) || (!resting && LiveSecurity.secureInput()) {
                     self.stop("Live stopped because Accessibility was revoked or protected keyboard input is active.")
                 }
             }
@@ -210,6 +259,11 @@ final class RealtimeSession: ObservableObject {
         adapter = nil
         feed.stop()
         generation = UUID()
+        inputMeter.reset()
+        microphoneMuted = false
+        presentationWriting = false
+        presentationThinking = false
+        hearing = false
         phase = .idle
         privacyStatus = nil
         restStatus = nil

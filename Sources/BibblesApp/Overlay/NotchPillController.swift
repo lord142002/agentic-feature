@@ -6,20 +6,22 @@ final class NotchHostingView<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
-/// Where the Bibbles bar sits at the top of a screen. On a Mac with a notch
-/// it wraps the notch with a "wing" on each side; elsewhere it is a small
-/// bar at the top centre of the menu bar.
+/// Compact controls occupy only their visible area below the camera.
 enum NotchGeometry {
-    /// Just wide enough for the logo and the badge, so menu-bar items next
-    /// to the notch stay clickable.
-    static let wing: CGFloat = 46
-    /// While Bibbles is working the bar widens to show what it's doing
-    /// ("Listening", "Thinking"…), like HeyClicky.
-    static let activeWing: CGFloat = 120
-    /// The bar hangs a little below the menu bar, like a tab under the notch.
-    static let drop: CGFloat = 4
+    enum BarMode {
+        case idle, greeting, activity
+
+        var size: CGSize {
+            switch self {
+            case .idle: return CGSize(width: 56, height: 24)
+            case .greeting: return CGSize(width: 88, height: 26)
+            case .activity: return CGSize(width: 132, height: 24)
+            }
+        }
+    }
     /// Roundness of the bar's bottom corners.
-    static let cornerRadius: CGFloat = 13
+    static let cornerRadius: CGFloat = 9
+    static let shoulder: CGFloat = 4
     /// Above the menu bar when the visibility policy permits the notch.
     static let overlayLevel = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 3)
     /// Base behavior. Full-screen auxiliary is added only for Bibbles' own key window.
@@ -36,22 +38,76 @@ enum NotchGeometry {
         return CGRect(x: left.maxX, y: screen.frame.maxY - height, width: width, height: height)
     }
 
-    static func barFrame(on screen: NSScreen, wing: CGFloat = NotchGeometry.wing) -> CGRect {
-        if let notch = notchRect(on: screen) {
-            var frame = notch.insetBy(dx: -wing, dy: 0)
-            frame.origin.y -= drop
-            frame.size.height += drop
-            return frame
-        }
-        let height = NSStatusBar.system.thickness + drop
-        let width: CGFloat = wing > NotchGeometry.wing ? 330 : 220
-        return CGRect(x: (screen.frame.midX - width / 2).rounded(), y: screen.frame.maxY - height,
-                      width: width, height: height)
+    /// Shared anchor for every island. The camera housing and the menu bar
+    /// stay above the panel, including when the menu bar is auto-hidden.
+    static func islandTop(screenFrame: CGRect, visibleFrame: CGRect, notch: CGRect?) -> CGFloat {
+        min(visibleFrame.maxY, notch?.minY ?? screenFrame.maxY - NSStatusBar.system.thickness)
+    }
+
+    private static func safeVisibleFrame(on screen: NSScreen) -> CGRect {
+        var frame = screen.visibleFrame
+        frame.size.height = max(0, min(frame.maxY, screen.frame.maxY - screen.safeAreaInsets.top) - frame.minY)
+        return frame
+    }
+
+    static func islandTop(on screen: NSScreen) -> CGFloat {
+        islandTop(screenFrame: screen.frame, visibleFrame: safeVisibleFrame(on: screen), notch: notchRect(on: screen))
+    }
+
+    static func islandFrame(on screen: NSScreen, width: CGFloat, height: CGFloat) -> CGRect {
+        islandFrame(screenFrame: screen.frame, visibleFrame: safeVisibleFrame(on: screen), notch: notchRect(on: screen),
+                    width: width, height: height)
+    }
+
+    static func islandFrame(screenFrame: CGRect, visibleFrame: CGRect, notch: CGRect?,
+                            width: CGFloat, height: CGFloat) -> CGRect {
+        let top = islandTop(screenFrame: screenFrame, visibleFrame: visibleFrame, notch: notch)
+        let width = min(width, visibleFrame.width)
+        let centre = notch?.midX ?? screenFrame.midX
+        let x = max(visibleFrame.minX, min(centre - width / 2, visibleFrame.maxX - width))
+        let height = min(height, max(0, top - visibleFrame.minY))
+        return CGRect(x: x, y: top - height, width: width, height: height)
+    }
+
+    /// The workspace starts at the physical edge. Its narrow top bridge is
+    /// confined to the central notch or compact pill over the menu bar.
+    static func edgeFrame(screenFrame: CGRect, visibleFrame: CGRect, notch: CGRect?,
+                          width: CGFloat, height: CGFloat) -> CGRect {
+        let width = min(width, visibleFrame.width)
+        let centre = notch?.midX ?? screenFrame.midX
+        let x = max(visibleFrame.minX, min(centre - width / 2, visibleFrame.maxX - width))
+        let height = min(height, screenFrame.maxY - visibleFrame.minY)
+        return CGRect(x: x, y: screenFrame.maxY - height, width: width, height: height)
+    }
+
+    static func edgeFrame(on screen: NSScreen, width: CGFloat, height: CGFloat) -> CGRect {
+        edgeFrame(screenFrame: screen.frame, visibleFrame: screen.visibleFrame, notch: notchRect(on: screen),
+                  width: width, height: height)
+    }
+
+    static func bridgeWidth(on screen: NSScreen) -> CGFloat {
+        notchRect(on: screen)?.width ?? 156
+    }
+
+    static func bridgeHeight(on screen: NSScreen) -> CGFloat {
+        screen.frame.maxY - islandTop(on: screen)
+    }
+
+    static func containsPointer(_ point: CGPoint, in frame: CGRect, activity: Bool = false) -> Bool {
+        guard frame.contains(point) else { return false }
+        let local = CGPoint(x: point.x - frame.minX, y: frame.maxY - point.y)
+        return PillOutline(activity: activity).path(in: CGRect(origin: .zero, size: frame.size)).contains(local)
+    }
+
+    static func barFrame(on screen: NSScreen, mode: BarMode = .idle) -> CGRect {
+        let size = mode.size
+        let frame = edgeFrame(on: screen, width: size.width, height: size.height)
+        return frame.offsetBy(dx: 0, dy: -screen.safeAreaInsets.top)
     }
 
     /// The built-in screen (the one with the notch) if there is one.
     static func preferredScreen() -> NSScreen? {
-        NSScreen.screens.first { notchRect(on: $0) != nil } ?? NSScreen.screens.first
+        NSScreen.screens.first { $0.safeAreaInsets.top > 0 } ?? NSScreen.main ?? NSScreen.screens.first
     }
 }
 
@@ -131,11 +187,16 @@ enum NotchVisibilityPolicy {
     }
 }
 
-/// What the bar is showing: how wide its sides are and Bibbles' status.
+/// Presentation state for the compact notch.
 @MainActor
 final class NotchPillState: ObservableObject {
-    @Published var wing: CGFloat = NotchGeometry.wing
+    var barMode: NotchGeometry.BarMode {
+        if status != nil { return .activity }
+        return greetingStartedAt == nil ? .idle : .greeting
+    }
     @Published var status: String?
+    @Published var greetingStartedAt: Date?
+    @Published var workspaceVisible = false
 }
 
 /// The Bibbles bar follows desktop Spaces, and stays out of other apps'
@@ -160,6 +221,8 @@ final class NotchPillController {
     private var hoverTask: Task<Void, Never>?
     private var hoverSuppressedUntilExit = false
     private var pendingSpaceCheck: DispatchWorkItem?
+    private var hasShownGreeting = false
+    private var greetingTask: Task<Void, Never>?
 
     /// - activity: what Bibbles is doing right now ("Listening", "Thinking",
     ///   "Speaking"), or nil when idle.
@@ -187,10 +250,12 @@ final class NotchPillController {
         panel.isReleasedWhenClosed = false
         panel.appearance = NSAppearance(named: .darkAqua)
         panel.collectionBehavior = NotchGeometry.everySpace
-        panel.contentView = NotchHostingView(rootView: NotchPillView(
+        let hosting = NotchHostingView(rootView: NotchPillView(
             history: store.taskHistory, state: state, onClick: onClick,
             onPointerChanged: { [weak self] inside in self?.pointerChanged(inside) }
         ))
+        hosting.sizingOptions = []
+        panel.contentView = hosting
     }
 
     var isVisible: Bool { panel.isVisible }
@@ -203,7 +268,7 @@ final class NotchPillController {
     var frame: CGRect { panel.isVisible ? panel.frame : targetFrame }
 
     private var targetFrame: CGRect {
-        NotchGeometry.preferredScreen().map { NotchGeometry.barFrame(on: $0, wing: state.wing) } ?? panel.frame
+        NotchGeometry.preferredScreen().map { NotchGeometry.barFrame(on: $0, mode: state.barMode) } ?? panel.frame
     }
 
     private var appHasKeyWindow: Bool {
@@ -241,17 +306,29 @@ final class NotchPillController {
     }
 
     /// Shared by native tracking and the global fallback; only one dwell can be pending.
+    // Leave the tracking window in place, but never draw two layers of glass
+    // or intercept menu-bar clicks beside the expanded bridge.
+    func setWorkspaceVisible(_ visible: Bool) {
+        state.workspaceVisible = visible
+        if visible { finishGreeting() }
+        panel.ignoresMouseEvents = visible
+    }
+
     func requestHover() {
-        pointerChanged(panel.isVisible && panel.frame.insetBy(dx: -2, dy: -2).contains(NSEvent.mouseLocation))
+        pointerChanged(panel.isVisible && NotchGeometry.containsPointer(NSEvent.mouseLocation, in: panel.frame, activity: state.status != nil))
     }
 
     func suppressHoverUntilExit() {
         hoverTask?.cancel()
         hoverTask = nil
-        hoverSuppressedUntilExit = panel.frame.insetBy(dx: -2, dy: -2).contains(NSEvent.mouseLocation)
+        hoverSuppressedUntilExit = NotchGeometry.containsPointer(NSEvent.mouseLocation, in: panel.frame, activity: state.status != nil)
     }
 
     private func pointerChanged(_ inside: Bool) {
+        guard !state.workspaceVisible else { return }
+        let inside = inside && NotchGeometry.containsPointer(NSEvent.mouseLocation, in: panel.frame, activity: state.status != nil)
+        let passThrough = !inside && panel.frame.contains(NSEvent.mouseLocation)
+        if panel.ignoresMouseEvents != passThrough { panel.ignoresMouseEvents = passThrough }
         if !inside {
             pointerWasInside = false
             hoverSuppressedUntilExit = false
@@ -263,9 +340,9 @@ final class NotchPillController {
               NSEvent.pressedMouseButtons == 0 else { return }
         pointerWasInside = true
         hoverTask = Task { @MainActor [weak self] in
-            do { try await Task.sleep(nanoseconds: 70_000_000) } catch { return }
+            do { try await Task.sleep(nanoseconds: 260_000_000) } catch { return }
             guard let self, !Task.isCancelled, self.isOnActiveSpace, !self.hoverSuppressedUntilExit,
-                  self.panel.frame.insetBy(dx: -2, dy: -2).contains(NSEvent.mouseLocation),
+                  NotchGeometry.containsPointer(NSEvent.mouseLocation, in: self.panel.frame, activity: self.state.status != nil),
                   NSEvent.pressedMouseButtons == 0 else { return }
             self.hoverTask = nil
             self.onHover()
@@ -290,20 +367,14 @@ final class NotchPillController {
         let isInteracting = interactionActive()
         let visibilityChanged = lastInteractionActive != isInteracting
         lastInteractionActive = isInteracting
-        if state.status != status { state.status = status }
+        if state.status != status {
+            state.status = status
+            resizeBar()
+        }
+        if status != nil || isInteracting { finishGreeting() }
         if visibilityChanged {
             lastPresentationAttempt = .distantPast
             updateVisibility()
-        }
-        let wing = status != nil ? NotchGeometry.activeWing : NotchGeometry.wing
-        if state.wing != wing {
-            state.wing = wing
-            if panel.isVisible {
-                NSAnimationContext.runAnimationGroup { context in
-                    context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.14
-                    self.panel.animator().setFrame(self.targetFrame, display: true)
-                }
-            }
         }
         if !isOnActiveSpace {
             pointerWasInside = false
@@ -318,7 +389,43 @@ final class NotchPillController {
             }
             return
         }
+        beginGreetingIfReady()
         requestHover()
+    }
+
+    private func beginGreetingIfReady() {
+        guard !hasShownGreeting, isOnActiveSpace, !state.workspaceVisible,
+              state.status == nil, !interactionActive() else { return }
+        hasShownGreeting = true
+        state.greetingStartedAt = Date()
+        resizeBar()
+        greetingTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: 3_400_000_000) } catch { return }
+            self?.finishGreeting()
+        }
+    }
+
+    private func finishGreeting() {
+        greetingTask?.cancel()
+        greetingTask = nil
+        guard state.greetingStartedAt != nil else { return }
+        state.greetingStartedAt = nil
+        resizeBar()
+    }
+
+    private func resizeBar() {
+        guard panel.isVisible else { return }
+        let frame = targetFrame
+        guard frame != panel.frame else { return }
+        if state.workspaceVisible || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            panel.setFrame(frame, display: true)
+            return
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.24
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.18, 0.8, 0.24, 1)
+            panel.animator().setFrame(frame, display: true)
+        }
     }
 
     private func observe(_ center: NotificationCenter, _ name: NSNotification.Name, refreshSpace: Bool) {
@@ -397,6 +504,7 @@ final class NotchPillController {
     }
 
     private func conceal() {
+        finishGreeting()
         hoverTask?.cancel()
         hoverTask = nil
         pointerWasInside = false
@@ -408,6 +516,103 @@ final class NotchPillController {
     private func reposition() {
         let frame = targetFrame
         if panel.frame != frame { panel.setFrame(frame, display: panel.isVisible) }
+    }
+}
+
+/// Two mirrored silk folds and a separate knot, drawn in a 28 × 14 design space.
+struct BibblesBowTie: View {
+    static let ivory = Color(red: 0.98, green: 0.96, blue: 0.91)
+    let hovering: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Canvas { context, size in
+            context.scaleBy(x: size.width / 28, y: size.height / 14)
+            var wing = Path()
+            wing.move(to: CGPoint(x: 11.5, y: 4.8))
+            wing.addCurve(to: CGPoint(x: 2.2, y: 0.6), control1: CGPoint(x: 8, y: 3.1), control2: CGPoint(x: 4, y: 0.2))
+            wing.addCurve(to: CGPoint(x: 2.2, y: 13.4), control1: CGPoint(x: -0.3, y: 1), control2: CGPoint(x: -0.3, y: 13))
+            wing.addCurve(to: CGPoint(x: 11.5, y: 9.2), control1: CGPoint(x: 4, y: 13.8), control2: CGPoint(x: 8, y: 10.9))
+            wing.addQuadCurve(to: CGPoint(x: 11.5, y: 4.8), control: CGPoint(x: 10.9, y: 7))
+            wing.closeSubpath()
+
+            var crease = Path()
+            crease.move(to: CGPoint(x: 11.3, y: 6.4))
+            crease.addQuadCurve(to: CGPoint(x: 3, y: 5), control: CGPoint(x: 7.5, y: 5))
+            crease.addQuadCurve(to: CGPoint(x: 11.3, y: 8), control: CGPoint(x: 8, y: 6.6))
+            crease.closeSubpath()
+
+            for mirrored in [false, true] {
+                var side = context
+                if mirrored {
+                    side.translateBy(x: 28, y: 0)
+                    side.scaleBy(x: -1, y: 1)
+                }
+                side.fill(wing, with: .linearGradient(
+                    Gradient(colors: [Self.ivory, Color(red: 0.88, green: 0.84, blue: 0.76), Self.ivory]),
+                    startPoint: CGPoint(x: 3, y: 2), endPoint: CGPoint(x: 6, y: 13)))
+                side.fill(crease, with: .color(.black.opacity(0.32)))
+            }
+            let knot = Path(roundedRect: CGRect(x: 12.1, y: 4.1, width: 3.8, height: 5.8), cornerRadius: 1.3)
+            context.fill(knot, with: .color(Self.ivory))
+        }
+        .scaleEffect(x: hovering && !reduceMotion ? 1.07 : 1, y: hovering && !reduceMotion ? 1.04 : 1)
+        .accessibilityHidden(true)
+    }
+}
+
+struct PillOutline: Shape {
+    let activity: Bool
+
+    func path(in rect: CGRect) -> Path {
+        guard activity else { return Capsule().path(in: rect) }
+        return HardwareNotchShape(attached: true, radius: 10, shoulder: 4).path(in: rect)
+    }
+}
+
+#if BIBBLES_DEVELOPER
+private struct DoppioSignal: View {
+    @ObservedObject var meter = DoppioMeter.live
+    @Environment(\.accessibilityReduceMotion) private var reduced
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(0..<4, id: \.self) { index in
+                let height = [5.0, 11, 8, 4][index]
+                Capsule().fill(CompanionMode.doppio.accent.opacity(0.6 + 0.4 * meter.level))
+                    .frame(width: 2, height: 3 + height * (reduced ? 0.5 : meter.level))
+            }
+        }
+        .animation(reduced ? nil : .easeOut(duration: 0.11), value: meter.level)
+    }
+}
+#endif
+
+struct ActivitySurface: View {
+    var body: some View {
+        LinearGradient(colors: [.black, Color(red: 0.073, green: 0.07, blue: 0.103)],
+                       startPoint: .top, endPoint: .bottom)
+    }
+}
+
+struct ActivityDots: View {
+    let tint: Color
+    let speaking: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduced
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1/24, paused: reduced)) { tick in
+            let phase = tick.date.timeIntervalSinceReferenceDate * (speaking ? 9 : 5)
+            HStack(spacing: 2.5) {
+                ForEach(0..<3, id: \.self) { i in
+                    let wave = reduced ? 0.6 : (1 + sin(phase - Double(i) * 1.3)) / 2
+                    Circle().fill(tint.opacity(0.4 + 0.6 * wave))
+                        .frame(width: 3, height: 3)
+                        .offset(y: (0.5 - wave) * (speaking ? 5 : 3))
+                }
+            }
+        }
+        .accessibilityHidden(true)
     }
 }
 
@@ -427,66 +632,52 @@ private struct NotchPillView: View {
     }
 
     var body: some View {
-        GeometryReader { proxy in
-            ZStack {
-                NotchShape(radius: min(NotchGeometry.cornerRadius, proxy.size.height * 0.42))
-                    .fill(Color.black)
-                HStack(spacing: 0) {
-                    leftWing
-                        .frame(width: state.wing)
-                    Spacer(minLength: 0)
-                    rightWing
-                        .frame(width: state.wing)
+        ZStack {
+            if state.status != nil {
+                ActivitySurface()
+                PillOutline(activity: true).stroke(NotchDesign.rim, lineWidth: 1)
+            } else if state.greetingStartedAt != nil {
+                Capsule().fill(LinearGradient(colors: [.black, Color(red: 0.12, green: 0.11, blue: 0.18)],
+                                              startPoint: .top, endPoint: .bottom))
+                Capsule().strokeBorder(NotchDesign.rim, lineWidth: 1)
+            }
+
+            if let status = state.status {
+                HStack(spacing: 6) {
+                    SelectedNotchMark(hovering: hovering).frame(width: 22, height: 11)
+                    Text(status)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(BibblesBowTie.ivory)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    rightWing.frame(width: 16)
                 }
-                // Keep the icons level with the menu bar, above the extra drop.
-                .padding(.bottom, NotchGeometry.drop)
-                #if BIBBLES_DEVELOPER
-                if LocalMode.isOn {
-                    // Developer builds: requests go straight to the providers.
-                    VStack {
-                        Spacer(minLength: 0)
-                        Text("LOCAL MODE")
-                            .font(.system(size: 7, weight: .heavy, design: .rounded))
-                            .tracking(0.8)
-                            .foregroundStyle(Color.orange)
-                            .padding(.bottom, 1)
-                    }
-                    .allowsHitTesting(false)
-                }
-                #endif
+                .padding(.horizontal, 10)
+                .transition(.opacity)
+            } else if let startedAt = state.greetingStartedAt {
+                NotchStartupGreeting(startedAt: startedAt)
+                    .padding(.bottom, 2)
+                    .transition(.opacity)
+            } else {
+                NotchLens(hovering: hovering)
             }
         }
-        .contentShape(Rectangle())
-        .onHover { inside in hovering = inside; onPointerChanged(inside) }
+        .opacity(state.workspaceVisible ? 0 : 1)
+        .clipShape(PillOutline(activity: state.status != nil))
+        .contentShape(PillOutline(activity: state.status != nil))
+        .onHover { inside in
+            withAnimation(reduceMotion ? nil : NotchDesign.switching) { hovering = inside }
+            onPointerChanged(inside)
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: state.status)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.24), value: state.greetingStartedAt)
         .onTapGesture(perform: onClick)
-        .help("Bibbles · task history")
+        .help("Bibbles · workspace")
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Bibbles task history")
+        .accessibilityLabel("Bibbles workspace")
+        .accessibilityValue(state.status ?? (state.greetingStartedAt != nil ? "Hello from Bibbles" : "\(tasksToday) tasks today"))
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { onClick() }
-    }
-
-    private var leftWing: some View {
-        HStack(spacing: 7) {
-            Image(nsImage: BibblesBrandIcon.menuBarImage())
-                .renderingMode(.template)
-                .resizable()
-                .aspectRatio(contentMode: .fit)
-                .frame(height: 15)
-                .foregroundStyle(hovering ? BibblesStyle.accentDeep : Color.white.opacity(0.92))
-                .shadow(color: BibblesStyle.accent.opacity(hovering ? 0.8 : 0.35), radius: hovering ? 6 : 3)
-            if let status = state.status {
-                Text(status)
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                    .fixedSize()
-                    .transition(.opacity)
-            }
-        }
-        .padding(.horizontal, state.status == nil ? 0 : 10)
-        .frame(maxWidth: .infinity, alignment: state.status == nil ? .center : .leading)
-        .animation(.easeOut(duration: 0.18), value: state.status)
     }
 
     @ViewBuilder private var rightWing: some View {
@@ -494,7 +685,7 @@ private struct NotchPillView: View {
             HStack(spacing: 2) {
                 ForEach(0..<4, id: \.self) { index in
                     Capsule()
-                        .fill(BibblesStyle.barColors[index])
+                        .fill(BibblesBowTie.ivory.opacity(0.96 - Double(index) * 0.10))
                         .frame(width: 2.5, height: pulse ? Self.tallBars[index] : Self.shortBars[index])
                 }
             }
@@ -502,51 +693,69 @@ private struct NotchPillView: View {
             .onAppear { pulse = !reduceMotion }
             .onChange(of: reduceMotion) { pulse = !$0 }
             .onDisappear { pulse = false }
+        } else if state.status == "Doppio" {
+            #if BIBBLES_DEVELOPER
+            DoppioSignal()
+            #endif
+        } else if state.status == "Thinking" {
+            ActivityDots(tint: NotchDesign.lavender, speaking: false)
         } else if state.status != nil {
-            ProgressView()
-                .controlSize(.mini)
-                .tint(BibblesStyle.accent)
-        } else if tasksToday > 0 {
-            Text("\(min(tasksToday, 99))")
-                .font(.system(size: 11, weight: .bold, design: .rounded))
-                .foregroundStyle(.white)
-                .frame(minWidth: 18, minHeight: 18)
-                .background(
-                    LinearGradient(colors: [BibblesStyle.accent, BibblesStyle.accentSecondary],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing),
-                    in: Circle()
-                )
-                .help("\(tasksToday) task\(tasksToday == 1 ? "" : "s") today")
-        } else {
-            Circle()
-                .fill(BibblesStyle.accent)
-                .frame(width: 6, height: 6)
-                .shadow(color: BibblesStyle.accent, radius: 4)
+            Image(systemName: state.status == "Espresso" ? CompanionMode.espresso.symbol : "sparkle")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(state.status == "Espresso" ? CompanionMode.espresso.accent : BibblesBowTie.ivory)
         }
     }
 }
 
-/// Flat along the top edge, with smooth, generously rounded bottom corners,
-/// like a tab hanging from the notch.
-private struct NotchShape: Shape {
-    var radius: CGFloat
 
-    func path(in rect: CGRect) -> Path {
-        let r = min(radius, rect.height / 2, rect.width / 2)
-        // Control points at 0.45 of the radius give a softer, "continuous" curve.
-        let k = r * 0.45
-        var path = Path()
-        path.move(to: CGPoint(x: rect.minX, y: rect.minY))
-        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
-        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - r))
-        path.addCurve(to: CGPoint(x: rect.maxX - r, y: rect.maxY),
-                      control1: CGPoint(x: rect.maxX, y: rect.maxY - r + k + r * 0.1),
-                      control2: CGPoint(x: rect.maxX - r + k, y: rect.maxY))
-        path.addLine(to: CGPoint(x: rect.minX + r, y: rect.maxY))
-        path.addCurve(to: CGPoint(x: rect.minX, y: rect.maxY - r),
-                      control1: CGPoint(x: rect.minX + r - k, y: rect.maxY),
-                      control2: CGPoint(x: rect.minX, y: rect.maxY - r + k + r * 0.1))
-        path.closeSubpath()
-        return path
+// A short, readable greeting confined to the safe area beneath the camera.
+private struct NotchStartupGreeting: View {
+    let startedAt: Date
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private let gradient = LinearGradient(colors: [
+        Color(red: 0.42, green: 0.62, blue: 1),
+        Color(red: 0.66, green: 0.55, blue: 1),
+        Color(red: 0.98, green: 0.58, blue: 0.86),
+        Color(red: 1, green: 0.82, blue: 0.50),
+        Color(red: 0.58, green: 0.95, blue: 0.74)
+    ], startPoint: .leading, endPoint: .trailing)
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion)) { context in
+            let elapsed = max(0, context.date.timeIntervalSince(startedAt))
+            let landing = reduceMotion ? 1 : eased(elapsed / 2.6)
+            let visibility = reduceMotion ? 1 : eased(elapsed / 0.65)
+            let remaining = 1 - landing
+            ZStack {
+                if !reduceMotion {
+                    lettering
+                        .blur(radius: 4 + 3 * remaining)
+                        .opacity(visibility * remaining * 0.65)
+                        .offset(y: -12 * remaining)
+                }
+                lettering
+                    .blur(radius: 5.5 * remaining)
+                    .opacity(visibility)
+                    .offset(y: -15 * remaining)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 23)
+            .clipped()
+        }
+        .frame(maxWidth: .infinity)
+        .accessibilityHidden(true)
+    }
+
+    private var lettering: some View {
+        Text("hello")
+            .font(.custom("SnellRoundhand-Bold", size: 24))
+            .foregroundStyle(gradient)
+            .fixedSize()
+    }
+
+    private func eased(_ value: Double) -> Double {
+        let progress = min(1, max(0, value))
+        return progress * progress * (3 - 2 * progress)
     }
 }

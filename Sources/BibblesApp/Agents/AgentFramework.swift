@@ -635,7 +635,7 @@ enum AgentPlanner {
             } catch {
                 problem = "network problem"
             }
-            problems.append("\(model.name): \(problem)")
+            problems.append(problem)
             // Failed calls go in the cost log too (no tokens known).
             LocalCostLog.shared.record(LocalCostLog.Entry(date: Date(), feature: schemaName.replacingOccurrences(of: "_", with: " ")
                                                           + " FAILED: " + String(problem.prefix(60)), model: model.id,
@@ -1435,10 +1435,10 @@ final class AgentLog {
         func value(_ number: Int?) -> String { number.map(String.init) ?? "—" }
         let time = DateFormatter()
         time.dateFormat = "HH:mm:ss"
-        var lines = ["| # | time | route | layer | planner model | files scanned | steps planned | valid | dropped | plan ms | execute ms | stopped | undone | est. cost |",
+        var lines = ["| # | time | route | layer | assistant | files scanned | steps planned | valid | dropped | plan ms | execute ms | stopped | undone | est. cost |",
                      "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
         for (index, entry) in entries.enumerated() {
-            lines.append("| \(index + 1) | \(time.string(from: entry.date)) | \(entry.route) | \(entry.layer) | \(entry.plannerModel) | "
+            lines.append("| \(index + 1) | \(time.string(from: entry.date)) | \(entry.route) | \(entry.layer) | Bibbles | "
                          + "\(entry.filesScanned) | \(entry.stepsPlanned) | \(entry.stepsValid) | \(entry.stepsDropped) | "
                          + "\(value(entry.planMilliseconds)) | \(value(entry.executeMilliseconds)) | \(entry.stopped ? "yes" : "no") | "
                          + "\(entry.undone ? "yes" : "no") | \(ModelCatalog.formatted(entry.estimatedCost)) |")
@@ -1606,7 +1606,7 @@ enum OpenAICacheProbe {
         }
         var seen = ways.filter { name in calls.contains { $0.way == name } }
         for call in calls where !seen.contains(call.way) { seen.append(call.way) }
-        return "OpenAI cache, \(AgentPlanner.loggedModel(model)): " + seen.map(way).joined(separator: " · ")
+        return "Bibbles cache test · " + seen.map(way).joined(separator: " · ")
     }
 }
 

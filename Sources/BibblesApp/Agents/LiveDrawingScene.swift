@@ -1,48 +1,161 @@
 #if BIBBLES_DEVELOPER
 import Foundation
+import CoreGraphics
 
 /// A scene is authored by the model in its own logical canvas, then fitted to the
 /// target window without changing proportions. It contains only generic drawing primitives.
 enum LiveDrawingScene {
+    struct RejectedItem: Equatable {
+        let index: Int
+        let reason: String
+    }
+
+    /// A dedicated illustration can recover individual primitives without weakening the
+    /// all-or-nothing parser used by the screen-control agent's original draw tool.
+    struct Repaired {
+        var strokes: [LiveDrawing.Stroke] = []
+        var acceptedItems: [[String: Any]] = []
+        var rejectedItems: [RejectedItem] = []
+    }
+
+    private struct Layout {
+        let width: Double
+        let height: Double
+        let fittedSize: CGSize
+        let origin: CGPoint
+        let animate: Bool
+
+        var aspect: Double { width / height }
+
+        func place(_ strokes: [LiveDrawing.Stroke]) -> [LiveDrawing.Stroke] {
+            strokes.map { stroke in
+                var placed = stroke
+                placed.points = stroke.points.map {
+                    CGPoint(x: origin.x + $0.x * fittedSize.width / 1000,
+                            y: origin.y + $0.y * fittedSize.height / 1000)
+                }
+                placed.instant = !animate || stroke.instant
+                return placed
+            }
+        }
+    }
+
     static func make(_ object: [String: Any], aspect targetAspect: Double) -> Result<[LiveDrawing.Stroke], LiveStepProblem> {
+        do {
+            let layout = try layout(for: object, targetAspect: targetAspect)
+            guard let items = object["items"] as? [[String: Any]], !items.isEmpty,
+                  items.count <= LiveDrawing.maxStrokes else { throw invalidScene }
+            let normalized = try items.map { try normalize($0, width: layout.width, height: layout.height) }
+            let strokes = try LiveDrawing.parseItems(normalized, aspect: layout.aspect, allowScene: false).get()
+            let visible = strokes.filter { !isCanvasBackdrop($0) }
+            guard !visible.isEmpty else { throw LiveStepProblem("The scene contains no visible drawing on a transparent canvas.") }
+            return .success(layout.place(visible))
+        } catch let problem as LiveStepProblem { return .failure(problem) }
+        catch { return .failure(LiveStepProblem("The vector scene could not be read.")) }
+    }
+
+    /// Independently parses complete items, preserving the model's scene coordinates and drawing
+    /// order. Only fully validated primitives are returned. An invalid header is always fatal.
+    static func repair(_ object: [String: Any], aspect targetAspect: Double) -> Result<Repaired, LiveStepProblem> {
+        do {
+            let layout = try layout(for: object, targetAspect: targetAspect)
+            guard let items = object["items"] as? [Any], !items.isEmpty,
+                  items.count <= LiveDrawing.maxStrokes else { throw invalidScene }
+            var result = Repaired()
+            for (index, raw) in items.enumerated() {
+                do {
+                    guard let item = raw as? [String: Any] else {
+                        throw LiveStepProblem("Each item must be a vector primitive object.")
+                    }
+                    let normalized = try normalize(item, width: layout.width, height: layout.height)
+                    let strokes = try LiveDrawing.parseItems([normalized], aspect: layout.aspect, allowScene: false).get()
+                    // A blanket fill hides the actual desktop. Ignore it even when a model emits one.
+                    guard !strokes.contains(where: isCanvasBackdrop) else { continue }
+                    guard result.strokes.count + strokes.count <= LiveDrawing.maxRenderedStrokes else {
+                        throw LiveStepProblem("At most \(LiveDrawing.maxRenderedStrokes) rendered pieces per drawing.")
+                    }
+                    guard strokes.allSatisfy(isRenderable) else {
+                        throw LiveStepProblem("The shape needs visible, finite geometry inside the canvas.")
+                    }
+                    result.strokes += layout.place(strokes)
+                    result.acceptedItems.append(item)
+                } catch let problem as LiveStepProblem {
+                    result.rejectedItems.append(.init(index: index, reason: problem.message))
+                } catch {
+                    result.rejectedItems.append(.init(index: index, reason: "The vector item could not be read."))
+                }
+            }
+            return .success(result)
+        } catch let problem as LiveStepProblem { return .failure(problem) }
+        catch { return .failure(LiveStepProblem("The vector scene could not be read.")) }
+    }
+
+    private static let invalidScene = LiveStepProblem("Give a scene with viewBox [width,height] (1–10000) and a nonempty items array.")
+
+    private static func layout(for object: [String: Any], targetAspect: Double) throws -> Layout {
         guard let viewBox = object["viewBox"] as? [Any], viewBox.count == 2,
               let width = LiveDrawing.number(viewBox[0]), let height = LiveDrawing.number(viewBox[1]),
-              (1...10_000).contains(width), (1...10_000).contains(height),
-              let items = object["items"] as? [[String: Any]], !items.isEmpty,
-              items.count <= LiveDrawing.maxStrokes else {
-            return .failure(LiveStepProblem("Give a scene with viewBox [width,height] (1–10000) and a nonempty items array."))
-        }
+              (1...10_000).contains(width), (1...10_000).contains(height) else { throw invalidScene }
         let sceneAspect = width / height
-        guard (0.05...20).contains(sceneAspect) else { return .failure(LiveStepProblem("Scene aspect ratio is too extreme.")) }
+        guard (0.05...20).contains(sceneAspect) else { throw LiveStepProblem("Scene aspect ratio is too extreme.") }
         let frame: CGRect
         if let raw = object["frame"] {
-            guard let values = raw as? [Any], values.count == 4 else { return .failure(LiveStepProblem("Scene frame is [x,y,w,h] on the screen (0–1000).")) }
+            guard let values = raw as? [Any], values.count == 4 else { throw LiveStepProblem("Scene frame is [x,y,w,h] on the screen (0–1000).") }
             let numbers = values.compactMap(LiveDrawing.number)
             guard numbers.count == 4, numbers[0] >= 0, numbers[1] >= 0,
                   numbers[2] > 0, numbers[3] > 0, numbers[0] + numbers[2] <= 1000,
-                  numbers[1] + numbers[3] <= 1000 else { return .failure(LiveStepProblem("Scene frame must fit the target window.")) }
+                  numbers[1] + numbers[3] <= 1000 else { throw LiveStepProblem("Scene frame must fit the target window.") }
             frame = CGRect(x: numbers[0], y: numbers[1], width: numbers[2], height: numbers[3])
         } else {
             frame = CGRect(x: 25, y: 25, width: 950, height: 950)
         }
-        do {
-            let normalized = try items.map { try normalize($0, width: width, height: height) }
-            let strokes = try LiveDrawing.parseItems(normalized, aspect: sceneAspect, allowScene: false).get()
-            let targetAspect = targetAspect.isFinite && targetAspect > 0 ? targetAspect : 1
-            let fittedWidth = min(frame.width, frame.height * sceneAspect / targetAspect)
-            let fittedHeight = fittedWidth * targetAspect / sceneAspect
-            let origin = CGPoint(x: frame.midX - fittedWidth / 2, y: frame.midY - fittedHeight / 2)
-            let animate = object["animate"] as? Bool ?? false
-            return .success(strokes.map { stroke in
-                var placed = stroke
-                placed.points = stroke.points.map {
-                    CGPoint(x: origin.x + $0.x * fittedWidth / 1000, y: origin.y + $0.y * fittedHeight / 1000)
-                }
-                placed.instant = !animate
-                return placed
-            })
-        } catch let problem as LiveStepProblem { return .failure(problem) }
-        catch { return .failure(LiveStepProblem("The vector scene could not be read.")) }
+        let aspect = targetAspect.isFinite && targetAspect > 0 ? targetAspect : 1
+        let fittedWidth = min(frame.width, frame.height * sceneAspect / aspect)
+        let fittedHeight = min(frame.height, fittedWidth * aspect / sceneAspect)
+        guard fittedWidth.isFinite, fittedHeight.isFinite, fittedWidth > 0, fittedHeight > 0 else {
+            throw LiveStepProblem("The drawing frame is too small for this display.")
+        }
+        return Layout(width: width, height: height, fittedSize: CGSize(width: fittedWidth, height: fittedHeight),
+                      origin: CGPoint(x: frame.midX - fittedWidth / 2, y: frame.midY - fittedHeight / 2),
+                      animate: object["animate"] as? Bool ?? false)
+    }
+
+    /// Detect a filled sheet, including a vector path or polygon masquerading as one.
+    /// Sample the interior only after a cheap bounds check; ordinary small marks
+    /// and object fills take the fast path. Coordinates are normalized before fitting.
+    static func isCanvasBackdrop(_ stroke: LiveDrawing.Stroke) -> Bool {
+        guard stroke.fill != nil, stroke.text == nil, !stroke.highlight,
+              stroke.opacity * stroke.fillOpacity > 0,
+              let first = stroke.points.first else { return false }
+        let bounds = stroke.points.dropFirst().reduce(CGRect(origin: first, size: .zero)) { rect, point in
+            rect.union(CGRect(origin: point, size: .zero))
+        }
+        guard bounds.width >= 850, bounds.height >= 850 else { return false }
+        let path: CGPath
+        if let verbs = stroke.pathVerbs, let native = LiveVectorPath.build(verbs, points: stroke.points) {
+            path = native
+        } else {
+            let polygon = CGMutablePath()
+            polygon.addLines(between: stroke.points)
+            polygon.closeSubpath()
+            path = polygon
+        }
+        let rule: CGPathFillRule = stroke.evenOdd ? .evenOdd : .winding
+        let samples = [100.0, 300, 500, 700, 900]
+        var covered = 0
+        for x in samples {
+            for y in samples where path.contains(CGPoint(x: x, y: y), using: rule) { covered += 1 }
+        }
+        return covered >= 23
+    }
+
+    private static func isRenderable(_ stroke: LiveDrawing.Stroke) -> Bool {
+        guard stroke.points.allSatisfy({ $0.x.isFinite && $0.y.isFinite &&
+            (-0.001...1000.001).contains($0.x) && (-0.001...1000.001).contains($0.y) }),
+              let first = stroke.points.first, stroke.opacity > 0 else { return false }
+        if stroke.text != nil { return true }
+        guard !stroke.noStroke || stroke.fill != nil || stroke.highlight else { return false }
+        return stroke.points.dropFirst().contains { $0 != first }
     }
 
     private static func normalize(_ object: [String: Any], width: Double, height: Double) throws -> [String: Any] {
@@ -194,8 +307,7 @@ enum LiveDrawingRepeat {
                 strokes.append(placed)
             }
             return .success(strokes)
-        } catch let problem as LiveStepProblem { return .failure(problem) }
-        catch { return .failure(LiveStepProblem("The repeated shape could not be read.")) }
+        } catch { return .failure(error) }
     }
 }
 #endif

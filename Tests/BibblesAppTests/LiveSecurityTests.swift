@@ -15,6 +15,10 @@ final class LiveSecurityTests: XCTestCase {
         XCTAssertNotNil(LiveBatch.validated("click", ["id": "c19"]))
         XCTAssertNil(LiveBatch.validated("click", ["id": "c19", "x": 10]))
         XCTAssertNil(LiveBatch.validated("click", ["id": 19]))
+        XCTAssertNil(LiveBatch.validated("click", ["id": "c7", "grid": ["x": 10, "y": 20]]))
+        guard case .invalid = LiveBatch.parse([["tool": "click", "action": "scroll", "id": "c7"]]) else {
+            return XCTFail("Conflicting tools must be rejected")
+        }
         XCTAssertNil(LiveBatch.validated("scroll", ["direction": "sideways"]))
         XCTAssertNil(LiveBatch.validated("press_keys", ["keys": "option+cmd+escape"]))
         XCTAssertNil(LiveBatch.validated("type_text", ["text": "abc\u{0000}"]))

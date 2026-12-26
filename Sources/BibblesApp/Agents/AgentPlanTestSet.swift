@@ -209,14 +209,14 @@ enum AgentPlanTestRunner {
             let mine = rows.filter { $0.model == model }
             let times = mine.map(\.milliseconds)
             let costs = mine.compactMap(\.cost)
-            lines.append("| \(model.name) (\(model.id)) | \(percent(mine.filter(\.validJSON).count, mine.count)) | "
+            lines.append("| Bibbles | \(percent(mine.filter(\.validJSON).count, mine.count)) | "
                          + "\(percent(mine.filter(\.allowedActions).count, mine.count)) | \(percent(mine.filter(\.correct).count, mine.count)) | "
                          + "\(times.isEmpty ? 0 : times.reduce(0, +) / times.count) | \(times.max() ?? 0) | "
                          + "\(costs.isEmpty ? "—" : ModelCatalog.formatted(costs.reduce(0, +) / Double(costs.count))) |")
         }
         lines += ["", "| Model | # | Language | Valid | Allowed | Correct | ms | Problem |", "|---|---|---|---|---|---|---|---|"]
         for row in rows {
-            lines.append("| \(row.model.name) | \(row.index + 1) | \(row.language) | \(row.validJSON ? "yes" : "no") | "
+            lines.append("| Bibbles | \(row.index + 1) | \(row.language) | \(row.validJSON ? "yes" : "no") | "
                          + "\(row.allowedActions ? "yes" : "no") | \(row.correct ? "yes" : "no") | \(row.milliseconds) | \(row.failure ?? "") |")
         }
         return lines.joined(separator: "\n")

@@ -1,10 +1,8 @@
 #if BIBBLES_DEVELOPER
 import Foundation
 
-/// Haiku 5.5's requests and answers, in Anthropic's Messages format.
+/// Doppio task requests and answers, in Anthropic's Messages format.
 enum LiveHaikuWire {
-    static let model = "claude-haiku-5-5"
-    static let name = "Haiku 5.5"
     /// It thinks as much as a step needs; at "low" the least: the user waits for each step.
     static let effort = "low"
 
@@ -22,8 +20,8 @@ enum LiveHaikuWire {
         """
 
     /// Two marks: the tools and instructions, which are the same in every request; and the conversation so far, which only
-    /// grows. What was sent before is read from the cache at a tenth of the price.
-    static func body(system: String, tools: [[String: Any]], messages: [[String: Any]]) -> [String: Any] {
+    /// grows. What was sent before is read from the cache at the selected model’s cache rate.
+    static func body(system: String, tools: [[String: Any]], messages: [[String: Any]], model: ModelChoice = ModelCatalog.haiku55) -> [String: Any] {
         let mark = ["type": "ephemeral"]
         var turns = self.messages(messages)
         if var last = turns.last, var content = last["content"] as? [[String: Any]], !content.isEmpty {
@@ -31,7 +29,7 @@ enum LiveHaikuWire {
             last["content"] = content
             turns[turns.count - 1] = last
         }
-        return ["model": model, "max_tokens": LiveMiniWire.maxTokens, "system": [["type": "text", "text": system, "cache_control": mark]],
+        return ["model": model.id, "max_tokens": LiveMiniWire.maxTokens, "system": [["type": "text", "text": system, "cache_control": mark]],
                 "tools": self.tools(tools), "messages": turns, "thinking": ["type": "adaptive"], "output_config": ["effort": effort]]
     }
 

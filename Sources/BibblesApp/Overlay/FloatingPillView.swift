@@ -97,16 +97,6 @@ struct FloatingPillView: View {
                 BibblesBrandMark(size: 28)
                 Text("Bibbles answered")
                     .font(.system(size: 13, weight: .semibold, design: .rounded))
-                if ClaudeAPI.showsModelOnAnswers, let label = model.modelLabel {
-                    Text(label)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(.primary.opacity(0.85))
-                        .lineLimit(1)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(Color.primary.opacity(0.1)))
-                        .help(label == "Deep Task" ? "Answered with deep analysis" : "Answered quickly")
-                }
                 Spacer()
                 if model.canCancel {
                     Button("Cancel", action: onCancel)

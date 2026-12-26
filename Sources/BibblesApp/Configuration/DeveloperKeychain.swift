@@ -14,8 +14,8 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
         case .openrouter: return "OpenRouter"
         case .anthropic: return "Anthropic"
         case .deepgram: return "Deepgram"
-        case .openai: return "OpenAI (Live's voice)"
-        case .google: return "Google Gemini API (AI Studio key)"
+        case .openai: return "OpenAI (Doppio)"
+        case .google: return "Google AI Studio"
         case .vertex: return "Google Vertex AI (Google Cloud key)"
         case .composio: return "Composio (connected apps)"
         }
@@ -25,11 +25,11 @@ enum DeveloperKeySlot: String, CaseIterable, Identifiable {
     var usage: String {
         switch self {
         case .openrouter: return "Light tasks, web search, speech to text, spoken answers, agent planner, screen agents."
-        case .anthropic: return "Live's tasks (Haiku 5.5). Also deep tasks, light backup, AI router, agent backup."
+        case .anthropic: return "Doppio tasks. Also deep tasks, light backup, AI router, agent backup."
         case .deepgram: return "Backup speech to text."
-        case .openai: return "GPT Realtime 2.1 Mini, the voice in Live. Also for calling OpenAI models directly."
-        case .google: return "A key from AI Studio (AIza… or AQ.…). Bibbles' voice and Gemini task planning when no Vertex key is saved."
-        case .vertex: return "A Vertex AI key from Google Cloud. Gemini task planning (light and medium tasks) and Bibbles' voice on Vertex AI, billed to your Google Cloud project and its credits. Used before the Gemini API key when saved."
+        case .openai: return "Speech recognition and text replies in Doppio."
+        case .google: return "A key from AI Studio (AIza… or AQ.…). Bibbles' voice and task planning when no Vertex key is saved."
+        case .vertex: return "A Vertex AI key from Google Cloud. task planning (light and medium tasks) and Bibbles' voice on Vertex AI, billed to your Google Cloud project and its credits. Used before the AI Studio key when saved."
         case .composio: return "Lets agents use apps you connect below (Notion, Gmail, Calendar…) through their own API, off-screen."
         }
     }
@@ -254,7 +254,7 @@ enum DeveloperKeyTester {
     static func classifyVertex(status: Int, body: Data) -> DeveloperKeyTestResult {
         switch status {
         case 200..<300: return .ok("Vertex")
-        case 404: return .other("key works on Vertex, but it has no model “\(GoogleVertex.testModel)”")
+        case 404: return .other("Key works on Vertex, but speech is unavailable")
         case 401, 403:
             return .other(vertexRefusal(status: status, body: body))
         default:
@@ -300,7 +300,7 @@ enum DeveloperKeyTester {
                                               || message.contains("disabled") || message.contains("permission")):
             // A real key that isn't allowed to call the Gemini API (generativelanguage.googleapis.com): a
             // Google Cloud key restricted to other APIs, or the API not turned on in its project.
-            return .other("key not allowed for the Gemini API: tick “Gemini API (AI Studio)” in its restrictions")
+            return .other("key not allowed for the Google AI Studio: tick “Google AI Studio” in its restrictions")
         case 401, 403:
             return .invalidKey
         case 402:

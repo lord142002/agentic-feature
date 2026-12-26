@@ -11,10 +11,10 @@ import SwiftUI
 /// The AI never sees it (screenshots leave Bibbles' windows out) and its clicks
 /// pass through it (see `ScreenAX.letThrough`).
 @MainActor
-final class AgentIslandController {
-    static let islandWidth: CGFloat = 440
+final class AgentIslandController: ObservableObject {
+    static let islandWidth: CGFloat = 456
     /// Room around the island for its shadow.
-    static let margin: CGFloat = 18
+    static let margin: CGFloat = 0
     /// How long a finished task stays before the island shrinks back.
     static let doneLifetime: UInt64 = 12
     static let failedLifetime: UInt64 = 30
@@ -22,15 +22,16 @@ final class AgentIslandController {
     static let answerLifetime: UInt64 = 30
 
     private let panel: IslandPanel
-    private(set) var session: ScreenAgentSession?
+    @Published private(set) var session: ScreenAgentSession?
     /// An Apps & windows task shows here too, in its own simpler view.
-    private(set) var appsSession: AppsAgentSession?
+    @Published private(set) var appsSession: AppsAgentSession?
     /// A Files task (organise, move, rename) shows here too.
-    private(set) var filesSession: FilesAgentSession?
+    @Published private(set) var filesSession: FilesAgentSession?
     private var watch: AnyCancellable?
     private var pausedWatch: AnyCancellable?
     private var hideWork: Task<Void, Never>?
     private var hovering = false
+    private var hitTestTimer: Timer?
     private var contentHeight: CGFloat = 120
     /// While the island is tucked away: the violet "Bibbles is working" pill and the frame round the screen.
     private let driving = AgentDrivingOverlay()
@@ -53,12 +54,36 @@ final class AgentIslandController {
     var isVisible: Bool { panel.isVisible }
     /// The island has the keyboard (its answer box or task box): an Esc pressed now was pressed in the notch.
     var hasKeyboard: Bool { panel.isVisible && panel.isKeyWindow }
+    var ownsNotch: Bool { isVisible || driving.isShown }
+    var canStartAnotherTask: Bool {
+        if let session {
+            switch session.phase {
+            case .done, .undone, .failed: return true
+            default: return false
+            }
+        }
+        if let appsSession {
+            switch appsSession.phase {
+            case .done, .undone, .failed: return true
+            default: return false
+            }
+        }
+        if let filesSession {
+            switch filesSession.phase {
+            case .done, .undone, .failed: return true
+            default: return false
+            }
+        }
+        return true
+    }
     /// A screen task is working with the island tucked away (nothing else should open over the screen).
     var isWorking: Bool { session.map { Self.tucksAway($0.phase, asking: false) } ?? false }
     var frame: CGRect { panel.frame }
 
     /// A new Screen agent task: the island shows it from now on.
     func follow(_ session: ScreenAgentSession) {
+        askingForTask = false
+        pausedWatch = nil
         self.session = session
         session.onDismiss = { [weak self, weak session] in
             guard let self, let session, self.session === session else { return }
@@ -69,11 +94,10 @@ final class AgentIslandController {
         filesSession = nil
         hideWork?.cancel()
         hovering = false
-        let screen = NotchGeometry.preferredScreen()
-        let notch = screen.flatMap(NotchGeometry.notchRect(on:))
-        let topInset = notch?.height ?? NSStatusBar.system.thickness
-        let view = AgentIslandView(session: session, topInset: topInset, notchWidth: notch?.width ?? 0,
+        let topInset = NSStatusBar.system.thickness
+        let view = AgentIslandView(session: session, topInset: topInset, notchWidth: 0,
                                    onClose: { [weak self] in self?.close() },
+                                   onMode: { [weak self] mode in self?.onModeRequested?(mode) },
                                    onHover: { [weak self] inside in self?.hovering = inside })
             .background(GeometryReader { proxy in
                 Color.clear.preference(key: IslandHeightKey.self, value: proxy.size.height)
@@ -90,6 +114,7 @@ final class AgentIslandController {
         watch = session.$phase.combineLatest(session.$pendingConfirmation).sink { [weak self, weak session] _, _ in
             Task { @MainActor in
                 guard let self, let session, self.session === session else { return }
+                self.objectWillChange.send()
                 self.phaseChanged(session.phase)
             }
         }
@@ -99,6 +124,7 @@ final class AgentIslandController {
         }
         if Self.tucksAway(session.phase, asking: session.pendingConfirmation != nil) {
             driving.show(for: session)
+            onVisibilityChanged?()
         } else {
             show()
         }
@@ -116,7 +142,7 @@ final class AgentIslandController {
         }
         if let files = filesSession {
             switch files.phase {
-            case .scanning, .planning, .preview: files.cancel()
+            case .scanning, .planning, .preview: _ = files.handle(.stop)
             case .running, .stopping, .undoing: return
             default: break
             }
@@ -125,7 +151,7 @@ final class AgentIslandController {
         }
         if let apps = appsSession {
             switch apps.phase {
-            case .planning, .preview: apps.cancel()
+            case .planning, .preview: _ = apps.handle(.stop)
             case .running, .stopping, .undoing: return
             default: break
             }
@@ -138,7 +164,7 @@ final class AgentIslandController {
         if session.pendingConfirmation != nil { session.answerConfirmation(false) }
         switch session.phase {
         case .looking, .planning, .preview:
-            session.cancel()
+            _ = session.handle(.stop)
         case .running, .stopping, .undoing:
             return
         default:
@@ -181,12 +207,14 @@ final class AgentIslandController {
         host(AppsIslandView(session: apps, topInset: topInset, notchWidth: notchWidth,
                             onClose: { [weak self] in self?.close() },
                             onHover: { [weak self] inside in self?.hovering = inside }))
-        watch = apps.$phase.sink { [weak self] phase in
+        watch = apps.$phase.sink { [weak self, weak apps] _ in
             Task { @MainActor in
-                switch phase {
-                case .done, .undone: self?.finished(failed: false)
-                case .failed: self?.finished(failed: true)
-                default: self?.working()
+                guard let self, let apps, self.appsSession === apps else { return }
+                self.objectWillChange.send()
+                switch apps.phase {
+                case .done, .undone: self.finished(failed: false)
+                case .failed: self.finished(failed: true)
+                default: self.working()
                 }
             }
         }
@@ -204,19 +232,21 @@ final class AgentIslandController {
         host(FilesIslandView(session: files, topInset: topInset, notchWidth: notchWidth,
                              onClose: { [weak self] in self?.close() },
                              onHover: { [weak self] inside in self?.hovering = inside }))
-        watch = files.$phase.sink { [weak self] phase in
+        watch = files.$phase.sink { [weak self, weak files] _ in
             Task { @MainActor in
-                switch phase {
-                case .done, .undone: self?.finished(failed: false)
-                case .failed: self?.finished(failed: true)
-                default: self?.working()
+                guard let self, let files, self.filesSession === files else { return }
+                self.objectWillChange.send()
+                switch files.phase {
+                case .done, .undone: self.finished(failed: false)
+                case .failed: self.finished(failed: true)
+                default: self.working()
                 }
             }
         }
         show()
     }
 
-    /// Typing a task for the agents ("New Agent Task…"): the island holds the task box.
+    /// Typing a task for the agents ("New Espresso Task…"): the island holds the task box.
     private var askingForTask = false
 
     /// The task box in the notch: type a task and press Return, or tap the mic and say it.
@@ -244,9 +274,7 @@ final class AgentIslandController {
         pausedWatch = nil
         hideWork?.cancel()
         hovering = false
-        let screen = NotchGeometry.preferredScreen()
-        let notch = screen.flatMap(NotchGeometry.notchRect(on:))
-        return (notch?.height ?? NSStatusBar.system.thickness, notch?.width ?? 0)
+        return (NSStatusBar.system.thickness, 0)
     }
 
     private func host<Content: View>(_ content: Content) {
@@ -273,6 +301,7 @@ final class AgentIslandController {
 
     private func phaseChanged(_ phase: ScreenAgentSession.Phase) {
         hideWork?.cancel()
+        defer { onVisibilityChanged?() }
         switch phase {
         case .done:
             driving.hide(finished: true)
@@ -317,6 +346,8 @@ final class AgentIslandController {
         guard panel.isVisible else { return }
         panel.alphaValue = 0
         panel.orderOut(nil)
+        hitTestTimer?.invalidate()
+        hitTestTimer = nil
     }
 
     private func scheduleHide(after seconds: UInt64) {
@@ -331,7 +362,18 @@ final class AgentIslandController {
         }
     }
 
+    var onPresent: (() -> Void)?
+    var onVisibilityChanged: (() -> Void)?
+    var onModeRequested: ((CompanionMode) -> Void)?
+
+    func tuckForWorkspace() {
+        hideWork?.cancel()
+        tuck()
+        onVisibilityChanged?()
+    }
+
     private func show() {
+        onPresent?()
         place()
         if panel.isVisible {
             // Perhaps fading out from the last task: bring it back to full.
@@ -341,6 +383,12 @@ final class AgentIslandController {
         let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         panel.alphaValue = animate ? 0 : 1
         panel.orderFrontRegardless()
+        updateHitTesting()
+        hitTestTimer?.invalidate()
+        hitTestTimer = Timer.scheduledTimer(withTimeInterval: 1 / 30, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.updateHitTesting() }
+        }
+        onVisibilityChanged?()
         if animate {
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.18
@@ -359,9 +407,19 @@ final class AgentIslandController {
         }, completionHandler: { [weak self] in
             Task { @MainActor in
                 guard let self, self.panel.alphaValue < 0.05 else { return }
-                self.panel.orderOut(nil)
+                self.tuck()
+                self.onVisibilityChanged?()
             }
         })
+    }
+
+    private func updateHitTesting() {
+        guard panel.isVisible, let screen = NotchGeometry.preferredScreen() else { return }
+        let pointer = NSEvent.mouseLocation
+        let local = CGPoint(x: pointer.x - panel.frame.minX, y: panel.frame.maxY - pointer.y)
+        let shape = HardwareNotchShape(attached: true, bridgeWidth: NotchGeometry.bridgeWidth(on: screen),
+                                       bridgeHeight: NotchGeometry.bridgeHeight(on: screen))
+        panel.ignoresMouseEvents = !shape.path(in: CGRect(origin: .zero, size: panel.frame.size)).contains(local)
     }
 
     private func resize(to height: CGFloat) {
@@ -375,9 +433,7 @@ final class AgentIslandController {
     private func place() {
         guard let screen = NotchGeometry.preferredScreen() else { return }
         let width = Self.islandWidth + 2 * Self.margin
-        let centre = NotchGeometry.notchRect(on: screen)?.midX ?? screen.frame.midX
-        let frame = NSRect(x: (centre - width / 2).rounded(), y: (screen.frame.maxY - contentHeight).rounded(),
-                           width: width, height: contentHeight)
+        let frame = NotchGeometry.edgeFrame(on: screen, width: width, height: contentHeight)
         if panel.frame != frame { panel.setFrame(frame, display: true) }
     }
 }
@@ -415,6 +471,7 @@ private struct AgentIslandView: View {
     /// The camera notch's width (0 without one): the header leaves it free.
     let notchWidth: CGFloat
     let onClose: () -> Void
+    let onMode: (CompanionMode) -> Void
     let onHover: (Bool) -> Void
 
     enum Mood { case working, needsYou, done, failed }
@@ -444,7 +501,7 @@ private struct AgentIslandView: View {
 
     private var tint: Color {
         switch mood {
-        case .working: return BibblesStyle.accent
+        case .working: return CompanionMode.espresso.accent
         case .needsYou: return Self.amber
         case .done: return Self.green
         case .failed: return Self.red
@@ -453,7 +510,7 @@ private struct AgentIslandView: View {
 
     private var moodWord: String {
         switch mood {
-        case .working: return "Working"
+        case .working: return "Espresso"
         case .needsYou:
             if session.phase == .done, let card = session.card { return card.status.label }
             return "Needs you"
@@ -465,24 +522,36 @@ private struct AgentIslandView: View {
         }
     }
 
+    private var canStartNewTask: Bool {
+        switch session.phase {
+        case .done, .undone, .failed: return true
+        default: return false
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            header.frame(height: topInset)
+            HStack {
+                NotchModeSwitcher(selection: .espresso, onSelect: onMode)
+                Spacer()
+                header.fixedSize(horizontal: true, vertical: false)
+            }
             content
+            if canStartNewTask {
+                HStack {
+                    Spacer()
+                    Button { onMode(.espresso) } label: {
+                        Label("New task", systemImage: "plus")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(NotchDesign.obsidian)
+                            .padding(.horizontal, 14).padding(.vertical, 8)
+                            .background(CompanionMode.espresso.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
         }
-        .padding(.horizontal, 18)
-        .padding(.bottom, 16)
-        .frame(width: AgentIslandController.islandWidth, alignment: .leading)
-        .background(
-            IslandShape(radius: 24)
-                .fill(Color.black)
-                .shadow(color: .black.opacity(0.5), radius: 14, y: 8)
-        )
-        .contentShape(IslandShape(radius: 24))
-        .onHover(perform: onHover)
-        .padding(.horizontal, AgentIslandController.margin)
-        .padding(.bottom, AgentIslandController.margin)
-        .environment(\.colorScheme, .dark)
+        .modifier(IslandChrome(onHover: onHover))
         .animation(.easeOut(duration: 0.2), value: mood)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Bibbles agent")
@@ -492,18 +561,10 @@ private struct AgentIslandView: View {
 
     private var header: some View {
         HStack(spacing: 7) {
-            Image(nsImage: BibblesBrandIcon.menuBarImage())
-                .renderingMode(.template)
-                .resizable()
-                .aspectRatio(contentMode: .fit)
-                .frame(height: 14)
-                .foregroundStyle(.white)
-                .shadow(color: tint.opacity(0.7), radius: 4)
             Text(moodWord)
                 .font(.system(size: 11.5, weight: .bold, design: .rounded))
                 .foregroundStyle(tint)
                 .lineLimit(1)
-            Spacer(minLength: notchWidth + 12)
             Text(counter)
                 .font(.system(size: 11.5, weight: .semibold, design: .rounded).monospacedDigit())
                 .foregroundStyle(.white.opacity(0.6))
@@ -567,7 +628,7 @@ private struct AgentIslandView: View {
     private func working(_ title: String, done: Int = 0, total: Int = 0, stoppable: Bool = true) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 9) {
-                ProgressView().controlSize(.small).tint(tint)
+                EspressoActivityIcon(tint: tint)
                 Text(title)
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(.white)
@@ -695,7 +756,7 @@ private struct AgentIslandView: View {
                                 .foregroundStyle(.white.opacity(0.55))
                                 .lineLimit(2)
                         }
-                        if let model = card.model { IslandModelLine(text: model) }
+                        if card.model != nil { IslandModelLine() }
                     }
                 }
                 if let table = card.table, card.status == .done {
@@ -891,7 +952,7 @@ private struct AgentIslandView: View {
                     .foregroundStyle(.white.opacity(0.5))
                     .lineLimit(2)
             }
-            if let model = card.model { IslandModelLine(text: model) }
+            if card.model != nil { IslandModelLine() }
             HStack(spacing: 8) {
                 if session.undoAvailable {
                     pill("↶ " + session.strings.undo, primary: false) { session.undo() }
@@ -1217,13 +1278,13 @@ private struct IslandLiveButton: View {
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: live.active ? "waveform.circle.fill" : "waveform")
+            Image(systemName: live.active ? "stop.circle.fill" : CompanionMode.doppio.symbol)
                 .font(.system(size: live.active ? 18 : 15, weight: .medium))
-                .foregroundStyle(live.active ? AnyShapeStyle(IslandPill.gradient) : AnyShapeStyle(Color.white.opacity(0.85)))
+                .foregroundStyle(live.active ? AnyShapeStyle(IslandPill.gradient) : AnyShapeStyle(CompanionMode.doppio.accent))
         }
         .buttonStyle(.plain)
-        .help(live.active ? "Stop Live" : "Go Live: keep listening and do each task you say")
-        .accessibilityLabel(live.active ? "Stop Live" : "Go Live")
+        .help(live.active ? "End Doppio" : "Start Doppio: keep listening and do each task you say")
+        .accessibilityLabel(live.active ? "End Doppio" : "Start Doppio")
     }
 }
 
@@ -1234,15 +1295,15 @@ struct HistoryLiveButton: View {
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: live.active ? "waveform.circle.fill" : "waveform")
+            Image(systemName: live.active ? "stop.circle.fill" : CompanionMode.doppio.symbol)
                 .font(.system(size: 15, weight: .regular))
-                .foregroundStyle(live.active ? AnyShapeStyle(IslandPill.gradient) : AnyShapeStyle(Color.white.opacity(0.85)))
+                .foregroundStyle(live.active ? AnyShapeStyle(IslandPill.gradient) : AnyShapeStyle(CompanionMode.doppio.accent))
                 .frame(width: 30, height: 30)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(live.active ? "Stop Live" : "Go Live: keep listening and do each task you say")
-        .accessibilityLabel(live.active ? "Stop Live" : "Go Live")
+        .help(live.active ? "End Doppio" : "Start Doppio: keep listening and do each task you say")
+        .accessibilityLabel(live.active ? "End Doppio" : "Start Doppio")
     }
 }
 
@@ -1275,12 +1336,9 @@ private struct IslandLiveStatus: View {
 }
 #endif
 
-/// "Haiku 5.5 · small task": which model planned it (shown while testing).
 private struct IslandModelLine: View {
-    let text: String
-
     var body: some View {
-        Label(text, systemImage: "cpu")
+        Label("Bibbles", systemImage: "cpu")
             .font(.system(size: 11, weight: .medium))
             .foregroundStyle(.white.opacity(0.5))
             .lineLimit(1)
@@ -1312,7 +1370,7 @@ private struct FilesIslandView: View {
 
     private var tint: Color {
         switch mood {
-        case .working: return BibblesStyle.accent
+        case .working: return CompanionMode.espresso.accent
         case .needsYou: return AgentIslandView.amber
         case .done: return AgentIslandView.green
         case .failed: return AgentIslandView.red
@@ -1363,7 +1421,7 @@ private struct FilesIslandView: View {
                     .font(.system(size: 13.5, weight: .medium))
                     .foregroundStyle(.white)
                     .fixedSize(horizontal: false, vertical: true)
-                if let model = session.modelNote { IslandModelLine(text: model) }
+                if session.modelNote != nil { IslandModelLine() }
                 HStack(spacing: 8) {
                     Spacer()
                     if session.undoAvailable { IslandPill(title: strings.undo, primary: false) { session.undo() } }
@@ -1464,26 +1522,45 @@ private struct IslandChrome: ViewModifier {
     let onHover: (Bool) -> Void
 
     func body(content: Content) -> some View {
+        let screen = NotchGeometry.preferredScreen()
+        let bridgeWidth = screen.map { NotchGeometry.bridgeWidth(on: $0) } ?? 156
+        let bridgeHeight = screen.map { NotchGeometry.bridgeHeight(on: $0) } ?? NSStatusBar.system.thickness
+        let shape = HardwareNotchShape(attached: true, bridgeWidth: bridgeWidth, bridgeHeight: bridgeHeight)
         content
-            .padding(.horizontal, 18)
-            .padding(.bottom, 16)
+            .padding(.horizontal, 24)
+            .padding(.top, bridgeHeight + 15)
+            .padding(.bottom, 20)
             .frame(width: AgentIslandController.islandWidth, alignment: .leading)
-            .background(
-                IslandShape(radius: 24)
-                    .fill(Color.black)
-                    .shadow(color: .black.opacity(0.5), radius: 14, y: 8)
-            )
-            .contentShape(IslandShape(radius: 24))
+            .background {
+                LinearGradient(colors: [NotchDesign.obsidian.opacity(0.9), NotchDesign.obsidian.opacity(0.57)],
+                               startPoint: .top, endPoint: .bottom)
+                RadialGradient(colors: [CompanionMode.espresso.accent.opacity(0.07), .clear],
+                               center: .topLeading, startRadius: 0, endRadius: 220)
+            }
+            .background(NotchGlass(attached: true, bridgeWidth: bridgeWidth, bridgeHeight: bridgeHeight))
+            .clipShape(shape)
+            .contentShape(shape)
             .onHover(perform: onHover)
-            .padding(.horizontal, AgentIslandController.margin)
-            .padding(.bottom, AgentIslandController.margin)
             .environment(\.colorScheme, .dark)
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Bibbles agent")
     }
 }
 
-/// A step in progress: spinner, what is happening, the bar and Stop.
+private struct EspressoActivityIcon: View {
+    let tint: Color
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let icon = Image(systemName: "gearshape.2.fill").foregroundStyle(tint)
+        if #available(macOS 14, *) {
+            icon.symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
+        } else {
+            icon
+        }
+    }
+}
+
 private struct IslandWorking: View {
     let title: String
     let tint: Color
@@ -1494,7 +1571,7 @@ private struct IslandWorking: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 9) {
-                ProgressView().controlSize(.small).tint(tint)
+                EspressoActivityIcon(tint: tint)
                 Text(title)
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(.white)
@@ -1578,7 +1655,7 @@ private struct AppsIslandView: View {
 
     private var tint: Color {
         switch mood {
-        case .working: return BibblesStyle.accent
+        case .working: return CompanionMode.espresso.accent
         case .needsYou: return AgentIslandView.amber
         case .done: return AgentIslandView.green
         case .failed: return AgentIslandView.red
@@ -1599,19 +1676,7 @@ private struct AppsIslandView: View {
             header.frame(height: topInset)
             content
         }
-        .padding(.horizontal, 18)
-        .padding(.bottom, 16)
-        .frame(width: AgentIslandController.islandWidth, alignment: .leading)
-        .background(
-            IslandShape(radius: 24)
-                .fill(Color.black)
-                .shadow(color: .black.opacity(0.5), radius: 14, y: 8)
-        )
-        .contentShape(IslandShape(radius: 24))
-        .onHover(perform: onHover)
-        .padding(.horizontal, AgentIslandController.margin)
-        .padding(.bottom, AgentIslandController.margin)
-        .environment(\.colorScheme, .dark)
+        .modifier(IslandChrome(onHover: onHover))
         .animation(.easeOut(duration: 0.2), value: mood)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Bibbles agent")
@@ -1663,7 +1728,7 @@ private struct AppsIslandView: View {
                     .font(.system(size: 13.5, weight: .medium))
                     .foregroundStyle(.white)
                     .fixedSize(horizontal: false, vertical: true)
-                if let model = session.modelNote { IslandModelLine(text: model) }
+                if session.modelNote != nil { IslandModelLine() }
                 HStack(spacing: 8) {
                     Spacer()
                     if session.undoAvailable { pill("Undo", primary: false) { session.undo() } }
@@ -1680,7 +1745,7 @@ private struct AppsIslandView: View {
     private func working(_ title: String, done: Int = 0, total: Int = 0, stoppable: Bool = true) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 9) {
-                ProgressView().controlSize(.small).tint(tint)
+                EspressoActivityIcon(tint: tint)
                 Text(title)
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(.white)

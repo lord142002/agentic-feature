@@ -150,6 +150,7 @@ enum RouterTestSet {
         RouterTestCase(language: "Japanese", flags: flags(""), expected: .fileAction, text: "デスクトップに「請求書」ってフォルダ作って"),
         RouterTestCase(language: "Hindi", flags: flags(""), expected: .fileAction, text: "डाउनलोड्स में जो पुरानी फाइलें हैं उन्हें एक फोल्डर में डाल दो"),
         RouterTestCase(language: "Mixed", flags: flags(""), expected: .fileAction, text: "Mera resume kahin save kiya tha, find it on my Mac"),
+        RouterTestCase(language: "English", flags: flags(""), expected: .agentApps, text: "Find the latest design brief in my connected Google Drive and summarize the changes"),
         RouterTestCase(language: "English", flags: flags(""), expected: .agentFiles, text: "honestly my downloads are a disaster, can you sort everything in there into folders by file type"),
         RouterTestCase(language: "Spanish", flags: flags(""), expected: .agentFiles, text: "Pon todos los PDF del escritorio en una carpeta llamada Facturas"),
         RouterTestCase(language: "French", flags: flags(""), expected: .agentFiles, text: "Range mes captures d'écran par mois sur le bureau"),

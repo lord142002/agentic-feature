@@ -80,6 +80,7 @@ private final class TutorialState: ObservableObject {
     @Published var step = TutorialStep.welcome
     @Published var status = PermissionService.snapshot()
     @Published var waiting = false
+    @Published var dragAttempted = false
     @Published var celebrating = false
     @Published var captureNeedsRestart = false
     @Published var guidedRow = false
@@ -103,6 +104,7 @@ final class FirstRunTutorialController: NSObject, NSWindowDelegate {
     private var generation = UUID()
     private var lastProbe = Date.distantPast
     private var settingsOpened = false
+    private var needsPlacement = false
     private let onSignIn: () -> Void
     private let onFinish: () -> Void
     private let onTryTyping: () -> Void
@@ -126,11 +128,13 @@ final class FirstRunTutorialController: NSObject, NSWindowDelegate {
         state.status = PermissionService.snapshot()
         state.verifiedFrame = false
         state.waiting = false
+        state.dragAttempted = false
         state.celebrating = false
         state.captureNeedsRestart = false
         state.guidedRow = false
         lastProbe = .distantPast
         settingsOpened = false
+        needsPlacement = false
         persistStep()
         let pointer = NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main else { return }
@@ -198,10 +202,12 @@ final class FirstRunTutorialController: NSObject, NSWindowDelegate {
         marks.hide()
         state.step = step
         state.waiting = false
+        state.dragAttempted = false
         state.celebrating = false
         state.guidedRow = false
         state.captureNeedsRestart = false
         settingsOpened = false
+        needsPlacement = false
         lastProbe = .distantPast
         persistStep()
         resizeForStep()
@@ -239,6 +245,24 @@ final class FirstRunTutorialController: NSObject, NSWindowDelegate {
             state.guidedRow = false
         }
         guard transitionTask == nil, state.step != .welcome, state.step != .ready else { return }
+        if needsPlacement, NSEvent.pressedMouseButtons == 0,
+           let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier == "com.apple.systempreferences" {
+            let step = state.step
+            let top = NSScreen.screens.first?.frame.maxY ?? 0
+            let bounds = await TutorialSettingsTarget.windowBounds(pid: app.processIdentifier, top: top)
+            guard generation == run, state.step == step, !Task.isCancelled, NSEvent.pressedMouseButtons == 0 else { return }
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
+               let bounds, let panel = window,
+               let screen = NSScreen.screens.first(where: { $0.frame.contains(CGPoint(x: bounds.midX, y: bounds.midY)) }) {
+                needsPlacement = false
+                let visible = screen.visibleFrame.insetBy(dx: 18, dy: 18)
+                let left = bounds.minX - visible.minX
+                let right = visible.maxX - bounds.maxX
+                let x = left >= right ? visible.minX : visible.maxX - panel.frame.width
+                let y = min(max(bounds.midY - panel.frame.height / 2, visible.minY), visible.maxY - panel.frame.height)
+                panel.setFrameOrigin(CGPoint(x: x, y: y))
+            }
+        }
         if state.step == .screen, state.status.screenRecording, !state.verifiedFrame,
            Date().timeIntervalSince(lastProbe) > 3 {
             lastProbe = Date()
@@ -267,6 +291,7 @@ final class FirstRunTutorialController: NSObject, NSWindowDelegate {
 
     private func celebrateAndAdvance(to next: TutorialStep, run: UUID) {
         state.waiting = false
+        needsPlacement = false
         state.celebrating = true
         if state.step == .accessibility, let frame = window?.frame {
             // Known app-owned geometry: demonstrate on our companion, never on guessed UI.
@@ -314,12 +339,17 @@ final class FirstRunTutorialController: NSObject, NSWindowDelegate {
         case .welcome: move(to: .screen)
         case .screen:
             state.waiting = true
-            _ = PermissionService.requestScreenRecording()
-            PermissionService.openScreenRecordingSettings()
+            needsPlacement = true
+            if state.status.screenRecording {
+                PermissionService.openScreenRecordingSettings()
+            } else {
+                _ = PermissionService.requestScreenRecording()
+            }
         case .accessibility:
             state.waiting = true
+            needsPlacement = true
+            if !settingsOpened { PermissionService.requestAccessibilityPrompt() }
             settingsOpened = true
-            PermissionService.requestAccessibilityPrompt()
             PermissionService.openAccessibilitySettings()
         case .microphone:
             state.waiting = true
@@ -457,11 +487,15 @@ private struct FirstRunTutorialView: View {
     private var copy: String {
         if state.celebrating { return state.step == .accessibility ? "A little highlight, right on your screen. Let’s keep going." : "That’s it. We’re one step closer." }
         switch state.step {
-        case .welcome: return "Your work, with a little company. I can explain what you see, guide your next move, and turn thoughts into text. Let’s wake me up."
-        case .screen: return "I can’t see your screen yet. Enable Bibbles in Screen Recording so I can understand what you point at."
-        case .accessibility: return state.status.screenRecording ? "Awesome, I can see. Enable Accessibility so I can read selections, type for you, and help with Mac actions." : "Enable Accessibility so I can read selections, type for you, and help with Mac actions."
-        case .microphone: return "Let me hear you when you hold the shortcut. Prefer typing? You can skip this."
-        case .ready: return "Hold Control + Option, ask a question, then release. I’ll be right here whenever you need a hand."
+        case .welcome: return "Ask about your screen, get help with a task, or dictate text. You can skip any permission."
+        case .screen: return "Enable Screen Recording to ask about a window or diagram."
+        case .accessibility: return "Enable Accessibility for shortcuts, typing into apps and clicking controls."
+        case .microphone: return state.waiting
+            ? "Choose Allow in the prompt or turn on Bibbles in Microphone settings."
+            : "Let me hear you when you hold the shortcut. Prefer typing? You can skip this."
+        case .ready: return state.status.microphone == .authorized && state.status.accessibility
+            ? "Hold Control + Option, ask a question, then release."
+            : "Try typing a question. You can enable more features later in Settings."
         }
     }
 
@@ -471,18 +505,23 @@ private struct FirstRunTutorialView: View {
             Label("A quick setup. Always your choice.", systemImage: "hand.raised").font(.caption).foregroundStyle(.secondary)
         case .screen, .accessibility:
             VStack(alignment: .leading, spacing: 7) {
-                HStack {
-                    BibblesBrandMark(size: 18)
-                    Text("Bibbles").font(.system(size: 12, weight: .medium))
-                    Spacer()
-                    Capsule().fill(Color.secondary.opacity(0.2)).frame(width: 30, height: 18)
-                        .overlay(Circle().fill(.white).frame(width: 14, height: 14).offset(x: -6))
-                        .accessibilityHidden(true)
-                }.padding(10).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
-                Text(state.captureNeedsRestart ? "If macOS asks, quit and reopen. I’ll resume here."
-                     : state.guidedRow ? "I’ve highlighted your Bibbles row. Turn its switch on."
-                     : "Look for this row in Settings. Turn its switch on.")
-                    .font(.caption).foregroundStyle(.secondary)
+                if let url = TutorialDrag.applicationURL(), !state.celebrating {
+                    HStack(spacing: 10) {
+                        TutorialDragIcon(url: url, onEnd: { state.dragAttempted = true })
+                            .frame(width: 42, height: 42)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Bibbles.app").font(.system(size: 13, weight: .bold))
+                            Label("Drag icon", systemImage: "hand.draw").font(.caption)
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        Spacer()
+                        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                            .buttonStyle(.plain).font(.caption).foregroundStyle(Color.accentColor)
+                    }
+                    .padding(9).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+                }
+                Text(permissionHint).font(.system(size: 12)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 Button("Your privacy", action: { showPrivacy.toggle() }).buttonStyle(.link).font(.caption)
                     .popover(isPresented: $showPrivacy) {
                         Text(state.step == .screen
@@ -496,13 +535,28 @@ private struct FirstRunTutorialView: View {
                 .font(.caption).foregroundStyle(.secondary)
         case .ready:
             HStack(spacing: 8) {
-                Text("⌃ Control").padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
-                Text("⌥ Option").padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
+                if state.status.microphone == .authorized && state.status.accessibility {
+                    Text("⌃ Control").padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
+                    Text("⌥ Option").padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
+                } else if state.status.accessibility {
+                    Text("Press Control twice to type")
+                }
                 Spacer()
                 Button("Try typing", action: onTryTyping).buttonStyle(.link)
             }.font(.system(size: 12, weight: .medium))
-            Text("fn + Control to dictate · Escape to dismiss").font(.caption).foregroundStyle(.secondary)
+            Text(state.status.microphone == .authorized && state.status.accessibility
+                 ? "fn + Control to dictate · Escape to dismiss" : "Escape to dismiss")
+                .font(.caption).foregroundStyle(.secondary)
         }
+    }
+
+    private var permissionHint: String {
+        if state.celebrating { return "Access confirmed." }
+        if state.captureNeedsRestart { return "If macOS asks, quit and reopen Bibbles. Setup will resume here." }
+        if state.guidedRow { return "Turn on the highlighted Bibbles switch." }
+        if state.dragAttempted { return "Turn on Bibbles. If it’s still missing, click + and choose Bibbles.app." }
+        if TutorialDrag.applicationURL() == nil { return "Turn on Bibbles in Settings, or click + to add it." }
+        return "Turn on Bibbles in Settings. If it’s missing, drag the icon into the list or click + to add it."
     }
 
     private var successTitle: String {
@@ -564,5 +618,59 @@ private struct TutorialCompanion: View {
                 }
             }.offset(y: breath)
         }.accessibilityElement(children: .ignore)
+    }
+}
+
+private enum TutorialDrag {
+    static func draggingItem(for url: URL) -> NSDraggingItem {
+        NSDraggingItem(pasteboardWriter: url as NSURL)
+    }
+
+    static func applicationURL(in bundle: Bundle = .main) -> URL? {
+        let url = bundle.bundleURL
+        guard url.isFileURL, url.pathExtension == "app", bundle.executableURL != nil else { return nil }
+        return url
+    }
+}
+
+/// Publish a Finder-compatible file URL. Never offer move or delete operations.
+private final class TutorialAppIcon: NSImageView, NSDraggingSource {
+    var url: URL?
+    var onEnd: () -> Void = {}
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { NSCursor.closedHand.set() }
+    override func mouseUp(with event: NSEvent) { NSCursor.openHand.set() }
+    override func mouseDragged(with event: NSEvent) {
+        guard let url, let image else { return }
+        let item = TutorialDrag.draggingItem(for: url)
+        item.setDraggingFrame(bounds, contents: image)
+        beginDraggingSession(with: [item], event: event, source: self)
+    }
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        context == .outsideApplication ? .copy : []
+    }
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        onEnd()
+    }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
+}
+
+private struct TutorialDragIcon: NSViewRepresentable {
+    let url: URL
+    let onEnd: () -> Void
+
+    func makeNSView(context: Context) -> TutorialAppIcon {
+        let view = TutorialAppIcon()
+        view.image = NSWorkspace.shared.icon(forFile: url.path)
+        view.imageScaling = .scaleProportionallyUpOrDown
+        view.setAccessibilityLabel("Drag Bibbles into the permission list")
+        view.toolTip = "Drag Bibbles into System Settings"
+        return view
+    }
+
+    func updateNSView(_ nsView: TutorialAppIcon, context: Context) {
+        nsView.url = url
+        nsView.onEnd = onEnd
     }
 }

@@ -121,7 +121,7 @@ enum RouterTestRunner {
             "## Totals",
             "- **Old keywords** (today, with the \"here\" fix): \(percent(rows.filter { $0.today == $0.expected }.count, rows.count))",
             "- **New keywords** (clauses + fillers, no router): \(percent(rows.filter { $0.newKeywords == $0.expected }.count, rows.count))",
-            "- **New keywords + Haiku router** (at \(HybridRouter.acceptThreshold)): \(percent(rows.filter { $0.hybrid == $0.expected }.count, rows.count))",
+            "- **New keywords + Bibbles routing** (at \(HybridRouter.acceptThreshold)): \(percent(rows.filter { $0.hybrid == $0.expected }.count, rows.count))",
             "- Router label on every phrase: \(percent(rows.filter(\.correct).count, rows.count))",
             "- Sent to the router live (keyword pass unclear): \(rows.filter { $0.keyword.hasPrefix("unclear") }.count)/\(rows.count)",
             "- Live accuracy (label used only at ≥ \(HybridRouter.acceptThreshold) confidence, otherwise today's behaviour): \(percent(liveCorrect, rows.count))",

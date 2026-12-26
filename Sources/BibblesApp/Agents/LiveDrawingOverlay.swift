@@ -3,17 +3,17 @@ import AppKit
 import QuartzCore
 
 /// Live's drawings on the screen: a clear, click-through layer above the apps (one per display), with
-/// each draw call kept as a group so the last one can be taken away. Nothing here is ever clicked or sent.
+/// each drawing kept as a group so the last one can be taken away. Nothing here is ever clicked or sent.
 @MainActor
 final class LiveDrawingOverlay {
     /// One layer for Live and the agent, so "clear the drawing" takes away either's.
     static let shared = LiveDrawingOverlay()
 
-    /// The pause between one shape and the next, so a diagram is drawn piece by piece while it is
-    /// explained, like a teacher at a board (shorter when there are many pieces, about 6 s in all).
+    /// Short visual feedback without delaying complex scenes: the final animated piece starts
+    /// within 0.7 s regardless of how many vector primitives the model emitted.
     nonisolated static func stagger(count: Int) -> Double {
         guard count > 1 else { return 0 }
-        return min(0.4, max(0.06, 6.0 / Double(count)))
+        return min(0.09, 0.7 / Double(count - 1))
     }
 
     private struct Canvas {
@@ -22,8 +22,16 @@ final class LiveDrawingOverlay {
         let frame: CGRect
     }
 
+    private struct Group {
+        let illustrationID: UUID?
+        var layers: [CALayer]
+        var pieces: Int
+    }
+
     private var canvases: [String: Canvas] = [:]
-    private var groups: [[CALayer]] = []
+    private var groups: [Group] = []
+    private var screenObserver: NSObjectProtocol?
+    private static let maxRetainedPieces = 4 * LiveDrawing.maxRenderedStrokes
     private var dismissTask: Task<Void, Never>?
     /// What is pointed out now (`point`): it goes by itself once it is out of date.
     private var pointed: [CALayer] = []
@@ -52,10 +60,39 @@ final class LiveDrawingOverlay {
         }) { escapeMonitors.append(local) }
     }
 
-    /// Draws the strokes (points global, top-left origin). Returns how many were drawn.
+    /// The usable display area under the user's pointer (AppKit global points), converted to
+    /// the drawing engine's Quartz-style top-left points. No screen capture permission is needed.
+    static func illustrationFrame(near pointer: CGPoint) -> CGRect? {
+        let screens = NSScreen.screens
+        guard let primary = screens.first,
+              let screen = screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main ?? screens.first else { return nil }
+        let visible = screen.visibleFrame
+        guard visible.width > 0, visible.height > 0 else { return nil }
+        return CGRect(x: visible.minX, y: primary.frame.maxY - visible.maxY,
+                      width: visible.width, height: visible.height)
+    }
+
+    func containsIllustration(id: UUID) -> Bool {
+        groups.contains { $0.illustrationID == id }
+    }
+
+    func removeIllustration(id: UUID) {
+        guard let index = groups.firstIndex(where: { $0.illustrationID == id }) else { return }
+        groups.remove(at: index).layers.forEach { $0.removeFromSuperlayer() }
+        if groups.isEmpty { clear() }
+    }
+
+    /// Draws the strokes (points global, top-left origin). An illustration's incremental batches
+    /// share one undo operation. Replacing removes the old scene only after new layers are ready.
     @discardableResult
-    func draw(_ strokes: [(points: [CGPoint], stroke: LiveDrawing.Stroke)]) -> Int {
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+    func draw(_ strokes: [(points: [CGPoint], stroke: LiveDrawing.Stroke)],
+              illustrationID: UUID? = nil, replacing: Bool = false) -> Int {
+        let existing = illustrationID.flatMap { id in groups.firstIndex(where: { $0.illustrationID == id }) }
+        let previousPieces = replacing ? 0 : existing.map { groups[$0].pieces } ?? 0
+        let strokes = strokes.prefix(max(0, LiveDrawing.maxRenderedStrokes - previousPieces))
+        guard !strokes.isEmpty else { return 0 }
+        let displays = NSScreen.screens
+        guard let primaryHeight = displays.first?.frame.maxY else { return 0 }
         let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let stagger = Self.stagger(count: strokes.filter { !$0.stroke.instant }.count)
         let started = CACurrentMediaTime()
@@ -66,7 +103,8 @@ final class LiveDrawingOverlay {
         var group: [CALayer] = []
         var drawn = 0
         for item in strokes {
-            guard let first = item.points.first else { continue }
+            guard let first = item.points.first, item.points.count <= LiveDrawing.maxPoints,
+                  item.points.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { continue }
             let start = started + Double(animationIndex) * stagger
             if !item.stroke.instant { animationIndex += 1 }
             let extent = item.points.reduce(CGRect(origin: first, size: .zero)) {
@@ -77,7 +115,8 @@ final class LiveDrawingOverlay {
             // Clip the same global path on every intersected display, including negative origins.
             let region = CGRect(x: extent.minX, y: primaryHeight - extent.maxY,
                                 width: extent.width, height: extent.height).insetBy(dx: -1, dy: -1)
-            let screens = NSScreen.screens.filter { $0.frame.intersects(region) }
+            guard !region.isNull, !region.isInfinite else { continue }
+            let screens = displays.filter { $0.frame.intersects(region) }
             guard let owner = screens.max(by: {
                 let a = $0.frame.intersection(region)
                 let b = $1.frame.intersection(region)
@@ -103,8 +142,8 @@ final class LiveDrawingOverlay {
                     // A text item: words at the spot (centred on it), readable on light and dark pages.
                     let font = NSFont.systemFont(ofSize: CGFloat(item.stroke.textSize), weight: .semibold)
                     let lines = words.components(separatedBy: "\n")
-                    let width = (lines.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0) + 16
-                    let height = CGFloat(lines.count) * font.boundingRectForFont.height + 8
+                    let width = min(canvas.frame.width - 8, (lines.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0) + 16)
+                    let height = min(canvas.frame.height - 8, CGFloat(lines.count) * font.boundingRectForFont.height + 8)
                     let text = CATextLayer()
                     text.string = words
                     text.opacity = Float(item.stroke.opacity)
@@ -120,6 +159,7 @@ final class LiveDrawingOverlay {
                     text.shadowRadius = 6
                     text.shadowOffset = .zero
                     text.alignmentMode = .center
+                    text.truncationMode = .end
                     text.contentsScale = screen.backingScaleFactor
                     var origin = CGPoint(x: spot.x - width / 2, y: spot.y - height / 2)
                     origin.x = min(max(origin.x, 4), canvas.frame.width - width - 4)
@@ -134,6 +174,12 @@ final class LiveDrawingOverlay {
                 if let verbs = item.stroke.pathVerbs {
                     guard let exact = LiveVectorPath.build(verbs, points: local) else { continue }
                     path = exact
+                } else if item.stroke.nativeEllipse {
+                    let localBounds = CGRect(x: extent.minX - canvas.frame.minX,
+                                             y: primaryHeight - extent.maxY - canvas.frame.minY,
+                                             width: extent.width, height: extent.height)
+                    guard localBounds.width > 0, localBounds.height > 0 else { continue }
+                    path = CGPath(ellipseIn: localBounds, transform: nil)
                 } else if item.stroke.smooth {
                     path = Self.smoothPath(local, closed: item.stroke.closed)
                 } else {
@@ -143,6 +189,7 @@ final class LiveDrawingOverlay {
                     path = outline
                 }
                 let flatFill = item.stroke.flatFill || item.stroke.evenOdd || item.stroke.fillOpacity < 1
+                    || (illustrationID != nil && !item.stroke.glow)
                 if let fill = item.stroke.fill, !item.stroke.highlight, !flatFill {
                     for layer in Self.filled(path, color: Self.color(fill), glow: item.stroke.glow, scale: screen.backingScaleFactor) {
                         layer.opacity = Float(item.stroke.opacity)
@@ -184,10 +231,11 @@ final class LiveDrawingOverlay {
                     let drawIn = CABasicAnimation(keyPath: "strokeEnd")
                     drawIn.fromValue = 0
                     drawIn.toValue = 1
-                    drawIn.duration = 0.35
+                    drawIn.duration = 0.22
                     drawIn.beginTime = start
                     drawIn.fillMode = .backwards
                     shape.add(drawIn, forKey: "drawIn")
+                    if flatFill, item.stroke.fill != nil { Self.fadeIn(shape, at: start) }
                 }
                 if let label = item.stroke.label, screen == owner {
                     let text = CATextLayer()
@@ -222,10 +270,10 @@ final class LiveDrawingOverlay {
                     leader.strokeColor = color.cgColor
                     leader.lineWidth = 1.5
                     leader.opacity = Float(item.stroke.opacity)
-                    if animate { Self.fadeIn(leader, at: start + 0.3) }
+                    if animate { Self.fadeIn(leader, at: start + 0.15) }
                     canvas.root.addSublayer(leader)
                     group.append(leader)
-                    if animate { Self.fadeIn(text, at: start + 0.3) }
+                    if animate { Self.fadeIn(text, at: start + 0.15) }
                     canvas.root.addSublayer(text)
                     group.append(text)
                 }
@@ -233,9 +281,28 @@ final class LiveDrawingOverlay {
             if group.count > countBefore { drawn += 1 }
         }
         guard !group.isEmpty else { return 0 }
-        groups.append(group)
+        if let existing {
+            if replacing {
+                groups[existing].layers.forEach { $0.removeFromSuperlayer() }
+                groups.remove(at: existing)
+                groups.append(Group(illustrationID: illustrationID, layers: group, pieces: drawn))
+            } else {
+                let previous = groups.remove(at: existing)
+                groups.append(Group(illustrationID: illustrationID, layers: previous.layers + group, pieces: previous.pieces + drawn))
+            }
+        } else {
+            groups.append(Group(illustrationID: illustrationID, layers: group, pieces: drawn))
+        }
         if escapeMonitors.isEmpty { watchEscape(true) }
-        if groups.count > 20 { groups.removeFirst().forEach { $0.removeFromSuperlayer() } }
+        if screenObserver == nil {
+            screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                                                    object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.clear() }
+            }
+        }
+        while groups.count > 20 || groups.reduce(0, { $0 + $1.pieces }) > Self.maxRetainedPieces {
+            groups.removeFirst().layers.forEach { $0.removeFromSuperlayer() }
+        }
         dismissTask?.cancel()
         dismissTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: Self.lifetime)
@@ -293,7 +360,7 @@ final class LiveDrawingOverlay {
 
     /// The last drawing belongs to what is pointed out (words beside an arrow): it goes with it.
     func tieLast() {
-        if !pointed.isEmpty, let last = groups.popLast() { pointed += last }
+        if !pointed.isEmpty, let last = groups.popLast() { pointed += last.layers }
     }
 
     private func endPointing(after seconds: Double) {
@@ -337,7 +404,7 @@ final class LiveDrawingOverlay {
     func undo() -> Bool {
         if !pointed.isEmpty { endPointing(); return true }
         guard let last = groups.popLast() else { return false }
-        last.forEach { $0.removeFromSuperlayer() }
+        last.layers.forEach { $0.removeFromSuperlayer() }
         if groups.isEmpty { clear() }
         return true
     }
@@ -345,8 +412,11 @@ final class LiveDrawingOverlay {
     func clear() {
         endPointing(fades: false)
         watchEscape(false)
+        if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+        screenObserver = nil
         dismissTask?.cancel()
         dismissTask = nil
+        groups.forEach { $0.layers.forEach { $0.removeFromSuperlayer() } }
         groups = []
         for canvas in canvases.values { canvas.panel.orderOut(nil) }
         canvases = [:]
@@ -392,7 +462,12 @@ final class LiveDrawingOverlay {
         text.string = words
         text.font = font
         text.fontSize = size
-        text.foregroundColor = color(stroke.color).cgColor
+        let ink = color(stroke.color)
+        text.foregroundColor = ink.cgColor
+        text.shadowColor = ((0.2126 * ink.redComponent + 0.7152 * ink.greenComponent + 0.0722 * ink.blueComponent) > 0.55 ? NSColor.black : NSColor.white).cgColor
+        text.shadowRadius = 1.5
+        text.shadowOpacity = 0.8
+        text.shadowOffset = .zero
         text.opacity = Float(stroke.opacity)
         text.alignmentMode = stroke.textAlignment == "left" ? .left : stroke.textAlignment == "right" ? .right : .center
         text.contentsScale = scale
@@ -487,7 +562,7 @@ final class LiveDrawingOverlay {
     private static func fadeIn(_ layer: CALayer, at time: CFTimeInterval, keyPath: String = "opacity", from: Any? = nil) {
         let fade = CABasicAnimation(keyPath: keyPath)
         fade.fromValue = from ?? 0
-        fade.duration = 0.3
+        fade.duration = 0.18
         fade.beginTime = time
         fade.fillMode = .backwards
         layer.add(fade, forKey: "fadeIn-" + keyPath)

@@ -16,17 +16,17 @@ final class LiveDrawingSceneTests: XCTestCase {
         ]
         for aspect in [0.55, 1.6, 2.4] {
             let strokes = try LiveDrawing.parse(scene, aspect: aspect).get()
-            XCTAssertEqual(strokes.count, 4)
+            XCTAssertEqual(strokes.count, 3)
             XCTAssertTrue(strokes.allSatisfy { $0.instant && $0.flatFill })
             XCTAssertTrue(strokes.flatMap(\.points).allSatisfy { (0...1000).contains($0.x) && (0...1000).contains($0.y) })
-            let circle = strokes[1].points
+            let circle = strokes[0].points
             let w = (circle.map(\.x).max()! - circle.map(\.x).min()!) * aspect
             let h = circle.map(\.y).max()! - circle.map(\.y).min()!
             XCTAssertEqual(w, h, accuracy: 0.001)
-            XCTAssertEqual(strokes[2].pathVerbs, [.move, .cubic, .quad, .close])
-            XCTAssertEqual(strokes[2].opacity, 0.8)
-            XCTAssertEqual(strokes[3].text, "Original model-authored diagram")
-            XCTAssertTrue(strokes[3].boxedText)
+            XCTAssertEqual(strokes[1].pathVerbs, [.move, .cubic, .quad, .close])
+            XCTAssertEqual(strokes[1].opacity, 0.8)
+            XCTAssertEqual(strokes[2].text, "Original model-authored diagram")
+            XCTAssertTrue(strokes[2].boxedText)
         }
     }
 
@@ -104,6 +104,69 @@ final class LiveDrawingSceneTests: XCTestCase {
         XCTAssertGreaterThan(layer.fontSize, 0)
         XCTAssertEqual(layer.alignmentMode, .left)
         XCTAssertEqual(layer.string as? String, "6.022 × 10²³\nmolecules")
+    }
+
+    func testDirectDrawRemovesFullCanvasFillAndPreservesOutlineAndSubject() throws {
+        let background: [String: Any] = ["shape": "rect", "x": 0, "y": 0, "w": 1000, "h": 1000, "fill": "white"]
+        let outline: [String: Any] = ["shape": "rect", "x": 0, "y": 0, "w": 1000, "h": 1000, "fill": false]
+        let subject: [String: Any] = ["shape": "circle", "x": 500, "y": 500, "r": 100, "fill": "red"]
+        let strokes = try LiveDrawing.parse([background, outline, subject]).get()
+        XCTAssertEqual(strokes.count, 2)
+        XCTAssertNil(strokes.first?.fill)
+        XCTAssertNotNil(strokes.last?.fill)
+        XCTAssertThrowsError(try LiveDrawing.parse([background]).get())
+    }
+
+    func testIllustrationRepairsOnlyInvalidItemsAndPreservesScenePlacement() throws {
+        let first: [String: Any] = ["shape": "circle", "x": 240, "y": 180, "r": 90, "fill": "teal"]
+        let last: [String: Any] = ["shape": "text_box", "x": 500, "y": 220, "w": 400, "h": 70, "text": "Cornea"]
+        let scene: [String: Any] = ["shape": "scene", "viewBox": [1000, 600], "frame": [60, 80, 880, 840], "items": [
+            first, ["shape": "path", "commands": [["L", 10, 20]]], NSNull(),
+            ["shape": "circle", "x": 90000, "y": 90000, "r": 10],
+            ["shape": "rect", "id": "untrusted-control", "x": 10, "y": 10], last
+        ] as [Any]]
+        let repaired = try LiveDrawingScene.repair(scene, aspect: 1.6).get()
+        XCTAssertEqual(repaired.strokes.count, 2)
+        XCTAssertEqual(repaired.rejectedItems.map(\.index), [1, 2, 3, 4])
+        XCTAssertTrue(repaired.rejectedItems.allSatisfy { !$0.reason.isEmpty })
+        XCTAssertEqual(repaired.acceptedItems.first?["x"] as? Int, 240)
+        var valid = scene
+        valid["items"] = [first, last]
+        XCTAssertEqual(try LiveDrawing.parse(valid, aspect: 1.6).get(), repaired.strokes)
+        XCTAssertThrowsError(try LiveDrawing.parse(scene, aspect: 1.6).get())
+        XCTAssertTrue(repaired.strokes[0].nativeEllipse)
+    }
+
+    func testIllustrationRepairKeepsReasonsWhenNoItemCanBeUsed() throws {
+        let scene: [String: Any] = ["viewBox": [400, 300], "items": [
+            ["shape": "unsupported"], ["shape": "line", "from": [5, 5], "to": [5, 5]]
+        ]]
+        let repaired = try LiveDrawingScene.repair(scene, aspect: 1).get()
+        XCTAssertTrue(repaired.strokes.isEmpty)
+        XCTAssertEqual(repaired.rejectedItems.count, 2)
+        var badHeader = scene
+        badHeader["viewBox"] = [0, 300]
+        XCTAssertThrowsError(try LiveDrawingScene.repair(badHeader, aspect: 1).get())
+    }
+
+    func testRepairBoundsExpandedPrimitivesWithoutDroppingEarlierItems() throws {
+        let circle: [String: Any] = ["shape": "circle", "x": 500, "y": 500, "r": 20]
+        let rows = Array(repeating: Array(repeating: "x", count: 30), count: 10)
+        let grid: [String: Any] = ["shape": "grid", "x": 0, "y": 0, "w": 1000, "h": 1000, "rows": rows]
+        let scene: [String: Any] = ["viewBox": [1000, 1000], "items": [circle, grid, circle]]
+        let repaired = try LiveDrawingScene.repair(scene, aspect: 1).get()
+        XCTAssertEqual(repaired.strokes.count, 2)
+        XCTAssertEqual(repaired.rejectedItems.map(\.index), [1])
+    }
+
+    func testEllipsesUseNativeCurvesUnlessClipped() throws {
+        let items: [[String: Any]] = [
+            ["shape": "ellipse", "x": 500, "y": 500, "rx": 140, "ry": 80],
+            ["shape": "circle", "x": 10, "y": 500, "r": 80]
+        ]
+        let strokes = try LiveDrawing.parse(items, aspect: 1).get()
+        XCTAssertTrue(strokes[0].nativeEllipse)
+        XCTAssertFalse(strokes[1].nativeEllipse)
     }
 
     func testSceneRejectsNestedOrOutOfBoundsInstructions() throws {

@@ -170,7 +170,7 @@ final class DeveloperControls: ObservableObject {
         }
         agentTestRunning = true
         agentTestProgress = (0, models.count * AgentPlanTestSet.cases.count)
-        show("Planning \(AgentPlanTestSet.cases.count) requests on \(models.count) model\(models.count == 1 ? "" : "s")…")
+        show("Bibbles is testing \(AgentPlanTestSet.cases.count) requests…")
         Task { @MainActor in
             let rows = await AgentPlanTestRunner.run(models: models) { done, total in
                 await MainActor.run { DeveloperControls.shared.agentTestProgress = (done, total) }
@@ -179,10 +179,8 @@ final class DeveloperControls: ObservableObject {
             self.agentTestProgress = nil
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(AgentPlanTestRunner.report(rows), forType: .string)
-            let best = models.map { model -> (String, Int) in
-                (model.name, rows.filter { $0.model == model && $0.correct }.count)
-            }.map { "\($0.0) \($0.1)/\(AgentPlanTestSet.cases.count)" }.joined(separator: " · ")
-            self.show("Report copied · correct plans: " + best)
+            let passed = rows.filter(\.correct).count
+            self.show("Report copied · \(passed) of \(rows.count) plans passed")
             self.refresh()
         }
     }

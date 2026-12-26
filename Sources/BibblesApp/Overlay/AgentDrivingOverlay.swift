@@ -33,16 +33,12 @@ final class AgentVoiceActivity: ObservableObject {
 /// screen. Neither takes clicks (they reach the app underneath) and neither is in Bibbles' screenshots.
 @MainActor
 final class AgentDrivingOverlay {
-    /// Small and quiet, like the system's own notch activity: 20 Dec feedback, the first pill was too big.
-    /// 424, not 400: room for the model line's longest form ("… · medium task · medium thinking", 21 Dec).
-    static let pillWidth: CGFloat = 424
-    static let pillHeight: CGFloat = 40
-    /// With the model line under the step (model · task size · thinking, asked for, 21 Dec).
-    static let pillHeightWithModel: CGFloat = 52
+    static let pillWidth: CGFloat = 348
+    static let pillHeight: CGFloat = 46
     /// Room round the pill for its glow.
-    static let margin: CGFloat = 14
+    static let margin: CGFloat = 0
     /// Space between the camera notch (or the top of the screen) and the pill.
-    static let gap: CGFloat = 6
+    static let gap: CGFloat = 0
 
     private var bar: NSPanel?
     private var glows: [NSPanel] = []
@@ -109,35 +105,25 @@ final class AgentDrivingOverlay {
 
     /// Space above the pill inside its window: the notch and the gap, at most the glow's margin
     /// (the window never reaches above the screen).
-    private static func topPad(notchHeight: CGFloat) -> CGFloat {
-        min(margin, notchHeight + gap)
-    }
+    private static var topPad: CGFloat { min(margin, gap) }
 
     private func makeBar(for session: ScreenAgentSession) -> NSPanel {
         let screen = NotchGeometry.preferredScreen()
-        let notchHeight = screen.flatMap(NotchGeometry.notchRect(on:))?.height ?? 0
-        let topPad = Self.topPad(notchHeight: notchHeight)
+        let bridgeWidth = screen.map { NotchGeometry.bridgeWidth(on: $0) } ?? 156
+        let bridgeHeight = screen.map { NotchGeometry.bridgeHeight(on: $0) } ?? NSStatusBar.system.thickness
         let panel = Self.panel(level: NSWindow.Level(rawValue: NotchGeometry.overlayLevel.rawValue + 1))
-        let size = NSSize(width: Self.pillWidth + 2 * Self.margin, height: topPad + Self.pillHeightWithModel + Self.margin)
+        let size = NSSize(width: Self.pillWidth, height: bridgeHeight + Self.pillHeight)
         panel.setContentSize(size)
-        let view = AgentDrivingBarView(session: session, voice: AgentVoiceActivity.shared, topPad: topPad)
+        let view = AgentDrivingBarView(session: session, voice: AgentVoiceActivity.shared,
+                                       topPad: bridgeHeight, bridgeWidth: bridgeWidth)
             .frame(width: size.width, height: size.height, alignment: .top)
         panel.contentView = NSHostingView(rootView: view)
         return panel
     }
 
-    /// Under the camera notch (or at the top of the screen without one), centred on it.
     private func placeBar(_ panel: NSPanel) {
         guard let screen = NotchGeometry.preferredScreen() else { return }
-        let notch = NotchGeometry.notchRect(on: screen)
-        let notchHeight = notch?.height ?? 0
-        let size = panel.frame.size
-        let centre = notch?.midX ?? screen.frame.midX
-        // The pill's top sits `gap` below the notch; the window starts `topPad` above it.
-        let pillTop = screen.frame.maxY - notchHeight - Self.gap
-        let windowTop = pillTop + Self.topPad(notchHeight: notchHeight)
-        panel.setFrame(NSRect(x: (centre - size.width / 2).rounded(), y: (windowTop - size.height).rounded(),
-                              width: size.width, height: size.height), display: true)
+        panel.setFrame(NotchGeometry.edgeFrame(on: screen, width: panel.frame.width, height: panel.frame.height), display: true)
     }
 
     // MARK: Frame round the screen
@@ -227,11 +213,11 @@ private struct AgentDrivingBarView: View {
     @ObservedObject var voice: AgentVoiceActivity
     /// Space above the pill (the notch and a small gap).
     let topPad: CGFloat
-    @State private var glow = false
+    let bridgeWidth: CGFloat
 
     private var title: String {
         if case .stopping = session.phase { return "Stopping…" }
-        return "Bibbles is working…"
+        return "Espresso"
     }
 
     private var line: String {
@@ -240,142 +226,63 @@ private struct AgentDrivingBarView: View {
         return text.isEmpty ? "Looking at the screen…" : text
     }
 
-    /// "Gemini 3.8 Flash · medium task · low thinking": the model planning this look, and how hard it thinks.
-    private var modelLine: String? {
-        let note = (session.modelNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return note.isEmpty ? nil : note
+    var body: some View {
+        EspressoStrip(title: title, line: line, speaking: voice.speaking,
+                      topPad: topPad, bridgeWidth: bridgeWidth)
+            .frame(width: AgentDrivingOverlay.pillWidth)
     }
+}
+
+struct EspressoStrip: View {
+    let title: String
+    let line: String
+    let speaking: Bool
+    let topPad: CGFloat
+    let bridgeWidth: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduced
 
     var body: some View {
-        HStack(spacing: 0) {
-            AgentOrb(size: 26, glowing: glow)
-                .padding(.leading, 7)
-            AgentVoiceWave(speaking: voice.speaking)
-                .frame(width: 36, height: 16)
-                .padding(.leading, 9)
-            VStack(alignment: .leading, spacing: 0) {
-                Text(title)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white)
+        let outline = HardwareNotchShape(attached: true, radius: 17, shoulder: 8,
+                                         bridgeWidth: bridgeWidth, bridgeHeight: topPad)
+        let peach = CompanionMode.espresso.accent
+        HStack(spacing: 10) {
+            Image(systemName: CompanionMode.espresso.symbol)
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(peach)
+                .frame(width: 26)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(title).font(.system(size: 12, weight: .semibold))
+                    ActivityDots(tint: peach, speaking: speaking)
+                }
                 Text(line)
                     .font(.system(size: 11))
-                    .foregroundStyle(AgentDrivingColors.subtext)
+                    .foregroundStyle(.white.opacity(0.72))
                     .lineLimit(1)
-                    .truncationMode(.tail)
                     .id(line)
                     .transition(.opacity)
-                if let modelLine {
-                    Text(modelLine)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(AgentDrivingColors.modelText)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .id(modelLine)
-                        .transition(.opacity)
-                }
             }
-            .padding(.leading, 9)
             .frame(maxWidth: .infinity, alignment: .leading)
-            (Text("esc").fontWeight(.bold).foregroundColor(.white)
-                + Text(" to stop").foregroundColor(AgentDrivingColors.subtext))
-                .font(.system(size: 11))
-                .fixedSize()
-                .padding(.leading, 10)
-                .padding(.trailing, 15)
+            HStack(spacing: 5) {
+                Text("esc").font(.system(size: 10, weight: .medium, design: .rounded))
+                    .padding(.horizontal, 4).padding(.vertical, 1)
+                    .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+                    .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.white.opacity(0.2), lineWidth: 0.5))
+                Text("Stop").font(.system(size: 11, weight: .medium))
+            }
+            .foregroundStyle(.white.opacity(0.8))
+            .fixedSize()
         }
-        .frame(width: AgentDrivingOverlay.pillWidth,
-               height: modelLine == nil ? AgentDrivingOverlay.pillHeight : AgentDrivingOverlay.pillHeightWithModel)
-        .background(AgentPillBackground(glow: glow))
+        .foregroundStyle(.white)
+        .padding(.horizontal, 16)
+        .frame(height: AgentDrivingOverlay.pillHeight)
         .padding(.top, topPad)
-        .padding(.horizontal, AgentDrivingOverlay.margin)
-        .padding(.bottom, AgentDrivingOverlay.margin)
-        .environment(\.colorScheme, .dark)
-        .animation(.easeInOut(duration: 0.25), value: line)
-        .animation(.easeInOut(duration: 0.25), value: modelLine)
-        .onAppear {
-            guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-            withAnimation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true)) { glow = true }
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(title) \(line). \(modelLine.map { $0 + ". " } ?? "")Press Escape to stop.")
-    }
-}
-
-/// Dark glass with a glowing violet rim, brightest at the lower left and the upper right.
-private struct AgentPillBackground: View {
-    let glow: Bool
-
-    private static let rim = AngularGradient(gradient: Gradient(stops: [
-        .init(color: AgentDrivingColors.violet.opacity(0.45), location: 0),
-        .init(color: AgentDrivingColors.violet.opacity(0.2), location: 0.16),
-        .init(color: AgentDrivingColors.lilac.opacity(0.7), location: 0.40),
-        .init(color: AgentDrivingColors.violet.opacity(0.45), location: 0.55),
-        .init(color: AgentDrivingColors.violet.opacity(0.18), location: 0.70),
-        .init(color: AgentDrivingColors.lilac.opacity(0.7), location: 0.88),
-        .init(color: AgentDrivingColors.violet.opacity(0.45), location: 1)
-    ]), center: .center)
-
-    var body: some View {
-        let shape = Capsule(style: .continuous)
-        ZStack {
-            shape.fill(LinearGradient(colors: [Color(red: 0.045, green: 0.035, blue: 0.09), Color.black],
-                                      startPoint: .top, endPoint: .bottom))
-            // A faint violet light behind the orb.
-            shape.fill(RadialGradient(colors: [AgentDrivingColors.violet.opacity(0.16), .clear],
-                                      center: UnitPoint(x: 0.04, y: 0.5), startRadius: 0, endRadius: 70))
-            // A hairline of glass along the top.
-            shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.12), .white.opacity(0)], startPoint: .top, endPoint: .center),
-                               lineWidth: 0.8)
-            shape.strokeBorder(Self.rim, lineWidth: 1)
-        }
-        .shadow(color: AgentDrivingColors.violet.opacity(glow ? 0.35 : 0.22), radius: glow ? 9 : 6)
-    }
-}
-
-/// Bibbles' own logo in a glowing violet orb.
-private struct AgentOrb: View {
-    let size: CGFloat
-    let glowing: Bool
-
-    var body: some View {
-        ZStack {
-            Circle().fill(RadialGradient(colors: [Color(red: 0.58, green: 0.47, blue: 1.0),
-                                                  Color(red: 0.36, green: 0.22, blue: 0.86),
-                                                  Color(red: 0.16, green: 0.08, blue: 0.42)],
-                                         center: UnitPoint(x: 0.35, y: 0.3), startRadius: 1, endRadius: size * 0.72))
-            Circle().strokeBorder(LinearGradient(colors: [.white.opacity(0.45), .white.opacity(0.05)],
-                                                 startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1)
-            if let logo = BibblesBrandIcon.logo {
-                Image(nsImage: logo)
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: .fit)
-                    .frame(height: size * 0.52)
-            }
-        }
-        .frame(width: size, height: size)
-        .shadow(color: AgentDrivingColors.violet.opacity(glowing ? 0.55 : 0.3), radius: glowing ? 5 : 3)
-        .accessibilityHidden(true)
-    }
-}
-
-/// A violet sound wave: it moves while Bibbles speaks and breathes softly while it's quiet.
-private struct AgentVoiceWave: View {
-    let speaking: Bool
-
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)) { context in
-            let time = context.date.timeIntervalSinceReferenceDate
-            HStack(alignment: .center, spacing: 2) {
-                ForEach(AgentWaveShape.heights.indices, id: \.self) { index in
-                    Capsule()
-                        .fill(LinearGradient(colors: [AgentDrivingColors.lilac, AgentDrivingColors.violet],
-                                             startPoint: .top, endPoint: .bottom))
-                        .frame(width: 2, height: max(2, 16 * AgentWaveShape.level(index, time: time, speaking: speaking)))
-                }
-            }
-        }
-        .accessibilityHidden(true)
+        .background(ActivitySurface())
+        .clipShape(outline)
+        .overlay(outline.stroke(NotchDesign.rim, lineWidth: 1))
+        .animation(reduced ? nil : .easeOut(duration: 0.18), value: line)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(title). \(line). Press Escape to stop.")
     }
 }
 

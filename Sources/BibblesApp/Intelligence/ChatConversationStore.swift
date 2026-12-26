@@ -285,7 +285,7 @@ final class ChatConversationStore: ObservableObject {
         return nil
     }
 
-    func beginScreenQuestion(_ question: String) -> UUID? {
+    func beginScreenQuestion(_ question: String, activity: String = "Looking at your screen…") -> UUID? {
         let text = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !isSending, activityMessage == nil else { return nil }
         if selectedID == nil { createConversation() }
@@ -296,7 +296,7 @@ final class ChatConversationStore: ObservableObject {
             conversations[index].title = String(text.prefix(42))
         }
         conversations[index].updatedAt = Date()
-        activityMessage = "Looking at your screen…"
+        activityMessage = activity
         statusMessage = nil
         persist()
         return id
@@ -777,13 +777,13 @@ enum ChatHTTPError {
         case 429:
             return "Too many requests right now. Wait a few seconds and try again."
         case 529:
-            return "Claude is busy right now. Try again in a few seconds."
+            return "Bibbles is busy right now. Try again in a few seconds."
         case 500..<600:
             return lower.contains("overloaded")
-                ? "Claude is busy right now. Try again in a few seconds."
-                : "Claude had a temporary problem (error \(status)). Try again."
+                ? "Bibbles is busy right now. Try again in a few seconds."
+                : "Bibbles had a temporary problem (error \(status)). Try again."
         default:
-            return detail ?? "Claude couldn't complete the request (error \(status))."
+            return detail ?? "Bibbles couldn't complete the request (error \(status))."
         }
     }
 

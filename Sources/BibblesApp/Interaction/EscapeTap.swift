@@ -88,7 +88,7 @@ final class EscapeTap: @unchecked Sendable {
     func arm(_ on: Bool) -> Bool {
         // An active tap without Accessibility access can stall the keyboard (macOS): never then.
         let allowed = on && AXIsProcessTrusted()
-        if allowed, locked({ tap == nil && (failedAt.map { Date().timeIntervalSince($0) > 60 } ?? true) }) { makeTap() }
+        if allowed, locked({ self.tap == nil && (failedAt.map { Date().timeIntervalSince($0) > 60 } ?? true) }) { makeTap() }
         let (tap, enable, armed) = locked { () -> (CFMachPort?, Bool, Bool) in
             rule.armed = allowed && self.tap != nil
             return (self.tap, rule.armed || rule.holding, rule.armed)

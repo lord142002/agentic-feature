@@ -206,6 +206,8 @@ enum LiveBatch {
                   let tool = toolKeys.compactMap({ object[$0] as? String }).first(where: { tools.contains($0) }) else {
                 return .invalid("Step \(index + 1): give \"tool\": click, type_text, press_keys or scroll.")
             }
+            let actions = Set(toolKeys.compactMap { object[$0] as? String }.filter { tools.contains($0) })
+            guard actions.count == 1 else { return .invalid("Step \(index + 1): give only one action.") }
             let checked = check(tool, object.filter { !toolKeys.contains($0.key) })
             guard let args = checked.args else { return .invalid("Step \(index + 1) (\(tool)): " + checked.problem) }
             steps.append(LiveStep(tool: tool, args: args))
@@ -223,6 +225,11 @@ enum LiveBatch {
         }
         if let other = args.first(where: { $0.key != key && fields.values.contains($0.key) && !blank($0.value) }) {
             return (nil, "it takes only \"\(key)\"; \"\(other.key)\" goes in its own action.")
+        }
+        for (field, value) in args where field != key {
+            if fields.values.contains(field), blank(value) { continue }
+            if ["description", "label", "reason", "note"].contains(field), value is String || value is NSNull { continue }
+            return (nil, "Unexpected field. Supply only the required action argument.")
         }
         guard let value = args[key] as? String, !value.isEmpty else { return (nil, "give \"\(key)\".") }
         switch tool {
@@ -660,6 +667,9 @@ enum LiveDrawing {
         var noStroke = false
         var textAlignment = "center"
         var bold = true
+        /// Exact native oval for an unclipped circle or ellipse. Its points still carry
+        /// the bounds for fitting/repetition; clipping keeps the original sampled outline.
+        var nativeEllipse = false
     }
 
     static let maxStrokes = 160
@@ -697,7 +707,10 @@ enum LiveDrawing {
         guard let list, !list.isEmpty else {
             return .failure(LiveStepProblem("Give a JSON array of shapes, or a scene with viewBox and items."))
         }
-        return parseItems(list, aspect: aspect, allowScene: true)
+        return parseItems(list, aspect: aspect, allowScene: true).flatMap { strokes in
+            let visible = strokes.filter { !LiveDrawingScene.isCanvasBackdrop($0) }
+            return visible.isEmpty ? .failure(LiveStepProblem("The drawing contains only a canvas background.")) : .success(visible)
+        }
     }
 
     static func parseItems(_ list: [[String: Any]], aspect: Double, allowScene: Bool) -> Result<[Stroke], LiveStepProblem> {
@@ -793,7 +806,9 @@ enum LiveDrawing {
                                   fillOpacity: min(max(number(object["fill_opacity"]) ?? 1, 0), 1),
                                   noStroke: (object["stroke"] as? Bool) == false,
                                   textAlignment: (object["align"] as? String ?? "center").lowercased(),
-                                  bold: object["bold"] as? Bool ?? true))
+                                  bold: object["bold"] as? Bool ?? true,
+                                  nativeEllipse: ["circle", "dot", "ellipse", "oval"].contains(kind)
+                                    && points.allSatisfy { $0.x > 0 && $0.x < 1000 && $0.y > 0 && $0.y < 1000 }))
         }
         guard strokes.count <= maxRenderedStrokes else { return .failure(LiveStepProblem("Too many rendered pieces per drawing.")) }
         return .success(strokes)
@@ -834,7 +849,7 @@ enum LiveDrawing {
             let corners = inner == nil ? sides : sides * 2
             return (0..<corners).map { index in
                 let angle = -Double.pi / 2 + rotation + 2 * .pi * Double(index) / Double(corners)
-                let radius = inner != nil && index % 2 == 1 ? r * inner! : r
+                let radius = index.isMultiple(of: 2) ? r : r * (inner ?? 1)
                 return clamp(CGPoint(x: cx + radius * cos(angle), y: cy + radius * aspect * sin(angle)))
             }
         }

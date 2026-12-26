@@ -65,8 +65,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
     }
     @Published private(set) var preview = ScreenPreview()
     @Published private(set) var planSummary = ""
-    /// Bibbles has moved the pointer or typed in this task: from then on the violet frame shows
-    /// and the user is asked to keep hands off (never before, never for a task that doesn't).
+    /// The violet frame appears when the first pointer or keyboard action starts.
     @Published private(set) var takesControl = false
     @Published private(set) var resultSummary = ""
     @Published private(set) var canUndo = false
@@ -367,7 +366,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         switch command {
         case .stop:
             guard isActive else { return false }
-            if phase == .preview { cancel(); result.stopped = true; finish() } else { stop() }
+            stop()
             return true
         case .proceed:
             guard phase == .preview, !preview.isEmpty else { return false }
@@ -485,14 +484,9 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         planRound()
     }
 
-    /// Said as the agent starts working on the screen, until its first step says what it does.
-    static let handsOffLine = "Please keep your hands off the mouse while I work · Esc stops me"
-
-    /// The first step that moves the pointer or types is about to run: say hands off, once a task.
     private func noteControl(_ actions: [ScreenAction]) {
         guard !takesControl, actions.contains(where: \.takesControl) else { return }
         takesControl = true
-        planSummary = Self.handsOffLine
     }
     /// Closed from the island or by voice before it ran (`cancel()`): nothing of it works any more, whatever its phase.
     private(set) var cancelled = false
@@ -1384,7 +1378,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         let roundStarted = Date()
         work = Task { [weak self] in
             let roundResult = await executor.run(actions, in: app) { done, total in
-                self?.phase = .running(done: done, total: total)
+                guard let self, !self.cancelled, self.phase != .stopping else { return }
+                self.phase = .running(done: done, total: total)
             }
             guard let self else { return }
             self.afterRun(roundResult, actions: actions, lines: lines, roundStarted: roundStarted)
@@ -1408,6 +1403,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
 
     /// After a round's steps ran: what they did goes in the history, then the task ends or the next look starts.
     private func afterRun(_ roundResult: ScreenRunResult, actions: [ScreenAction], lines: [String], roundStarted: Date) {
+        guard !cancelled else { return }
         var roundResult = roundResult
         // Esc came while the steps ran: the user stopped it, even before the stop itself got here.
         if roundResult.escaped { stoppedByUser = true }
@@ -1660,7 +1656,8 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
                 screen = now
                 return true
             }) { done, total in
-                self?.phase = .running(done: done, total: total)
+                guard let self, !self.cancelled, self.phase != .stopping else { return }
+                self.phase = .running(done: done, total: total)
             }
             pipeline.executorEnded()
             return result
@@ -1735,7 +1732,7 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
             streamedRun?.cancel()
             work?.cancel()
             phase = .stopping
-        case .looking, .planning:
+        case .looking, .planning, .preview:
             stoppedByUser = true
             work?.cancel()
             result.stopped = true
@@ -2492,6 +2489,11 @@ final class ScreenAgentSession: ObservableObject, Identifiable {
         work?.cancel()
         streamedRun?.cancel()
         executor?.stop()
+        // Closing the task must release the Espresso composer without recording a completed task.
+        if isActive || phase == .stopping {
+            result.stopped = true
+            phase = .done
+        }
     }
 }
 

@@ -37,8 +37,9 @@ final class LiveReplyController {
                               width: size.width, height: size.height), display: true)
         panel.orderFrontRegardless()
         dismissal?.cancel()
+        let readingTime = min(45.0, max(6.0, Double(text.count) / 16))
         dismissal = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(3))
+            try? await Task.sleep(for: .seconds(readingTime))
             guard !Task.isCancelled else { return }
             self?.panel.orderOut(nil)
         }

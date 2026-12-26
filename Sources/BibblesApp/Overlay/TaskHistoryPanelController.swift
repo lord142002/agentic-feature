@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 /// One finished task: what the user asked and what Bibbles did.
@@ -209,7 +210,8 @@ final class TaskHistorySnapshot: ObservableObject {
 /// top centre of the screen, listing the tasks Bibbles has finished.
 @MainActor
 final class TaskHistoryPanelController {
-    static let width: CGFloat = 460
+    static let width: CGFloat = 456
+    private let geometry = HistoryNotchGeometry()
     private let panel: NSPanel
     private let history: TaskHistorySnapshot
     private let pointerIsNearNotch: () -> Bool
@@ -218,6 +220,7 @@ final class TaskHistoryPanelController {
     private var leftAt: Date?
     private var presentationGeneration: UInt64 = 0
     private var presented = false
+    private var countObservation: AnyCancellable?
 
     init(
         store: ChatConversationStore,
@@ -229,6 +232,7 @@ final class TaskHistoryPanelController {
         onShowHelp: @escaping () -> Void,
         onQuit: @escaping () -> Void,
         liveButton: AnyView? = nil,
+        onMode: ((CompanionMode) -> Void)? = nil,
         onVisibilityChanged: @escaping () -> Void
     ) {
         self.history = store.taskHistory
@@ -245,7 +249,7 @@ final class TaskHistoryPanelController {
         panel.hasShadow = true
         // Same layer and Spaces as the notch bar, so it also opens over
         // full-screen apps.
-        panel.level = NotchGeometry.overlayLevel
+        panel.level = NSWindow.Level(rawValue: NotchGeometry.overlayLevel.rawValue + 1)
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.appearance = NSAppearance(named: .darkAqua)
@@ -253,37 +257,42 @@ final class TaskHistoryPanelController {
         // The closures are wrapped so a click first tucks the panel away.
         var hideSelf: () -> Void = {}
         panel.contentView = NotchHostingView(rootView: TaskHistoryView(
-            history: store.taskHistory,
+            history: store.taskHistory, geometry: geometry,
+            onClose: { hideSelf() },
             onOpenItem: { item in hideSelf(); onOpenItem(item) },
             onOpenChat: { hideSelf(); onOpenChat() },
             onNewChat: { hideSelf(); onNewChat() },
             onOpenSettings: { hideSelf(); onOpenSettings() },
             onShowHelp: { hideSelf(); onShowHelp() },
             onQuit: onQuit,
-            liveButton: liveButton
+            liveButton: liveButton, onMode: onMode
         ))
         hideSelf = { [weak self] in self?.hide() }
+        // The first snapshot can arrive after the panel is already on screen.
+        countObservation = history.$items.map(\.count).removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] count in
+            guard let self, self.isVisible, let screen = self.panel.screen else { return }
+            let target = self.historyFrame(on: screen, count: count)
+            if target != self.panel.frame { self.panel.setFrame(target, display: true) }
+        }
+    }
+
+    private func historyFrame(on screen: NSScreen, count: Int) -> CGRect {
+        let height = min(max(150 + CGFloat(count) * 66, 250), 520) + geometry.shape.bridgeHeight
+        return NotchGeometry.edgeFrame(on: screen, width: Self.width, height: height)
     }
 
     var isVisible: Bool { presented && panel.isVisible }
 
-    /// Shows the panel just below `anchor` (the Bibbles bar around the
-    /// notch), or below the top centre of the pointer's screen.
+    /// Attaches the history surface to the top edge of the anchor display.
     func showBelowNotch(anchor: CGRect? = nil) {
         let point = anchor.map { CGPoint(x: $0.midX, y: $0.midY) } ?? NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) ?? NSScreen.main else { return }
-        let count = history.items.count
-        // Header + footer + one row per task, between a compact and a tall panel.
-        let height = min(max(150 + CGFloat(count) * 80, count == 0 ? 250 : 240), min(620, screen.visibleFrame.height - 40))
-        let topInset = max(screen.safeAreaInsets.top, NSStatusBar.system.thickness)
-        let top = anchor.map { $0.minY } ?? (screen.frame.maxY - topInset)
-        let centerX = anchor?.midX ?? screen.frame.midX
-        let target = NSRect(
-            x: (centerX - Self.width / 2).rounded(),
-            y: (top - 6 - height).rounded(),
-            width: Self.width,
-            height: height
-        )
+        geometry.shape = HardwareNotchShape(attached: true,
+                                           bridgeWidth: NotchGeometry.bridgeWidth(on: screen),
+                                           bridgeHeight: NotchGeometry.bridgeHeight(on: screen))
+        let target = historyFrame(on: screen, count: history.items.count)
         leftAt = nil
         presentationGeneration &+= 1
         presented = true
@@ -302,6 +311,7 @@ final class TaskHistoryPanelController {
             panel.animator().alphaValue = 1
             panel.setFrame(target, display: true)
         }
+        checkPointer()
         startWatchingPointer()
         onVisibilityChanged()
     }
@@ -323,6 +333,7 @@ final class TaskHistoryPanelController {
                 guard self.presentationGeneration == generation, self.watchTimer == nil else { return }
                 self.panel.orderOut(nil)
                 self.panel.alphaValue = 1
+                self.panel.ignoresMouseEvents = false
                 self.onVisibilityChanged()
             }
         })
@@ -338,6 +349,7 @@ final class TaskHistoryPanelController {
         guard panel.isVisible else { return }
         panel.orderOut(nil)
         panel.alphaValue = 1
+        panel.ignoresMouseEvents = false
         onVisibilityChanged()
     }
 
@@ -354,7 +366,11 @@ final class TaskHistoryPanelController {
 
     private func checkPointer() {
         guard panel.isVisible else { return }
-        let inside = panel.frame.insetBy(dx: -14, dy: -14).contains(NSEvent.mouseLocation) || pointerIsNearNotch()
+        let pointer = NSEvent.mouseLocation
+        let local = CGPoint(x: pointer.x - panel.frame.minX, y: panel.frame.maxY - pointer.y)
+        let hit = local.y >= (panel.screen?.safeAreaInsets.top ?? 0) && geometry.shape.path(in: CGRect(origin: .zero, size: panel.frame.size)).contains(local)
+        panel.ignoresMouseEvents = !hit
+        let inside = hit || pointerIsNearNotch() || RunLoop.current.currentMode == .eventTracking
         if inside {
             leftAt = nil
         } else if let leftAt {
@@ -367,7 +383,6 @@ final class TaskHistoryPanelController {
 
 /// Colours for the task panel: deep night, soft hairlines, rainbow accent.
 private enum TaskTheme {
-    static let background = Color(red: 0.043, green: 0.047, blue: 0.067)
     static let line = Color.white.opacity(0.08)
     static let rowHighlight = Color.white.opacity(0.05)
     static let rainbowColors: [Color] = [
@@ -378,12 +393,17 @@ private enum TaskTheme {
         Color(red: 0.58, green: 0.95, blue: 0.74)
     ]
     static let rainbow = LinearGradient(colors: rainbowColors, startPoint: .leading, endPoint: .trailing)
-    static let rainbowDown = LinearGradient(colors: [rainbowColors[2], rainbowColors[1], rainbowColors[0], rainbowColors[4]],
-                                            startPoint: .top, endPoint: .bottom)
+}
+
+@MainActor
+private final class HistoryNotchGeometry: ObservableObject {
+    @Published var shape = HardwareNotchShape(attached: true)
 }
 
 private struct TaskHistoryView: View {
     @ObservedObject var history: TaskHistorySnapshot
+    @ObservedObject var geometry: HistoryNotchGeometry
+    let onClose: () -> Void
     let onOpenItem: (TaskHistoryItem) -> Void
     let onOpenChat: () -> Void
     let onNewChat: () -> Void
@@ -392,6 +412,7 @@ private struct TaskHistoryView: View {
     let onQuit: () -> Void
     /// Live mode on/off (developer builds with Live), before Quit.
     let liveButton: AnyView?
+    let onMode: ((CompanionMode) -> Void)?
     @State private var hovered: UUID?
     @State private var filter: Filter = .all
 
@@ -452,7 +473,7 @@ private struct TaskHistoryView: View {
                                 .padding(.top, 10)
                                 .padding(.bottom, 2)
                             ForEach(section.items) { item in
-                                row(item, highlighted: hovered == item.id || (hovered == nil && item.id == list.first?.id))
+                                row(item, highlighted: hovered == item.id)
                                 if item.id != section.items.last?.id {
                                     Rectangle().fill(TaskTheme.line).frame(height: 1).padding(.horizontal, 16)
                                 }
@@ -463,43 +484,64 @@ private struct TaskHistoryView: View {
                 }
             }
             Spacer(minLength: 0)
-            Rectangle().fill(TaskTheme.line).frame(height: 1).padding(.horizontal, 16)
-            footer
+            if onMode == nil {
+                Rectangle().fill(TaskTheme.line).frame(height: 1).padding(.horizontal, 16)
+                footer
+            }
         }
-        .background(RoundedRectangle(cornerRadius: 24, style: .continuous).fill(TaskTheme.background))
-        .overlay(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .padding(.top, geometry.shape.bridgeHeight + 8)
+        .padding(.bottom, 12)
+        .lensPanel(geometry.shape, tint: NotchDesign.lavender)
+        .contentShape(geometry.shape)
         .environment(\.colorScheme, .dark)
     }
 
     private func header(count: Int) -> some View {
-        HStack(spacing: 12) {
-            BibblesBrandMark(size: 30)
-            Text("Task history")
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(.white)
-            if count > 0 {
-                Text("\(count)")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.8))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3)
-                    .background(Color.white.opacity(0.09), in: Capsule())
+        HStack(spacing: 8) {
+            Image(systemName: "clock.arrow.circlepath")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(NotchDesign.lavender)
+                .frame(width: 30, height: 30).lensInset(Circle(), selected: true)
+            if let onMode {
+                Menu {
+                    ForEach(CompanionMode.allCases) { mode in
+                        Button { onMode(mode) } label: { Label(mode.rawValue, systemImage: mode.symbol) }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("Task history").font(.system(size: 16, weight: .semibold))
+                        Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(NotchDesign.primary)
+                    .fixedSize()
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityLabel("Switch mode")
+            } else {
+                Text("Task history").font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(NotchDesign.primary)
             }
-            Spacer()
-            HStack(spacing: 6) {
-                if let liveButton { liveButton }
-                headerButton("power", "Quit Bibbles", onQuit)
-                headerButton("info.circle", "Getting started", onShowHelp)
-                headerButton("slider.horizontal.3", "Settings", onOpenSettings)
-                headerButton("arrow.up.left.and.arrow.down.right", "Open chat", onOpenChat)
+            Text("\(count)")
+                .font(.system(size: 12, weight: .medium).monospacedDigit())
+                .foregroundStyle(NotchDesign.secondary)
+            Spacer(minLength: 8)
+            if let liveButton { liveButton }
+            NotchIconButton(symbol: "square.and.pencil", title: "New chat", action: onNewChat)
+            Menu {
+                Button("Open chat", action: onOpenChat)
+                Button("Settings", action: onOpenSettings)
+                Button("Getting started", action: onShowHelp)
+                Divider()
+                Button("Quit Bibbles", action: onQuit)
+            } label: {
+                Image(systemName: "ellipsis").frame(width: 26, height: 30)
             }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .accessibilityLabel("More options")
+            NotchIconButton(symbol: "chevron.up", title: "Collapse notch", action: onClose)
         }
-        .padding(.horizontal, 18)
-        .padding(.top, 16)
+        .padding(.horizontal, 20)
+        .padding(.top, 8)
         .padding(.bottom, 14)
     }
 
@@ -510,10 +552,10 @@ private struct TaskHistoryView: View {
                 Button { filter = option } label: {
                     Text(option.rawValue)
                         .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(filter == option ? Color.white : Color.white.opacity(0.6))
+                        .foregroundStyle(filter == option ? NotchDesign.lavender : NotchDesign.secondary)
                         .padding(.horizontal, 11)
                         .padding(.vertical, 5)
-                        .background(Capsule().fill(filter == option ? BibblesStyle.accent.opacity(0.28) : Color.white.opacity(0.05)))
+                        .lensInset(Capsule(), selected: filter == option)
                         .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
@@ -522,19 +564,6 @@ private struct TaskHistoryView: View {
         }
         .padding(.horizontal, 18)
         .padding(.bottom, 12)
-    }
-
-    private func headerButton(_ symbol: String, _ label: String, _ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 15, weight: .regular))
-                .foregroundStyle(.white.opacity(0.85))
-                .frame(width: 30, height: 30)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(label)
-        .accessibilityLabel(label)
     }
 
     /// A simple outline icon for what the task was.
@@ -603,12 +632,14 @@ private struct TaskHistoryView: View {
             .padding(.vertical, 14)
             .background(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(highlighted ? TaskTheme.rowHighlight : .clear)
+                    .fill(.clear)
+                    .lensInset(RoundedRectangle(cornerRadius: 14, style: .continuous), selected: true)
+                    .opacity(highlighted ? 1 : 0)
                     .padding(.horizontal, 6)
             )
             .overlay(alignment: .leading) {
                 if highlighted {
-                    Capsule().fill(TaskTheme.rainbowDown).frame(width: 3).padding(.vertical, 8).padding(.leading, 6)
+                    Capsule().fill(NotchDesign.lavender).frame(width: 3).padding(.vertical, 8).padding(.leading, 6)
                 }
             }
             .contentShape(Rectangle())

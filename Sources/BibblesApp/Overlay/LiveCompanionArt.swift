@@ -31,15 +31,9 @@ final class CompanionArt: NSView {
         let box = layoutInfo.badge.offsetBy(dx: shake, dy: 0)
         let center = CGPoint(x: text.isEmpty ? box.midX : box.minX + 14, y: box.midY)
         if phase.hasTarget { drawTarget(layoutInfo.hotspot) }
-        if phase == .listening {
-            for index in 0...1 {
-                let level = reduced ? 0.4 : voice
-                let radius = index == 0 ? 11 + 4 * level : 14 + 7 * level
-                let ring = circle(center, radius)
-                tint.withAlphaComponent((index == 0 ? 0.52 : 0.20) + 0.22 * voice).setStroke()
-                ring.lineWidth = index == 0 ? 1.6 : 1.1
-                ring.stroke()
-            }
+        if text.isEmpty && phase.followsPointer {
+            drawFriend(center)
+            return
         }
         let shell = NSBezierPath(roundedRect: box, xRadius: box.height / 2, yRadius: box.height / 2)
         NSGraphicsContext.saveGraphicsState()
@@ -71,6 +65,53 @@ final class CompanionArt: NSView {
             light?.draw(from: CGPoint(x: x - 20, y: box.midY + 6), to: CGPoint(x: x + 20, y: box.midY - 6), options: [])
             NSGraphicsContext.restoreGraphicsState()
         }
+    }
+
+    private func drawFriend(_ c: CGPoint) {
+        let input = phase == .listening ? voice : 0
+        let lift = reduced ? 0 : input
+        let w = 22 + lift * 3
+        let h = 18 + lift * 6
+        let body = CGRect(x: c.x - w / 2, y: c.y - h / 2, width: w, height: h)
+        let shell = NSBezierPath(roundedRect: body, xRadius: h / 2, yRadius: h / 2)
+        let mint = NSColor(srgbRed: 0.52, green: 1, blue: 0.92, alpha: 1)
+        let lilac = NSColor(srgbRed: 0.78, green: 0.7, blue: 1, alpha: 1)
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()
+        shadow.shadowColor = ink.withAlphaComponent(0.42)
+        shadow.shadowBlurRadius = 3
+        shadow.shadowOffset = NSSize(width: 0, height: -1)
+        shadow.set()
+        ink.setFill()
+        shell.fill()
+        NSGraphicsContext.restoreGraphicsState()
+        if input > 0.04 {
+            let inset = -2 - 3 * lift
+            let halo = NSBezierPath(roundedRect: body.insetBy(dx: inset, dy: inset),
+                                    xRadius: h / 2 - inset, yRadius: h / 2 - inset)
+            mint.withAlphaComponent(0.2 + 0.65 * input).setStroke()
+            halo.lineWidth = 1.5
+            halo.stroke()
+        }
+        let base = lilac.blended(withFraction: input, of: mint) ?? mint
+        NSGradient(colors: [.white, mint, base])?.draw(in: shell, angle: -65)
+        ink.withAlphaComponent(0.55).setStroke()
+        shell.lineWidth = 0.75
+        shell.stroke()
+        ink.setFill()
+        for side: CGFloat in [-1, 1] {
+            let eye = CGRect(x: c.x + side * 4 - 1.15, y: c.y - 0.5, width: 2.3, height: 4.5 + lift)
+            NSBezierPath(roundedRect: eye, xRadius: 1.15, yRadius: 1.15).fill()
+        }
+        let smile = NSBezierPath()
+        smile.move(to: CGPoint(x: c.x - 2, y: c.y - 2))
+        smile.curve(to: CGPoint(x: c.x + 2, y: c.y - 2),
+                    controlPoint1: CGPoint(x: c.x - 1, y: c.y - 4.2 - lift),
+                    controlPoint2: CGPoint(x: c.x + 1, y: c.y - 4.2 - lift))
+        smile.lineCapStyle = .round
+        smile.lineWidth = 1.25
+        ink.setStroke()
+        smile.stroke()
     }
 
     private func circle(_ p: CGPoint, _ radius: CGFloat) -> NSBezierPath {

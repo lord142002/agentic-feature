@@ -231,23 +231,24 @@ final class LiveRealtimeFlowTests: XCTestCase {
         for text in ["Listo.", "There are three flights from Delhi to Goa today."] { XCTAssertTrue(LiveRealtime.how(text).contains("language of the user's latest words")) }
     }
 
-    func testTheVoiceIsTheChosenOne() throws {
-        let before = UserDefaults.standard.string(forKey: LiveVoice.key)
-        defer {
-            UserDefaults.standard.set(before, forKey: LiveVoice.key)
-            LiveVoice.isRefused = false
+    func testAllSessionFormsUseTextAndStreamReplies() {
+        for form in [LiveRealtime.Form.full, .noTranscript, .plain] {
+            let session = LiveRealtime.session(form)
+            XCTAssertEqual(session["output_modalities"] as? [String], ["text"])
+            XCTAssertNil((session["audio"] as? [String: Any])?["output"])
         }
-        func realtime() -> String? { ((LiveRealtime.session(.plain)["audio"] as? [String: Any])?["output"] as? [String: Any])?["voice"] as? String }
-        UserDefaults.standard.removeObject(forKey: LiveVoice.key)
-        XCTAssertEqual(realtime(), "marin")
-        UserDefaults.standard.set("cedar", forKey: LiveVoice.key)
-        XCTAssertEqual(realtime(), "cedar")
-        XCTAssertTrue(LiveVoice.refuses(400, Data("Invalid value for audio.output.voice".utf8)))
-        XCTAssertFalse(LiveVoice.refuses(400, Data("Unknown tool".utf8)))
-        // Refused: the default speaks, and the same reason isn't tried again.
-        LiveVoice.isRefused = true
-        XCTAssertEqual(realtime(), "marin")
-        XCTAssertFalse(LiveVoice.refuses(400, Data("voice".utf8)))
+        var flow = LiveRealtimeFlow()
+        _ = flow.take(["type": "response.created"], now: 0)
+        XCTAssertEqual(flow.take(["type": "response.output_text.delta", "delta": "Hello 👋"], now: 1), [.said("Hello 👋")])
+    }
+
+    func testDirectResultClosesToolWithoutAnotherGeneration() {
+        var flow = LiveRealtimeFlow()
+        _ = asked(&flow, "a")
+        _ = flow.next(now: 2)
+        let events = flow.displayResult("Saved.", moreComes: false, now: 3)
+        XCTAssertEqual((events.last?["item"] as? [String: Any])?["call_id"] as? String, "a")
+        XCTAssertTrue(flow.next(now: 4).isEmpty)
     }
 
     /// What is said while a task runs is passed on or left alone, never answered aloud (25 Dec: "One moment", "Please wait").

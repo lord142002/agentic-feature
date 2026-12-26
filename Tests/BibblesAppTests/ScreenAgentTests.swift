@@ -233,7 +233,8 @@ final class ScreenAgentTests: XCTestCase {
         XCTAssertEqual(plan?.steps.last, .draw(""))
         let strict = ScreenPlanParser.parse(#"{"summary":"s","done":true,"steps":[{"action":"draw","shapes_json":"[{\"shape\":\"pentagon\",\"x\":500,\"y\":500,\"r\":80}]"}]}"#).plan
         XCTAssertEqual(strict?.steps, [.draw(#"[{"shape":"pentagon","x":500,"y":500,"r":80}]"#)])
-        XCTAssertTrue(ScreenAgentPrompt.system(replyLanguage: "").contains("MAKE IT IMPRESSIVE"))
+        let prompt = ScreenAgentPrompt.system(replyLanguage: "")
+        XCTAssertTrue(prompt.contains("draws an illustration, a diagram or marks"))
     }
 
     func testStrictModeNullsAreIgnored() {

@@ -2,7 +2,7 @@
 import XCTest
 @testable import BibblesApp
 
-/// Live's tasks: Haiku 5.5 alone does them.
+/// Live's tasks: the selected worker handles each request.
 @MainActor
 final class LiveMiniTests: XCTestCase {
     // MARK: What Haiku is told
@@ -54,7 +54,7 @@ final class LiveMiniTests: XCTestCase {
 
     private func mini(_ answers: [[[String: Any]]], act: @escaping (String) -> Void = { _ in }, tell: @escaping (String) -> Void,
                       refusal: (status: Int, body: String) = (402, ""), apps: [String] = [],
-                      result: [String: Any] = ["ok": "Clicked"]) -> LiveMiniRun {
+                      result: [String: Any] = ["ok": "Clicked"], sent: @escaping ([String: Any]) -> Void = { _ in }) -> LiveMiniRun {
         var answers = answers
         var timing = LiveMiniRun.Timing()
         timing.quiet = 0.02
@@ -62,7 +62,8 @@ final class LiveMiniTests: XCTestCase {
         return LiveMiniRun(system: "s", tools: LiveMiniWire.tools([["name": "click", "parameters": ["type": "object"]]]),
                            hooks: .init(act: { name, _ in act(name); return name == "get_screen" ? ["controls": "c1"] : result },
                                         cancelStep: {}, picture: { nil },
-                                        send: { _, _, _ in
+                                        send: { data, _, _ in
+                                            sent(try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:])
                                             if answers.isEmpty { return .init(status: refusal.status, data: Data(refusal.body.utf8)) }
                                             let answer: [String: Any] = ["content": answers.removeFirst(), "stop_reason": "end_turn"]
                                             return .init(status: 200, data: try JSONSerialization.data(withJSONObject: answer))
@@ -74,6 +75,66 @@ final class LiveMiniTests: XCTestCase {
 
     private func finish(_ run: LiveMiniRun) async {
         for _ in 0..<200 where run.isWorking { try? await Task.sleep(nanoseconds: 10_000_000) }
+    }
+
+    func testSwitchingWorkerAppliesAtTaskBoundaryOnly() async {
+        var mode = DoppioBrain.sonnet
+        var ids: [String] = []
+        let run = mini([[Self.call()], [Self.text("Saved.")], [Self.text("Ready.")]], tell: { _ in }, sent: { body in
+            ids.append(body["model"] as? String ?? "")
+            mode = .haiku
+        })
+        run.brain = { mode }
+        run.heard("save my work", whole: true)
+        run.delegated("first")
+        await finish(run)
+        run.heard("what is on the screen", whole: true)
+        run.delegated("second")
+        await finish(run)
+        XCTAssertEqual(ids, ["claude-sonnet-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"])
+    }
+
+    func testOnlyManualChoicesAndLegacyAutoDefaultsToHaiku() {
+        XCTAssertEqual(DoppioBrain.allCases, [.haiku, .sonnet])
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: DoppioBrain.key)
+        defer { defaults.set(previous, forKey: DoppioBrain.key) }
+        defaults.removeObject(forKey: DoppioBrain.key)
+        XCTAssertEqual(DoppioBrain.selected, .haiku)
+        defaults.set("auto", forKey: DoppioBrain.key)
+        XCTAssertEqual(DoppioBrain.selected, .haiku)
+    }
+
+    func testChargesTheActualWorkerIncludingCacheAndLongContext() {
+        let input = ["input_tokens": 100, "cache_read_input_tokens": 9000, "cache_creation_input_tokens": 900, "output_tokens": 50]
+        XCTAssertEqual(LiveMiniUsage(input).cost, 0.00385, accuracy: 1e-9)
+        XCTAssertEqual(LiveMiniUsage(["input_tokens": 100001], model: ModelCatalog.haiku55).cost, 0.0500005, accuracy: 1e-9)
+        XCTAssertEqual(LiveMiniUsage(["input_tokens": 100001]).cost, 0.200002, accuracy: 1e-9)
+    }
+
+    func testDrawingFailureDoesNotRepeatOrBlockNextRequest() async {
+        var calls: [String] = [], reports: [String] = []
+        let run = mini([], act: { calls.append($0) }, tell: { reports.append($0) }, result: ["error": "No canvas"])
+        for request in ["draw a guitar", "clear drawings", "draw an atom"] {
+            run.heard(request, whole: true)
+            run.delegated(request)
+            await finish(run)
+        }
+        XCTAssertEqual(calls, ["illustrate", "clear_drawing", "illustrate"])
+        XCTAssertEqual(reports, Array(repeating: "No canvas", count: 3))
+    }
+
+    func testSpokenDiagramSkipsScreenLookupAndSpeaksTheExplanation() async {
+        var steps: [String] = [], told: [String] = []
+        let run = mini([], act: { steps.append($0) }, tell: { told.append($0) },
+                       result: ["ok": "Drawn", "explanation": "The iris surrounds the pupil."])
+        run.heard("hello", whole: true)
+        run.said("Hello!")
+        run.heard("draw an eye diagram", whole: true)
+        run.delegated("diagram")
+        await finish(run)
+        XCTAssertEqual(steps, ["illustrate"])
+        XCTAssertEqual(told, ["The iris surrounds the pupil."])
     }
 
     func testHaikuDoesTheStepAndTheVoiceSaysTheAnswer() async {
@@ -104,7 +165,7 @@ final class LiveMiniTests: XCTestCase {
             run.heard("Safari kholo")
             run.delegated("d2")
             await finish(run)
-            XCTAssertEqual(told.last, LiveAnswer.done, "it goes on")
+            XCTAssertEqual(told.last, "Opened Safari ✓", "it goes on")
         }
     }
 
@@ -115,7 +176,7 @@ final class LiveMiniTests: XCTestCase {
         run.delegated("d1")
         await finish(run)
         XCTAssertEqual(steps, ["open_app"])
-        XCTAssertEqual(told, [LiveAnswer.done], "a word is enough for that")
+        XCTAssertEqual(told, ["Opened Safari ✓"])
     }
 
     func testTheFinalWordsComeWithTheLastStepOnlyIfItWorked() async {
@@ -185,7 +246,7 @@ final class LiveMiniTests: XCTestCase {
     }
 
     func testHaikusTokensHaveTheirPrice() {
-        let usage = LiveMiniUsage(["input_tokens": 100, "cache_read_input_tokens": 9_000, "cache_creation_input_tokens": 900, "output_tokens": 50])
+        let usage = LiveMiniUsage(["input_tokens": 100, "cache_read_input_tokens": 9_000, "cache_creation_input_tokens": 900, "output_tokens": 50], model: ModelCatalog.haiku55)
         XCTAssertEqual(usage.cost, 0.000_237_5, accuracy: 0.000_000_1)
         var bill = LiveTaskBill()
         bill.add(usage, seconds: 1)

@@ -459,7 +459,8 @@ final class LiveFlowTests: XCTestCase {
         guard case .failure = LiveDrawing.parse(#"[{"shape":"circle"}]"#) else { return XCTFail("a circle needs its centre") }
         guard case .failure = LiveDrawing.parse(#"[{"shape":"blob","x":1,"y":1}]"#) else { return XCTFail("unknown shape") }
         XCTAssertEqual(LiveDrawingOverlay.stagger(count: 1), 0)
-        XCTAssertEqual(LiveDrawingOverlay.stagger(count: 30), 0.2, accuracy: 0.001, "about 6 s for a whole diagram")
+        XCTAssertLessThanOrEqual(LiveDrawingOverlay.stagger(count: 30) * 29, 0.71)
+        XCTAssertLessThanOrEqual(LiveDrawingOverlay.stagger(count: 600) * 599, 0.71)
     }
 
     func testDesktopMode() {

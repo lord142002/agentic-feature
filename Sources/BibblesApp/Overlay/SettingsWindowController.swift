@@ -174,13 +174,6 @@ final class SettingsModel: ObservableObject {
             }
         }
     }
-    @Published var modelPreference = ClaudeAPI.preference
-
-    func setModelPreference(_ preference: ClaudeAPI.ModelPreference) {
-        ClaudeAPI.preference = preference
-        modelPreference = preference
-    }
-
     private var sectionObserver: NSObjectProtocol?
 
     init(actions: SettingsActions) {
@@ -204,7 +197,6 @@ final class SettingsModel: ObservableObject {
         dictationMode = DictationPreferences().mode
         vocabularyCount = SpeechVocabularyStore().terms.count
         permissions = PermissionService.snapshot()
-        modelPreference = ClaudeAPI.preference
     }
 
     func setLaunchAtLogin(_ on: Bool) {
@@ -1508,14 +1500,16 @@ private struct GeneralPage: View {
                         .toggleStyle(.switch).labelsHidden()
                 }
                 RowDivider()
-                SettingRow(title: "Task history at the notch",
-                           detail: "Hover the Bibbles bar around the notch to see what Bibbles has done. Hidden in full-screen apps.") {
+                SettingRow(title: "Bibbles at the notch",
+                           detail: "Hover the notch to open Bibbles. Hidden in full-screen apps.") {
                     Toggle("", isOn: Binding(get: { model.notchHistory }, set: { on in
                         model.notchHistory = on
                         model.actions.setNotchHistory(on)
                     }))
                     .toggleStyle(.switch).labelsHidden()
                 }
+                RowDivider()
+                NotchMarkPicker()
                 RowDivider()
                 SettingRow(title: "Icon in the menu bar",
                            detail: model.notchHistory
@@ -1559,49 +1553,8 @@ private struct GeneralPage: View {
     }
 }
 
-extension GeneralPage {
-    func qualityRow(_ preference: ClaudeAPI.ModelPreference, _ title: String, _ detail: String) -> some View {
-        // Fixed on Auto: every option is shown, none can be changed.
-        let selected = preference == .auto
-        return Button { model.setModelPreference(preference) } label: {
-            HStack(spacing: 14) {
-                ZStack {
-                    Circle()
-                        .strokeBorder(selected ? BibblesStyle.accent : Color.white.opacity(0.3), lineWidth: 1.5)
-                        .frame(width: 22, height: 22)
-                    if selected {
-                        Circle().fill(BibblesStyle.accent).frame(width: 22, height: 22)
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(.white)
-                    }
-                }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white)
-                    Text(detail)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(.white.opacity(0.5))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer()
-            }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .allowsHitTesting(false)
-    }
-}
-
 private struct VoicePage: View {
     @ObservedObject var model: SettingsModel
-    #if BIBBLES_DEVELOPER
-    @AppStorage(LiveVoice.key) private var liveVoice = LiveVoice.marin
-    @StateObject private var sample = LiveVoiceSample()
-    #endif
     private let speeds: [Double] = [0.75, 1.0, 1.25, 1.5]
     private let columns = [GridItem(.adaptive(minimum: 140, maximum: 200), spacing: 14)]
 
@@ -1656,24 +1609,6 @@ private struct VoicePage: View {
                 .font(.system(size: 12)).foregroundStyle(.white.opacity(0.45))
                 .padding(.leading, 6).padding(.top, 12).padding(.bottom, 22)
 
-            #if BIBBLES_DEVELOPER
-            SectionLabel(text: "Live voice")
-            LazyVGrid(columns: columns, spacing: 14) {
-                ForEach(LiveVoice.allCases) { voice in liveVoiceCard(voice) }
-            }
-            .onDisappear { sample.stop() }
-            if let message = sample.message {
-                Label(message, systemImage: "exclamationmark.triangle.fill")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(Color.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.leading, 6).padding(.top, 12)
-            }
-            Text("For Live, from the next time you start it. The first sample of a voice uses your OpenAI key; after that it plays from this Mac.")
-                .font(.system(size: 12)).foregroundStyle(.white.opacity(0.45))
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.leading, 6).padding(.top, 12).padding(.bottom, 22)
-            #endif
 
             SectionLabel(text: "Check")
             Card {
@@ -1694,18 +1629,6 @@ private struct VoicePage: View {
         }
     }
 
-    #if BIBBLES_DEVELOPER
-    private func liveVoiceCard(_ voice: LiveVoice) -> some View {
-        let isLoading = sample.playing == voice && sample.isLoading
-        var info = VoiceStyle.info(for: voice)
-        if isLoading { info.tagline = "Loading…" }
-        return card(info, title: voice.title, selected: liveVoice == voice, playing: sample.playing == voice && !isLoading) {
-            liveVoice = voice
-            LiveVoice.isRefused = false
-            sample.play(voice)
-        }
-    }
-    #endif
 
     private func card(_ info: (symbol: String, tagline: String, color: Color), title: String, selected: Bool, playing: Bool,
                       action: @escaping () -> Void) -> some View {
@@ -1758,17 +1681,6 @@ private struct VoicePage: View {
 }
 
 private enum VoiceStyle {
-    #if BIBBLES_DEVELOPER
-    static func info(for voice: LiveVoice) -> (symbol: String, tagline: String, color: Color) {
-        switch voice {
-        case .marin: return ("water.waves", "Default", Color(red: 0.38, green: 0.86, blue: 0.82))
-        case .cedar: return ("tree.fill", "Tap to hear", Color(red: 0.49, green: 0.85, blue: 0.6))
-        case .coral: return ("fish.fill", "Tap to hear", Color(red: 0.996, green: 0.49, blue: 0.56))
-        case .sage: return ("leaf.fill", "Tap to hear", Color(red: 0.72, green: 0.82, blue: 0.5))
-        case .ash: return ("flame.fill", "Tap to hear", Color(red: 1.0, green: 0.74, blue: 0.38))
-        }
-    }
-    #endif
 
     static func info(for id: String) -> (symbol: String, tagline: String, color: Color) {
         switch id {
@@ -1937,7 +1849,11 @@ private struct ShortcutsPage: View {
             Card {
                 shortcut("Close", "Close Bibbles' answer, chat or drawings.", ["esc"])
                 RowDivider()
-                shortcut("Task history", "Hover the Bibbles bar around the notch.", ["notch"])
+                #if BIBBLES_DEVELOPER
+                shortcut("Task history", "Hover the notch and select the clock.", ["notch"])
+                #else
+                shortcut("Task history", "Hover the notch.", ["notch"])
+                #endif
             }
         }
     }
@@ -2198,14 +2114,7 @@ private struct AppLogoTile: View {
 private struct DeveloperPage: View {
     @ObservedObject private var controls = DeveloperControls.shared
     @State private var detailsDraft = MyDetailsStore.load()
-    /// Jev sizes each agent task and the size picks the planner.
-    @AppStorage(AgentSize.enabledKey) private var agentSizing = true
-    @AppStorage(AgentSize.small.modelKey) private var agentLightModel = AgentSize.small.defaultModel.id
-    @AppStorage(AgentSize.medium.modelKey) private var agentMediumModel = AgentSize.medium.defaultModel.id
-    /// Help for a stuck part of an agent task: the help model and its backup.
     @AppStorage(AgentHelp.key) private var agentHelp = true
-    @AppStorage(AgentHelp.modelKey) private var agentHelpModel = AgentHelp.defaultModel.id
-    @AppStorage(AgentHelp.backupKey) private var agentHelpBackup = AgentHelp.defaultBackup.id
     @AppStorage(AgentNarration.key) private var agentNarration = true
     @AppStorage(ScreenVerifier.key) private var checkTaskAtEnd = true
 
@@ -2234,7 +2143,7 @@ private struct DeveloperPage: View {
             }
             SectionLabel(text: "Agents")
             Card {
-                toggleRow("AI Agents (Files)",
+                toggleRow("Espresso Mode (Files)",
                           "Requests like \"Clean up my Downloads folder\" or \"Organize my screenshots by month\" (any language) plan rules with one AI call, show a preview, change nothing before Start, and can be undone for 30 minutes. Local mode only for now. Off: today's behaviour.",
                           isOn: controls.filesAgent, set: { controls.setFilesAgent($0) })
                 if controls.filesAgent && !controls.localMode {
@@ -2243,11 +2152,11 @@ private struct DeveloperPage: View {
                         .padding(.bottom, 16)
                 }
                 RowDivider()
-                toggleRow("AI Agents (Screen)",
+                toggleRow("Espresso Mode (Screen)",
                           "Requests like \"Click Export and save it as a PDF\" or \"Fill in this sign-up form with my details\" act in the app you're using, after a preview and Start. It never presses Submit, Sign up, Send, Pay, Buy or Delete, and never fills passwords, cards or IDs. \"With my details\" is matched on this Mac with no AI. Other requests need Local mode.",
                           isOn: controls.screenAgent, set: { controls.setScreenAgent($0) })
                 RowDivider()
-                toggleRow("AI Agents (Apps & windows)",
+                toggleRow("Espresso Mode (Apps & windows)",
                           "Requests like \"Put Slack on the left and Chrome on the right\", \"Quit everything except Xcode\" or \"Set up my coding workspace\" open, quit, hide and arrange apps after a preview and Start. It never force-quits (apps can still ask to save), never quits Finder or Bibbles, and Undo puts apps and windows back for 30 minutes. Moving windows needs Accessibility access. Local mode only for now.",
                           isOn: controls.appsAgent, set: { controls.setAppsAgent($0) })
                 RowDivider()
@@ -2311,8 +2220,8 @@ private struct DeveloperPage: View {
                           "Finds the request anywhere in long speech: splits it into clauses, ignores filler words (uh, um, äh, えっと…) and negations like \"I can't write today\". Routing only; your words are sent unchanged.",
                           isOn: controls.keywordImprovements, set: { controls.setKeywordImprovements($0) })
                 RowDivider()
-                toggleRow("AI Router (Haiku)",
-                          "On for everyone. When keywords can't decide, Claude Haiku labels the request (write, fix, screen, search…) through the Bibbles server. Sends only the words and on/off flags, never screenshots, files or selected text. Used at ≥ 0.75 confidence; otherwise, or after 1.5 s, keywords decide.",
+                toggleRow("Bibbles routing",
+                          "On for everyone. When keywords can't decide, Bibbles classifies the request (write, fix, screen, search…) through the Bibbles server. Sends only the words and on/off flags, never screenshots, files or selected text. Used at ≥ 0.75 confidence; otherwise, or after 1.5 s, keywords decide.",
                           isOn: controls.aiRouter, set: { controls.setAIRouter($0) })
             }
             SectionLabel(text: "API keys (local testing)")
@@ -2348,82 +2257,37 @@ private struct DeveloperPage: View {
                     .padding(.bottom, 16)
                 }
             }
-            SectionLabel(text: "Models (local testing)")
+            SectionLabel(text: "Bibbles tasks")
             Card {
-                SettingRow(title: "Jev picks the agent model",
-                           detail: "Jev sizes each agent task and the size picks the model below: light or medium. No backup model for them. "
-                               + (AgentSize.locked ? "" : "Off: the agent planner and screen agent models further down.")) {
-                    Toggle("", isOn: AgentSize.locked ? .constant(true) : $agentSizing).toggleStyle(.switch).labelsHidden()
-                        .disabled(AgentSize.locked)
-                        .accessibilityLabel("Jev picks the agent model")
-                }
-                RowDivider()
-                agentModelRow(title: "Light tasks", size: .small, detail: "One or two simple steps: open an app, a sum in Calculator, move files.",
-                              selection: AgentSize.locked ? .constant(AgentSize.small.model.id) : $agentLightModel,
-                              enabled: agentSizing && !AgentSize.locked)
-                RowDivider()
-                agentModelRow(title: "Medium tasks", size: .medium, detail: "A few steps in one app, or reading something short and acting on it.",
-                              selection: AgentSize.locked ? .constant(AgentSize.medium.model.id) : $agentMediumModel,
-                              enabled: agentSizing && !AgentSize.locked)
-                RowDivider()
                 SettingRow(title: "Help when stuck",
                            detail: "Where a task gets stuck (a loop, the same click again, two looks that went wrong, or 5 looks on one part of "
-                               + "its plan; 4 on a light task), the help model plans until that part is done, then the task's own model goes on. "
-                               + "A light task first moves up to the medium model. The second time in a task, the help plans the rest of it.") {
+                               + "its plan; 4 on a light task), Bibbles tries a different approach to finish that part. "
+                               + "If it gets stuck again, Bibbles replans the remaining steps.") {
                     Toggle("", isOn: AgentSize.locked ? .constant(true) : $agentHelp).toggleStyle(.switch).labelsHidden()
                         .disabled(AgentSize.locked)
                         .accessibilityLabel("Help when stuck")
                 }
                 RowDivider()
-                pickerRow(title: "Help model", detail: "Plans the looks of a part the task's model got stuck on, at medium thinking.",
-                          choices: AgentHelp.choices, used: AgentHelp.model.id,
-                          selection: AgentSize.locked ? .constant(AgentHelp.model.id) : $agentHelpModel,
-                          enabled: agentHelp && !AgentSize.locked)
-                RowDivider()
-                pickerRow(title: "Help backup", detail: "When the help model is busy, out of credit or gives no usable answer, and when you tap Keep trying.",
-                          choices: AgentHelp.choices, used: AgentHelp.backup.id,
-                          selection: AgentSize.locked ? .constant(AgentHelp.backup.id) : $agentHelpBackup,
-                          enabled: agentHelp && !AgentSize.locked)
-                Text(lockedModelsNote
-                     + "Gemini 4 Neon and Hydrogen use your OpenRouter key only (never Google straight). Other Gemini models use the Vertex key when saved, else your Gemini key. "
-                     + "GPT models use your OpenAI key when saved, else OpenRouter. Haiku and Sonnet use your Anthropic key. "
-                     + "Sol and Gemini always think a little (low); Terra and Luna think at medium on medium tasks. A stuck task thinks at medium, and so does the help.")
-                    .font(.system(size: 12)).foregroundStyle(.white.opacity(0.45))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 22)
-                    .padding(.bottom, 12)
-                RowDivider()
                 SettingRow(title: "Say each step out loud",
                            detail: "While Bibbles works on the screen it says what it does next (\"I'll open Highlight Cells Rules.\"), as the notch shows it, and the result at the end. "
-                               + "Uses Bibbles' voice: your Gemini key first, then OpenRouter, then your OpenAI key (a fraction of a cent a line). Off: the notch still shows each step.") {
+                               + "Uses your saved voice credentials. Off: the notch still shows each step.") {
                     Toggle("", isOn: $agentNarration).toggleStyle(.switch).labelsHidden()
                         .accessibilityLabel("Say each step out loud")
                 }
                 RowDivider()
                 SettingRow(title: "Check the result at the end",
-                           detail: "On: when an agent task says it's done, another model compares the screen with your request before Done "
-                               + "(GPT-6.2 Sol decides; GPT-6 Luna judges too, for the log only). A part it sees wrong is fixed, and "
+                           detail: "On: when an agent task says it's done, Bibbles compares the screen with your request "
+                               + "before marking it complete. A part it sees wrong is fixed, and "
                                + "a part it can't see gets one look closer. About 1 to 3 cents a task. Off: no check, the task ends "
                                + "when the agent says it's done, which is cheaper and quicker but nothing confirms the result.") {
                     Toggle("", isOn: $checkTaskAtEnd).toggleStyle(.switch).labelsHidden()
                         .accessibilityLabel("Check the result at the end")
                 }
-                RowDivider()
-                // While the agent's models are locked, its older pickers are hidden: agent tasks never use them.
-                ForEach(Array(ModelFeature.allCases.filter { !(AgentSize.locked && Self.agentFeatures.contains($0)) }.enumerated()),
-                        id: \.element) { index, feature in
-                    if index > 0 { RowDivider() }
-                    modelRow(feature)
-                }
-                Text("Pinned IDs, verified \(ModelCatalog.verifiedOn) (docs/MODELS.md). Used only in Local mode; model choices are saved on this Mac, keys never are.")
-                    .font(.system(size: 12)).foregroundStyle(.white.opacity(0.45))
-                    .padding(.horizontal, 22)
-                    .padding(.bottom, 16)
             }
             SectionLabel(text: "Local mode cost log")
             Card {
                 SettingRow(title: "Estimated cost",
-                           detail: "\(controls.costCount) Local mode requests, about \(ModelCatalog.formatted(controls.costTotal)) in total (tokens × the price table in docs/MODELS.md). Feature, model, tokens and time only, never your words.") {
+                           detail: "\(controls.costCount) Local mode requests, about \(ModelCatalog.formatted(controls.costTotal)) in total. Feature, tokens and time only, never your words.") {
                     HStack(spacing: 10) {
                         PillButton(title: "Copy") { controls.copyCostLog() }
                         PillButton(title: "Clear") { controls.clearCostLog() }
@@ -2455,60 +2319,6 @@ private struct DeveloperPage: View {
             }
         }
         .onAppear { controls.refresh() }
-    }
-
-    /// The model pickers agent tasks used before Jev sized them.
-    private static let agentFeatures: Set<ModelFeature> = [.agentPlanner, .agentBackup, .screenAgent]
-
-    /// What the agent's models are fixed to, while they are locked.
-    private var lockedModelsNote: String {
-        guard AgentSize.locked else { return "" }
-        return "Fixed for agent tasks, so none changes by mistake: light \(AgentSize.small.model.name), medium \(AgentSize.medium.model.name), "
-            + "help \(AgentHelp.model.name), help backup \(AgentHelp.backup.name). "
-    }
-
-    /// One size's model for agent tasks (Settings → Developer → Models).
-    private func agentModelRow(title: String, size: AgentSize, detail: String, selection: Binding<String>, enabled: Bool) -> some View {
-        pickerRow(title: title, detail: detail, choices: size.choices, used: size.model.id, selection: selection, enabled: enabled)
-    }
-
-    /// A model picker for agent tasks. A pick no longer offered (Gemini 3.8 Flash on medium) shows the model used.
-    private func pickerRow(title: String, detail: String, choices: [ModelChoice], used: String, selection: Binding<String>,
-                           enabled: Bool) -> some View {
-        let shown = Binding(get: { choices.contains { $0.id == selection.wrappedValue } ? selection.wrappedValue : used },
-                            set: { selection.wrappedValue = $0 })
-        return SettingRow(title: title, detail: detail) {
-            Picker("", selection: shown) {
-                ForEach(choices, id: \.id) { model in
-                    Text(model.name).tag(model.id)
-                }
-            }
-            .labelsHidden()
-            .frame(width: 240)
-            .disabled(!enabled)
-            .accessibilityLabel(title)
-        }
-    }
-
-    /// One feature's model picker, with its price per million tokens.
-    private func modelRow(_ feature: ModelFeature) -> some View {
-        let choices = ModelCatalog.choices(for: feature)
-        let selected = controls.models[feature] ?? ModelCatalog.defaultChoice(for: feature).id
-        let current = choices.first { $0.id == selected } ?? choices[0]
-        let price = current.inputPerMillion < 0
-            ? "price of the model it picks (in the cost log)"
-            : "$\(String(format: "%g", current.inputPerMillion)) in / $\(String(format: "%g", current.outputPerMillion)) out per million tokens"
-        return SettingRow(title: feature.title, detail: "\(current.id) · \(price)") {
-            Picker("", selection: Binding(get: { selected }, set: { controls.selectModel($0, for: feature) })) {
-                ForEach(choices) { choice in
-                    Text(choice.name + (choice == ModelCatalog.defaultChoice(for: feature) ? " (default)" : "")).tag(choice.id)
-                }
-            }
-            .labelsHidden()
-            .frame(width: 210)
-            .disabled(choices.count < 2)
-            .accessibilityLabel("\(feature.title) model")
-        }
     }
 
     /// One provider key: name, use, status (last 4 characters only) and

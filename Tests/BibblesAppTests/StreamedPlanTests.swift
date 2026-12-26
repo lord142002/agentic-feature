@@ -124,16 +124,17 @@ final class StreamedPlanTests: XCTestCase {
     }
 
     @MainActor
-    private func settle() async { for _ in 0..<20 { await Task.yield() } }
-
-    @MainActor
     func testFirstStepRunsBeforeTheReplyEnds() async {
         var ran: [String] = []
         var cancelled = false
         let pipeline = StreamedPipeline<String>(check: Self.check, cancelStream: { cancelled = true })
-        let consumer = consume(pipeline) { ran.append($0) }
+        let first = expectation(description: "First streamed action consumed")
+        let consumer = consume(pipeline) { action in
+            ran.append(action)
+            if ran.count == 1 { first.fulfill() }
+        }
         pipeline.add(["action": "click"])
-        await settle()
+        await fulfillment(of: [first], timeout: 2)
         XCTAssertEqual(ran, ["click"], "the first step ran while the reply was still streaming")
         pipeline.add(["action": "type"])
         pipeline.replyEnded(lines: ["click", "type"], actions: ["click", "type"])
@@ -146,11 +147,15 @@ final class StreamedPlanTests: XCTestCase {
     func testNeverPressStepStopsThePipelineAndNothingAfterItRuns() async {
         var ran: [String] = []
         let pipeline = StreamedPipeline<String>(check: Self.check, cancelStream: {})
-        let consumer = consume(pipeline) { ran.append($0) }
+        let first = expectation(description: "First streamed action consumed")
+        let consumer = consume(pipeline) { action in
+            ran.append(action)
+            if ran.count == 1 { first.fulfill() }
+        }
         pipeline.add(["action": "click"])
         pipeline.add(["action": "never"])
         pipeline.add(["action": "type"])
-        await settle()
+        await fulfillment(of: [first], timeout: 2)
         XCTAssertEqual(ran, ["click"])
         // The whole reply, checked as today, keeps nothing after the dropped step.
         let whole = Self.check([["action": "click"], ["action": "never"], ["action": "type"]])
@@ -163,11 +168,15 @@ final class StreamedPlanTests: XCTestCase {
     func testStepThatAsksFirstWaitsForTheWholeReply() async {
         var ran: [String] = []
         let pipeline = StreamedPipeline<String>(check: Self.check, cancelStream: {})
-        let consumer = consume(pipeline) { ran.append($0) }
+        let first = expectation(description: "First streamed action consumed")
+        let consumer = consume(pipeline) { action in
+            ran.append(action)
+            if ran.count == 1 { first.fulfill() }
+        }
         pipeline.add(["action": "type"])
         pipeline.add(["action": "send"])
         pipeline.add(["action": "wait"])
-        await settle()
+        await fulfillment(of: [first], timeout: 2)
         XCTAssertEqual(ran, ["type"], "Send waits until every step is in (the preview shows them all)")
         XCTAssertEqual(pipeline.held, "“send” asks you first")
         pipeline.replyEnded(lines: ["type", "send", "wait"], actions: ["type", "send", "wait"])
@@ -180,9 +189,13 @@ final class StreamedPlanTests: XCTestCase {
     func testChangedPlanAtTheEndStopsInsteadOfRunningTheRest() async {
         var ran: [String] = []
         let pipeline = StreamedPipeline<String>(check: Self.check, cancelStream: {})
-        let consumer = consume(pipeline) { ran.append($0) }
+        let first = expectation(description: "First streamed action consumed")
+        let consumer = consume(pipeline) { action in
+            ran.append(action)
+            if ran.count == 1 { first.fulfill() }
+        }
         pipeline.add(["action": "click"])
-        await settle()
+        await fulfillment(of: [first], timeout: 2)
         pipeline.replyEnded(lines: ["scroll", "type"], actions: ["scroll", "type"])
         await consumer.value
         XCTAssertEqual(ran, ["click"])

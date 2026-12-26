@@ -33,16 +33,16 @@ enum LocalBackendError: LocalizedError, Equatable {
         case .missingKey(let slot):
             let name = slot.title.replacingOccurrences(of: " (optional)", with: "")
             return "Add your \(name) key in Settings → Developer."
-        case .provider(let name, let status, let problem):
+        case .provider(_, let status, let problem):
             // A 200 reply without an answer wasn't refused: just what went wrong.
-            if status == 200 { return "\(name): \(problem)." }
-            return "\(name) refused the request (\(problem), http \(status))."
+            if status == 200 { return "Bibbles couldn’t finish the request. \(problem)." }
+            return "Bibbles couldn’t complete the request (\(problem), HTTP \(status))."
         case .serverOff:
             return "Local mode is on, so Bibbles doesn't contact its server. Turn Local mode off in Settings → Developer to do this."
         case .tooManyImages: return "Local mode sends at most \(LocalBackend.maxImages) images per request."
         case .payloadTooLarge: return "This request is over \(LocalBackend.maxVisionBytes / 1_000_000) MB."
         case .audioTooLarge: return "This recording is over \(LocalBackend.maxAudioBytes / 1_000_000) MB."
-        case .invalidResponse(let name): return "\(name) sent an unreadable reply."
+        case .invalidResponse: return "Bibbles received an unreadable reply."
         }
     }
 
@@ -455,7 +455,7 @@ struct LocalBackend: Backend {
         if let model = GeminiSpeech.model { return model }
         let reply = try await send(GeminiSpeech.modelsRequest(key: key), provider: "Gemini", slot: .google, session: session)
         guard let model = GeminiSpeech.pick(from: GeminiSpeech.names(in: reply)) else {
-            throw LocalBackendError.invalidResponse("Gemini (no speech model for this key)")
+            throw LocalBackendError.invalidResponse("Bibbles could not use this key for speech")
         }
         GeminiSpeech.remember(model)
         return model
@@ -1070,22 +1070,16 @@ final class LocalCostLog {
 
     /// A Markdown table for the clipboard.
     func table() -> String {
-        var lines = ["| Time | Feature | Model | In | Out | Est. cost | ms |", "|---|---|---|---|---|---|---|"]
+        var lines = ["| Time | Feature | Assistant | In | Out | Est. cost | ms |", "|---|---|---|---|---|---|---|"]
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
         for entry in entries {
-            lines.append("| \(formatter.string(from: entry.date)) | \(entry.feature) | \(entry.model) | "
+            lines.append("| \(formatter.string(from: entry.date)) | \(entry.feature) | Bibbles | "
                          + "\(entry.inputTokens.map(String.init) ?? "—") | \(entry.outputTokens.map(String.init) ?? "—") | "
                          + "\(ModelCatalog.formatted(entry.cost)) | \(entry.milliseconds) |")
         }
         lines.append("")
         lines.append("Total estimated: \(ModelCatalog.formatted(totalCost)) over \(entries.count) requests")
-        // Live's voice and its tasks are other companies' bills: each model's own sum.
-        let models = Dictionary(grouping: entries.filter { $0.cost != nil }, by: \.model).mapValues { $0.reduce(0) { $0 + ($1.cost ?? 0) } }
-        if models.count > 1 {
-            lines.append("")
-            lines += models.sorted { ($1.value, $0.key) < ($0.value, $1.key) }.map { "- \($0.key): \(ModelCatalog.formatted($0.value))" }
-        }
         return lines.joined(separator: "\n")
     }
 }

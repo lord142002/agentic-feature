@@ -52,7 +52,8 @@ final class CommandAgentTests: XCTestCase {
         XCTAssertEqual(BibblesTimers.cancelAll().message, "No timer is running")
     }
 
-    func testBrightnessCanBeSetToAPercentage() {
+    @MainActor
+    func testBrightnessCanBeSetToAPercentage() async {
         let schema = CommandAgent.tools.first { $0["name"] as? String == "set_brightness" }?["input_schema"] as? [String: Any]
         XCTAssertNotNil((schema?["properties"] as? [String: Any])?["level"])
         // The keys' 16 steps, and never all the way to a dark screen.

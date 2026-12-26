@@ -11,8 +11,27 @@ enum BibblesMain {
         let application = NSApplication.shared
         let delegate = BibblesApplicationDelegate()
         application.delegate = delegate
+        application.mainMenu = makeMainMenu()
         application.setActivationPolicy(.accessory)
         application.run()
+    }
+
+    /// Route editing shortcuts to the focused field or text selection in Bibbles' panels.
+    private static func makeMainMenu() -> NSMenu {
+        let menu = NSMenu()
+        let app = NSMenuItem(title: "Bibbles", action: nil, keyEquivalent: "")
+        app.submenu = NSMenu(title: "Bibbles")
+        app.submenu?.addItem(withTitle: "Quit Bibbles", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(app)
+        let edit = NSMenuItem(title: "Edit", action: nil, keyEquivalent: "")
+        let commands = NSMenu(title: "Edit")
+        commands.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        commands.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        commands.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        commands.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        edit.submenu = commands
+        menu.addItem(edit)
+        return menu
     }
 }
 
@@ -106,6 +125,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         store: chatStore,
         pointerIsNearNotch: { [weak self] in
             guard let self else { return false }
+            #if BIBBLES_DEVELOPER
+            if ProcessInfo.processInfo.arguments.contains("--notch-design-preview=history") { return true }
+            #endif
             return self.hotkeys.isPointerNearNotch()
                 || (self.notchPill.isVisible && self.notchPill.frame.insetBy(dx: -14, dy: -14).contains(NSEvent.mouseLocation))
         },
@@ -132,8 +154,29 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         onShowHelp: { [weak self] in self?.showGettingStarted() },
         onQuit: { [weak self] in self?.quit() },
         liveButton: historyLiveButton(),
-        onVisibilityChanged: { [weak self] in self?.updateEscapeCapture() }
+        onMode: historyModeAction,
+        onVisibilityChanged: { [weak self] in
+            guard let self else { return }
+            #if BIBBLES_DEVELOPER
+            self.notchPill.setWorkspaceVisible(self.taskHistory.isVisible || self.notchShell.isVisible || self.agentIsland.ownsNotch)
+            #else
+            self.notchPill.setWorkspaceVisible(self.taskHistory.isVisible)
+            #endif
+            self.updateEscapeCapture()
+        }
     )
+
+    private var historyModeAction: ((CompanionMode) -> Void)? {
+        #if BIBBLES_DEVELOPER
+        return { [weak self] mode in
+            guard let self else { return }
+            self.notchShellState.mode = mode
+            self.showNotchWorkspace()
+        }
+        #else
+        return nil
+        #endif
+    }
 
     /// Task history's Live button, before Quit (developer builds with Live only).
     private func historyLiveButton() -> AnyView? {
@@ -147,6 +190,44 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     private lazy var agentPanel = AgentPanelController()
     /// The notch island: where Screen agent (robot) tasks show their steps, questions and results.
     private lazy var agentIsland = AgentIslandController()
+    private let notchShellState = NotchShellState()
+    private var notchDesignPreview: Bool { ProcessInfo.processInfo.arguments.contains { $0 == "--notch-design-preview" || $0.hasPrefix("--notch-design-preview=") } }
+    private var notchPreviewMode: CompanionMode {
+        CompanionMode.allCases.first { ProcessInfo.processInfo.arguments.contains("--notch-design-preview=" + $0.rawValue.lowercased()) } ?? .assistant
+    }
+    private lazy var notchShell: NotchShellController = NotchShellController(
+        state: notchShellState,
+        pointerNearNotch: { [weak self] in self?.notchPill.frame.insetBy(dx: -5, dy: -5).contains(NSEvent.mouseLocation) == true },
+        onVisibilityChanged: { [weak self] in
+            guard let self else { return }
+            self.notchPill.setWorkspaceVisible(self.notchShell.isVisible || self.taskHistory.isVisible || self.agentIsland.ownsNotch)
+            self.updateEscapeCapture()
+        }
+    ) {
+        NotchWorkspaceView(state: notchShellState, interaction: interaction, store: chatStore, island: agentIsland,
+                           entry: agentPanel.entry, actions: NotchWorkspaceActions(
+            submitAssistant: { [weak self] text in
+                guard let self else { return }
+                _ = self.submitFromChat(text, documents: [])
+            },
+            cancelAssistant: { [weak self] in self?.cancelCurrentOperation() },
+            submitEspresso: { [weak self] task in self?.startAgentFromRobot(task) },
+            showAgentDetails: { [weak self] in self?.notchShell.hide(); self?.agentIsland.reshow() },
+            openChat: { [weak self] in self?.openChat() },
+            openHistory: { [weak self] in
+                guard let self else { return }
+                self.notchShell.hide()
+                self.taskHistory.showBelowNotch(anchor: self.notchPill.frame)
+            },
+            openSettings: { [weak self] in self?.openSettings() },
+            focusInput: { [weak self] focused in
+                if focused { self?.notchShell.focusInput() } else { self?.notchShell.releaseInput() }
+            },
+            close: { [weak self] in
+                self?.notchPill.suppressHoverUntilExit()
+                self?.notchShell.hide(animated: true)
+            }), preview: notchDesignPreview)
+    }
     /// The agent task on screen, for "stop" / "continue" said by voice.
     private weak var activeScreenSession: ScreenAgentSession?
     private weak var activeFilesSession: FilesAgentSession?
@@ -181,7 +262,13 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         setNotchHistory: { [weak self] on in
             guard let self else { return }
             self.notchHistoryEnabled = on
-            if on { self.notchPill.show() } else { self.taskHistory.hide(); self.notchPill.hide() }
+            if on { self.notchPill.show() } else {
+                self.taskHistory.hide()
+                #if BIBBLES_DEVELOPER
+                self.notchShell.hide()
+                #endif
+                self.notchPill.hide()
+            }
             self.updateMenuBarIcon()
         },
         setMenuBarIcon: { [weak self] on in
@@ -211,23 +298,44 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         showGettingStarted: { [weak self] in self?.showGettingStarted() },
         prefetchVoicePreviews: { [weak self] in self?.voiceReply.prefetchPreviews() }
     ))
-    /// The Bibbles bar that wraps the notch; hovering it opens the task history.
+    /// Hover and click share the same destination unless a task owns the screen.
     private lazy var notchPill: NotchPillController = NotchPillController(
         store: chatStore,
         activity: { [weak self] in self?.notchActivity },
         interactionActive: { [weak self] in
             guard let self else { return false }
+            #if BIBBLES_DEVELOPER
+            if self.notchShell.isVisible { return true }
+            #if BIBBLES_WEBRTC
+            if self.agentPanel.entry.realtime.active { return true }
+            #endif
+            #endif
             return self.speechTurnIsActive || self.overlay.isVisible || self.composer.isVisible
                 || self.chatPanel.isVisible || self.voiceReply.isPlaying
         },
-        onHover: { [weak self] in self?.showTaskHistoryFromNotch() },
-        onHidden: { [weak self] in self?.taskHistory.hideImmediately() },
-        // Clicking only opens it: hovering usually opened it a moment
-        // before, and a toggle would close it again.
-        onClick: { [weak self] in self?.showTaskHistoryFromNotch() }
+        onHover: { [weak self] in
+            guard let self, !self.taskHistory.isVisible else { return }
+            #if BIBBLES_DEVELOPER
+            guard !self.notchShell.isVisible, !self.agentIsland.isWorking else { return }
+            #endif
+            self.showNotchWorkspace()
+        },
+        onHidden: { [weak self] in
+            self?.taskHistory.hideImmediately()
+            #if BIBBLES_DEVELOPER
+            self?.notchShell.hide()
+            #endif
+        },
+        onClick: { [weak self] in self?.showNotchWorkspace() }
     )
     /// What Bibbles is doing, shown on the notch bar (nil when idle).
     private var notchActivity: String? {
+        #if BIBBLES_DEVELOPER
+        #if BIBBLES_WEBRTC
+        if agentPanel.entry.realtime.active { return "Doppio" }
+        #endif
+        if agentIsland.isWorking { return "Espresso" }
+        #endif
         if speechTurnIsActive { return activeSpeechMode == .dictation ? "Dictating" : "Listening" }
         if voiceReply.isPlaying { return "Speaking" }
         if chatStore.isSending || chatStore.activityMessage != nil || chatStore.isRouting { return "Thinking" }
@@ -271,6 +379,11 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     private var screenQuestionGeneration = UUID()
     private var speechTurnIsActive = false
     private var pendingVisualQuestion: String?
+    #if BIBBLES_DEVELOPER
+    private var pendingIllustrationQuestion: String?
+    private var pendingIllustrationRevision = false
+    private var illustrationGeneration: UUID?
+    #endif
     private var activeScreenChatID: UUID?
     /// The last app the user worked in other than Bibbles; answers are typed here.
     private var lastExternalApp: NSRunningApplication?
@@ -314,6 +427,17 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         let isSelfTest = environment["BIBBLES_STT_SELF_TEST"] == "1"
             || environment["BIBBLES_SCREEN_SELF_TEST"] == "1"
             || environment["BIBBLES_VISION_SELF_TEST"] == "1"
+        #if BIBBLES_DEVELOPER
+        if notchDesignPreview {
+            if ProcessInfo.processInfo.arguments.contains("--notch-design-preview=history") {
+                taskHistory.showBelowNotch(anchor: notchPill.frame)
+                return
+            }
+            notchShellState.pinned = true
+            notchShell.show(mode: notchPreviewMode, anchor: notchPill.frame)
+            return
+        }
+        #endif
         if !isSelfTest {
             if ProcessInfo.processInfo.arguments.contains("--setup-tutorial") { showSetupTutorial() }
             else { showGettingStartedIfNeeded() }
@@ -406,7 +530,18 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         // A spoken answer's card waits for its voice (see showInSyncWithVoice).
         voiceReply.onSpeechStarted = { [weak self] in self?.releaseHeldAnswer() }
         #if BIBBLES_DEVELOPER
-        // The menu's New Agent Task… opens the task box (the robot is gone: tasks show in the notch).
+        // The menu's New Espresso Task… opens the task box (the robot is gone: tasks show in the notch).
+        agentIsland.onPresent = { [weak self] in self?.notchShell.hide() }
+        agentIsland.onVisibilityChanged = { [weak self] in
+            guard let self else { return }
+            self.notchPill.setWorkspaceVisible(self.agentIsland.ownsNotch || self.notchShell.isVisible || self.taskHistory.isVisible)
+            self.updateEscapeCapture()
+        }
+        agentIsland.onModeRequested = { [weak self] mode in
+            guard let self else { return }
+            self.agentIsland.tuckForWorkspace()
+            self.notchShell.show(mode: mode, anchor: self.notchPill.frame)
+        }
         agentPanel.entry.onTask = { [weak self] task in self?.startAgentFromRobot(task) }
         agentPanel.entry.onToggleVoice = { [weak self] in self?.toggleRobotVoice() }
         // Esc stops any task that works, wherever it is pressed (`EscapeTap`); a task's phase arms and disarms it.
@@ -458,6 +593,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                 self.interaction.transition(to: .answer(display))
                 self.interaction.modelLabel = ClaudeAPI.answeredByLabel() ?? self.interaction.modelLabel
                 self.interaction.setActions()
+                #if BIBBLES_DEVELOPER
+                if self.notchShell.isVisible { return }
+                #endif
                 self.overlay.showNearCursor()
             }
         }
@@ -709,21 +847,26 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         addItem(to: menu, "Copy Last Answer", #selector(copyLastAnswer)).isEnabled = interaction.lastAnswer != nil
         #if BIBBLES_DEVELOPER
         if AgentSettings.anyEnabled {
-            addItem(to: menu, "New Agent Task…", #selector(showAgentRobot))
+            addItem(to: menu, "New Espresso Task…", #selector(showAgentRobot))
         }
         #if BIBBLES_WEBRTC
         if AgentSettings.anyEnabled {
-            addItem(to: menu, agentPanel.entry.realtime.active ? "Stop Live" : "Go Live", #selector(toggleLive))
+            addItem(to: menu, agentPanel.entry.realtime.active ? "End Doppio" : "Start Doppio", #selector(toggleLive))
         }
         #endif
         if AgentUndoRegistry.shared.latest != nil {
             addItem(to: menu, "Undo Last Agent Task", #selector(undoLastAgentTask))
         }
         #endif
-        if targetHighlight.hasDrawing || targetHighlight.canUndoDrawing {
-            addItem(to: menu, "Undo Drawing", #selector(undoScreenDrawing)).isEnabled = targetHighlight.canUndoDrawing
-            addItem(to: menu, "Clear Drawings", #selector(clearScreenDrawings), detail: "Esc")
-                .isEnabled = targetHighlight.hasDrawing
+        var canUndoDrawing = targetHighlight.canUndoDrawing
+        var hasDrawing = targetHighlight.hasDrawing
+        #if BIBBLES_DEVELOPER
+        canUndoDrawing = canUndoDrawing || !LiveDrawingOverlay.shared.isEmpty
+        hasDrawing = hasDrawing || !LiveDrawingOverlay.shared.isEmpty
+        #endif
+        if hasDrawing || canUndoDrawing {
+            addItem(to: menu, "Undo Drawing", #selector(undoScreenDrawing)).isEnabled = canUndoDrawing
+            addItem(to: menu, "Clear Drawings", #selector(clearScreenDrawings), detail: "Esc").isEnabled = hasDrawing
         }
         menu.addItem(.separator())
 
@@ -734,15 +877,6 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         speak.state = voiceRepliesEnabled ? .on : .off
         let notch = addItem(to: settings, "Show Task History at Notch", #selector(toggleNotchHistory))
         notch.state = notchHistoryEnabled ? .on : .off
-        let modelMenu = NSMenu(title: "AI Model")
-        for preference in ClaudeAPI.ModelPreference.allCases {
-            let item = addItem(to: modelMenu, preference.title, #selector(selectModelPreference(_:)))
-            item.representedObject = preference.rawValue
-            item.state = ClaudeAPI.preference == preference ? .on : .off
-            // Fixed on Auto: the other choices are shown greyed out.
-            if preference != .auto { item.action = nil; item.isEnabled = false }
-        }
-        settings.addItem(submenuItem("AI Model: \(ClaudeAPI.preference == .auto ? "Auto" : ClaudeAPI.preference.title)", modelMenu))
         let modeMenu = NSMenu(title: "Dictation Mode")
         for mode in DictationOutputMode.allCases {
             let item = addItem(to: modeMenu, mode.title, #selector(selectDictationMode(_:)))
@@ -894,6 +1028,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         Diagnostics.log("hotkey", ["action": "\(action)"])
         switch action {
         case .pushToTalkBegan, .dictationBegan, .typedInputRequested, .openChatRequested:
+            #if BIBBLES_DEVELOPER
+            cancelPendingIllustration()
+            #endif
             if firstRunTutorial.isVisible { firstRunTutorial.hide() }
             focusCaptureTask?.cancel()
             focusCaptureTask = nil
@@ -990,7 +1127,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         }
     }
 
-    // MARK: Hybrid router (developer toggle "AI Router (Haiku)")
+    // MARK: Hybrid router (developer toggle "Bibbles routing")
 
     /// Today's dispatch, unchanged, unless the developer AI Router toggle is
     /// on: then keywords decide first, and Claude Haiku labels only the
@@ -1029,6 +1166,11 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                 startAgentFromRobot(transcript)
                 return
             }
+        }
+        if intent != .dictate {
+            cancelPendingIllustration()
+            pendingIllustrationQuestion = nil
+            if handleIllustrationRequest(transcript) { return }
         }
         // A new request: deep-task effort starts at medium until the router says otherwise.
         DeepEffort.current = .medium
@@ -1207,7 +1349,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
 
     @objc private func toggleAIRouter() {
         DeveloperControls.shared.setAIRouter(!HybridRouter.isEnabled)
-        var note = "AI Router (Haiku): \(HybridRouter.isEnabled ? "On" : "Off")"
+        var note = "Bibbles routing: \(HybridRouter.isEnabled ? "On" : "Off")"
         if HybridRouter.isEnabled {
             if !ToolGate.isEnabled { note += " — turn the Tool Gate on too" }
             else if !DeveloperKeychain.has(.anthropic) { note += " — add an Anthropic key in Settings → Developer (keywords only until then)" }
@@ -1390,6 +1532,11 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         // In a chat, "can u do this again" is that chat's last task again.
         let question = (documents.isEmpty && !searchWeb ? followUpRequest(for: typed) : nil) ?? typed
         stopWalkthrough()
+        #if BIBBLES_DEVELOPER
+        cancelPendingIllustration()
+        pendingIllustrationQuestion = nil
+        if documents.isEmpty, !searchWeb, handleIllustrationRequest(question, inChat: true) { return true }
+        #endif
         usageMeter.recordAsk()
         if searchWeb {
             chatStore.send(question, documents: documents, useWebSearch: true)
@@ -2083,6 +2230,10 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     }
 
     private func dismissPanels() {
+        #if BIBBLES_DEVELOPER
+        notchShell.hide()
+        cancelPendingIllustration()
+        #endif
         #if BIBBLES_DEVELOPER && BIBBLES_WEBRTC
         if agentPanel.entry.realtime.active { stopLive() }
         #endif
@@ -2131,6 +2282,10 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
 
     private func updateEscapeCapture() {
         var liveActive = false
+        var notchActive = false
+        #if BIBBLES_DEVELOPER
+        notchActive = notchShell.isVisible
+        #endif
         #if BIBBLES_DEVELOPER && BIBBLES_WEBRTC
         liveActive = agentPanel.entry.realtime.active
         #endif
@@ -2146,13 +2301,14 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         #endif
         hotkeys.setEscapeCaptureEnabled(overlay.isVisible || chatPanel.isVisible || composer.isVisible
             || visualExplanation.isVisible || taskHistory.isVisible || firstRunTutorial.isVisible || circleFocus.isActive
-            || liveActive)
+            || liveActive || notchActive)
     }
 
     /// Esc: what Bibbles is doing stops at once (an agent task, Live), then its panels close as Esc always did.
     /// `byTap`: the keyboard tap took it (a task worked), else the hotkey or the key monitors saw it.
     private func escapePressed(byTap: Bool = false) {
         #if BIBBLES_DEVELOPER
+        IllustrationCoordinator.shared.clear()
         stopTasksForEscape(byTap: byTap)
         #endif
         dismissPanels()
@@ -2177,6 +2333,120 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         #endif
         guard !stopped.isEmpty else { return }
         Diagnostics.log("escape", ["event": "stopped", "what": stopped.joined(separator: ","), "by": byTap ? "tap" : "monitor"])
+    }
+
+    /// Both keyboard shortcuts dispatch here before the hybrid router. A creative
+    /// illustration never depends on the front app, OCR or Accessibility.
+    @discardableResult
+    private func handleIllustrationRequest(_ question: String, inChat: Bool = false) -> Bool {
+        let coordinator = IllustrationCoordinator.shared
+        let route = IllustrationIntent.classify(question, hasIllustration: coordinator.hasIllustration)
+        guard route != .none else { return false }
+        stopWalkthrough()
+        pendingVisualQuestion = nil
+        if !inChat, route != .revise { beginTaskConversationIfNeeded(for: question) }
+        usageMeter.recordAsk()
+        switch route {
+        case .annotation:
+            understandScreen(question: question, inChat: inChat, cursor: pointedLocation)
+        case .clear, .undo:
+            let answer: String
+            if route == .clear {
+                clearScreenDrawings()
+                answer = "Drawings cleared."
+            } else {
+                let removed = targetHighlight.undoDrawing() || coordinator.undo()
+                answer = removed ? "Last drawing removed." : "There are no drawings to undo."
+            }
+            chatStore.recordExchange(userText: question, assistantText: answer)
+            speakLocalAnswerIfNeeded(answer)
+            interaction.transition(to: .answer(answer))
+            interaction.setActions()
+            if !inChat { overlay.showNearCursor() }
+        case .create, .revise, .basic:
+            requestIllustration(question, revise: route == .revise, inChat: inChat, retry: false)
+        case .none: return false
+        }
+        return true
+    }
+
+    private func cancelPendingIllustration() {
+        guard illustrationGeneration != nil else { return }
+        illustrationGeneration = nil
+        screenQuestionGeneration = UUID()
+        screenQuestionTask?.cancel()
+        screenQuestionTask = nil
+        if let activeScreenChatID { chatStore.cancelScreenQuestion(in: activeScreenChatID) }
+        activeScreenChatID = nil
+        voiceReply.stop()
+    }
+
+    private func requestIllustration(_ question: String, revise: Bool, inChat: Bool, retry: Bool) {
+        cancelPendingIllustration()
+        cancelContextPreparation()
+        dismissTask?.cancel()
+        chatStore.cancel(showStatus: false)
+        screenQuestionTask?.cancel()
+        if let activeScreenChatID { chatStore.cancelScreenQuestion(in: activeScreenChatID) }
+        activeScreenChatID = nil
+        visualExplanation.hide()
+        targetHighlight.hide()
+        let speak = shouldSpeakNextAnswer && voiceRepliesEnabled
+        shouldSpeakNextAnswer = false
+        voiceReply.stop()
+        pendingIllustrationQuestion = question
+        pendingIllustrationRevision = revise
+        let generation = UUID()
+        illustrationGeneration = generation
+        screenQuestionGeneration = generation
+        let point = inChat ? NSEvent.mouseLocation : (pointedLocation ?? NSEvent.mouseLocation)
+        let conversation = inChat && !retry ? chatStore.beginScreenQuestion(question, activity: "Drawing your illustration…") : nil
+        activeScreenChatID = conversation
+        if inChat { chatPanel.hide() }
+        interaction.transition(to: .working("Drawing your illustration…"))
+        interaction.setActions(cancel: true)
+        overlay.showNearCursor()
+        screenQuestionTask = Task { [weak self] in
+            guard let self else { return }
+            var narration = ""
+            defer {
+                if illustrationGeneration == generation {
+                    illustrationGeneration = nil
+                    screenQuestionTask = nil
+                    activeScreenChatID = nil
+                }
+            }
+            do {
+                let result = try await IllustrationCoordinator.shared.illustrate(question, near: point, revise: revise) { words in
+                    guard self.illustrationGeneration == generation, !words.isEmpty else { return }
+                    if !narration.isEmpty { narration += "\n\n" }
+                    narration += words
+                    if speak { self.voiceReply.accept(narration, final: false) }
+                }
+                try Task.checkCancellation()
+                guard illustrationGeneration == generation else { return }
+                pendingIllustrationQuestion = nil
+                let explanation = result.explanation.isEmpty ? "Drew \(result.pieces) pieces on your screen." : result.explanation
+                let answer = ([explanation] + result.warnings).joined(separator: "\n\n")
+                if let conversation { chatStore.completeScreenQuestion(answer, in: conversation) }
+                else { chatStore.recordExchange(userText: question, assistantText: answer) }
+                if speak && voiceRepliesEnabled {
+                    if narration.isEmpty { voiceReply.speak(explanation) }
+                    else { voiceReply.accept(narration, final: true) }
+                }
+                interaction.transition(to: .answer(answer))
+                interaction.setActions()
+                overlay.showNearCursor()
+                updateEscapeCapture()
+            } catch {
+                guard !Task.isCancelled, illustrationGeneration == generation else { return }
+                if speak { voiceReply.stop() }
+                if let conversation { chatStore.failScreenQuestion(error, in: conversation) }
+                interaction.transition(to: .failed(error.localizedDescription))
+                interaction.setActions(retry: true)
+                overlay.showNearCursor()
+            }
+        }
     }
     #endif
 
@@ -2243,6 +2513,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         let previous = chatStore.ownerID
         guard userID?.lowercased() != previous else { return }
         // Stop anything in flight and close panels showing the old account's content.
+        #if BIBBLES_DEVELOPER
+        IllustrationCoordinator.shared.clear()
+        #endif
         dismissPanels()
         WorkMemory.shared.clear()
         interaction.forgetLastAnswer()
@@ -2269,6 +2542,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     }
 
     private func cancelCurrentOperation() {
+        #if BIBBLES_DEVELOPER
+        cancelPendingIllustration()
+        #endif
         stopWalkthrough()
         cancelContextPreparation()
         circleFocus.cancel()
@@ -2466,6 +2742,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     }
 
     @objc private func openSettings() {
+        #if BIBBLES_DEVELOPER
+        notchShell.hide()
+        #endif
         dismissTask?.cancel()
         taskHistory.hide()
         overlay.hide()
@@ -2478,9 +2757,23 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             notchPill.show()
         } else {
             taskHistory.hide()
+            #if BIBBLES_DEVELOPER
+            notchShell.hide()
+            #endif
             notchPill.hide()
         }
         updateMenuBarIcon()
+    }
+
+    private func showNotchWorkspace() {
+        #if BIBBLES_DEVELOPER
+        guard notchHistoryEnabled, !chatPanel.isVisible,
+              notchPill.isOnActiveSpace, !agentIsland.isVisible else { return }
+        taskHistory.hideImmediately()
+        notchShell.show(anchor: notchPill.frame)
+        #else
+        showTaskHistoryFromNotch()
+        #endif
     }
 
     private func showTaskHistoryFromNotch() {
@@ -2489,7 +2782,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         #if BIBBLES_DEVELOPER
         // A robot task is showing in the notch island: the history would cover it.
         // Working with the island tucked away: nothing opens over the screen it's using.
-        if agentIsland.isVisible || agentIsland.isWorking { return }
+        if notchShell.isVisible || agentIsland.isVisible || agentIsland.isWorking { return }
         #endif
         taskHistory.showBelowNotch(anchor: notchPill.frame)
     }
@@ -2503,6 +2796,12 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     }
 
     private func retryLastOperation() {
+        #if BIBBLES_DEVELOPER
+        if let pendingIllustrationQuestion {
+            requestIllustration(pendingIllustrationQuestion, revise: pendingIllustrationRevision, inChat: false, retry: true)
+            return
+        }
+        #endif
         if let pendingVisualQuestion { requestVisualExplanation(pendingVisualQuestion); return }
         guard chatStore.retryLast() else { return }
         interaction.transition(to: .working("Retrying…"))
@@ -2573,6 +2872,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     }
 
     @objc private func openChat() {
+        #if BIBBLES_DEVELOPER
+        notchShell.hide()
+        #endif
         dismissTask?.cancel()
         reopenChatWhenNearNotch = false
         taskHistory.hide()
@@ -2581,11 +2883,17 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     }
 
     @objc private func undoScreenDrawing() {
-        targetHighlight.undoDrawing()
+        if targetHighlight.undoDrawing() { return }
+        #if BIBBLES_DEVELOPER
+        IllustrationCoordinator.shared.undo()
+        #endif
     }
 
     @objc private func clearScreenDrawings() {
         targetHighlight.hide()
+        #if BIBBLES_DEVELOPER
+        IllustrationCoordinator.shared.clear()
+        #endif
     }
 
     @objc private func showLastAnswer() {
@@ -3010,6 +3318,9 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     private func startAgentFromRobot(_ task: String) {
         let text = task.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        cancelPendingIllustration()
+        pendingIllustrationQuestion = nil
+        if handleIllustrationRequest(text) { return }
         if AgentSettings.appsEnabled, AppsAgentDetector.isRequest(text) || !(AgentSettings.filesEnabled || AgentSettings.screenEnabled) {
             startAppsAgent(text, layer: "robot")
         } else if AgentSettings.filesEnabled, FilesAgentDetector.isRequest(text) || !AgentSettings.screenEnabled {
@@ -3017,7 +3328,7 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         } else if AgentSettings.screenEnabled {
             startScreenAgent(text, layer: "robot")
         } else {
-            interaction.transition(to: .failed("Turn on AI Agents in Settings → Developer to give the robot tasks."))
+            interaction.transition(to: .failed("Turn on Espresso Mode in Settings → Developer to give the robot tasks."))
             interaction.setActions()
             overlay.showNearCursor()
         }
@@ -3037,7 +3348,13 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     /// The task box: type or say a task for the agents.
     @objc private func showAgentRobot() {
         agentPanel.hideCard()
-        agentIsland.askForTask(agentPanel.entry)
+        if notchHistoryEnabled, agentIsland.canStartAnotherTask {
+            agentIsland.tuckForWorkspace()
+            taskHistory.hide()
+            notchShellState.pinned = true
+            notchShell.show(mode: .espresso, anchor: notchPill.frame)
+        } else if agentIsland.canStartAnotherTask { agentIsland.askForTask(agentPanel.entry) }
+        else { agentIsland.reshow() }
     }
 
     #if BIBBLES_WEBRTC
@@ -3053,14 +3370,20 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             self.voiceReply.stop()
             return true
         }
-        live.onActivityChanged = { [weak self] in self?.updateEscapeCapture() }
+        live.onActivityChanged = { [weak self] in
+            guard let self else { return }
+            if !self.agentPanel.entry.realtime.active { self.liveReply.hide() }
+            self.updateEscapeCapture()
+        }
         live.escapeCapture = { [weak self] on in
             guard let self else { return }
             if on { self.updateEscapeCapture() } else { self.hotkeys.setEscapeCaptureEnabled(false) }
         }
         live.onCaption = { [weak self] in
             guard let self else { return }
-            self.liveReply.show(self.agentPanel.entry.realtime.replyCaption)
+            if !self.notchShell.isVisible || self.notchShellState.mode != .doppio {
+                self.liveReply.show(self.agentPanel.entry.realtime.replyCaption)
+            }
         }
     }
 
@@ -3069,6 +3392,11 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         if live.active {
             stopLive()
         } else {
+            taskHistory.hideImmediately()
+            notchShellState.mode = .doppio
+            if notchHistoryEnabled, !agentIsland.isVisible, !notchShell.isVisible {
+                notchShell.show(anchor: notchPill.frame)
+            }
             live.start()
         }
         updateEscapeCapture()
@@ -3292,11 +3620,11 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         } else {
             parts.append("all the text in this \(appName) editor. Bibbles will select it and copy it, then put your clipboard back")
         }
-        if screenshot { parts.append("a screenshot of your screen, so Claude can see the errors") }
+        if screenshot { parts.append("a screenshot of your screen, so Bibbles can see the errors") }
         let alert = NSAlert()
-        alert.messageText = "Send this to Claude to fix it?"
+        alert.messageText = "Ask Bibbles to fix this?"
         alert.informativeText = "Bibbles will send " + parts.joined(separator: ", and ")
-            + " to Anthropic's Claude API. Select just the part you want fixed to send less."
+            + " to Anthropic. Select just the part you want fixed to send less."
         alert.addButton(withTitle: "Send and Fix")
         alert.addButton(withTitle: "Cancel")
         alert.showsSuppressionButton = true
@@ -3627,15 +3955,6 @@ final class BibblesApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                 self.overlay.showNearCursor()
             }
         }
-    }
-
-    @objc private func selectModelPreference(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let preference = ClaudeAPI.ModelPreference(rawValue: raw) else { return }
-        ClaudeAPI.preference = preference
-        interaction.transition(to: .transcript("AI model: \(preference.title)", isFinal: true))
-        overlay.showNearCursor()
-        scheduleDismissal()
     }
 
     @objc private func selectDictationMode(_ sender: NSMenuItem) {

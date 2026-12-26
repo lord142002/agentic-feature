@@ -204,10 +204,13 @@ final class HybridRouterTests: XCTestCase {
 
     func testKeywordImprovementsToggleIsSeparate() {
         HybridRouter.isEnabled = false
+        XCTAssertTrue(HybridRouter.isEnabled, "The legacy switch cannot disable routing")
         XCTAssertFalse(HybridRouter.keywordImprovementsEnabled)
         HybridRouter.keywordImprovementsEnabled = true
         XCTAssertTrue(HybridRouter.pathActive)
-        XCTAssertFalse(HybridRouter.isActive)
+        XCTAssertTrue(HybridRouter.isActive)
+        HybridRouter.keywordImprovementsEnabled = false
+        XCTAssertTrue(HybridRouter.isActive, "Keyword improvements are independent of the always-on router")
     }
 
     func testFlagsEncodeUnusualAppNamesAsValidJSON() throws {

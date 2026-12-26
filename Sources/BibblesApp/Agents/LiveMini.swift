@@ -1,15 +1,15 @@
 #if BIBBLES_DEVELOPER
 import Foundation
 
-// Live's tasks. The voice (`LiveRealtimeFlow`) only hears and speaks; Bibbles itself is its backend: it asks Haiku 5.5
+// Live's tasks. The voice (`LiveRealtimeFlow`) only hears and speaks; Bibbles itself is its backend: it asks the selected Claude model
 // (`LiveHaikuWire`) what to do, runs each step with the Live tools and checks, and gives the voice the answer to say. No other
-// model works on a task. When Haiku can't be reached, the user is told, and Live goes on listening.
+// model works on a task. When the worker can't be reached, the user is told, and Live goes on listening.
 //
 // Kept free of AppKit and WebRTC so it can be tested on its own.
 
 // MARK: What was said
 
-/// What the user and the voice said since Haiku was last told. The voice's delegation names no task: these are its words.
+/// What the user and the voice said since the worker was last told. The voice's delegation names no task: these are its words.
 struct LiveSpokenWords: Equatable {
     struct Line: Equatable {
         let isUser: Bool
@@ -28,6 +28,7 @@ struct LiveSpokenWords: Equatable {
         } else {
             lines.append(Line(isUser: isUser, text: text))
         }
+        if let last = lines.last, last.text.count > Self.maxCharacters { lines[lines.count - 1].text = String(last.text.prefix(Self.maxCharacters)) }
         while lines.count > 1, lines.reduce(0, { $0 + $1.text.count }) > Self.maxCharacters { lines.removeFirst() }
     }
 
@@ -45,7 +46,7 @@ struct LiveSpokenWords: Equatable {
     }
 }
 
-// MARK: What Haiku is sent
+// MARK: What the worker is sent
 
 /// The conversation of a task, kept in the chat format; `LiveHaikuWire` writes it anew for each request.
 enum LiveMiniWire {
@@ -57,9 +58,9 @@ enum LiveMiniWire {
     /// After Live's own rules. Nothing here changes from day to day: the cache reads a start that is the same.
     static let part = """
 
-        How you work here: you do the tasks, and Bibbles' voice talks with the user. You read the user's words as speech \
-        recognition heard them, so a name may be misheard: take what fits. The voice tells the user your final answer, in the \
-        same language, and they want to hear little. A name of an app, a site or a thing that you don't know, or that isn't there, \
+        You perform tasks and your final answer appears directly in Doppio as text. Use at most one relevant emoji when helpful. You read the user's words as speech \
+        recognition heard them, so a name may be misheard: take what fits. Write in the \
+        same language as the user, with concise wording. A name of an app, a site or a thing that you don't know, or that isn't there, \
         is most likely one that was misheard: take the known one that sounds most like it and fits, open or use that, and name it in \
         your answer. Ask which one only when nothing sounds like it. For something you did it is one to four words ("Done.", "Listo.", "Ho gaya.", "Played \
         e4."): never what you clicked, what the screen shows now or what could come next. Only when they asked a question or for an \
@@ -67,9 +68,9 @@ enum LiveMiniWire {
         it explained in full. No lists, links or ids, and only what results show.
         - Write the final answer in the language of the user's latest words, also when they are only a short command, whatever you spoke before: \
         "open Safari" gets English, "Safari kholo" Hinglish, "abre Safari" Spanish. A lone name, "ok" or "stop" is no language: keep the one before.
-        - Begin the final answer, and last_words, with a mark that isn't spoken. #done: they only wanted something done, and all of it worked \
+        - Begin the final answer, and last_words, with a hidden mark. #done: they only wanted something done, and all of it worked \
         ("#done Listo."). #tell: they asked something, or there is something to tell: an answer, an explanation, a choice you made for them, \
-        what went wrong or is missing, a question to them ("#tell There are three flights."). After #done they hear no more than a few words.
+        what went wrong or is missing, a question to them ("#tell There are three flights."). After #done show only a few words.
         - Each request comes with the controls in front, so get_screen first is not needed. Do everything that was asked, \
         then answer without a tool call. If only a question was asked, just answer it.
         - Keyboard first: when keys do it, use press_keys, not a click; it is quicker and can't miss. "shortcuts" are the front \
@@ -263,28 +264,26 @@ enum LiveMiniWire {
     }
 }
 
-/// One answer's tokens and price: Haiku 5.5's list price for up to 100K tokens in; a longer request costs five times that.
+/// Cache creation, cache reads and ordinary tokens have different rates.
 struct LiveMiniUsage: Equatable {
-    static let input = 0.10, cached = 0.01, writing = 0.125, output = 0.50, longTokens = 100_000
+    let model: ModelChoice
     let tokens: Int, read: Int, written: Int, out: Int
-    private(set) var cost: Double
-    private let inputPrice: Double
+    let cost: Double
 
-    init(_ usage: [String: Any]) {
-        func count(_ value: Any?) -> Int { (value as? NSNumber)?.intValue ?? 0 }
+    init(_ usage: [String: Any], model: ModelChoice = ModelCatalog.sonnet56) {
+        self.model = model
+        func count(_ value: Any?) -> Int {
+            min(10_000_000, max(0, (value as? NSNumber)?.intValue ?? 0))
+        }
         read = count(usage["cache_read_input_tokens"])
         written = count(usage["cache_creation_input_tokens"])
         let plain = count(usage["input_tokens"])
         tokens = plain + read + written
         out = count(usage["output_tokens"])
-        let times = tokens > Self.longTokens ? 5.0 : 1
-        inputPrice = Self.input * times
-        cost = times * (Double(plain) * Self.input + Double(read) * Self.cached + Double(written) * Self.writing
-                        + Double(out) * Self.output) / 1_000_000
+        let multiplier = model.id == ModelCatalog.haiku55.id && tokens > 100_000 ? 5.0 : 1
+        cost = multiplier * (ModelCatalog.estimatedAnthropicCost(model: model.id, uncached: plain, read: read,
+                                                               written: written, outputTokens: out) ?? 0)
     }
-
-    /// The same request was sent again while the first had no answer yet: they may charge for it too, at the full price at most.
-    mutating func add(repeats: Int) { cost += Double(repeats * tokens) * inputPrice / 1_000_000 }
 }
 
 /// What the tasks of one awake session cost.
@@ -503,8 +502,8 @@ enum LiveStepKind {
 
 // MARK: Opening something plainly named
 
-/// "Safari kholo", "open Notes and write…", "YouTube kholo": Bibbles opens it itself, at once, instead of asking Haiku
-/// first (24 Dec: 2-3 s of every such request). Only when the words say nothing else about it; anything unsure is Haiku's.
+/// "Safari kholo", "open Notes and write…", "YouTube kholo": Bibbles opens it itself, at once, instead of asking the worker
+/// first (24 Dec: 2-3 s of every such request). Only when the words say nothing else about it; anything unsure is the worker’s.
 struct LiveOpenRequest: Equatable {
     let tool: String
     let input: [String: String]
@@ -535,7 +534,7 @@ struct LiveOpenRequest: Equatable {
                                               "zara", "jara", "bhai", "yaar", "yrr", "na", "ji", "jaldi", "se", "abhi", "just", "so", "mere", "liye",
                                               "accha", "acha", "haan", "ha", "suno", "ab", "quickly", "ज़रा", "जरा", "प्लीज", "भाई", "अब", "अभी", "हाँ", "ना"]
     private static let andThen: Set<String> = ["and", "aur", "orr", "then", "phir", "fir", "और", "फिर"]
-    /// A word of these anywhere: Haiku reads it.
+    /// A word of these anywhere: the worker reads it.
     private static let refusing: Set<String> = ["don't", "dont", "not", "never", "without", "instead", "stop", "mat", "mtt", "nahi", "nhi", "nahin",
                                                 "close", "quit", "band", "मत", "नहीं", "बंद"]
 
@@ -562,7 +561,7 @@ struct LiveOpenRequest: Equatable {
         guard let found else { return nil }
         let alone = found.left.allSatisfy(Self.filler.contains)
         guard alone || found.left.first.map(Self.andThen.contains) == true else { return nil }
-        // A website opened with more to do on it: Haiku opens the right page of it at once.
+        // A website opened with more to do on it: the worker opens the right page of it at once.
         guard site == nil || (alone && users.count == 1) else { return nil }
         name = found.name
         isAll = alone && users.count == 1
@@ -612,7 +611,7 @@ struct LiveOpenRequest: Equatable {
 
 // MARK: One Live run
 
-/// Haiku's side of one Live run: from the voice's delegation to the words the voice says about it.
+/// the worker’s side of one Live run: from the voice's delegation to the words the voice says about it.
 @MainActor
 final class LiveMiniRun {
     struct Hooks {
@@ -624,7 +623,7 @@ final class LiveMiniRun {
         var picture: () async -> Data?
         /// Where the controls it knows by id are on that picture now.
         var spots: () -> [String: String] = { [:] }
-        /// One request to Haiku: its body, how long it may take, and whether it goes over a new connection.
+        /// One request to Claude: its body, how long it may take, and whether it goes over a new connection.
         var send: (Data, Double, Bool) async throws -> LiveMiniWire.Reply
         /// Gives the voice something to say, or (false) only to know; false if it couldn't.
         var tell: (String, Bool) -> Bool
@@ -641,6 +640,8 @@ final class LiveMiniRun {
         /// Today's date and time.
         var today: () -> String
         var isStop: (String) -> Bool
+        /// Warm the window only after ruling out a local canvas or direct open.
+        var prepareWindow: () -> Void = {}
         /// A request begins, or is over.
         var working: (Bool) -> Void
     }
@@ -653,19 +654,12 @@ final class LiveMiniRun {
         var phraseGap = 1.5
         /// "Stop" stops the task once nothing follows it for this long ("stop the music" doesn't).
         var stopSettles = 0.7
-        /// Nothing is said when a task starts; one that takes longer than this gets a word (25 Dec).
-        var onIt = 4.0
-        /// The voice says it is still working.
-        var stillWorking = [20.0, 50.0, 90.0]
         /// A second delegation without new words, this soon after an answer, is about the same request.
         var repeats = 15.0
         /// The conversation goes on for requests this close together; after a longer pause it starts afresh.
         var goesOn = 600.0
         var request = 90.0
         var retry = 0.5
-        /// An answer takes 1-3 s, a long one 6-7 s. One that still isn't there after this long is asked for again over a new
-        /// connection, and the first good answer counts.
-        var askAgain = [8.0, 20.0]
     }
 
     enum Outcome: Equatable {
@@ -698,10 +692,10 @@ final class LiveMiniRun {
 
     private var work: Task<Void, Never>?
     private var asking: Task<LiveMiniWire.Reply, Error>?
-    private var warming: Task<Void, Never>?
-    /// How often the last request was sent again.
-    private var extra = 0
-    /// The voice handed over something that Haiku hasn't been told yet.
+    /// Fixed for all rounds of one task.
+    private(set) var taskModel = ModelCatalog.haiku55
+    var brain: () -> DoppioBrain = { .selected }
+    /// The voice handed over something that the worker hasn't been told yet.
     private var more = false
     private var stopping = false
     private var ended = false
@@ -714,7 +708,7 @@ final class LiveMiniRun {
     private var lastEnded = -Double.infinity
     /// Apps whose shortcuts are in the conversation.
     private var knows: Set<String> = []
-    /// What Bibbles opened itself since Haiku was last told.
+    /// What Bibbles opened itself since the worker was last told.
     private var untold: [Past] = []
     /// Why Bibbles ended the steps for this request, when it did.
     private var overBecause: String?
@@ -732,7 +726,6 @@ final class LiveMiniRun {
     /// The last step failed, or a result had something the user must know.
     private var trouble = false, warned = false
     /// When the voice spoke last.
-    private var lastVoice = -Double.infinity
     private var toDesktop = false, wrote = false, askedName = false
     /// The app in front, as the results name it; and the one whose picture the last request needed: the next one there gets it at
     /// once, instead of asking for it first (25 Dec: a second for every move on a board).
@@ -768,6 +761,13 @@ final class LiveMiniRun {
         guard !ended else { return }
         let now = clock()
         if whole || now - lastWord > timing.phraseGap { phrase = "" }
+        // An earlier voice-only conversation must not become the subject of a new drawing.
+        if whole, !isWorking, !words.lines.isEmpty {
+            switch IllustrationIntent.classify(text, hasIllustration: IllustrationCoordinator.shared.hasIllustration) {
+            case .create, .basic, .clear, .undo, .revise: words = LiveSpokenWords()
+            case .none, .annotation: break
+            }
+        }
         lastWord = whole ? now - timing.quiet : now
         phrase += text
         words.add(text, isUser: true)
@@ -782,7 +782,6 @@ final class LiveMiniRun {
     }
 
     func said(_ text: String) {
-        lastVoice = clock()
         words.add(text, isUser: false)
     }
 
@@ -802,25 +801,6 @@ final class LiveMiniRun {
         }
     }
 
-    /// As Live starts, one tiny request: the connection is open, and Haiku has the instructions and tools in its cache,
-    /// before the first task needs them (its first answer took 2.5 s, the next ones 1-2 s). They would be paid once anyway.
-    func warmUp() {
-        guard !ended, warming == nil, messages.isEmpty else { return }
-        var body = LiveHaikuWire.body(system: system, tools: tools, messages: [LiveMiniWire.user("Live starts now. Say ok.")])
-        // Nothing to answer: it only gets the cache ready.
-        body["max_tokens"] = 0
-        guard let data = try? LiveMiniWire.data(body) else { return }
-        warming = Task { [weak self, hooks, clock] in
-            let started = clock()
-            guard let reply = try? await hooks.send(data, 20, false), !Task.isCancelled,
-                  let object = (try? JSONSerialization.jsonObject(with: reply.data)) as? [String: Any],
-                  let usage = (object["usage"] as? [String: Any]).map({ LiveMiniUsage($0) }), self?.ended == false else { return }
-            hooks.spent(usage, clock() - started)
-            hooks.log(["mini": "warm", "ms": Int((clock() - started) * 1_000), "in": usage.tokens, "cached": usage.read,
-                       "cost": String(format: "%.5f", usage.cost)])
-        }
-    }
-
     /// The voice's session ended (Live sleeps): what it was still to take, or had heard, went with it.
     func sessionEnded() {
         words = LiveSpokenWords()
@@ -829,7 +809,6 @@ final class LiveMiniRun {
     /// Live stops: nothing more is asked, done or said.
     func end() {
         ended = true
-        warming?.cancel()
         stopTask()
     }
 
@@ -873,34 +852,35 @@ final class LiveMiniRun {
         // "Stop" right after the request is a phrase of its own.
         phrase = ""
         asked = said
-        let fresh = !(usable && clock() - lastAsked < timing.goesOn && lastInput < Self.maxInput)
+        let previousModel = taskModel
+        taskModel = brain().model
+        let fresh = taskModel.id != previousModel.id || !(usable && clock() - lastAsked < timing.goesOn && lastInput < Self.maxInput)
         if fresh { forget() }
-        let watching = watch(since: began)
         var tried: String?
-        let quick = await openNamed(said, tried: &tried)
+        let canvas = await drawIfRequested(said)
+        let quick: Outcome?
+        if let canvas { quick = canvas }
+        else { quick = await openNamed(said, tried: &tried) }
         let outcome: Outcome
         if let quick {
             outcome = quick
         } else {
+            hooks.prepareWindow()
             await open(said, fresh: fresh, already: !did.isEmpty, tried: tried)
             outcome = await turns(said)
         }
-        watching.cancel()
         if quick == nil { looksAt = needsPicture ? app : nil }
         hooks.log(["mini": "request", "outcome": Self.name(outcome), "fresh": fresh, "quick": quick != nil, "rounds": rounds, "steps": did.count,
                    "waitMs": Int(waited * 1_000), "ms": Int((clock() - began) * 1_000), "cost": String(format: "%.5f", spent)])
         lastEnded = clock()
         guard !ended else { return }
         var report: String
-        var short: String?
         switch outcome {
         case .answered(let text):
             let answer = LiveAnswer(text)
             report = answer.text.isEmpty ? doneSoFar : answer.text
-            // A plain "open Safari" that Bibbles did itself is told by its result, in English and with what is on the screen.
-            let told = quick != nil ? LiveAnswer.done : answer.told(asked: said, clean: overBecause == nil && !trouble && !warned)
-            if told != report { short = told }
-            hooks.log(["mini": "told", "mark": answer.mark?.rawValue ?? "none", "letters": report.count, "cut": short != nil])
+
+            hooks.log(["mini": "told", "mark": answer.mark?.rawValue ?? "none", "letters": report.count, "cut": false])
             if quick == nil { usable = true }
         case .stopped:
             report = "Stopped, as the user asked. " + doneSoFar
@@ -913,7 +893,7 @@ final class LiveMiniRun {
         }
         remember(said, report)
         if quick != nil, let last = past.last { untold.append(last) }
-        tell(short ?? report)
+        tell(report)
     }
 
     /// A new conversation.
@@ -922,8 +902,36 @@ final class LiveMiniRun {
         knows = []
     }
 
+    /// Send the spoken subject directly to the same canvas as the keyboard shortcuts.
+    /// App edits and annotations still need the grounded worker.
+    private func drawIfRequested(_ said: String) async -> Outcome? {
+        let route = IllustrationIntent.classify(said, hasIllustration: IllustrationCoordinator.shared.hasIllustration)
+        let name: String
+        let input: [String: Any]
+        switch route {
+        case .create, .basic, .revise:
+            name = "illustrate"
+            input = ["request": said, "mode": route == .revise ? "revise" : "new"]
+        case .clear, .undo:
+            name = "clear_drawing"
+            input = ["which": route == .clear ? "all" : "last"]
+        case .none, .annotation:
+            return nil
+        }
+        let started = clock()
+        let response = await hooks.act(name, input)
+        note(name, response, since: started)
+        guard !stopping, !ended else { return .stopped }
+        if let error = response["error"] as? String { return .failed(error) }
+        guard let ok = response["ok"] as? String else { return .failed("The canvas did not confirm the drawing.") }
+        done(name, response)
+        let explanation = response["explanation"] as? String ?? ""
+        let warnings = response["warnings"] as? [String] ?? []
+        return .answered(([explanation.isEmpty ? ok : explanation] + warnings).joined(separator: " "))
+    }
+
     /// An app or website the request plainly names is opened at once. The whole request: it is done without asking
-    /// Haiku. Otherwise (or when it didn't open) nil: Haiku goes on from there.
+    /// the worker. Otherwise (or when it didn't open) nil: the worker goes on from there.
     /// `tried`: what went wrong with it.
     private func openNamed(_ said: String, tried: inout String?) async -> Outcome? {
         guard let what = hooks.opens(said) else { return nil }
@@ -936,10 +944,10 @@ final class LiveMiniRun {
             return nil
         }
         done(what.tool, response)
-        // A window that asks something, or new words from the user: Haiku looks at them.
+        // A window that asks something, or new words from the user: the worker looks at them.
         guard what.isAll, response["new_popups"] == nil, response["popups"] == nil, response["warning"] == nil else { return nil }
         // What was checked, not what was meant to happen.
-        return .answered(response["ok"] as? String ?? "\(what.name) is open.")
+        return .answered("Opened \(what.name) ✓")
     }
 
     private func done(_ tool: String, _ response: [String: Any]) {
@@ -990,7 +998,7 @@ final class LiveMiniRun {
         did.isEmpty ? "Nothing was done yet." : "Done before that: " + did.suffix(4).joined(separator: "; ") + "."
     }
 
-    /// What Haiku reads first: what was asked, and the controls in front (read on the Mac: free).
+    /// What the worker reads first: what was asked, and the controls in front (read on the Mac: free).
     private func open(_ said: String, fresh: Bool, already: Bool = false, tried: String? = nil) async {
         var lines = [hooks.today()]
         if fresh, !past.isEmpty {
@@ -1061,14 +1069,14 @@ final class LiveMiniRun {
             || (error?["message"] as? String ?? "").lowercased().contains("credit balance")
     }
 
-    /// Haiku gave no answer: what the user is told. No other model takes over, and Live goes on listening.
+    /// the worker gave no answer: what the user is told. No other model takes over, and Live goes on listening.
     static func unreachable(_ status: Int?, _ object: [String: Any]?) -> String {
         if isOutOfCredit(object) || status == 402 { return "The Anthropic credit has run out. Add credit in the Anthropic console, then ask again." }
         switch status {
         case 401, 403: return "Anthropic didn't accept the key. Check the Anthropic key in Settings, Developer, then start Live again."
         case 429: return "Anthropic is limiting requests right now. Ask again in a minute."
-        case nil: return "Haiku didn't answer. Check the internet connection, then ask again."
-        default: return "Haiku couldn't take the request. Ask again in a moment."
+        case nil: return "Doppio didn't answer. Check the internet connection, then ask again."
+        default: return "Doppio couldn't take the request. Ask again in a moment."
         }
     }
 
@@ -1141,7 +1149,7 @@ final class LiveMiniRun {
             }
             let worked = await run(answer.calls)
             // The last step came with the final words, and each did what it should: no need to ask again. Not when more was
-            // asked for than one small thing: Haiku may have forgotten the rest.
+            // asked for than one small thing: the worker may have forgotten the rest.
             if worked, !stopping, !more, LiveMiniWords.areSmall(asked), let words = answer.final, !isUnnamed() { return .answered(words) }
             if overBecause == nil { remind() }
         }
@@ -1286,73 +1294,33 @@ final class LiveMiniRun {
     }
 
     private func count(_ usage: [String: Any], seconds: Double, object: [String: Any]?) {
-        var usage = LiveMiniUsage(usage)
-        usage.add(repeats: extra)
+        let usage = LiveMiniUsage(usage, model: taskModel)
         lastInput = usage.tokens
         spent += usage.cost
         hooks.spent(usage, seconds)
-        hooks.log(["mini": "call", "ms": Int(seconds * 1_000), "in": usage.tokens, "cached": usage.read, "out": usage.out, "more": extra,
+        hooks.log(["mini": "call", "ms": Int(seconds * 1_000), "in": usage.tokens, "cached": usage.read, "out": usage.out, "model": taskModel.id,
                    "cost": String(format: "%.5f", usage.cost)])
     }
 
-    /// One request. No answer for a while: it is sent again over a new connection, and the first good answer counts.
+    /// Only one paid generation at a time. Retry transient failures, never
+    /// duplicate a slow but healthy request or replay a partially executed tool.
     private func ask() async throws -> LiveMiniWire.Reply {
-        extra = 0
-        let began = clock()
-        let data = try LiveMiniWire.data(LiveHaikuWire.body(system: system, tools: tools, messages: messages))
-        let task = Task { [weak self, timing] () async throws -> LiveMiniWire.Reply in
-            enum Event { case answer(Result<LiveMiniWire.Reply, Error>), late(Int) }
-            let (events, feed) = AsyncStream<Event>.makeStream()
-            var tasks: [Task<Void, Never>] = []
-            defer { tasks.forEach { $0.cancel() } }
-            func send(_ data: Data, asked: Int) {
-                tasks.append(Task { [weak self] in
-                    do {
-                        guard let self else { throw CancellationError() }
-                        feed.yield(.answer(.success(try await self.attempt(data, isNew: asked > 0))))
-                    } catch { feed.yield(.answer(.failure(error))) }
-                })
-            }
-            send(data, asked: 0)
-            for (place, seconds) in timing.askAgain.enumerated() {
-                tasks.append(Task {
-                    try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-                    if !Task.isCancelled { feed.yield(.late(place + 1)) }
-                })
-            }
-            var waiting = 1
-            for await event in events {
-                switch event {
-                case .late(let place):
-                    guard let self else { continue }
-                    waiting += 1
-                    self.extra += 1
-                    self.hooks.log(["mini": "slow", "asked": place + 1])
-                    send(data, asked: place)
-                case .answer(let result):
-                    waiting -= 1
-                    if let reply = try? result.get(), LiveMiniWire.isGood(reply) { return reply }
-                    // The other one may still answer.
-                    if waiting == 0 { return try result.get() }
-                }
-            }
-            throw CancellationError()
-        }
+        let body = LiveHaikuWire.body(system: system, tools: tools, messages: messages, model: taskModel)
+        let data = try LiveMiniWire.data(body)
+        let task = Task { try await self.attempt(data) }
         asking = task
         defer { asking = nil }
-        do { return try await task.value } catch {
-            hooks.log(["mini": "call", "answer": "none", "ms": Int((clock() - began) * 1_000), "more": extra])
-            throw error
-        }
+        return try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
     }
 
     /// The request; up to twice more when Anthropic is busy for a moment or the connection dropped at once.
-    private func attempt(_ data: Data, isNew: Bool) async throws -> LiveMiniWire.Reply {
+    private func attempt(_ data: Data) async throws -> LiveMiniWire.Reply {
         let begun = clock()
         var wait = timing.retry
-        for _ in 0..<2 {
+        for attempt in 0..<2 {
+            try Task.checkCancellation()
             do {
-                let reply = try await hooks.send(data, timing.request, isNew)
+                let reply = try await hooks.send(data, timing.request, attempt > 0)
                 let pause = max(wait, reply.retryAfter ?? 0)
                 guard LiveMiniWire.busy(reply.status), clock() - begun + pause < 10 else { return reply }
                 try await Task.sleep(nanoseconds: UInt64(pause * 1_000_000_000))
@@ -1362,24 +1330,11 @@ final class LiveMiniRun {
             }
             wait *= 2
         }
-        return try await hooks.send(data, timing.request, isNew)
+        try Task.checkCancellation()
+        return try await hooks.send(data, timing.request, true)
     }
 
-    // MARK: What the voice says
-
-    private func watch(since began: Double) -> Task<Void, Never> {
-        Task { [weak self, timing, clock] in
-            for (seconds, text) in [(timing.onIt, Self.onIt)] + timing.stillWorking.map({ ($0, Self.stillWorking) }) {
-                try? await Task.sleep(nanoseconds: UInt64(max(0, began + seconds - clock()) * 1_000_000_000))
-                guard let self, !Task.isCancelled, self.isWorking, !self.stopping, !self.ended else { return }
-                // Late: a question to the user (send? delete?) was open until now.
-                guard clock() - began - seconds < 1 else { continue }
-                // It said something already when the task came.
-                if text == Self.onIt, self.lastVoice > self.lastWord { continue }
-                self.tell(text)
-            }
-        }
-    }
+    // MARK: Text replies
 
     private func tell(_ text: String, spoken: Bool = true) {
         let text = String(text.prefix(4_000))
